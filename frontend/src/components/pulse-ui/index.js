@@ -11,3 +11,4 @@ export { default as DashboardFilterBar } from './DashboardFilterBar';
 export { default as PageHero, PageShell, StatBand, Stat, MeterCard, MeterGrid, SectionTitle } from './PageHero';
 export { default as TabHub } from './TabHub';
 export { MODULE_TONE, toneFor } from './heroTones';
+export { default as RecordDialog, rowOpen, autoFields, fmtValue } from './RecordDialog';

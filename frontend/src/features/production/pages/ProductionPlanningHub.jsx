@@ -1,5 +1,5 @@
 import { lazy } from 'react';
-import { CalendarRange as IcCalendarRange, Cpu as IcCpu, Factory as IcFactory, Gauge as IcGauge, GitCompare as IcGitCompare } from 'lucide-react';
+import { CalendarClock as IcCalendarClock, CalendarRange as IcCalendarRange, Cpu as IcCpu, Factory as IcFactory, Gauge as IcGauge, GitCompare as IcGitCompare } from 'lucide-react';
 import { TabHub } from '@/components/pulse-ui';
 
 /**
@@ -13,6 +13,7 @@ import { TabHub } from '@/components/pulse-ui';
  */
 const MRPWorkbench = lazy(() => import('./MRPWorkbench'));
 const CRPWorkbench = lazy(() => import('./CRPWorkbench'));
+const ProductionSchedule = lazy(() => import('./ProductionSchedule'));
 const SOPPlanning = lazy(() => import('./SOPPlanning'));
 const ScenarioPlanning = lazy(() => import('./ScenarioPlanning'));
 const WorkCentrePlanning = lazy(() => import('./WorkCentrePlanning'));
@@ -20,6 +21,7 @@ const WorkCentrePlanning = lazy(() => import('./WorkCentrePlanning'));
 export const TABS = [
   { id: 'mrp', label: 'MRP Workbench', icon: IcCpu, page: 'MRPWorkbench', Component: MRPWorkbench },
   { id: 'crp', label: 'Capacity (CRP)', icon: IcGauge, page: 'CRPWorkbench', Component: CRPWorkbench },
+  { id: 'schedule', label: 'Production Schedule', icon: IcCalendarClock, page: 'ProductionSchedule', Component: ProductionSchedule },
   { id: 'sop', label: 'S&OP / RCCP', icon: IcCalendarRange, page: 'SOPPlanning', Component: SOPPlanning },
   { id: 'scenario', label: 'Scenario Planning', icon: IcGitCompare, page: 'ScenarioPlanning', Component: ScenarioPlanning },
   { id: 'workcentre', label: 'Work Centre Planning', icon: IcFactory, page: 'WorkCentrePlanning', Component: WorkCentrePlanning },
@@ -31,7 +33,7 @@ export default function ProductionPlanningHub({ setPage }) {
       icon={IcCalendarRange}
       eyebrow="Production"
       title="Planning"
-      subtitle="MRP, capacity, S&OP, what-if scenarios and work-centre load"
+      subtitle="MRP, capacity, machine schedule, S&OP, what-if scenarios and work-centre load"
       tabs={TABS}
       setPage={setPage}
     />

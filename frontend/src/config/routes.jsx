@@ -446,6 +446,7 @@ export const ROUTES = {
   WorkCentrePlanning:    { module: 'production', component: lazy(() => import('@/features/production/pages/WorkCentrePlanning')) },
   MRPWorkbench:          { module: 'production', component: lazy(() => import('@/features/production/pages/MRPWorkbench')) },
   CRPWorkbench:          { module: 'production', component: lazy(() => import('@/features/production/pages/CRPWorkbench')) },
+  ProductionSchedule:    { module: 'production', component: lazy(() => import('@/features/production/pages/ProductionSchedule')) },
   SubcontractOrders:     { module: 'production', component: lazy(() => import('@/features/production/pages/SubcontractOrders')) },
   GenealogyTrace:        { module: 'production', component: lazy(() => import('@/features/production/pages/GenealogyTrace')) },
   ComponentTrace:        { module: 'production', component: lazy(() => import('@/features/production/pages/ComponentTrace')) },
@@ -1054,7 +1055,7 @@ export const NAV_ITEMS = [
     { name: 'Production Dashboard',      page: 'ProductionDashboard' },
     { name: 'Settings',                  page: 'ProductionSettings' },
     { name: 'Manager',                   separator: true },
-    { name: 'Planning',                  page: 'ProductionPlanningHub' },   // MRP·CRP·S&OP·Scenario·Work Centre
+    { name: 'Planning',                  page: 'ProductionPlanningHub' },   // MRP·CRP·Schedule·S&OP·Scenario·Work Centre
     { name: 'BOM Management',            page: 'BOMCenter' },   // Builder·Modeling·Upload
     { name: 'Module Batch Requests',     page: 'ProductionModuleRequests' },
     { name: 'Subcontracting',            page: 'SubcontractOrders' },
@@ -1073,6 +1074,7 @@ export const NAV_ITEMS = [
     // re-checks each tab with canRoleOpenPage() before drawing it.
     { name: 'MRPWorkbench',              page: 'MRPWorkbench', inHub: 'ProductionPlanningHub' },
     { name: 'CRPWorkbench',              page: 'CRPWorkbench', inHub: 'ProductionPlanningHub' },
+    { name: 'ProductionSchedule',        page: 'ProductionSchedule', inHub: 'ProductionPlanningHub' },
     { name: 'SOPPlanning',               page: 'SOPPlanning', inHub: 'ProductionPlanningHub' },
     { name: 'ScenarioPlanning',          page: 'ScenarioPlanning', inHub: 'ProductionPlanningHub' },
     { name: 'WorkCentrePlanning',        page: 'WorkCentrePlanning', inHub: 'ProductionPlanningHub' },

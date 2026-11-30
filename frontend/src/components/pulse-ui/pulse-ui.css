@@ -439,3 +439,8 @@ button.pl-kpi { border: 1px solid var(--color-border-tertiary, #f0f0f4); }
   gap: 6px;
 }
 
+
+/* Clickable list rows (RecordDialog rowOpen, 2026-11-26) */
+tr.pulse-row-open:hover > td { background: #f5f3ff !important; }
+.pulse-row-open:focus-visible { outline: 2px solid #6B3FDB; outline-offset: -2px; }
+div.pulse-row-open:hover { box-shadow: 0 0 0 1.5px #6B3FDB33; }

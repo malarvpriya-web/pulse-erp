@@ -5,9 +5,9 @@ import { nextProdOrderNumber } from '../../shared/docNumber.js';
 import { requirePermission, hasRole } from '../../middlewares/auth.middleware.js';
 import { postStock } from './subcontracting.routes.js';
 import prRepo from '../procurement/repositories/purchaseRequest.repository.js';
-import { employeeOf } from '../../shared/scope.js';
+import { employeeOf, companyOf } from '../../shared/scope.js';
 import { captureBefore } from '../../middlewares/captureBefore.js';
-import { finiteSchedule, sequenceWorkCentre } from './productionScheduler.service.js';
+import { finiteSchedule, sequenceWorkCentre, currentSchedule } from './productionScheduler.service.js';
 import { reportProductionToMPS } from './mpsGeneration.service.js';
 
 const router = Router();
@@ -3011,7 +3011,7 @@ router.get('/installations', requirePermission('production', 'view'), async (req
 router.post('/schedule/sequence', requirePermission('production', 'edit'), async (req, res) => {
   try {
     const out = await finiteSchedule({
-      companyId:   req.scope?.company_id ?? null,
+      companyId:   companyOf(req),
       horizonDays: Math.min(365, Math.max(1, Number(req.body?.horizon_days) || 60)),
       rule:        req.body?.rule || 'edd',
       actor:       actor(req),
@@ -3021,32 +3021,11 @@ router.post('/schedule/sequence', requirePermission('production', 'edit'), async
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-/* GET /production/schedule — the current sequence, newest run first */
+/* GET /production/schedule — the committed schedule (latest run), work-centre
+   working patterns for the Gantt, and open steps that have no work centre */
 router.get('/schedule', requirePermission('production', 'view'), async (req, res) => {
   try {
-    const cid = req.scope?.company_id ?? null;
-    const [runs, ops] = await Promise.all([
-      pool.query(`SELECT * FROM production_schedule_runs
-                   WHERE ($1::int IS NULL OR company_id = $1)
-                   ORDER BY id DESC LIMIT 20`, [cid]),
-      pool.query(`
-        SELECT o.id, o.production_order_id, o.operation, o.step_no, o.std_time_hrs,
-               o.work_centre_id, o.work_centre_name, o.status,
-               o.scheduled_seq, o.scheduled_start, o.scheduled_end,
-               p.production_order_no, p.product_name, p.priority,
-               COALESCE(p.planned_end_date, p.planned_start_date) AS due_date
-          FROM production_operations o
-          JOIN production_orders p ON p.id = o.production_order_id
-         WHERE ($1::int IS NULL OR o.company_id = $1)
-           AND o.scheduled_start IS NOT NULL
-         ORDER BY o.work_centre_id, o.scheduled_seq
-         LIMIT 1000`, [cid]),
-    ]);
-    const rows = ops.rows.map(r => ({
-      ...r,
-      late: r.scheduled_end && r.due_date ? new Date(r.scheduled_end) > new Date(r.due_date) : false,
-    }));
-    res.json({ runs: runs.rows, operations: rows, late_operations: rows.filter(r => r.late).length });
+    res.json(await currentSchedule({ companyId: companyOf(req) }));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -3055,7 +3034,7 @@ router.get('/schedule/work-centre/:id', requirePermission('production', 'view'),
   try {
     const queue = await sequenceWorkCentre({
       workCentreId: Number(req.params.id),
-      companyId: req.scope?.company_id ?? null,
+      companyId: companyOf(req),
     });
     res.json({ work_centre_id: Number(req.params.id), queue, late: queue.filter(q => q.late).length });
   } catch (e) { res.status(500).json({ error: e.message }); }
