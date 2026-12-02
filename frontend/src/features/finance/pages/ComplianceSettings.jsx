@@ -1,139 +1,122 @@
-import { useState, useEffect } from 'react';
-import { SlidersHorizontal } from 'lucide-react';
+// Finance → Tax & Compliance → Settings (rebuilt 1 Dec 26).
+//
+// Before: saved to settings key 'compliance' — the QC/ISO permission module
+// the Finance role holds no grant on, so Finance could neither load nor save;
+// GSTIN and TAN were a second copy of the company profile that nothing read
+// (Form 16A / 27D / 138 read the profile and printed TAN_NOT_CONFIGURED); PF /
+// ESIC / PT / LWF duplicated Payroll's statutory settings; the due days,
+// alerts, retention years and "auto-prepare" switches were never read by any
+// code; Cancel navigated to a page key that is no longer a page.
+// Now: every setting here is read by something (calendar, alerts, invoices).
+import { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { Save, ExternalLink, AlertCircle } from 'lucide-react';
 import api from '@/services/api/client';
 import { useToast } from '@/context/ToastContext';
-import { PageHero, PageShell } from '@/components/pulse-ui';
+import { useAuth } from '@/context/AuthContext';
+import { Card, Note, errText } from '../components/tax/taxUi';
 
-const PURPLE = '#6B3FDB';
-const LIGHT  = '#f5f3ff';
-const BORDER = '#e9e4ff';
+const DEFAULTS = { gst_filing_frequency: 'Monthly', gstr1_due_day: 11, gstr3b_due_day: 20, tds_payment_due_day: 7, einvoice_enabled: false, alert_gst_due: true, alert_tds_due: true };
 
-const SECTIONS = [
-  {
-    id: 'gst',
-    title: 'GST Configuration',
-    icon: '🏛️',
-    fields: [
-      { key: 'gstin', label: 'Company GSTIN', type: 'text', placeholder: '27AAPFU0939F1ZV' },
-      { key: 'gst_filing_frequency', label: 'Filing Frequency', type: 'select', options: ['Monthly','Quarterly'] },
-      { key: 'gstr1_due_day', label: 'GSTR-1 Due Day of Month', type: 'number', placeholder: '11' },
-      { key: 'gstr3b_due_day', label: 'GSTR-3B Due Day of Month', type: 'number', placeholder: '20' },
-      { key: 'auto_gstr1_prepare', label: 'Auto-prepare GSTR-1 data', type: 'toggle' },
-      { key: 'einvoice_enabled', label: 'e-Invoice enabled (above ₹5Cr turnover)', type: 'toggle' },
-    ],
-  },
-  {
-    id: 'tds',
-    title: 'TDS Configuration',
-    icon: '📋',
-    fields: [
-      { key: 'tan', label: 'TAN Number', type: 'text', placeholder: 'MUMB12345A' },
-      { key: 'tds_payment_due_day', label: 'TDS Deposit Due Day', type: 'number', placeholder: '7' },
-      { key: 'form24q_quarterly', label: 'File Form 138 (formerly 24Q) Quarterly', type: 'toggle' },
-      { key: 'lower_deduction_check', label: 'Check Lower Deduction Certificates', type: 'toggle' },
-    ],
-  },
-  {
-    id: 'statutory',
-    title: 'Statutory Compliance',
-    icon: '⚖️',
-    fields: [
-      { key: 'pf_enabled', label: 'Provident Fund (PF)', type: 'toggle' },
-      { key: 'esic_enabled', label: 'ESIC', type: 'toggle' },
-      { key: 'pt_enabled', label: 'Professional Tax', type: 'toggle' },
-      { key: 'lwf_enabled', label: 'Labour Welfare Fund', type: 'toggle' },
-      { key: 'pf_number', label: 'PF Registration Number', type: 'text', placeholder: 'MH/MUM/000000/000' },
-      { key: 'esic_number', label: 'ESIC Code', type: 'text', placeholder: '31000000000000000' },
-    ],
-  },
-  {
-    id: 'audit',
-    title: 'Audit & Retention',
-    icon: '📂',
-    fields: [
-      { key: 'audit_log_retention_years', label: 'Audit Log Retention (years)', type: 'number', placeholder: '7' },
-      { key: 'financial_record_retention_years', label: 'Financial Record Retention (years)', type: 'number', placeholder: '8' },
-      { key: 'enforce_document_numbering', label: 'Enforce sequential document numbering', type: 'toggle' },
-    ],
-  },
-  {
-    id: 'notifications',
-    title: 'Compliance Alerts',
-    icon: '🔔',
-    fields: [
-      { key: 'alert_gst_due', label: 'Alert 5 days before GST due date', type: 'toggle' },
-      { key: 'alert_tds_due', label: 'Alert 3 days before TDS deposit due', type: 'toggle' },
-      { key: 'alert_pf_due', label: 'Alert before PF/ESIC payment due', type: 'toggle' },
-      { key: 'alert_itc_mismatch', label: 'Alert on GSTR-2B ITC mismatch', type: 'toggle' },
-    ],
-  },
-];
-
-export default function ComplianceSettings({ setPage }) {
-  const [settings, setSettings] = useState({});
-  const [saving, setSaving] = useState(false);
+export default function ComplianceSettings() {
   const toast = useToast();
+  const navigate = useNavigate();
+  const { hasPermission, role } = useAuth();
+  const canEdit = role === 'super_admin' || role === 'admin' || (typeof hasPermission === 'function' ? hasPermission('finance', 'edit') : true);
+  const [saved, setSaved] = useState(DEFAULTS);
+  const [s, setS] = useState(DEFAULTS);
+  const [ids, setIds] = useState(null);
+  const [loadErr, setLoadErr] = useState('');
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    api.get('/settings/compliance').then(r => {
-      setSettings(r.data || {});
-    }).catch(() => toast.error('Could not load compliance settings'));
+    api.get('/settings/tax_compliance')
+      .then(r => { const v = { ...DEFAULTS, ...(r.data && typeof r.data === 'object' ? r.data : {}) }; setS(v); setSaved(v); })
+      .catch(e => setLoadErr(errText(e, 'Could not load the saved settings — showing defaults. Saving is disabled so they are not overwritten.')));
+    api.get('/gst/company-tax-ids').then(r => setIds(r.data)).catch(() => setIds(null));
   }, []);
 
+  const set = (k, v) => setS(p => ({ ...p, [k]: v }));
+  const dirty = JSON.stringify(s) !== JSON.stringify(saved);
+  const quarterly = s.gst_filing_frequency === 'Quarterly';
   const save = async () => {
     setSaving(true);
     try {
-      await api.post('/settings/compliance', settings);
-      toast.success('Compliance settings saved');
-    } catch {
-      toast.error('Failed to save settings');
-    } finally { setSaving(false); }
+      await api.post('/settings/tax_compliance', s);
+      const r = await api.get('/settings/tax_compliance');
+      const v = { ...DEFAULTS, ...(r.data || {}) }; setS(v); setSaved(v);
+      toast.success('Tax settings saved');
+    } catch (e) { toast.error(errText(e, 'Failed to save settings')); } finally { setSaving(false); }
   };
-
-  const set = (key, val) => setSettings(s => ({ ...s, [key]: val }));
+  const day = (k, label, hint) => (
+    <div>
+      <label className="tax-lbl" htmlFor={k}>{label}</label>
+      <input id={k} className="tax-input" type="number" min="1" max="28" disabled={!canEdit || (quarterly && k !== 'tds_payment_due_day')} value={s[k] ?? ''} onChange={e => set(k, e.target.value === '' ? '' : Number(e.target.value))} />
+      {hint && <div className="tax-card-sub" style={{ marginTop: 4 }}>{hint}</div>}
+    </div>
+  );
+  const toggle = (k, label, hint) => (
+    <div>
+      <label className="tax-toggle"><input type="checkbox" disabled={!canEdit} checked={!!s[k]} onChange={e => set(k, e.target.checked)} /> {label}</label>
+      {hint && <div className="tax-card-sub" style={{ marginTop: 4, marginLeft: 24 }}>{hint}</div>}
+    </div>
+  );
+  const idBox = (k, label) => (
+    <div className="tax-id"><div className="k">{label}</div><div className={`v${['gstin', 'pan', 'tan'].includes(k) ? ' tax-mono' : ''}${ids?.[k] ? '' : ' missing'}`}>{ids?.[k] || 'Not set'}</div></div>
+  );
 
   return (
-    <PageShell dock={
-      <PageHero
-        icon={SlidersHorizontal}
-        eyebrow="Finance"
-        title="Compliance Settings"
-        subtitle="Configure GST, TDS, PF/ESIC, and audit retention policies. These settings affect statutory filings."
-      />
-    }>
+    <div className="tax-root">
+      {loadErr && <Note tone="danger" icon={AlertCircle}>{loadErr}</Note>}
+      {!canEdit && <Note>You can view these settings. Changing them needs Finance edit access.</Note>}
 
-      {SECTIONS.map(section => (
-        <div key={section.id} style={{ background: '#fff', border: `1px solid ${BORDER}`, borderRadius: 12, padding: 20, marginBottom: 16 }}>
-          <h3 style={{ fontWeight: 700, fontSize: 15, color: '#1f2937', margin: '0 0 16px', display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span>{section.icon}</span>{section.title}
-          </h3>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 16 }}>
-            {section.fields.map(field => (
-              <div key={field.key}>
-                <label style={{ display: 'block', fontSize: 13, fontWeight: 600, color: '#374151', marginBottom: 6 }}>{field.label}</label>
-                {field.type === 'toggle' ? (
-                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
-                    <input type="checkbox" checked={!!settings[field.key]} onChange={e => set(field.key, e.target.checked)} style={{ width: 16, height: 16, accentColor: PURPLE }} />
-                    <span style={{ fontSize: 13, color: '#6b7280' }}>{settings[field.key] ? 'Enabled' : 'Disabled'}</span>
-                  </label>
-                ) : field.type === 'select' ? (
-                  <select value={settings[field.key] || ''} onChange={e => set(field.key, e.target.value)} style={{ width: '100%', padding: '8px 10px', borderRadius: 8, border: `1px solid ${BORDER}`, fontSize: 13 }}>
-                    <option value="">Select…</option>
-                    {field.options.map(o => <option key={o} value={o}>{o}</option>)}
-                  </select>
-                ) : (
-                  <input type={field.type} value={settings[field.key] ?? ''} onChange={e => set(field.key, e.target.value)} placeholder={field.placeholder} style={{ width: '100%', padding: '8px 10px', borderRadius: 8, border: `1px solid ${BORDER}`, fontSize: 13, boxSizing: 'border-box' }} />
-                )}
-              </div>
-            ))}
-          </div>
+      <Card title="Company tax registrations" sub="Printed on returns, Form 16A / 27D and e-invoices. Kept in one place — the company profile."
+        right={<button type="button" className="pulse-btn-secondary" onClick={() => navigate('/CompanyProfile')}><ExternalLink size={14} /> Edit in Company Profile</button>}>
+        <div className="tax-id-row">
+          {idBox('name', 'Legal name')}{idBox('gstin', 'GSTIN')}{idBox('pan', 'PAN')}{idBox('tan', 'TAN')}{idBox('state', 'State')}
         </div>
-      ))}
+        {ids && !ids.tan && <div style={{ marginTop: 12 }}><Note tone="danger" icon={AlertCircle}>TAN is missing — Form 16A, Form 27D and the Form 138 extract cannot be generated until it is set.</Note></div>}
+        {ids?.gstin && ids.state_code && ids.gstin.slice(0, 2) !== ids.state_code && (
+          <div style={{ marginTop: 12 }}><Note icon={AlertCircle}>The GSTIN starts with state code {ids.gstin.slice(0, 2)} but the company state code is {ids.state_code}. Check the company profile.</Note></div>
+        )}
+      </Card>
 
-      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 12 }}>
-        <button onClick={() => setPage?.('GSTModule')} style={{ padding: '10px 24px', borderRadius: 8, border: `1px solid ${BORDER}`, background: '#fff', color: '#374151', fontWeight: 600, fontSize: 14, cursor: 'pointer' }}>Cancel</button>
-        <button onClick={save} disabled={saving} style={{ padding: '10px 24px', borderRadius: 8, background: saving ? '#d1d5db' : PURPLE, color: '#fff', fontWeight: 700, fontSize: 14, border: 'none', cursor: saving ? 'not-allowed' : 'pointer' }}>{saving ? 'Saving…' : 'Save Settings'}</button>
-      </div>
-    </PageShell>
+      <Card title="GST returns" sub="Drives the due dates on the Calendar tab and the GST due alerts">
+        <div className="tax-settings-grid">
+          <div>
+            <label className="tax-lbl" htmlFor="freq">Filing frequency</label>
+            <select id="freq" className="tax-select" disabled={!canEdit} value={s.gst_filing_frequency} onChange={e => set('gst_filing_frequency', e.target.value)}>
+              <option value="Monthly">Monthly</option>
+              <option value="Quarterly">Quarterly (QRMP — turnover up to ₹5 crore)</option>
+            </select>
+          </div>
+          {day('gstr1_due_day', 'GSTR-1 due day', quarterly ? 'QRMP: 13th of the month after the quarter' : 'Day of the following month (normally the 11th)')}
+          {day('gstr3b_due_day', 'GSTR-3B due day', quarterly ? 'QRMP: 22nd / 24th after the quarter (22nd shown)' : 'Day of the following month (normally the 20th)')}
+          {toggle('einvoice_enabled', 'e-Invoicing applies to this company', 'Required when aggregate turnover crossed ₹5 crore in any year since 2017-18. Shows the e-Invoice action on sales invoices.')}
+        </div>
+      </Card>
+
+      <Card title="TDS / TCS" sub="Drives the TDS deposit dates on the Calendar tab and the deposit alerts">
+        <div className="tax-settings-grid">
+          {day('tds_payment_due_day', 'TDS / TCS deposit due day', 'Day of the following month (normally the 7th). March deductions are always due 30 April.')}
+        </div>
+      </Card>
+
+      <Card title="Due-date alerts" sub="In-app notifications, once a day at 09:20, to everyone with Finance edit access">
+        <div className="tax-settings-grid">
+          {toggle('alert_gst_due', 'GSTR-1 / GSTR-3B not filed — from 5 days before the due date')}
+          {toggle('alert_tds_due', 'TDS not deposited — from 3 days before the deposit date')}
+        </div>
+      </Card>
+
+      <Note>PF, ESIC, Professional Tax and LWF are set in Payroll → Settings (statutory). Lower-deduction certificates are kept on each TDS deductee.</Note>
+
+      {canEdit && (
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
+          <button type="button" className="pulse-btn-secondary" disabled={!dirty || saving} onClick={() => setS(saved)}>Discard changes</button>
+          <button type="button" className="pulse-btn-primary" disabled={!dirty || saving || !!loadErr} onClick={save}><Save size={14} /> {saving ? 'Saving…' : 'Save settings'}</button>
+        </div>
+      )}
+    </div>
   );
 }

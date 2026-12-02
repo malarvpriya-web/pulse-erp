@@ -62,14 +62,14 @@ function downloadCsv(filename, header, rows) {
 const EMPTY_FORM = {
   asset_code:'', name:'', category:'IT Equipment', location:'', department:'',
   purchase_date:'', purchase_cost:'', salvage_value:'0', depreciation_method:'SLM',
-  wdv_rate:'', useful_life_years:'5', vendor:'', invoice_number:'',
+  wdv_rate:'', useful_life_years:'5', vendor:'', supplier_id:'', invoice_number:'',
   warranty_expiry:'', insurance_expiry:'', serial_number:'', barcode:'', notes:'',
   custodian_employee_id:'', cost_center_id:'', manufacturer:'', model:'', annual_benefit:'',
   status:'active', entry_mode:'payable', accumulated_depreciation:'',
 };
 const BASE_CATEGORIES = ['IT Equipment','Furniture','Vehicles','Electrical','Machinery','Plant & Machinery','Office Equipment','Security','Land & Building','Other'];
 const ENTRY_MODES = [
-  ['payable', 'Bought on credit', 'Dr asset · Cr Accounts Payable (2001)'],
+  ['payable', 'Bought on credit', 'Dr asset · Cr Accounts Payable (2001) — raises an approved supplier bill in Payables'],
   ['bank',    'Paid from bank',   'Dr asset · Cr Cash & Bank (1001)'],
   ['opening', 'Already owned — opening balance', 'Dr asset · Cr depreciation charged so far + Opening Balance Equity (3005)'],
   ['none',    'Vendor bill already booked', 'No voucher — the bill in Payables already carries the cost'],
@@ -136,6 +136,7 @@ export default function FixedAssets() {
   const [deptList, setDeptList]         = useState([]);
   const [people, setPeople]             = useState([]);
   const [costCentres, setCostCentres]   = useState([]);
+  const [suppliers, setSuppliers]       = useState([]);
 
   const flash = (text, type = 'success') => {
     setMsg({ text, type });
@@ -173,6 +174,9 @@ export default function FixedAssets() {
     api.get('/finance/cost-centers')
       .then(r => { const d = r.data?.data || r.data; setCostCentres(Array.isArray(d) ? d : []); })
       .catch(() => setCostCentres([]));
+    api.get('/finance/parties', { params: { party_type: 'Supplier' } })
+      .then(r => { const d = r.data?.data || r.data; setSuppliers(Array.isArray(d) ? d : []); })
+      .catch(() => setSuppliers([]));
     api.get('/admin/config/departments')
       .then(r => setDeptList(Array.isArray(r.data) ? r.data.map(d => d.name || d) : []))
       .catch(() => setDeptList([]));
@@ -183,6 +187,13 @@ export default function FixedAssets() {
   const categories = useMemo(() => [...new Set([...BASE_CATEGORIES, ...assets.map(a => a.category).filter(Boolean)])], [assets]);
   const departments = useMemo(() => [...new Set([...deptList, ...assets.map(a => a.department).filter(Boolean)])].sort(), [deptList, assets]);
   const editCharged = !!editAsset && parseFloat(editAsset.accumulated_depreciation || 0) > 0;
+  // The supplier bill this asset raised: once paid or reduced by a debit note,
+  // Payables owns it and the asset's cost / supplier / invoice are fixed.
+  const billLocked = !!editAsset?.bill_id && (parseFloat(editAsset.bill_paid || 0) > 0
+    || Math.abs(parseFloat(editAsset.bill_balance || 0) - parseFloat(editAsset.bill_total || 0)) > 0.005);
+  const hasBill = !!editAsset?.bill_id;
+  const showSupplierPicker = editAsset ? hasBill : form.entry_mode === 'payable';
+  const openBill = (id) => navigate(`/PayablesPage?tab=bills&bill=${encodeURIComponent(id)}`);
 
   /* ── add / edit ── */
   const openAdd = () => { setForm(EMPTY_FORM); setEditAsset(null); setShowFormModal(true); };
@@ -194,7 +205,7 @@ export default function FixedAssets() {
       department: a.department || '', purchase_date: String(a.purchase_date || '').slice(0, 10),
       purchase_cost: a.purchase_cost ?? '', salvage_value: a.salvage_value ?? '0',
       depreciation_method: a.depreciation_method || 'SLM', wdv_rate: a.wdv_rate ?? '',
-      useful_life_years: a.useful_life_years ?? '', vendor: a.vendor || '',
+      useful_life_years: a.useful_life_years ?? '', vendor: a.vendor || '', supplier_id: a.supplier_id || '',
       invoice_number: a.invoice_number || '', warranty_expiry: String(a.warranty_expiry || '').slice(0, 10),
       insurance_expiry: String(a.insurance_expiry || '').slice(0, 10),
       serial_number: a.serial_number || '', barcode: a.barcode || '', notes: a.notes || '',
@@ -217,13 +228,18 @@ export default function FixedAssets() {
       if (editAsset) {
         delete payload.entry_mode; delete payload.accumulated_depreciation;
         if (editCharged) { delete payload.purchase_cost; delete payload.purchase_date; }
+        if (!editAsset.bill_id) delete payload.supplier_id;
+        else if (billLocked) { delete payload.supplier_id; delete payload.invoice_number; delete payload.purchase_cost; delete payload.vendor; }
         const r = await api.put(`/fixed-assets/${editAsset.id}`, payload);
         flash(r.data?.vouchers?.length ? `Asset updated · voucher ${r.data.vouchers.join(', ')} posted` : 'Asset updated');
       } else {
         delete payload.status;
         if (!['opening', 'none'].includes(payload.entry_mode)) delete payload.accumulated_depreciation;
+        if (payload.entry_mode !== 'payable') delete payload.supplier_id;
         const r = await api.post('/fixed-assets', payload);
-        flash(r.data?.voucher ? `Asset added · voucher ${r.data.voucher.entry_number} posted` : 'Asset added (no voucher)');
+        flash(r.data?.voucher
+          ? `Asset added · voucher ${r.data.voucher.entry_number} posted${r.data.bill ? ` · supplier bill ${r.data.bill.bill_number} raised in Payables` : ''}`
+          : 'Asset added (no voucher)');
       }
       closeModal();
       loadAll();
@@ -461,7 +477,7 @@ export default function FixedAssets() {
           </select>
         </div>
         {field('purchase_date', 'Purchase Date', 'date', { req: true, disabled: editCharged, max: todayYmd() })}
-        {field('purchase_cost', 'Purchase Cost (₹)', 'number', { req: true, disabled: editCharged, min: 1, step: '0.01' })}
+        {field('purchase_cost', 'Purchase Cost (₹)', 'number', { req: true, disabled: editCharged || billLocked, min: 1, step: '0.01' })}
         {field('salvage_value', 'Salvage Value (₹)', 'number', { min: 0, step: '0.01', hint: 'Value left at the end of its life. Blank = 5% of cost.' })}
         {!editAsset && ['opening', 'none'].includes(form.entry_mode) &&
           field('accumulated_depreciation', 'Depreciation already charged (₹)', 'number', { min: 0, step: '0.01', hint: 'Up to the day these books start. Book value = cost − this.' })}
@@ -505,8 +521,24 @@ export default function FixedAssets() {
             </select>
           </div>
         )}
-        {field('vendor', 'Vendor')}
-        {field('invoice_number', 'Invoice Number')}
+        {showSupplierPicker ? (
+          <div>
+            <label style={labelStyle}>Supplier *</label>
+            <select required value={form.supplier_id ?? ''} disabled={billLocked}
+              onChange={e => setForm(f => ({ ...f, supplier_id: e.target.value }))}
+              style={{ ...inputStyle, ...(billLocked ? { background:'#f3f4f6', color:'#6b7280' } : {}) }}>
+              <option value="">-- Select supplier --</option>
+              {suppliers.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+            </select>
+            <div style={{ fontSize:11, color:'#6b7280', marginTop:3 }}>
+              {billLocked ? `Bill ${editAsset.bill_number} is paid or adjusted — fixed.` : 'The supplier bill is raised against this supplier.'}
+            </div>
+          </div>
+        ) : field('vendor', 'Vendor')}
+        {field('invoice_number', showSupplierPicker ? 'Supplier Invoice Number' : 'Invoice Number', 'text', {
+          req: showSupplierPicker, disabled: billLocked,
+          hint: showSupplierPicker ? 'Becomes the bill number in Payables.' : undefined,
+        })}
         {field('manufacturer', 'Make / Manufacturer')}
         {field('model', 'Model')}
         {field('serial_number', 'Serial Number')}
@@ -1071,6 +1103,11 @@ export default function FixedAssets() {
             ['Cost centre', openAsset.cost_center_name],
             ['Vendor', openAsset.vendor],
             ['Invoice', openAsset.invoice_number],
+            ['Supplier bill', openAsset.bill_id ? (
+              <button type="button" style={{ ...btn('transparent', '#6B3FDB'), padding:0 }} onClick={() => openBill(openAsset.bill_id)}>
+                {openAsset.bill_number} · {parseFloat(openAsset.bill_balance || 0) <= 0.005 ? 'paid' : `${fullINR(openAsset.bill_balance)} due`}{openAsset.bill_due_date ? ` by ${fmtDate(openAsset.bill_due_date)}` : ''} <ExternalLink size={10} />
+              </button>
+            ) : null],
             ['Make', openAsset.manufacturer],
             ['Model', openAsset.model],
             ['Serial number', openAsset.serial_number],

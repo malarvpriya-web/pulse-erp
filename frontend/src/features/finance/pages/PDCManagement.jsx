@@ -3,6 +3,15 @@ import { IndianRupee } from 'lucide-react';
 import api from '@/services/api/client';
 import { useFY } from '@/context/FYContext';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import { today, addDays } from '../financeUtils';
+
+// Parties offered for a cheque: customers for one received, suppliers for one
+// issued (party_type 'Both' fits either). Untyped parties stay available.
+const partyFits = (p, chequeType) => {
+  const t = String(p.party_type || p.type || '').toLowerCase();
+  if (!t || t === 'both') return true;
+  return chequeType === 'receivable' ? t === 'customer' : t === 'supplier';
+};
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 const fmt = (n) =>
@@ -88,13 +97,30 @@ function Modal({ title, onClose, children }) {
 }
 
 // ── Add PDC form ──────────────────────────────────────────────────────────────
-function AddPDCModal({ onClose, onSaved }) {
-  const [form, setForm] = useState({
+function AddPDCModal({ onClose, onSaved, pdc = null }) {
+  // pdc = a pending cheque being corrected; null = a new one.
+  const [form, setForm] = useState(pdc ? {
+    cheque_type: pdc.cheque_type, cheque_number: pdc.cheque_number || '',
+    cheque_date: pdc.cheque_date ? String(pdc.cheque_date).slice(0, 10) : '',
+    amount: pdc.amount ?? '', party_id: pdc.party_id || '', bank_name: pdc.bank_name || '',
+    bank_account_id: pdc.bank_account_id ? String(pdc.bank_account_id) : '',
+    reference_type: pdc.reference_type || '', notes: pdc.notes || '',
+    reference_id: pdc.reference_id ? String(pdc.reference_id) : '',
+  } : {
     cheque_type: 'receivable', cheque_number: '', cheque_date: '',
     amount: '', party_id: '', bank_name: '', bank_account_id: '',
-    reference_type: '', notes: '',
+    reference_type: '', notes: '', reference_id: '', payment_request_line_id: '',
   });
   const [parties, setParties] = useState([]);
+  // Daily Payment Request (2 Dec 26): an issued cheque pays money, so it needs
+  // the super admin's approval — its bill's approved line, or (no bill) an
+  // approved "other payment" line chosen here.
+  const [payLines, setPayLines] = useState([]);
+  useEffect(() => {
+    if (pdc || form.cheque_type !== 'payable') return;
+    api.get('/finance/daily-payments/approved-lines', { params: { types: 'other' } })
+      .then(r => setPayLines(Array.isArray(r.data) ? r.data : [])).catch(() => setPayLines([]));
+  }, [pdc, form.cheque_type]);
   const [bankAccounts, setBankAccounts] = useState([]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -106,10 +132,29 @@ function AddPDCModal({ onClose, onSaved }) {
 
   const set = (k, v) => setForm(p => ({ ...p, [k]: v }));
 
+  // What the cheque settles: the party's open invoices (received) or bills
+  // (issued). Clearing the cheque then settles that document.
+  const [docs, setDocs] = useState([]);
+  useEffect(() => {
+    if (!form.party_id) { setDocs([]); return; }
+    const isRecv = form.cheque_type === 'receivable';
+    api.get(isRecv ? '/finance/invoices' : '/finance/bills', { params: isRecv ? { customer_id: form.party_id } : { supplier_id: form.party_id } })
+      .then(r => {
+        const rows = Array.isArray(r.data) ? r.data : (r.data?.rows || r.data?.invoices || r.data?.bills || []);
+        setDocs(rows.filter(d => !['paid', 'cancelled', 'void', 'draft'].includes(String(d.status || '').toLowerCase())
+          && (parseFloat(d.balance ?? (d.total_amount - (d.paid_amount || 0))) > 0)));
+      })
+      .catch(() => setDocs([]));
+  }, [form.party_id, form.cheque_type]);
+  const docKind = form.cheque_type === 'receivable' ? 'invoice' : 'bill';
+
   const handleSubmit = async (e) => {
     e.preventDefault();
     setError('');
-    if (!form.cheque_date || new Date(form.cheque_date) <= new Date()) {
+    // Calendar dates compared as strings: new Date('Y-M-D') is UTC midnight,
+    // which in IST let today's date pass as "future" before 05:30.
+    const dateChanged = !pdc || form.cheque_date !== String(pdc.cheque_date || '').slice(0, 10);
+    if (!form.cheque_date || (dateChanged && form.cheque_date <= today())) {
       setError('Cheque date must be a future date for a post-dated cheque.');
       return;
     }
@@ -119,12 +164,22 @@ function AddPDCModal({ onClose, onSaved }) {
     }
     setSaving(true);
     try {
-      await api.post('/finance/pdc', {
+      const body = {
         ...form,
         party_id: form.party_id || null,
         bank_account_id: form.bank_account_id || null,
         amount: parseFloat(form.amount),
-      });
+        reference_type: form.reference_id ? docKind : null,
+        reference_id: form.reference_id || null,
+        payment_request_line_id: form.cheque_type === 'payable' && !form.reference_id ? (form.payment_request_line_id || null) : null,
+      };
+      if (pdc) delete body.payment_request_line_id;
+      if (pdc) {
+        if (!dateChanged) delete body.cheque_date;
+        await api.put(`/finance/pdc/${pdc.id}`, body);
+      } else {
+        await api.post('/finance/pdc', body);
+      }
       onSaved();
     } catch (err) {
       setError(err.response?.data?.error || 'Failed to save PDC.');
@@ -138,21 +193,21 @@ function AddPDCModal({ onClose, onSaved }) {
   const lbl = { display: 'block', fontSize: 12, fontWeight: 600, color: '#374151', marginBottom: 4 };
 
   return (
-    <Modal title="Add Post-Dated Cheque" onClose={onClose}>
+    <Modal title={pdc ? `Edit Cheque #${pdc.cheque_number}` : 'Add Post-Dated Cheque'} onClose={onClose}>
       <form onSubmit={handleSubmit}>
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0 16px' }}>
           <div style={row}>
             <label style={lbl}>Type *</label>
-            <select style={inp} value={form.cheque_type} onChange={e => set('cheque_type', e.target.value)}>
+            <select style={inp} value={form.cheque_type} onChange={e => { set('cheque_type', e.target.value); set('party_id', ''); set('reference_id', ''); }}>
               <option value="receivable">Received (from customer)</option>
               <option value="payable">Issued (to supplier)</option>
             </select>
           </div>
           <div style={row}>
             <label style={lbl}>Party</label>
-            <select style={inp} value={form.party_id} onChange={e => set('party_id', e.target.value)}>
+            <select style={inp} value={form.party_id} onChange={e => { set('party_id', e.target.value); set('reference_id', ''); }}>
               <option value="">— Select party —</option>
-              {parties.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+              {parties.filter(p => partyFits(p, form.cheque_type) || String(p.id) === String(form.party_id)).map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
             </select>
           </div>
           <div style={row}>
@@ -165,14 +220,49 @@ function AddPDCModal({ onClose, onSaved }) {
           </div>
           <div style={row}>
             <label style={lbl}>Cheque Date * (must be future)</label>
-            <input type="date" style={inp} required value={form.cheque_date} onChange={e => set('cheque_date', e.target.value)} />
+            <input type="date" style={inp} required min={addDays(today(), 1)} value={form.cheque_date} onChange={e => set('cheque_date', e.target.value)} />
           </div>
           <div style={row}>
             <label style={lbl}>Amount (₹) *</label>
             <input type="number" style={inp} required min="0.01" step="0.01" value={form.amount} onChange={e => set('amount', e.target.value)} placeholder="0.00" />
           </div>
           <div style={{ ...row, gridColumn: '1 / -1' }}>
-            <label style={lbl}>Bank Account (optional)</label>
+            <label style={lbl}>Against {docKind === 'invoice' ? 'Invoice' : 'Bill'} (optional)</label>
+            <select style={inp} value={form.reference_id} disabled={!form.party_id}
+              onChange={e => {
+                const d = docs.find(x => String(x.id) === e.target.value);
+                set('reference_id', e.target.value);
+                if (d && !form.amount) set('amount', String(d.balance ?? d.total_amount));
+              }}>
+              <option value="">{form.party_id ? (docs.length ? `— On account (no ${docKind}) —` : `— No open ${docKind}s —`) : '— Choose the party first —'}</option>
+              {docs.map(d => (
+                <option key={d.id} value={d.id}>
+                  {d.invoice_number || d.bill_number} — {fmt(d.balance ?? d.total_amount)} due
+                </option>
+              ))}
+            </select>
+          </div>
+          {!pdc && form.cheque_type === 'payable' && (
+            <div style={{ ...row, gridColumn: '1 / -1' }}>
+              <label style={lbl}>{form.reference_id ? 'Approval' : 'Approved payment (Daily Payment Request) *'}</label>
+              {form.reference_id ? (
+                <div style={{ fontSize: 12, color: '#6b7280' }}>The bill must be approved for this amount on the Daily Payment Request.</div>
+              ) : (
+                <select style={inp} value={form.payment_request_line_id} onChange={e => {
+                  const l = payLines.find(x => String(x.id) === e.target.value);
+                  set('payment_request_line_id', e.target.value);
+                  if (l && !form.amount) set('amount', String(l.remaining));
+                }}>
+                  <option value="">{payLines.length ? '— Choose the approved "other payment" line —' : '— No approved "other payment" line waiting —'}</option>
+                  {payLines.map(l => (
+                    <option key={l.id} value={l.id}>{l.payee_name}{l.reference ? ` · ${l.reference}` : ''} — {fmt(l.remaining)} left</option>
+                  ))}
+                </select>
+              )}
+            </div>
+          )}
+          <div style={{ ...row, gridColumn: '1 / -1' }}>
+            <label style={lbl}>Bank Account (optional — needed when it clears)</label>
             <select style={inp} value={form.bank_account_id} onChange={e => set('bank_account_id', e.target.value)}>
               <option value="">— Link to bank account —</option>
               {bankAccounts.map(b => <option key={b.id} value={b.id}>{b.account_name}</option>)}
@@ -189,7 +279,7 @@ function AddPDCModal({ onClose, onSaved }) {
         <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
           <button type="button" onClick={onClose} style={{ padding: '8px 18px', border: '1px solid #d1d5db', borderRadius: 6, background: '#fff', cursor: 'pointer', fontSize: 13 }}>Cancel</button>
           <button type="submit" disabled={saving} style={{ padding: '8px 18px', background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 6, cursor: 'pointer', fontSize: 13, fontWeight: 600 }}>
-            {saving ? 'Saving…' : 'Add PDC'}
+            {saving ? 'Saving…' : (pdc ? 'Save Changes' : 'Add PDC')}
           </button>
         </div>
       </form>
@@ -199,7 +289,7 @@ function AddPDCModal({ onClose, onSaved }) {
 
 // ── Deposit modal ─────────────────────────────────────────────────────────────
 function DepositModal({ pdc, onClose, onSaved }) {
-  const [depositDate, setDepositDate] = useState(new Date().toISOString().split('T')[0]);
+  const [depositDate, setDepositDate] = useState(today);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
@@ -238,6 +328,7 @@ function DepositModal({ pdc, onClose, onSaved }) {
 function BounceModal({ pdc, onClose, onSaved }) {
   const [bounceReason, setBounceReason] = useState('');
   const [bounceCharges, setBounceCharges] = useState('');
+  const [bankId, setBankId] = useState(pdc.bank_account_id ? String(pdc.bank_account_id) : '');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
@@ -245,7 +336,8 @@ function BounceModal({ pdc, onClose, onSaved }) {
     if (!bounceReason.trim()) { setError('Please enter a bounce reason.'); return; }
     setSaving(true);
     try {
-      await api.post(`/finance/pdc/${pdc.id}/bounce`, { bounce_reason: bounceReason, bounce_charges: parseFloat(bounceCharges) || 0 });
+      if ((parseFloat(bounceCharges) || 0) > 0 && !bankId) { setError('Choose the bank account that levied the charges.'); setSaving(false); return; }
+      await api.post(`/finance/pdc/${pdc.id}/bounce`, { bounce_reason: bounceReason, bounce_charges: parseFloat(bounceCharges) || 0, bank_account_id: bankId || null });
       onSaved();
     } catch (err) {
       setError(err.response?.data?.error || 'Failed to mark as bounced.');
@@ -274,6 +366,10 @@ function BounceModal({ pdc, onClose, onSaved }) {
       </select>
       <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: '#374151', marginBottom: 4 }}>Bounce Charges (₹)</label>
       <input type="number" min="0" step="0.01" value={bounceCharges} onChange={e => setBounceCharges(e.target.value)} style={inp} placeholder="0.00" />
+      {(parseFloat(bounceCharges) || 0) > 0 && (<>
+        <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: '#374151', marginBottom: 4 }}>Charged By (Bank Account) — posted to Bank Charges</label>
+        <BankSelect value={bankId} onChange={setBankId} />
+      </>)}
       {error && <div style={{ background: '#fee2e2', color: '#dc2626', padding: '8px 12px', borderRadius: 6, fontSize: 12, marginBottom: 12 }}>{error}</div>}
       <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
         <button onClick={onClose} style={{ padding: '8px 18px', border: '1px solid #d1d5db', borderRadius: 6, background: '#fff', cursor: 'pointer', fontSize: 13 }}>Cancel</button>
@@ -286,15 +382,35 @@ function BounceModal({ pdc, onClose, onSaved }) {
 }
 
 // ── Mark Cleared modal ────────────────────────────────────────────────────────
+function BankSelect({ value, onChange }) {
+  const [accounts, setAccounts] = useState([]);
+  useEffect(() => {
+    api.get('/finance/bank-accounts', { params: { is_active: true } })
+      .then(r => setAccounts(Array.isArray(r.data) ? r.data : [])).catch(() => setAccounts([]));
+  }, []);
+  return (
+    <select value={value} onChange={e => onChange(e.target.value)}
+      style={{ width: '100%', padding: '8px 10px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 13, boxSizing: 'border-box', marginBottom: 16 }}>
+      <option value="">— Choose bank account —</option>
+      {accounts.map(b => <option key={b.id} value={b.id}>{b.account_name}{b.account_number_last4 ? ` ••${b.account_number_last4}` : ''}</option>)}
+    </select>
+  );
+}
+
 function ClearModal({ pdc, onClose, onSaved }) {
-  const [clearedDate, setClearedDate] = useState(new Date().toISOString().split('T')[0]);
+  const [clearedDate, setClearedDate] = useState(today);
+  const [bankId, setBankId] = useState(pdc.bank_account_id ? String(pdc.bank_account_id) : '');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
+  // Clearing accounts for the money: a received cheque becomes a customer
+  // receipt (Dr bank / Cr receivables, settling the linked invoice); an issued
+  // one is posted Dr payables / Cr bank (settling the linked bill).
   const handleClear = async () => {
+    if (!bankId) { setError('Choose the bank account the cheque cleared through.'); return; }
     setSaving(true);
     try {
-      await api.post(`/finance/pdc/${pdc.id}/clear`, { cleared_date: clearedDate });
+      await api.post(`/finance/pdc/${pdc.id}/clear`, { cleared_date: clearedDate, bank_account_id: bankId });
       onSaved();
     } catch (err) {
       setError(err.response?.data?.error || 'Failed to mark as cleared.');
@@ -309,8 +425,15 @@ function ClearModal({ pdc, onClose, onSaved }) {
         Cheque <strong>#{pdc.cheque_number}</strong> — {fmt(pdc.amount)} — {pdc.party_name || '—'}
       </p>
       <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: '#374151', marginBottom: 6 }}>Cleared Date</label>
-      <input type="date" value={clearedDate} onChange={e => setClearedDate(e.target.value)}
+      <input type="date" value={clearedDate} max={today()} onChange={e => setClearedDate(e.target.value)}
         style={{ width: '100%', padding: '8px 10px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 13, boxSizing: 'border-box', marginBottom: 16 }} />
+      <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: '#374151', marginBottom: 6 }}>Cleared Through (Bank Account) *</label>
+      <BankSelect value={bankId} onChange={setBankId} />
+      <p style={{ fontSize: 12, color: '#6b7280', margin: '-8px 0 14px' }}>
+        {pdc.cheque_type === 'receivable'
+          ? 'Records a customer receipt and posts it to the ledger' + (pdc.reference_id ? ' against the linked invoice.' : ' on account (no invoice linked).')
+          : 'Posts the payment to the ledger' + (pdc.reference_id ? ' and settles the linked bill.' : ' against payables.')}
+      </p>
       {error && <div style={{ background: '#fee2e2', color: '#dc2626', padding: '8px 12px', borderRadius: 6, fontSize: 12, marginBottom: 12 }}>{error}</div>}
       <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
         <button onClick={onClose} style={{ padding: '8px 18px', border: '1px solid #d1d5db', borderRadius: 6, background: '#fff', cursor: 'pointer', fontSize: 13 }}>Cancel</button>
@@ -362,7 +485,7 @@ function CancelModal({ pdc, onClose, onSaved }) {
 
 // ── Re-present modal ──────────────────────────────────────────────────────────
 function RepresentModal({ pdc, onClose, onSaved }) {
-  const tomorrow = new Date(Date.now() + 86400000).toISOString().split('T')[0];
+  const tomorrow = addDays(today(), 1);
   const [form, setForm] = useState({
     cheque_type: pdc.cheque_type,
     cheque_number: '',
@@ -372,6 +495,12 @@ function RepresentModal({ pdc, onClose, onSaved }) {
     bank_name: pdc.bank_name || '',
     bank_account_id: pdc.bank_account_id || '',
     notes: `Re-presented (was #${pdc.cheque_number})`,
+    // An issued cheque keeps what it pays: the bounce gave its approval back,
+    // and the new cheque uses it again (Daily Payment Request).
+    ...(pdc.cheque_type === 'payable' ? {
+      reference_type: pdc.reference_type || null, reference_id: pdc.reference_id || null,
+      payment_request_line_id: pdc.payment_request_line_id || null,
+    } : {}),
   });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -380,7 +509,7 @@ function RepresentModal({ pdc, onClose, onSaved }) {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    if (!form.cheque_date || new Date(form.cheque_date) <= new Date()) {
+    if (!form.cheque_date || form.cheque_date <= today()) {
       setError('New cheque date must be a future date.');
       return;
     }
@@ -455,6 +584,7 @@ function OutstandingTab() {
   const [clearPdc, setClearPdc] = useState(null);
   const [cancelPdc, setCancelPdc] = useState(null);
   const [representPdc, setRepresentPdc] = useState(null);
+  const [editPdc, setEditPdc] = useState(null);
   const abortRef = useRef(null);
 
   // The controller's signal never reached the requests, so abort() did nothing
@@ -486,7 +616,7 @@ function OutstandingTab() {
         setSummary(s.data);
         setRows(Array.isArray(r.data) ? r.data : []);
       })
-      .catch(() => {})
+      .catch(() => { if (!isStale()) { setRows([]); setSummary(null); } })
       .finally(() => { if (!isStale()) setLoading(false); });
   }, [type, statusFilter, fromDate, toDate]);
 
@@ -494,7 +624,8 @@ function OutstandingTab() {
 
   const filtered = rows.filter(r => {
     if (!partySearch) return true;
-    return (r.party_name || '').toLowerCase().includes(partySearch.toLowerCase());
+    const q = partySearch.toLowerCase();
+    return (r.party_name || '').toLowerCase().includes(q) || String(r.cheque_number || '').toLowerCase().includes(q);
   });
 
   const handleExport = () => {
@@ -506,11 +637,11 @@ function OutstandingTab() {
     const blob = new Blob([header + body], { type: 'text/csv' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `pdc-outstanding-${new Date().toISOString().split('T')[0]}.csv`;
+    a.download = `pdc-outstanding-${today()}.csv`;
     a.click();
   };
 
-  const onSaved = () => { setShowAdd(false); setDepositPdc(null); setBouncePdc(null); setClearPdc(null); setCancelPdc(null); setRepresentPdc(null); load(); };
+  const onSaved = () => { setShowAdd(false); setEditPdc(null); setDepositPdc(null); setBouncePdc(null); setClearPdc(null); setCancelPdc(null); setRepresentPdc(null); load(); };
 
   const sel = { padding: '7px 10px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 13, background: '#fff', cursor: 'pointer' };
   const inp = { padding: '7px 10px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 13, background: '#fff' };
@@ -553,7 +684,7 @@ function OutstandingTab() {
         </select>
         <input style={inp} type="date" value={fromDate} onChange={e => setFromDate(e.target.value)} title="From date" />
         <input style={inp} type="date" value={toDate} onChange={e => setToDate(e.target.value)} title="To date" />
-        <input style={{ ...inp, minWidth: 180 }} placeholder="Search party…" value={partySearch} onChange={e => setPartySearch(e.target.value)} />
+        <input style={{ ...inp, minWidth: 180 }} placeholder="Search party or cheque #…" value={partySearch} onChange={e => setPartySearch(e.target.value)} />
         <div style={{ flex: 1 }} />
         <button onClick={handleExport} style={{ padding: '7px 14px', border: '1px solid #d1d5db', borderRadius: 6, background: '#fff', cursor: 'pointer', fontSize: 13 }}>Export CSV</button>
         <button onClick={() => setShowAdd(true)} style={{ padding: '7px 16px', background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 6, cursor: 'pointer', fontSize: 13, fontWeight: 600 }}>+ Add PDC</button>
@@ -564,7 +695,7 @@ function OutstandingTab() {
 
       {!loading && filtered.length === 0 && (
         <div style={{ background: '#fff', borderRadius: 12, padding: 60, textAlign: 'center', color: '#9ca3af', boxShadow: '0 1px 4px rgba(0,0,0,.08)', fontSize: 14 }}>
-          No outstanding post-dated cheques found.
+          No post-dated cheques match these filters.
         </div>
       )}
 
@@ -593,6 +724,10 @@ function OutstandingTab() {
                     <td style={{ padding: '10px 14px' }}>
                       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                         {row.status === 'pending' && (<>
+                          <button onClick={() => setEditPdc(row)}
+                            style={{ padding: '3px 10px', background: '#f5f3ff', color: '#6B3FDB', border: '1px solid #ddd6fe', borderRadius: 4, cursor: 'pointer', fontSize: 11, fontWeight: 600 }}>
+                            Edit
+                          </button>
                           <button onClick={() => setDepositPdc(row)}
                             style={{ padding: '3px 10px', background: '#dcfce7', color: '#16a34a', border: '1px solid #86efac', borderRadius: 4, cursor: 'pointer', fontSize: 11, fontWeight: 600 }}>
                             Deposit
@@ -632,6 +767,7 @@ function OutstandingTab() {
       )}
 
       {showAdd && <AddPDCModal onClose={() => setShowAdd(false)} onSaved={onSaved} />}
+      {editPdc && <AddPDCModal pdc={editPdc} onClose={() => setEditPdc(null)} onSaved={onSaved} />}
       {depositPdc && <DepositModal pdc={depositPdc} onClose={() => setDepositPdc(null)} onSaved={onSaved} />}
       {bouncePdc && <BounceModal pdc={bouncePdc} onClose={() => setBouncePdc(null)} onSaved={onSaved} />}
       {clearPdc && <ClearModal pdc={clearPdc} onClose={() => setClearPdc(null)} onSaved={onSaved} />}
@@ -647,11 +783,8 @@ function HistoryTab() {
   const [loading, setLoading] = useState(true);
   const [type, setType] = useState('');
   const [status, setStatus] = useState('');
-  const [fromDate, setFromDate] = useState(() => {
-    const d = new Date(); d.setMonth(d.getMonth() - 3);
-    return d.toISOString().split('T')[0];
-  });
-  const [toDate, setToDate] = useState(new Date().toISOString().split('T')[0]);
+  const [fromDate, setFromDate] = useState(() => addDays(today(), -91));
+  const [toDate, setToDate] = useState(today);
   const abortRef = useRef(null);
 
   // Same as the list above: signal threaded through so abort() actually
@@ -692,7 +825,7 @@ function HistoryTab() {
     const blob = new Blob([header + body], { type: 'text/csv' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `pdc-history-${new Date().toISOString().split('T')[0]}.csv`;
+    a.download = `pdc-history-${today()}.csv`;
     a.click();
   };
 

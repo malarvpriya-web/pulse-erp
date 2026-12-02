@@ -6,11 +6,12 @@ import partiesRepo from '../repositories/parties.repository.js';
 import { billService, paymentService } from '../services/bill.service.js';
 import receiptService from '../services/receipt.service.js';
 import { postInvoicePaymentJournal } from '../services/invoicePaymentJournal.service.js';
+import { monthlyPnl, expenseByAccount, resolveLedgerDims } from '../services/ledgerFigures.service.js';
 import expenseRepo from '../repositories/expense.repository.js';
 import journalRepo from '../repositories/journal.repository.js';
 import reportsService from '../services/reports.service.js';
 import invoiceController from '../controllers/invoice.controller.js';
-import { requirePermission } from '../../../middlewares/auth.middleware.js';
+import { requirePermission, hasRole } from '../../../middlewares/auth.middleware.js';
 import { validate } from '../../../services/ValidationEngineService.js';
 import { evaluateRules } from '../../../services/RuleEngineService.js';
 import { logAudit } from '../../../services/AuditService.js';
@@ -60,6 +61,19 @@ async function _autoProvisionDriveForCustomer(party, companyId) {
 }
 
 const router = express.Router();
+
+// Most of the chart is the shared standard template (company_id NULL) that
+// every company posts to. A change to one of those rows changes it for every
+// company, so only the Super Admin may make it (1 Dec 26).
+async function sharedTemplateGuard(req, id) {
+  const { rows: [a] } = await pool.query(`SELECT company_id FROM chart_of_accounts WHERE id = $1`, [id]);
+  if (!a) return { status: 404, body: { error: 'Account not found.' } };
+  if (a.company_id == null && !hasRole(req, 'super_admin', 'superadmin')) {
+    return { status: 403, body: { code: 'SHARED_TEMPLATE_ACCOUNT',
+      error: 'This is a standard account shared by every company. Only the Super Admin can change it; add your own account instead.' } };
+  }
+  return null;
+}
 
 // Chart of Accounts
 router.post('/accounts/seed-defaults', requirePermission('finance', 'add'), async (req, res) => {
@@ -175,7 +189,24 @@ router.put('/accounts/:id', requirePermission('finance', 'edit'), captureBefore(
   try {
     const { valid, errors } = await validate('finance', req.body, { partial: true });
     if (!valid) return res.status(422).json({ error: 'Validation failed', code: 'VALIDATION_ERROR', module: 'finance', errors });
-    const account = await coaRepo.update(req.params.id, req.body);
+    const companyId = req.scope?.company_id ?? null;
+    const sharedErr = await sharedTemplateGuard(req, req.params.id);
+    if (sharedErr) return res.status(sharedErr.status).json(sharedErr.body);
+    // Deactivating an account that still carries a balance hides money from
+    // every picker while it stays in the reports.
+    if (req.body.is_active === false) {
+      const { rows: [b] } = await pool.query(
+        `SELECT COALESCE(SUM(jl.debit - jl.credit), 0)::numeric AS net
+           FROM journal_lines jl JOIN journal_entries je ON je.id = jl.entry_id
+          WHERE jl.account_id = $1 AND je.status = 'posted' AND je.deleted_at IS NULL
+            AND ($2::int IS NULL OR je.company_id = $2::int)`, [req.params.id, companyId]);
+      if (Math.abs(parseFloat(b.net)) >= 0.01) {
+        return res.status(409).json({ code: 'ACCOUNT_HAS_BALANCE',
+          error: 'This account still has a balance. Move the balance to another account with a journal entry before deactivating it.' });
+      }
+    }
+    const account = await coaRepo.update(req.params.id, req.body, companyId);
+    if (!account) return res.status(404).json({ error: 'Account not found.' });
     res.json(account);
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -184,7 +215,10 @@ router.put('/accounts/:id', requirePermission('finance', 'edit'), captureBefore(
 
 router.delete('/accounts/:id', requirePermission('finance', 'delete'), captureBefore('chart_of_accounts'), async (req, res) => {
   try {
-    await coaRepo.softDelete(req.params.id);
+    const sharedErr = await sharedTemplateGuard(req, req.params.id);
+    if (sharedErr) return res.status(sharedErr.status).json(sharedErr.body);
+    const gone = await coaRepo.softDelete(req.params.id, req.scope?.company_id ?? null);
+    if (!gone) return res.status(404).json({ error: 'Account not found.' });
     res.json({ message: 'Account deactivated' });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -643,30 +677,50 @@ router.patch('/invoices/:id/attachment', requirePermission('finance', 'edit'), u
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// Bills
+// Bills (Finance → Payables). 2 Dec 26: every bill route is scoped to the
+// caller's company (the single-bill routes took any id), errors keep their
+// 4xx status, and bills have the full lifecycle the screen needs:
+// draft → pending (submit) → approved (posted) | rejected (reason) → paid.
+const billErr = (res, error) => {
+  const status = error.status && error.status < 500 ? error.status : 500;
+  res.status(status).json({ error: error.message, ...(error.code ? { code: error.code } : {}) });
+};
+const actor = (req) => req.user?.userId ?? req.user?.id ?? null;
+
 router.post('/bills', requirePermission('finance', 'add'), async (req, res) => {
   try {
     const { valid, errors } = await validate('finance', req.body, { partial: false });
     if (!valid) return res.status(422).json({ error: 'Validation failed', code: 'VALIDATION_ERROR', module: 'finance', errors });
-    const bill = await billService.createBill({ ...req.body, company_id: req.scope?.company_id ?? null }, req.user.userId ?? req.user.id);
+    const bill = await billService.createBill({ ...req.body, company_id: companyOf(req) }, actor(req));
     logAudit({ userId: req.user?.userId, module: 'finance', recordId: bill.id, recordType: 'bill', action: 'create', newData: bill, req });
     const ruleResults = await evaluateRules('finance', bill).catch(() => []);
     const ruleAlerts = ruleResults.filter(r => r.triggered);
     res.status(201).json({ ...bill, ...(ruleAlerts.length ? { rule_alerts: ruleAlerts } : {}) });
-  } catch (error) {
-    // A rejected po_id is the caller's mistake, not a server fault — reporting
-    // it as 500 tells the user to retry something that will never succeed.
-    res.status(error.status ?? 500).json({ error: error.message });
-  }
+  } catch (error) { billErr(res, error); }
 });
 
 router.get('/bills', requirePermission('finance', 'view'), async (req, res) => {
   try {
-    const bills = await billService.getBills({ ...req.query, company_id: req.scope?.company_id ?? null });
+    const bills = await billService.getBills({ ...req.query, company_id: companyOf(req) });
     res.json(bills);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
+});
+
+// Approved purchase orders of one supplier — the bill form's "Against PO" picker.
+router.get('/bills/purchase-orders', requirePermission('finance', 'view'), async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT po.id, po.po_number, po.order_date AS po_date, po.total_amount, po.status
+         FROM purchase_orders po JOIN vendors v ON v.id = po.supplier_id
+        WHERE po.deleted_at IS NULL AND ($1::int IS NULL OR po.company_id = $1)
+          AND v.party_id = $2
+          AND LOWER(COALESCE(po.status, '')) NOT IN ('draft', 'cancelled', 'rejected', 'pending', 'pending_approval')
+        ORDER BY po.order_date DESC NULLS LAST, po.id DESC LIMIT 200`,
+      [companyOf(req), /^[0-9a-f-]{36}$/i.test(String(req.query.supplier_id || '')) ? req.query.supplier_id : null]);
+    res.json(rows);
+  } catch (error) { res.status(500).json({ error: error.message }); }
 });
 
 router.get('/bills/stats', requirePermission('finance', 'view'), getBillStats);
@@ -674,7 +728,7 @@ router.get('/bills/stats', requirePermission('finance', 'view'), getBillStats);
 router.get('/bills/due-soon', requirePermission('finance', 'view'), async (req, res) => {
   try {
     const days = parseInt(req.query.days) || 7;
-    const bills = await billService.getDueSoonBills(days, req.scope?.company_id ?? null);
+    const bills = await billService.getDueSoonBills(days, companyOf(req));
     res.json(bills);
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -683,76 +737,82 @@ router.get('/bills/due-soon', requirePermission('finance', 'view'), async (req, 
 
 router.get('/bills/:id', requirePermission('finance', 'view'), async (req, res) => {
   try {
-    const bill = await billService.getBillById(req.params.id);
-    if (!bill) {
-      return res.status(404).json({ error: 'Bill not found' });
-    }
+    const bill = await billService.getBillById(req.params.id, companyOf(req));
+    if (!bill) return res.status(404).json({ error: 'Bill not found' });
     res.json(bill);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
+  } catch (error) { billErr(res, error); }
+});
+
+router.put('/bills/:id', requirePermission('finance', 'edit'), async (req, res) => {
+  try {
+    const before = await billService.getBillById(req.params.id, companyOf(req));
+    const bill = await billService.updateBill(req.params.id, req.body, actor(req), companyOf(req));
+    logAudit({ userId: req.user?.userId, module: 'finance', recordId: bill.id, recordType: 'bill', action: 'update', oldData: before ?? null, newData: bill, req });
+    res.json(bill);
+  } catch (error) { billErr(res, error); }
+});
+
+router.delete('/bills/:id', requirePermission('finance', 'delete'), async (req, res) => {
+  try {
+    const bill = await billService.deleteBill(req.params.id, companyOf(req));
+    logAudit({ userId: req.user?.userId, module: 'finance', recordId: bill.id, recordType: 'bill', action: 'delete', oldData: bill, req });
+    res.json({ success: true });
+  } catch (error) { billErr(res, error); }
+});
+
+router.post('/bills/:id/submit', requirePermission('finance', 'edit'), async (req, res) => {
+  try {
+    const bill = await billService.submitBill(req.params.id, companyOf(req));
+    logAudit({ userId: req.user?.userId, module: 'finance', recordId: bill.id, recordType: 'bill', action: 'submit', newData: bill, req });
+    res.json(bill);
+  } catch (error) { billErr(res, error); }
 });
 
 router.post('/bills/:id/approve', requirePermission('finance', 'approve'), async (req, res) => {
   try {
-    const oldBill = await billService.getBillById(req.params.id);
-    const bill = await billService.approveBill(req.params.id, req.user.userId ?? req.user.id, req.body);
-    logAudit({ userId: req.user?.userId, module: 'finance', recordId: req.params.id, recordType: 'bill', action: 'approve', oldData: oldBill ?? null, newData: { ...bill, actor_id: req.user?.userId, approved_at: new Date().toISOString() }, req });
+    const oldBill = await billService.getBillById(req.params.id, companyOf(req));
+    // Account overrides are not taken from the body: the posting accounts come
+    // from the chart / payment mapping, so a request cannot steer a bill into
+    // an arbitrary ledger account.
+    const bill = await billService.approveBill(req.params.id, actor(req), { companyId: companyOf(req) });
+    logAudit({ userId: req.user?.userId, module: 'finance', recordId: req.params.id, recordType: 'bill', action: 'approve', oldData: oldBill ?? null, newData: { ...bill, comment: req.body?.comment || null, actor_id: req.user?.userId, approved_at: new Date().toISOString() }, req });
     res.json(bill);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
+  } catch (error) { billErr(res, error); }
 });
 
 router.post('/bills/:id/reject', requirePermission('finance', 'approve'), async (req, res) => {
   try {
-    const { reason } = req.body;
-    const { rows } = await pool.query(
-      `UPDATE bills SET status = 'rejected', updated_at = NOW()
-       WHERE id = $1 AND deleted_at IS NULL RETURNING *`,
-      [req.params.id]
-    );
-    if (!rows.length) return res.status(404).json({ error: 'Bill not found' });
-    logAudit({ userId: req.user?.userId, module: 'finance', recordId: req.params.id, recordType: 'bill', action: 'reject', newData: { ...rows[0], reason: reason ?? null }, req });
-    res.json(rows[0]);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
+    const bill = await billService.rejectBill(req.params.id, actor(req), req.body?.reason, companyOf(req));
+    logAudit({ userId: req.user?.userId, module: 'finance', recordId: req.params.id, recordType: 'bill', action: 'reject', newData: bill, req });
+    res.json(bill);
+  } catch (error) { billErr(res, error); }
 });
 
+// Kept for old callers: re-submitting a rejected bill is /submit.
 router.post('/bills/:id/resubmit', requirePermission('finance', 'edit'), async (req, res) => {
   try {
-    const { rows } = await pool.query(
-      `UPDATE bills SET status = 'pending', approval_status = 'Pending', updated_at = NOW()
-       WHERE id = $1 AND LOWER(status) = 'rejected' AND deleted_at IS NULL RETURNING *`,
-      [req.params.id]
-    );
-    if (!rows.length) return res.status(404).json({ error: 'Bill not found or not in rejected status' });
-    logAudit({ userId: req.user?.userId, module: 'finance', recordId: req.params.id, recordType: 'bill', action: 'resubmit', newData: rows[0], req });
-    res.json(rows[0]);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
+    const bill = await billService.submitBill(req.params.id, companyOf(req));
+    logAudit({ userId: req.user?.userId, module: 'finance', recordId: req.params.id, recordType: 'bill', action: 'resubmit', newData: bill, req });
+    res.json(bill);
+  } catch (error) { billErr(res, error); }
 });
 
-// Payments
+// Payments to suppliers — against bills, or FIFO across a supplier's open bills.
 router.post('/payments', requirePermission('finance', 'add'), async (req, res) => {
   try {
     const { valid, errors } = await validate('finance', req.body, { partial: false });
     if (!valid) return res.status(422).json({ error: 'Validation failed', code: 'VALIDATION_ERROR', module: 'finance', errors });
-    const payment = await paymentService.createPayment({ ...req.body, company_id: req.scope?.company_id ?? null }, req.user.userId ?? req.user.id);
+    const payment = await paymentService.createPayment({ ...req.body, company_id: companyOf(req) }, actor(req));
     logAudit({ userId: req.user?.userId, module: 'finance', recordId: payment.id, recordType: 'payment', action: 'create', newData: payment, req });
     const ruleResults = await evaluateRules('finance', payment).catch(() => []);
     const ruleAlerts = ruleResults.filter(r => r.triggered);
     res.status(201).json({ ...payment, ...(ruleAlerts.length ? { rule_alerts: ruleAlerts } : {}) });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
+  } catch (error) { billErr(res, error); }
 });
 
 router.get('/payments', requirePermission('finance', 'view'), async (req, res) => {
   try {
-    const payments = await paymentService.getPayments({ ...req.query, company_id: req.scope?.company_id ?? null });
+    const payments = await paymentService.getPayments({ ...req.query, company_id: companyOf(req) });
     res.json(payments);
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -767,7 +827,9 @@ router.post('/receipts', requirePermission('finance', 'add'), async (req, res) =
     const receipt = await receiptService.createReceipt({ ...req.body, company_id: req.scope?.company_id ?? null }, req.user.userId ?? req.user.id);
     res.status(201).json(receipt);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    // A refused receipt (bad allocation, foreign invoice, closed period) is the
+    // caller's to fix — it was always a 500.
+    res.status(error.status && error.status < 500 ? error.status : 500).json({ error: error.message, ...(error.code ? { code: error.code } : {}) });
   }
 });
 
@@ -865,7 +927,8 @@ router.get('/reports/balance-sheet', requirePermission('finance', 'view'), async
 router.get('/reports/cash-flow', requirePermission('finance', 'view'), async (req, res) => {
   try {
     const { start_date, end_date } = req.query;
-    const report = await reportsService.getCashFlow(start_date, end_date, companyOf(req));
+    const cid = companyOf(req);
+    const report = await reportsService.getCashFlow(start_date, end_date, cid, await resolveLedgerDims(req.query, cid));
     res.json(report);
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -936,7 +999,7 @@ router.get('/customer-outstanding',         requirePermission('finance', 'view')
 const _supplierOutstandingHandler = async (req, res) => {
   try {
     const companyId = req.scope?.company_id ?? null;
-    const asOfDate  = req.query.as_of_date || new Date().toISOString().split('T')[0];
+    const asOfDate  = req.query.as_of_date || new Date().toLocaleDateString('en-CA');
     const report    = await reportsService.getSupplierOutstanding(companyId, asOfDate);
     res.json(report);
   } catch (error) {
@@ -948,11 +1011,14 @@ router.get('/supplier-outstanding',         requirePermission('finance', 'view')
 
 router.get('/dashboard', requirePermission('finance', 'view'), async (req, res) => {
   try {
+    const companyId = companyOf(req);
     const dashboard = await reportsService.getFinanceDashboard({
       fyStart: req.query.fyStart,
       fyEnd:   req.query.fyEnd,
       // B-03 D4: the cash total is the caller's company (null = global super admin)
-      companyId: companyOf(req),
+      companyId,
+      // 1 Dec 26: ?cost_center_id / ?department / ?project_id narrow the ledger figures
+      dims: await dashboardDims(req, companyId),
     });
     res.json(dashboard);
   } catch (error) {
@@ -960,101 +1026,305 @@ router.get('/dashboard', requirePermission('finance', 'view'), async (req, res) 
   }
 });
 
+// Finance Dashboard charts (30 Nov 26). Follows the window the page picked
+// (?from=YYYY-MM-DD&to=YYYY-MM-DD; default = the last 6 months), so the charts
+// move with the Month / Quarter / Year buttons and the financial year.
+//   • revenue / expenses — the posted ledger (same as the KPIs and the P&L);
+//     invoice/bill totals only when the company has no posted ledger at all.
+//   • expense breakdown — ledger expense ACCOUNTS for the same window, so it
+//     adds up to the Expenses KPI (it used to group free-text bill lines).
+//   • cash flow — receipts by receipt_date and payments by payment_date (it used
+//     to group receipts by the day they were typed in).
 router.get('/dashboard/charts', requirePermission('finance', 'view'), async (req, res) => {
   try {
-    const cid    = req.scope?.company_id ?? null;
-    const cidSQL = cid != null ? ' AND company_id = $1' : '';
-    const params = cid != null ? [cid] : [];
+    const cid    = companyOf(req);
+    const isDate = (v) => /^\d{4}-\d{2}-\d{2}$/.test(v || '');
+    const nowD   = new Date();
+    const ymd    = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    let to   = isDate(req.query.to)   ? req.query.to   : ymd(nowD);
+    let from = isDate(req.query.from) ? req.query.from : ymd(new Date(nowD.getFullYear(), nowD.getMonth() - 5, 1));
+    if (from > to) [from, to] = [to, from];
+    // Never chart months that have not happened yet (the running FY ends in March).
+    if (to > ymd(nowD)) to = ymd(nowD);
+    if (from > to) from = to;
+    // A monthly chart over a one-month window is one bar; show the 6 months
+    // leading up to it so the trend is still visible. Cap at 12 months.
+    const toMonth = `${to.slice(0, 7)}-01`;
+    const [ty, tm] = toMonth.split('-').map(Number);
+    let fromMonth = `${from.slice(0, 7)}-01`;
+    const monthsBetween = (a, b) => (Number(b.slice(0, 4)) - Number(a.slice(0, 4))) * 12 + Number(b.slice(5, 7)) - Number(a.slice(5, 7));
+    if (monthsBetween(fromMonth, toMonth) < 5)  fromMonth = ymd(new Date(ty, tm - 1 - 5, 1));
+    if (monthsBetween(fromMonth, toMonth) > 11) fromMonth = ymd(new Date(ty, tm - 1 - 11, 1));
+    const chartEnd = ymd(new Date(ty, tm, 0)); // last day of the to-month
 
     const safeQ = async (sql, p = []) => {
       try { return (await pool.query(sql, p)).rows; } catch { return []; }
     };
-
-    const [revRows, expRows, breakdownRows, cashInRows, cashOutRows] = await Promise.all([
-      safeQ(`SELECT TO_CHAR(DATE_TRUNC('month', invoice_date), 'Mon ''YY') AS month,
-                    DATE_TRUNC('month', invoice_date) AS month_ts,
-                    COALESCE(SUM(total_amount), 0)::numeric AS revenue
-             FROM invoices
-             WHERE invoice_date >= NOW() - INTERVAL '6 months'
-               AND LOWER(COALESCE(status,'')) NOT IN ('cancelled')
-               AND deleted_at IS NULL${cidSQL}
-             GROUP BY 1,2 ORDER BY 2`, params),
-
-      safeQ(`SELECT TO_CHAR(DATE_TRUNC('month', bill_date), 'Mon ''YY') AS month,
-                    DATE_TRUNC('month', bill_date) AS month_ts,
-                    COALESCE(SUM(total_amount), 0)::numeric AS expenses
-             FROM bills
-             WHERE bill_date >= NOW() - INTERVAL '6 months'
-               AND LOWER(COALESCE(status,'')) NOT IN ('cancelled')
-               AND deleted_at IS NULL${cidSQL}
-             GROUP BY 1,2 ORDER BY 2`, params),
-
-      // Expense breakdown: group bill_items by description for current month
-      cid != null
-        ? safeQ(`SELECT COALESCE(bi.description, 'Other') AS name,
-                        COALESCE(SUM(bi.amount), 0)::numeric AS value
-                 FROM bill_items bi
-                 JOIN bills b ON b.id = bi.bill_id
-                 WHERE b.bill_date >= DATE_TRUNC('month', NOW())
-                   AND b.deleted_at IS NULL
-                   AND b.company_id = $1
-                 GROUP BY bi.description ORDER BY value DESC LIMIT 8`, [cid])
-        : safeQ(`SELECT COALESCE(bi.description, 'Other') AS name,
-                        COALESCE(SUM(bi.amount), 0)::numeric AS value
-                 FROM bill_items bi
-                 JOIN bills b ON b.id = bi.bill_id
-                 WHERE b.bill_date >= DATE_TRUNC('month', NOW())
-                   AND b.deleted_at IS NULL
-                 GROUP BY bi.description ORDER BY value DESC LIMIT 8`, []),
-
-      // Cash inflow: receipts by month (receipt_date or payment_date column)
-      safeQ(`SELECT TO_CHAR(DATE_TRUNC('month', created_at), 'Mon ''YY') AS month,
-                    DATE_TRUNC('month', created_at) AS month_ts,
-                    COALESCE(SUM(amount), 0)::numeric AS inflow
-             FROM receipts
-             WHERE created_at >= NOW() - INTERVAL '6 months'
-             GROUP BY 1,2 ORDER BY 2`, []),
-
-      // Cash outflow: payments by month
-      safeQ(`SELECT TO_CHAR(DATE_TRUNC('month', payment_date), 'Mon ''YY') AS month,
-                    DATE_TRUNC('month', payment_date) AS month_ts,
-                    COALESCE(SUM(amount), 0)::numeric AS outflow
-             FROM payments
-             WHERE payment_date >= NOW() - INTERVAL '6 months'
-             GROUP BY 1,2 ORDER BY 2`, []),
+    const monthWin = [fromMonth, chartEnd, cid];
+    const [revRows, expRows, cashInRows, cashOutRows] = await Promise.all([
+      safeQ(`SELECT TO_CHAR(DATE_TRUNC('month', invoice_date), 'YYYY-MM-01') AS m, COALESCE(SUM(total_amount), 0)::float AS v
+               FROM invoices
+              WHERE invoice_date BETWEEN $1::date AND $2::date
+                AND LOWER(COALESCE(status,'')) <> 'cancelled' AND deleted_at IS NULL
+                AND ($3::int IS NULL OR company_id = $3::int)
+              GROUP BY 1`, monthWin),
+      safeQ(`SELECT TO_CHAR(DATE_TRUNC('month', bill_date), 'YYYY-MM-01') AS m, COALESCE(SUM(total_amount), 0)::float AS v
+               FROM bills
+              WHERE bill_date BETWEEN $1::date AND $2::date
+                AND LOWER(COALESCE(status,'')) <> 'cancelled' AND deleted_at IS NULL
+                AND ($3::int IS NULL OR company_id = $3::int)
+              GROUP BY 1`, monthWin),
+      safeQ(`SELECT TO_CHAR(DATE_TRUNC('month', COALESCE(receipt_date, created_at::date)), 'YYYY-MM-01') AS m, COALESCE(SUM(amount), 0)::float AS v
+               FROM receipts
+              WHERE COALESCE(receipt_date, created_at::date) BETWEEN $1::date AND $2::date
+                AND ($3::int IS NULL OR company_id = $3::int)
+              GROUP BY 1`, monthWin),
+      safeQ(`SELECT TO_CHAR(DATE_TRUNC('month', payment_date), 'YYYY-MM-01') AS m, COALESCE(SUM(amount), 0)::float AS v
+               FROM payments
+              WHERE payment_date BETWEEN $1::date AND $2::date
+                AND ($3::int IS NULL OR company_id = $3::int)
+              GROUP BY 1`, monthWin),
     ]);
 
-    // Merge revenue + expenses into one array keyed by month label
-    const monthMap = new Map();
-    for (const r of revRows) {
-      monthMap.set(r.month, { month: r.month, revenue: parseFloat(r.revenue) || 0, expenses: 0 });
+    const MON = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+    const label = (iso) => `${MON[Number(iso.slice(5, 7)) - 1]} '${iso.slice(2, 4)}`;
+    const byM = (rows) => new Map(rows.map(r => [r.m, r.v]));
+
+    const dims = await dashboardDims(req, cid);
+    const pnl = await monthlyPnl({ companyId: cid, fromMonth, toMonth, dims });
+    let revenueExpenses = pnl.map(m => ({
+      month: label(m.month), revenue: m.revenue,
+      expenses: Math.round((m.cost_of_goods + m.operating_expense + m.depreciation + m.finance_cost) * 100) / 100,
+      source: m.source,
+    }));
+    let revenueBasis = 'ledger';
+    if (!dims && pnl.every(m => m.source === 'none')) {
+      // No posted ledger in the window: show documents, and say so.
+      // (Not when filtered — documents carry no cost centre or project.)
+      const rv = byM(revRows), ex = byM(expRows);
+      revenueExpenses = pnl.map(m => ({ month: label(m.month), revenue: rv.get(m.month) || 0, expenses: ex.get(m.month) || 0, source: 'documents' }));
+      revenueBasis = (revRows.length || expRows.length) ? 'documents' : 'none';
     }
-    for (const r of expRows) {
-      const existing = monthMap.get(r.month) || { month: r.month, revenue: 0, expenses: 0 };
-      monthMap.set(r.month, { ...existing, expenses: parseFloat(r.expenses) || 0 });
-    }
-    const revenueExpenses = [...monthMap.values()];
 
-    // Merge inflow + outflow into cash flow array
-    const cfMap = new Map();
-    for (const r of cashInRows)  cfMap.set(r.month, { month: r.month, inflow: parseFloat(r.inflow) || 0, outflow: 0 });
-    for (const r of cashOutRows) {
-      const existing = cfMap.get(r.month) || { month: r.month, inflow: 0, outflow: 0 };
-      cfMap.set(r.month, { ...existing, outflow: parseFloat(r.outflow) || 0 });
-    }
-    const cashFlow = [...cfMap.values()];
+    const ci = byM(cashInRows), co = byM(cashOutRows);
+    const cashFlow = pnl.map(m => ({ month: label(m.month), inflow: ci.get(m.month) || 0, outflow: co.get(m.month) || 0 }));
 
-    // Fallback: if no receipt/payment data, derive cash flow from rev/exp
-    const effectiveCashFlow = cashFlow.length > 0 ? cashFlow
-      : revenueExpenses.map(m => ({ month: m.month, inflow: m.revenue, outflow: m.expenses }));
+    const expenseBreakdown = await expenseByAccount({ companyId: cid, from, to, dims });
 
-    const expBreakdown = breakdownRows.length > 0
-      ? breakdownRows.map(r => ({ name: r.name || 'Other', value: parseFloat(r.value) || 0 }))
-      : [];
-
-    res.json({ revenueExpenses, expenseBreakdown: expBreakdown, cashFlow: effectiveCashFlow });
+    res.json({
+      revenueExpenses, expenseBreakdown, cashFlow,
+      revenue_basis: revenueBasis,
+      chart_window: { from: fromMonth, to: chartEnd },
+      breakdown_window: { from, to },
+      dims_applied: !!dims,
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// ── Finance Dashboard: filters, comparison, banks, close status, open items ──
+// (1 Dec 26). Cost centre / department / project narrow LEDGER figures only:
+// invoices, bills, receipts and payments carry no such tag in this schema, and
+// no finance document carries a branch at all.
+
+/** ?cost_center_id / ?department / ?project_id → ledger dims (null = none). */
+function dashboardDims(req, cid) {
+  return resolveLedgerDims(req.query, cid);
+}
+
+router.get('/dashboard/filters', requirePermission('finance', 'view'), async (req, res) => {
+  try {
+    const cid = companyOf(req);
+    const [cc, projects] = await Promise.all([
+      pool.query(
+        `SELECT id, code, name, NULLIF(TRIM(department), '') AS department
+           FROM cost_centers
+          WHERE COALESCE(is_active, true) AND ($1::int IS NULL OR company_id = $1::int)
+          ORDER BY name`, [cid]),
+      pool.query(
+        `SELECT id, project_code, project_name
+           FROM projects
+          WHERE ($1::int IS NULL OR company_id = $1::int) AND deleted_at IS NULL
+          ORDER BY project_name LIMIT 300`, [cid]).catch(() =>
+        pool.query(`SELECT id, project_code, project_name FROM projects
+                     WHERE ($1::int IS NULL OR company_id = $1::int) ORDER BY project_name LIMIT 300`, [cid])),
+    ]);
+    const departments = [...new Set(cc.rows.map(r => r.department).filter(Boolean))].sort();
+    res.json({ cost_centers: cc.rows, departments, projects: projects.rows });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+router.get('/dashboard/insights', requirePermission('finance', 'view'), async (req, res) => {
+  try {
+    const cid    = companyOf(req);
+    const isDate = (v) => /^\d{4}-\d{2}-\d{2}$/.test(v || '');
+    const ymd    = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    const now    = new Date();
+    let to   = isDate(req.query.to)   ? req.query.to   : ymd(now);
+    let from = isDate(req.query.from) ? req.query.from : `${to.slice(0, 7)}-01`;
+    if (to > ymd(now)) to = ymd(now);
+    if (from > to) from = to;
+    const dims = await dashboardDims(req, cid);
+
+    // Previous window: the same number of months immediately before, day for day
+    // (1–15 Nov compares with 1–15 Oct). The ledger P&L is monthly, so revenue
+    // and expenses compare whole months; cash in/out compares exact dates.
+    const months = (Number(to.slice(0, 4)) - Number(from.slice(0, 4))) * 12 + Number(to.slice(5, 7)) - Number(from.slice(5, 7)) + 1;
+    const shift = (iso, n) => {
+      const [y, m, d] = iso.split('-').map(Number);
+      const last = new Date(y, m - 1 - n + 1, 0).getDate();
+      return ymd(new Date(y, m - 1 - n, Math.min(d, last)));
+    };
+    // The page sends the comparison window it means (previous month, previous
+    // quarter, same span of last FY); this default is "the months just before".
+    let prevFrom = shift(from, months), prevTo = shift(to, months);
+    if (isDate(req.query.prev_from) && isDate(req.query.prev_to) && req.query.prev_from <= req.query.prev_to) {
+      prevFrom = req.query.prev_from; prevTo = req.query.prev_to;
+    }
+    const sumPnl = (rows) => rows.reduce((t, m) => ({
+      revenue: t.revenue + m.revenue,
+      expenses: t.expenses + m.cost_of_goods + m.operating_expense + m.depreciation + m.finance_cost,
+    }), { revenue: 0, expenses: 0 });
+    const r2 = (n) => Math.round(n * 100) / 100;
+    const cashSum = async (table, col, a, b) => parseFloat((await pool.query(
+      `SELECT COALESCE(SUM(amount), 0) AS t FROM ${table}
+        WHERE ${col} BETWEEN $1::date AND $2::date AND ($3::int IS NULL OR company_id = $3::int)`,
+      [a, b, cid])).rows[0].t);
+    const prevPnl = sumPnl(await monthlyPnl({ companyId: cid, fromMonth: `${prevFrom.slice(0, 7)}-01`, toMonth: `${prevTo.slice(0, 7)}-01`, dims }));
+    const [prevIn, prevOut] = await Promise.all([
+      cashSum('receipts', 'COALESCE(receipt_date, created_at::date)', prevFrom, prevTo),
+      cashSum('payments', 'payment_date', prevFrom, prevTo),
+    ]);
+
+    // Bank-by-bank cash: the ledger balance when the account is linked to a
+    // chart account, else the bank record (and say which).
+    const { rows: banks } = await pool.query(
+      `SELECT ba.id, ba.account_name, ba.bank_name, ba.account_number, ba.currency,
+              ba.current_balance::float AS bank_record_balance,
+              ba.chart_account_id IS NOT NULL AS linked,
+              CASE WHEN ba.chart_account_id IS NOT NULL THEN
+                (SELECT COALESCE(coa.opening_balance, 0) + COALESCE(SUM(jl.debit - jl.credit), 0)
+                   FROM chart_of_accounts coa
+                   LEFT JOIN journal_lines jl ON jl.account_id = coa.id
+                   LEFT JOIN journal_entries je ON je.id = jl.entry_id
+                        AND je.status = 'posted' AND je.entry_date <= CURRENT_DATE
+                        AND ($1::int IS NULL OR je.company_id = $1::int)
+                  WHERE coa.id = ba.chart_account_id
+                    AND (jl.id IS NULL OR je.id IS NOT NULL)
+                  GROUP BY coa.opening_balance)::float
+              END AS ledger_balance,
+              (SELECT COUNT(*)::int FROM bank_transactions bt
+                WHERE bt.bank_account_id = ba.id AND COALESCE(bt.reconciled, false) = false) AS unreconciled
+         FROM bank_accounts ba
+        WHERE ba.is_active = true AND ba.deleted_at IS NULL
+          AND ($1::int IS NULL OR ba.company_id = $1::int)
+        ORDER BY ba.account_name`, [cid]);
+    const bankRows = banks.map(b => ({
+      id: b.id,
+      name: b.account_name || b.bank_name || `Account ${b.id}`,
+      bank_name: b.bank_name,
+      account_last4: b.account_number ? String(b.account_number).slice(-4) : null,
+      currency: b.currency || 'INR',
+      balance: b.linked ? (b.ledger_balance ?? 0) : (b.bank_record_balance ?? 0),
+      source: b.linked ? 'ledger' : 'bank_record',
+      unreconciled: b.unreconciled,
+    }));
+
+    // Month-end close: what still stands between today and closing the books.
+    const one = async (sql, p) => (await pool.query(sql, p).catch(() => ({ rows: [{ n: null }] }))).rows[0];
+    const [period, drafts, unpostedBills, unpostedInvoices] = await Promise.all([
+      one(`SELECT name, status, to_char(start_date, 'YYYY-MM-DD') AS start_date, to_char(end_date, 'YYYY-MM-DD') AS end_date
+             FROM accounting_periods
+            WHERE CURRENT_DATE BETWEEN start_date AND end_date AND ($1::int IS NULL OR company_id = $1::int)
+            ORDER BY start_date DESC LIMIT 1`, [cid]),
+      one(`SELECT COUNT(*)::int AS n FROM journal_entries
+            WHERE status = 'draft' AND deleted_at IS NULL AND ($1::int IS NULL OR company_id = $1::int)`, [cid]),
+      one(`SELECT COUNT(*)::int AS n FROM bills
+            WHERE deleted_at IS NULL AND journal_entry_id IS NULL
+              AND LOWER(COALESCE(approval_status, '')) = 'approved'
+              AND LOWER(COALESCE(status, '')) NOT IN ('cancelled', 'draft')
+              AND ($1::int IS NULL OR company_id = $1::int)`, [cid]),
+      one(`SELECT COUNT(*)::int AS n FROM invoices
+            WHERE deleted_at IS NULL AND journal_entry_id IS NULL
+              AND LOWER(COALESCE(status, '')) NOT IN ('cancelled', 'draft')
+              AND ($1::int IS NULL OR company_id = $1::int)`, [cid]),
+    ]);
+
+    res.json({
+      window: { from, to, months },
+      previous: {
+        from: prevFrom, to: prevTo,
+        revenue: r2(prevPnl.revenue), expenses: r2(prevPnl.expenses),
+        net_profit: r2(prevPnl.revenue - prevPnl.expenses),
+        cash_inflow: r2(prevIn), cash_outflow: r2(prevOut),
+      },
+      banks: bankRows,
+      close: {
+        period: period?.name ? period : null,
+        draft_journals: drafts?.n ?? 0,
+        unreconciled_bank_txns: bankRows.reduce((s, b) => s + (b.unreconciled || 0), 0),
+        approved_bills_not_posted: unpostedBills?.n ?? 0,
+        invoices_not_posted: unpostedInvoices?.n ?? 0,
+      },
+      dims_applied: !!dims,
+    });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// Every unpaid invoice (side=ar) or bill (side=ap), with its age bucket — the
+// Receivables/Payables tabs filter by customer/supplier and open a bucket from it.
+router.get('/dashboard/open-items', requirePermission('finance', 'view'), async (req, res) => {
+  try {
+    const cid  = companyOf(req);
+    const side = req.query.side === 'ap' ? 'ap' : 'ar';
+    const bucketSql = (due) => `CASE
+        WHEN ${due} IS NULL OR ${due} >= CURRENT_DATE THEN 'Current'
+        WHEN CURRENT_DATE - ${due} <= 30 THEN '1-30 days'
+        WHEN CURRENT_DATE - ${due} <= 60 THEN '31-60 days'
+        WHEN CURRENT_DATE - ${due} <= 90 THEN '61-90 days'
+        ELSE '90+ days' END`;
+    const sql = side === 'ar'
+      ? `SELECT inv.id, inv.invoice_number AS number,
+                COALESCE(p.name, NULLIF(TRIM(inv.party_name), ''), 'Customer not set') AS party,
+                inv.customer_id::text AS party_id,
+                to_char(inv.invoice_date, 'YYYY-MM-DD') AS doc_date,
+                to_char(inv.due_date, 'YYYY-MM-DD') AS due_date,
+                inv.total_amount::float AS total,
+                COALESCE(inv.balance, inv.total_amount - COALESCE(inv.paid_amount, 0))::float AS balance,
+                GREATEST(CURRENT_DATE - inv.due_date, 0) AS days_overdue,
+                inv.status, ${bucketSql('inv.due_date')} AS bucket
+           FROM invoices inv
+           LEFT JOIN parties p ON p.id = inv.customer_id
+          WHERE inv.deleted_at IS NULL
+            AND LOWER(COALESCE(inv.status, '')) NOT IN ('paid', 'cancelled', 'draft')
+            AND COALESCE(inv.balance, inv.total_amount - COALESCE(inv.paid_amount, 0)) > 0
+            AND ($1::int IS NULL OR inv.company_id = $1::int)
+          ORDER BY inv.due_date NULLS LAST`
+      : `SELECT b.id, b.bill_number AS number,
+                COALESCE(p.name, NULLIF(TRIM(b.party_name), ''), 'Supplier not set') AS party,
+                b.supplier_id::text AS party_id,
+                to_char(b.bill_date, 'YYYY-MM-DD') AS doc_date,
+                to_char(b.due_date, 'YYYY-MM-DD') AS due_date,
+                b.total_amount::float AS total,
+                b.balance::float AS balance,
+                GREATEST(CURRENT_DATE - b.due_date, 0) AS days_overdue,
+                b.status, b.approval_status, ${bucketSql('b.due_date')} AS bucket
+           FROM bills b
+           LEFT JOIN parties p ON p.id = b.supplier_id
+          WHERE b.deleted_at IS NULL
+            AND LOWER(COALESCE(b.status, '')) NOT IN ('paid', 'cancelled')
+            AND b.balance > 0
+            AND ($1::int IS NULL OR b.company_id = $1::int)
+          ORDER BY b.due_date NULLS LAST`;
+    const { rows } = await pool.query(sql, [cid]);
+    res.json({ side, items: rows });
+  } catch (err) {
+    respondError(res, err);
   }
 });
 

@@ -10,7 +10,11 @@ import './BankAccounts.css';
 import BankLedgerLinks from '../components/BankLedgerLinks';
 import api from '@/services/api/client';
 import { fmt, fmtFull, today } from '../financeUtils';
+import { statementLinesFromCsv } from '../bankStatementCsv';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import ConfirmDialog from '@/components/core/ConfirmDialog';
+
+const errMsg = (e, fallback) => e?.response?.data?.error || fallback;
 
 const IFSC_RE = /^[A-Z]{4}0[A-Z0-9]{6}$/;
 
@@ -62,6 +66,7 @@ export default function BankAccounts({ embedded = false }) {
   const [formErrors,     setFormErrors]     = useState({});
   const [saving,         setSaving]         = useState(false);
   const [autoMatching,   setAutoMatching]   = useState(false);
+  const [confirmDeact,   setConfirmDeact]   = useState(null);
 
   const showToast = (msg, type = 'success') => {
     setToast({ msg, type });
@@ -109,8 +114,11 @@ export default function BankAccounts({ embedded = false }) {
         opening_balance: parseFloat(form.opening_balance || 0),
       };
       if (editTarget) {
-        const res = await api.put(`/finance/bank-accounts/${editTarget.id}`, payload);
-        setAccounts(p => p.map(a => a.id === editTarget.id ? res.data : a));
+        // The opening balance was journalised at creation; changing the column
+        // afterwards moved nothing in the ledger, so it is not sent.
+        const { opening_balance: _ob, opening_date: _od, ...editPayload } = payload;
+        await api.put(`/finance/bank-accounts/${editTarget.id}`, editPayload);
+        await loadAccounts();   // the list carries the ledger-derived balance
         showToast('Bank account updated');
       } else {
         const res = await api.post('/finance/bank-accounts', payload);
@@ -133,7 +141,8 @@ export default function BankAccounts({ embedded = false }) {
     setForm({
       account_name:    acct.account_name || '',
       bank_name:       acct.bank_name || '',
-      account_number:  acct.account_number || '',
+      // The stored number is never sent to the screen; blank keeps it.
+      account_number:  '',
       ifsc_code:       acct.ifsc_code || '',
       account_type:    acct.account_type || 'current',
       currency:        acct.currency || 'INR',
@@ -152,8 +161,8 @@ export default function BankAccounts({ embedded = false }) {
       setAccounts(p => p.filter(a => a.id !== acct.id));
       showToast(`${acct.account_name} deactivated`);
       if (activeAcct?.id === acct.id) setActiveAcct(null);
-    } catch {
-      showToast('Failed to deactivate account', 'error');
+    } catch (e) {
+      showToast(errMsg(e, 'Failed to deactivate account'), 'error');
     }
   };
 
@@ -181,14 +190,21 @@ export default function BankAccounts({ embedded = false }) {
     setActiveTab('reconcile');
     setCheckedStmt({});
     setCheckedBook({});
-    setStatementBal(String(acct.current_balance || ''));
+    // Blank until the statement's closing balance is entered (or read from the
+    // last imported line). It used to start at the BOOK balance, so the
+    // difference was 0 and "Complete Reconciliation" was offered before any
+    // statement had been looked at.
+    setStatementBal('');
     // Load both statement lines and unreconciled book transactions
     try {
       const [sRes, bRes] = await Promise.all([
         api.get(`/finance/bank-accounts/${acct.id}/statement-lines`),
         api.get(`/finance/bank-accounts/${acct.id}/unreconciled`),
       ]);
-      setStmtLines(Array.isArray(sRes.data) ? sRes.data : []);
+      const lines = Array.isArray(sRes.data) ? sRes.data : [];
+      setStmtLines(lines);
+      const lastWithBal = lines.find(l => l.balance != null && l.balance !== '');
+      if (lastWithBal) setStatementBal(String(lastWithBal.balance));
       setBookTxns(Array.isArray(bRes.data) ? bRes.data : []);
     } catch {
       setStmtLines([]);
@@ -203,8 +219,8 @@ export default function BankAccounts({ embedded = false }) {
       const res = await api.post(`/finance/bank-accounts/${recAcct.id}/auto-match`);
       showToast(`Auto-matched ${res.data.matched} transaction(s)`);
       await startReconcile(recAcct); // reload
-    } catch {
-      showToast('Auto-match failed', 'error');
+    } catch (e) {
+      showToast(errMsg(e, 'Auto-match failed'), 'error');
     } finally {
       setAutoMatching(false);
     }
@@ -218,12 +234,13 @@ export default function BankAccounts({ embedded = false }) {
       });
       showToast('Transaction matched');
       await startReconcile(recAcct);
-    } catch {
-      showToast('Match failed', 'error');
+    } catch (e) {
+      showToast(errMsg(e, 'Match failed'), 'error');
     }
   };
 
   const handleCompleteReconciliation = async () => {
+    if (statementBal === '') { showToast('Enter the closing balance from the bank statement first', 'error'); return; }
     if (!isReconciled) { showToast('Difference must be zero before closing', 'error'); return; }
     try {
       await api.post(`/finance/bank-accounts/${recAcct.id}/reconcile`);
@@ -232,8 +249,8 @@ export default function BankAccounts({ embedded = false }) {
         : a));
       showToast(`${recAcct.account_name} reconciled successfully`);
       setActiveTab('accounts');
-    } catch {
-      showToast('Reconciliation failed', 'error');
+    } catch (e) {
+      showToast(errMsg(e, 'Reconciliation failed'), 'error');
     }
   };
 
@@ -243,25 +260,19 @@ export default function BankAccounts({ embedded = false }) {
     if (!file || !recAcct) return;
     const reader = new FileReader();
     reader.onload = async (ev) => {
-      const text = ev.target.result;
-      const rows = text.split('\n').slice(1).filter(Boolean); // skip header
-      const lines = rows.map(row => {
-        const cols = row.split(',').map(c => c.trim().replace(/^"|"$/g, ''));
-        // Best-effort: date, description, debit, credit, balance
-        return {
-          date: cols[0] || today(),
-          description: cols[1] || '',
-          debit:  parseFloat(cols[2]) || 0,
-          credit: parseFloat(cols[3]) || 0,
-          balance: cols[4] ? parseFloat(cols[4]) : null,
-        };
-      }).filter(l => l.debit > 0 || l.credit > 0);
+      // Columns found by header name (bankStatementCsv.js); rows without a
+      // readable date are skipped and counted, never dated today.
+      const { lines, skipped } = statementLinesFromCsv(String(ev.target.result || ''));
+      if (!lines.length) {
+        showToast(`No statement lines found${skipped ? ` (${skipped} rows had no readable date or amount)` : ''}`, 'error');
+        return;
+      }
       try {
         await api.post(`/finance/bank-accounts/${recAcct.id}/statement-lines`, { lines });
-        showToast(`Imported ${lines.length} statement lines`);
+        showToast(`Imported ${lines.length} statement lines${skipped ? ` · ${skipped} rows skipped` : ''}`);
         await startReconcile(recAcct);
-      } catch {
-        showToast('Import failed', 'error');
+      } catch (e) {
+        showToast(errMsg(e, 'Import failed'), 'error');
       }
     };
     reader.readAsText(file);
@@ -274,7 +285,7 @@ export default function BankAccounts({ embedded = false }) {
   const bookBalance   = parseFloat(recAcct?.current_balance || 0);
   const stmtBal       = parseFloat(statementBal || 0);
   const difference    = stmtBal - bookBalance;
-  const isReconciled  = Math.abs(difference) < 0.01;
+  const isReconciled  = statementBal !== '' && Math.abs(difference) < 0.01;
 
   const totalBalance  = accounts.reduce((s, a) => s + parseFloat(a.current_balance || 0), 0);
   const totalUnrecon  = accounts.reduce((s, a) => s + parseInt(a.unreconciled_count || 0), 0);
@@ -346,7 +357,13 @@ export default function BankAccounts({ embedded = false }) {
           <Building2 size={14} /> Accounts
         </button>
         <button className={`ba-tab${activeTab === 'reconcile' ? ' active' : ''}`}
-          onClick={() => recAcct && setActiveTab('reconcile')}>
+          onClick={() => {
+            // Opened from the tab itself it used to do nothing until a card's
+            // Reconcile button had been pressed. Start on the account that needs it.
+            if (recAcct) { setActiveTab('reconcile'); return; }
+            const first = accounts.find(a => parseInt(a.unreconciled_count || 0) > 0) || accounts[0];
+            if (first) startReconcile(first); else showToast('Add a bank account first', 'error');
+          }}>
           <RotateCcw size={14} /> Reconciliation
           {totalUnrecon > 0 && <span className="ba-tab-badge">{totalUnrecon}</span>}
         </button>
@@ -394,6 +411,7 @@ export default function BankAccounts({ embedded = false }) {
                         <h4 className="ba-acct-name">
                           {acct.account_name}
                           {acct.is_primary && <span className="ba-primary-badge">Primary</span>}
+                          {acct.is_active === false && <span className="ba-primary-badge" style={{ background: '#fee2e2', color: '#b91c1c' }}>Inactive</span>}
                         </h4>
                         <p className="ba-acct-bank">{acct.bank_name}</p>
                       </div>
@@ -423,7 +441,7 @@ export default function BankAccounts({ embedded = false }) {
                       <div className="ba-acct-meta">
                         <div className="ba-acct-meta-item">
                           <span>Account #</span>
-                          <strong>••{(acct.account_number || '').slice(-4) || '—'}</strong>
+                          <strong>••{acct.account_number_last4 || '—'}</strong>
                         </div>
                         <div className="ba-acct-meta-item">
                           <span>IFSC</span>
@@ -673,7 +691,7 @@ export default function BankAccounts({ embedded = false }) {
               <div>
                 <h3>{activeAcct.account_name}</h3>
                 <p className="ba-drawer-sub">
-                  {activeAcct.bank_name} · ••{(activeAcct.account_number || '').slice(-4) || '—'}
+                  {activeAcct.bank_name} · ••{activeAcct.account_number_last4 || '—'}
                 </p>
               </div>
               <button className="ba-icon-btn" onClick={() => setActiveAcct(null)}><X size={18} /></button>
@@ -785,7 +803,9 @@ export default function BankAccounts({ embedded = false }) {
                   <label>Account Number</label>
                   <input value={form.account_number}
                     onChange={e => setForm(f => ({ ...f, account_number: e.target.value }))}
-                    placeholder="Full account number" />
+                    placeholder={drawer === 'edit' && editTarget?.account_number_last4
+                      ? `••${editTarget.account_number_last4} — leave blank to keep`
+                      : 'Full account number'} />
                 </div>
                 <div className="ba-field">
                   <label>IFSC Code</label>
@@ -823,6 +843,9 @@ export default function BankAccounts({ embedded = false }) {
                 <div className="ba-field">
                   <label>Opening Balance (₹)</label>
                   <input type="number" value={form.opening_balance}
+                    readOnly={drawer === 'edit'}
+                    title={drawer === 'edit' ? 'Posted to the ledger when the account was added — correct it with a journal entry' : undefined}
+                    style={drawer === 'edit' ? { background: '#f9fafb', color: '#6b7280' } : undefined}
                     className={formErrors.opening_balance ? 'ba-input-err' : ''}
                     onChange={e => setForm(f => ({ ...f, opening_balance: e.target.value }))}
                     placeholder="0.00" />
@@ -831,7 +854,10 @@ export default function BankAccounts({ embedded = false }) {
                 <div className="ba-field">
                   <label>Opening Balance Date</label>
                   <input type="date" value={form.opening_date}
+                    readOnly={drawer === 'edit'}
+                    style={drawer === 'edit' ? { background: '#f9fafb', color: '#6b7280' } : undefined}
                     onChange={e => setForm(f => ({ ...f, opening_date: e.target.value }))} />
+                  {drawer === 'edit' && <span className="ba-hint">Posted when the account was added; change it with a journal entry.</span>}
                 </div>
               </div>
               <div className="ba-form-row">
@@ -854,7 +880,7 @@ export default function BankAccounts({ embedded = false }) {
                 <button className="ba-btn-outline" onClick={() => setDrawer(null)}>Cancel</button>
                 {drawer === 'edit' && (
                   <button className="ba-btn-danger"
-                    onClick={() => { handleDeactivate(editTarget); setDrawer(null); }}>
+                    onClick={() => setConfirmDeact(editTarget)}>
                     Deactivate
                   </button>
                 )}
@@ -866,6 +892,15 @@ export default function BankAccounts({ embedded = false }) {
           </div>
         </div>
       )}
+      <ConfirmDialog
+        open={!!confirmDeact}
+        title="Deactivate bank account"
+        message={confirmDeact ? `Deactivate ${confirmDeact.account_name}? It is removed from this list and can no longer pay batches. Its ledger history is kept.` : ''}
+        confirmLabel="Deactivate"
+        variant="danger"
+        onConfirm={() => { const a = confirmDeact; setConfirmDeact(null); setDrawer(null); handleDeactivate(a); }}
+        onCancel={() => setConfirmDeact(null)}
+      />
     </PageShell>
   );
 }

@@ -5,6 +5,7 @@ import billRepo from '../repositories/bill.repository.js';
 import bankAccountRepo from '../repositories/bankAccount.repository.js';
 import journalRepo from '../repositories/journal.repository.js';
 import { getPaymentGlMapping } from './paymentGlMapping.service.js';
+import { consumeApproval, assertApproved, getSettings as dprSettings } from './dailyPaymentRequest.service.js';
 import { vendorPartyId } from '../../procurement/services/vendorIdentity.service.js';
 import { BANK_FILE_FORMATS, renderBankFile, sha256Of, toPaise, fromPaise } from './bankFileFormat.js';
 
@@ -191,35 +192,175 @@ async function assertReleasedFileMatches(client, batch, items) {
   }
 }
 
+// Statuses in which a batch still holds its lines open against their bills.
+const OPEN_BATCH = ['draft', 'pending_approval', 'approved'];
+const METHODS = new Set(['neft', 'rtgs', 'imps', 'upi', 'cheque', 'cash']);
+
+/**
+ * The payees a batch can pay: this company's vendors (payment_batch_items.
+ * supplier_id is a vendors.id — the release looks up vendor_bank_details by it
+ * and processing maps it to a party through vendors.party_id). The screen used
+ * to offer /finance/parties, whose ids are uuids, so every line failed to save
+ * ("invalid input syntax for type integer") and no batch could be created.
+ * Each row says whether the vendor has a Finance-verified bank detail (needed
+ * to release the bank file) and what it is owed on open bills.
+ */
+export async function listPayees(companyId) {
+  const { rows } = await pool.query(
+    `SELECT v.id, v.vendor_name AS name, v.status, v.party_id,
+            EXISTS (SELECT 1 FROM vendor_bank_details d
+                     WHERE d.vendor_id = v.id AND d.company_id = v.company_id
+                       AND d.finance_verified = true) AS bank_verified,
+            COALESCE((SELECT SUM(COALESCE(b.balance, b.total_amount - COALESCE(b.paid_amount, 0)))
+                        FROM bills b
+                       WHERE b.supplier_id = v.party_id AND b.company_id = v.company_id
+                         AND b.deleted_at IS NULL
+                         AND lower(COALESCE(b.status, '')) NOT IN ('paid', 'cancelled', 'void', 'draft', 'pending', 'rejected')), 0) AS outstanding
+       FROM vendors v
+      WHERE v.deleted_at IS NULL AND ($1::int IS NULL OR v.company_id = $1)
+        AND lower(COALESCE(v.status, 'active')) NOT IN ('inactive', 'blocked', 'blacklisted', 'suspended', 'rejected')
+      ORDER BY v.vendor_name`,
+    [companyId ?? null]);
+  return rows.map(r => ({ ...r, outstanding: parseFloat(r.outstanding) }));
+}
+
+/**
+ * A vendor's open bills, each with what is still free to put in a batch: the
+ * bill balance less what other open batches already hold against it.
+ * `exceptBatchId` leaves out the batch being edited.
+ */
+export async function listPayeeBills(companyId, vendorId, exceptBatchId = null, executor = pool) {
+  if (!/^\d+$/.test(String(vendorId ?? ''))) return [];
+  const { rows } = await executor.query(
+    `SELECT b.id, b.bill_number, b.bill_date, b.due_date, b.total_amount,
+            COALESCE(b.balance, b.total_amount - COALESCE(b.paid_amount, 0)) AS balance,
+            COALESCE((SELECT SUM(i.amount) FROM payment_batch_items i
+                        JOIN payment_batches pb ON pb.id = i.batch_id
+                       WHERE i.bill_id = b.id AND i.payment_id IS NULL
+                         AND pb.status = ANY($3::text[])
+                         AND ($4::int IS NULL OR pb.id <> $4)), 0) AS in_other_batches
+       FROM bills b
+       JOIN vendors v ON v.party_id = b.supplier_id AND v.company_id = b.company_id
+      WHERE v.id = $2 AND ($1::int IS NULL OR b.company_id = $1) AND b.deleted_at IS NULL
+        AND lower(COALESCE(b.status, '')) NOT IN ('paid', 'cancelled', 'void', 'draft', 'pending', 'rejected')
+      ORDER BY b.due_date NULLS LAST, b.bill_number`,
+    [companyId ?? null, vendorId, OPEN_BATCH, exceptBatchId]);
+  return rows.map(r => {
+    const balance = parseFloat(r.balance) || 0;
+    const held = parseFloat(r.in_other_batches) || 0;
+    return { ...r, balance, in_other_batches: held, available: Math.max(0, +(balance - held).toFixed(2)) };
+  });
+}
+
+/**
+ * Validate a batch before it is written (01 Dec 26). Nothing was checked: the
+ * bank account could be another company's or inactive, a line could name any
+ * id, an amount could exceed the bill, and the same bill could sit in two
+ * batches — both then paid it. Returns the cleaned lines with names resolved
+ * from the vendor master. Throws 422 with every problem listed.
+ */
+async function validateBatchInput(client, data, companyId, exceptBatchId = null) {
+  const problems = [];
+  const bankId = data.bank_account_id;
+  if (!/^\d+$/.test(String(bankId ?? ''))) problems.push('Choose the bank account this batch is paid from');
+  else {
+    const { rows: [bank] } = await client.query(
+      `SELECT id FROM bank_accounts WHERE id = $1 AND ($2::int IS NULL OR company_id = $2)
+          AND deleted_at IS NULL AND is_active = true`, [bankId, companyId ?? null]);
+    if (!bank) problems.push('The bank account is not an active bank account of this company');
+  }
+  if (data.batch_date && !/^\d{4}-\d{2}-\d{2}$/.test(String(data.batch_date))) problems.push('Payment date must be YYYY-MM-DD');
+
+  const items = Array.isArray(data.items) ? data.items : [];
+  // An empty batch is allowed: it moves no money (processing marks it
+  // processed and posts nothing). The screen always sends at least one line.
+  const lines = [];
+  const billUse = new Map();
+  // Daily Payment Request: a batch pays only bills the super admin approved.
+  const approvalRequired = companyId != null && (await dprSettings(companyId, client)).required;
+  for (const [n, item] of items.entries()) {
+    const at = `Line ${n + 1}`;
+    const amount = Math.round(parseFloat(item.amount) * 100) / 100;
+    if (!(amount > 0)) { problems.push(`${at}: the amount must be greater than zero`); continue; }
+    const method = String(item.method || item.payment_method || data.payment_method_default || 'neft').toLowerCase();
+    if (!METHODS.has(method)) { problems.push(`${at}: unknown payment method "${method}"`); continue; }
+    if (method === 'rtgs' && amount < 200000) problems.push(`${at}: RTGS needs at least ₹2,00,000`);
+    if (method === 'imps' && amount > 500000) problems.push(`${at}: IMPS allows at most ₹5,00,000`);
+
+    const vendorId = item.supplier_id;
+    if (!/^\d+$/.test(String(vendorId ?? ''))) { problems.push(`${at}: choose a supplier from the vendor list`); continue; }
+    const { rows: [vendor] } = await client.query(
+      `SELECT id, vendor_name FROM vendors WHERE id = $1 AND ($2::int IS NULL OR company_id = $2) AND deleted_at IS NULL`,
+      [vendorId, companyId ?? null]);
+    if (!vendor) { problems.push(`${at}: the supplier is not a vendor of this company`); continue; }
+
+    let billRef = null;
+    const billId = item.bill_id ? String(item.bill_id) : null;
+    if (!billId && approvalRequired) {
+      problems.push(`${at}: choose the bill being paid — only bills approved on the daily payment request can be paid`);
+      continue;
+    }
+    if (billId) {
+      const bills = await listPayeeBills(companyId, vendor.id, exceptBatchId, client);
+      const bill = bills.find(b => String(b.id) === billId);
+      if (!bill) { problems.push(`${at}: bill is not an open bill of ${vendor.vendor_name}`); continue; }
+      const used = (billUse.get(billId) || 0) + amount;
+      billUse.set(billId, used);
+      if (used > bill.available + 0.005) {
+        problems.push(`${at}: ${bill.bill_number} has ₹${bill.available.toFixed(2)} left to pay` +
+          (bill.in_other_batches > 0 ? ` (₹${bill.in_other_batches.toFixed(2)} is already in another open batch)` : ''));
+        continue;
+      }
+      billRef = bill.bill_number;
+      if (approvalRequired) {
+        try {
+          await assertApproved(client, { companyId, type: 'supplier_bill', sourceId: billId, amount: used, label: `${at}: ${bill.bill_number}` });
+        } catch (e) {
+          if (e.code && String(e.code).startsWith('PAYMENT_')) { problems.push(e.message); continue; }
+          throw e;
+        }
+      }
+    }
+    lines.push({
+      supplier_id: vendor.id, supplier_name: vendor.vendor_name,
+      bill_id: billId ? Number(billId) : null, bill_ref: billRef,
+      amount, payment_method: method,
+      reference_number: (item.reference || item.reference_number || '').toString().trim() || null,
+      notes: (item.notes || '').toString().trim() || null,
+    });
+  }
+  if (problems.length) {
+    throw Object.assign(httpErr(422, `The batch cannot be saved: ${problems.join('; ')}`), { code: 'BATCH_INVALID', problems });
+  }
+  return lines;
+}
+
+async function writeLines(client, batchId, companyId, lines) {
+  for (const line of lines) {
+    await paymentBatchRepo.addItem(client, { batch_id: batchId, company_id: companyId ?? null, ...line });
+  }
+}
+
 class PaymentBatchService {
   async createBatch(data, userId) {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+      const lines = await validateBatchInput(client, data, data.company_id);
 
+      // The number is always assigned here (the screen's "Batch Reference" is a preview).
       const batchNumber = await paymentBatchRepo.getNextBatchNumber(client);
       const batch = await paymentBatchRepo.create({
         ...data,
         batch_number: batchNumber,
         created_by: userId,
-        status: data.status || 'draft',
+        // addItem() counts and totals each line; the header starts at zero
+        // (create() would otherwise pre-count items.length and double it).
+        items: undefined,
+        payment_count: 0,
+        status: 'draft',
       }, client);
-
-      const items = data.items || [];
-      for (const item of items) {
-        await paymentBatchRepo.addItem(client, {
-          batch_id: batch.id,
-          company_id: data.company_id || null,
-          supplier_id: item.supplier_id || item.party_id || null,
-          supplier_name: item.supplier_name || item.supplier || null,
-          bill_id: item.bill_id || null,
-          bill_ref: item.bill_ref || null,
-          amount: item.amount,
-          payment_method: item.method || item.payment_method || 'neft',
-          reference_number: item.reference || item.reference_number || null,
-          notes: item.notes || null,
-        });
-      }
+      await writeLines(client, batch.id, data.company_id, lines);
 
       // If submitted directly (not draft), update status
       if (data.status === 'pending_approval') {
@@ -231,6 +372,67 @@ class PaymentBatchService {
 
       await client.query('COMMIT');
       return await paymentBatchRepo.findById(batch.id);
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Edit a draft or rejected batch: header and every line are replaced (01 Dec
+   * 26 — a saved draft could not be changed at all, and a rejected batch could
+   * only be resubmitted exactly as it was). Only the maker's statuses: once
+   * submitted the batch is frozen for the checker. `submit` sends it on.
+   */
+  async updateBatch(batchId, data, companyId, { submit = false } = {}) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const batch = await lockBatch(client, batchId, companyId);
+      if (!['draft', 'rejected'].includes(batch.status)) {
+        throw httpErr(409, `Batch is ${batch.status.replace('_', ' ')}; only a draft or rejected batch can be edited`);
+      }
+      const lines = await validateBatchInput(client, data, batch.company_id, batch.id);
+      await client.query(`DELETE FROM payment_batch_items WHERE batch_id = $1`, [batch.id]);
+      await client.query(
+        `UPDATE payment_batches
+            SET batch_date = COALESCE($2::date, batch_date), bank_account_id = $3::int,
+                payment_mode = $4::varchar, notes = $5::text, total_amount = 0, payment_count = 0,
+                status = $6::varchar,
+                rejection_reason = CASE WHEN $6::varchar = 'pending_approval' THEN NULL ELSE rejection_reason END,
+                updated_at = NOW()
+          WHERE id = $1`,
+        [batch.id, data.batch_date || null, data.bank_account_id,
+         String(data.payment_method_default || batch.payment_mode || 'neft').toLowerCase(),
+         (data.notes || '').toString().trim() || null,
+         submit ? 'pending_approval' : batch.status]);
+      await writeLines(client, batch.id, batch.company_id, lines);
+      await client.query('COMMIT');
+      return await paymentBatchRepo.findById(batch.id);
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  // Delete a draft or rejected batch. Nothing has been paid or released for
+  // either (release needs 'approved'), so the rows simply go.
+  async deleteBatch(batchId, companyId) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const batch = await lockBatch(client, batchId, companyId);
+      if (!['draft', 'rejected'].includes(batch.status)) {
+        throw httpErr(409, `Batch is ${batch.status.replace('_', ' ')}; only a draft or rejected batch can be deleted`);
+      }
+      await client.query(`DELETE FROM payment_batch_items WHERE batch_id = $1`, [batch.id]);
+      await client.query(`DELETE FROM payment_batches WHERE id = $1`, [batch.id]);
+      await client.query('COMMIT');
+      return { deleted: true, id: batch.id, batch_number: batch.batch_number };
     } catch (error) {
       await client.query('ROLLBACK');
       throw error;
@@ -373,6 +575,19 @@ class PaymentBatchService {
       await assertReleasedFileMatches(client, batch, items);
 
       const paymentDate = batch.batch_date || new Date().toISOString().split('T')[0];
+      // Daily Payment Request: every line uses its bill's approval (checked
+      // again here — an approval may have been revoked or used since saving).
+      const approvalRequired = batch.company_id != null && (await dprSettings(batch.company_id, client)).required;
+      for (const item of items) {
+        if (!item.bill_id) {
+          if (approvalRequired) {
+            throw Object.assign(httpErr(409, `Processing refused: a line to ${item.supplier_name || 'a supplier'} names no bill — only bills approved on the daily payment request can be paid`), { code: 'PAYMENT_NOT_APPROVED' });
+          }
+          continue;
+        }
+        await consumeApproval(client, { companyId: batch.company_id, type: 'supplier_bill', sourceId: item.bill_id, amount: item.amount,
+          reference: batch.batch_number, userId: batch.approved_by ?? null, label: `${item.bill_ref || 'Bill'} (${item.supplier_name || 'supplier'})` });
+      }
       for (const item of items) {
         const paymentNumber = await paymentRepository.getNextNumber(client);
         // payment_batch_items.supplier_id is a vendors.id integer; payments.party_id

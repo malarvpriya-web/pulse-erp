@@ -9,6 +9,7 @@ import api from '@/services/api/client';
 import { fmt } from '../financeUtils';
 import './ChartOfAccounts.css';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import OpeningBalanceImport from '../components/OpeningBalanceImport';
 
 // ── constants ───────────────────────────────────────────────────────────────
 const ACCOUNT_TYPES = ['Asset', 'Liability', 'Equity', 'Revenue', 'Expense'];
@@ -21,14 +22,42 @@ const TYPE_META = {
   Expense:   { color:'#7c5cf0', bg:'#f5f3ff', icon: TrendingDown, desc:'Costs incurred in operations' },
 };
 
+// Sub-types the posting engine reads. Cash / Bank make an account appear in the
+// Contra voucher and Cash/Bank Book (no screen could set them before, 1 Dec 26).
+const SUB_TYPES = [
+  { value: '', label: '— None —' },
+  { value: 'cash', label: 'Cash' },
+  { value: 'bank', label: 'Bank' },
+  { value: 'receivable', label: 'Trade receivable' },
+  { value: 'inventory', label: 'Inventory' },
+  { value: 'fixed_asset', label: 'Fixed asset' },
+  { value: 'gst_itc', label: 'GST input credit' },
+  { value: 'gst_payable', label: 'GST payable' },
+  { value: 'tds_payable', label: 'TDS payable' },
+  { value: 'loan', label: 'Loan' },
+  { value: 'cogs', label: 'Cost of goods sold' },
+];
+
 const TYPE_CODES = {
   Asset: '1', Liability: '2', Equity: '3', Revenue: '4', Expense: '5',
 };
 
 // ── Tree node ────────────────────────────────────────────────────────────────
+// A standard account shared by every company (company_id NULL). Only the Super
+// Admin can change one, because the change reaches every company.
+const SharedTag = ({ account }) => (account.company_id == null ? (
+  <span title="Standard account shared by every company — only the Super Admin can change it"
+    style={{ marginLeft: 6, fontSize: 10.5, fontWeight: 600, color: '#6b7280', background: '#f3f4f6', borderRadius: 8, padding: '1px 7px' }}>
+    Standard
+  </span>
+) : null);
+
+// Some rows store the type lower-case ('expense'); normalise for display/filters.
+const normType = (t) => { const s = String(t || ''); return s ? s[0].toUpperCase() + s.slice(1).toLowerCase() : s; };
+
 const AccountRow = ({ account, level, onToggle, expanded, onEdit, onStatusToggle }) => {
   const hasChildren = account.children && account.children.length > 0;
-  const meta = TYPE_META[account.account_type] || TYPE_META.Asset;
+  const meta = TYPE_META[normType(account.account_type)] || TYPE_META.Asset;
   const indent = level * 24;
 
   return (
@@ -53,6 +82,7 @@ const AccountRow = ({ account, level, onToggle, expanded, onEdit, onStatusToggle
             <span className={`coa-acc-name ${level === 0 ? 'coa-acc-name-bold' : ''}`}>
               {account.name}
             </span>
+            <SharedTag account={account}/>
           </div>
         </td>
         <td>
@@ -101,7 +131,7 @@ const AccountRow = ({ account, level, onToggle, expanded, onEdit, onStatusToggle
 };
 
 // ── Main component ───────────────────────────────────────────────────────────
-export default function ChartOfAccounts() {
+export default function ChartOfAccounts({ embedded = false }) {
   const [accounts,   setAccounts]   = useState([]);
   const [flat,       setFlat]       = useState([]); // flat list for selects
   const [loading,    setLoading]    = useState(false);
@@ -112,9 +142,10 @@ export default function ChartOfAccounts() {
   const [toast,      setToast]      = useState(null);
   const [submitting, setSubmitting] = useState(false);
   const [activeTab,  setActiveTab]  = useState('tree'); // tree | list
+  const [showOpening, setShowOpening] = useState(false);
 
   const [form, setForm] = useState({
-    code: '', name: '', account_type: 'Asset',
+    code: '', name: '', account_type: 'Asset', sub_type: '',
     parent_id: '', description: '', is_active: true,
   });
 
@@ -161,7 +192,7 @@ export default function ChartOfAccounts() {
       a.name.toLowerCase().includes(q) ||
       a.code.toLowerCase().includes(q) ||
       (a.description||'').toLowerCase().includes(q);
-    const matchType = !typeFilter || a.account_type === typeFilter;
+    const matchType = !typeFilter || normType(a.account_type) === typeFilter;
     return matchSearch && matchType;
   });
 
@@ -171,7 +202,7 @@ export default function ChartOfAccounts() {
     const result = [];
     nodes.forEach(node => {
       const matchSelf = (!q || node.name.toLowerCase().includes(q) || node.code.toLowerCase().includes(q))
-                     && (!type || node.account_type === type);
+                     && (!type || normType(node.account_type) === type);
       const filteredChildren = node.children ? filterTree(node.children, q, type) : [];
       if (matchSelf || filteredChildren.length > 0) {
         result.push({ ...node, children: filteredChildren });
@@ -184,7 +215,7 @@ export default function ChartOfAccounts() {
 
   // ── Stats ────────────────────────────────────────────────────────────────
   const stats = ACCOUNT_TYPES.reduce((acc, type) => {
-    acc[type] = flat.filter(a => a.account_type === type).length;
+    acc[type] = flat.filter(a => normType(a.account_type) === type).length;
     return acc;
   }, {});
   const totalActive   = flat.filter(a => a.is_active).length;
@@ -221,7 +252,7 @@ export default function ChartOfAccounts() {
         showToast('Account created successfully');
       }
       setDrawer(null);
-      setForm({ code:'', name:'', account_type:'Asset', parent_id:'', description:'', is_active:true });
+      setForm({ code:'', name:'', account_type:'Asset', sub_type:'', parent_id:'', description:'', is_active:true });
       load();
     } catch(e) {
       showToast('Error: ' + (e.response?.data?.error || e.message), 'error');
@@ -231,7 +262,8 @@ export default function ChartOfAccounts() {
   const openEdit = (account) => {
     setForm({
       code: account.code, name: account.name,
-      account_type: account.account_type,
+      account_type: normType(account.account_type),
+      sub_type: account.sub_type || '',
       parent_id: account.parent_id || '',
       description: account.description || '',
       is_active: account.is_active,
@@ -241,14 +273,17 @@ export default function ChartOfAccounts() {
 
   const handleStatusToggle = async (account) => {
     try {
-      await api.put(`/finance/accounts/${account.id}`, { ...account, is_active: !account.is_active });
+      await api.put(`/finance/accounts/${account.id}`, {
+        name: account.name, parent_id: account.parent_id, description: account.description,
+        is_active: !account.is_active,
+      });
       showToast(`Account ${account.is_active ? 'deactivated' : 'activated'}`);
       load();
-    } catch(_e) { showToast('Failed to update status', 'error'); }
+    } catch(e) { showToast(e.response?.data?.error || 'Failed to update status', 'error'); }
   };
 
   const openCreate = () => {
-    setForm({ code: suggestCode('Asset'), name:'', account_type:'Asset', parent_id:'', description:'', is_active:true });
+    setForm({ code: suggestCode('Asset'), name:'', account_type:'Asset', sub_type:'', parent_id:'', description:'', is_active:true });
     setDrawer('create');
   };
 
@@ -281,7 +316,7 @@ export default function ChartOfAccounts() {
   };
 
   return (
-    <PageShell dock={
+    <PageShell embedded={embedded} dock={
       <PageHero
         icon={Contact}
         eyebrow="Finance"
@@ -319,12 +354,18 @@ export default function ChartOfAccounts() {
             }
             e.target.value = '';
           }} />
+          <button className="coa-btn-outline" onClick={() => setShowOpening(true)}><Upload size={14}/> Import opening balances</button>
           <button className="coa-btn-outline" onClick={handleExport}><Download size={14}/> Export</button>
           <button className="coa-btn-primary" onClick={openCreate}>
             <Plus size={15}/> Add Account
           </button>
         </div>
       </div>
+
+      {showOpening && (
+        <OpeningBalanceImport accounts={flat} onClose={() => setShowOpening(false)}
+          onPosted={(m) => { setShowOpening(false); showToast(m); load(); }} />
+      )}
 
       {/* Type summary cards */}
       <div className="coa-type-cards">
@@ -425,13 +466,14 @@ export default function ChartOfAccounts() {
                   <tr><td colSpan={7} className="coa-empty-cell">No accounts found</td></tr>
                 ) : (
                   filteredFlat.map(account => {
-                    const meta = TYPE_META[account.account_type] || TYPE_META.Asset;
+                    const meta = TYPE_META[normType(account.account_type)] || TYPE_META.Asset;
                     return (
                       <tr key={account.id} className={`coa-tr ${!account.is_active ? 'coa-tr-inactive' : ''}`}>
                         <td>
                           <div className="coa-name-cell">
                             <FileText size={13} color={meta.color}/>
                             <span className="coa-acc-name">{account.name}</span>
+                            <SharedTag account={account}/>
                           </div>
                         </td>
                         <td><span className="coa-code">{account.code}</span></td>
@@ -513,7 +555,9 @@ export default function ChartOfAccounts() {
                         style={form.account_type === type
                           ? { background: meta.color, color: '#fff', borderColor: meta.color }
                           : { borderColor: meta.color, color: meta.color }}
-                        onClick={() => handleTypeChange(type)}>
+                        disabled={!!drawer?.id && form.account_type !== type}
+                        title={drawer?.id ? 'The type of an existing account cannot be changed' : undefined}
+                        onClick={() => !drawer?.id && handleTypeChange(type)}>
                         {type}
                       </button>
                     );
@@ -525,11 +569,12 @@ export default function ChartOfAccounts() {
               <div className="coa-form-row">
                 <div className="coa-field">
                   <label>Account Code *</label>
-                  <input value={form.code}
+                  <input value={form.code} disabled={!!drawer?.id}
                     onChange={e => setForm(f => ({...f, code: e.target.value}))}
                     placeholder="e.g. 1010"/>
                   <span className="coa-field-hint">
-                    Suggested: {suggestCode(form.account_type)} for {form.account_type}s
+                    {drawer?.id ? 'The code of an existing account cannot be changed'
+                      : `Suggested: ${suggestCode(form.account_type)} for ${form.account_type}s`}
                   </span>
                 </div>
                 <div className="coa-field">
@@ -547,7 +592,7 @@ export default function ChartOfAccounts() {
                   onChange={e => setForm(f => ({...f, parent_id: e.target.value}))}>
                   <option value="">— None (Top Level Account) —</option>
                   {flat
-                    .filter(a => a.account_type === form.account_type && a.id !== drawer?.id)
+                    .filter(a => normType(a.account_type) === form.account_type && a.id !== drawer?.id)
                     .map(a => (
                       <option key={a.id} value={a.id}>{a.code} — {a.name}</option>
                     ))}
@@ -563,34 +608,17 @@ export default function ChartOfAccounts() {
                   placeholder="Brief description of this account's purpose…"/>
               </div>
 
-              {/* GST / Tax settings */}
-              {(form.account_type === 'Revenue' || form.account_type === 'Expense') && (
-                <div className="coa-field">
-                  <label>GST Treatment</label>
-                  <select value={form.gst_treatment || ''} onChange={e => setForm(f => ({...f, gst_treatment: e.target.value}))}>
-                    <option value="">— Select —</option>
-                    <option value="taxable_standard">Taxable — Standard Rate</option>
-                    <option value="taxable_reduced">Taxable — Reduced Rate</option>
-                    <option value="exempt">Tax Exempt</option>
-                    <option value="out_of_scope">Out of Scope</option>
-                  </select>
-                </div>
-              )}
-
-              {/* Reference codes */}
-              <div className="coa-form-row">
-                <div className="coa-field">
-                  <label>Bank Account # <span className="coa-opt">(optional)</span></label>
-                  <input placeholder="For bank accounts only"
-                    value={form.bank_account_number || ''}
-                    onChange={e => setForm(f => ({...f, bank_account_number: e.target.value}))}/>
-                </div>
-                <div className="coa-field">
-                  <label>Opening Balance <span className="coa-opt">(₹)</span></label>
-                  <input type="number" placeholder="0.00"
-                    value={form.opening_balance || ''}
-                    onChange={e => setForm(f => ({...f, opening_balance: e.target.value}))}/>
-                </div>
+              {/* Sub-type — read by the posting engine (Cash / Bank feed Contra and the
+                  Cash/Bank Book). The old GST treatment, bank account # and opening
+                  balance boxes here were never saved; opening balances go through
+                  "Import opening balances", bank details through Banking. */}
+              <div className="coa-field">
+                <label>Sub-type</label>
+                <select value={form.sub_type || ''} onChange={e => setForm(f => ({...f, sub_type: e.target.value}))}>
+                  {[...SUB_TYPES, ...(form.sub_type && !SUB_TYPES.some(x => x.value === form.sub_type) ? [{ value: form.sub_type, label: form.sub_type }] : [])]
+                    .map(x => <option key={x.value} value={x.value}>{x.label}</option>)}
+                </select>
+                <span className="coa-field-hint">Choose Cash or Bank for accounts that hold money.</span>
               </div>
 
               {/* Active toggle */}

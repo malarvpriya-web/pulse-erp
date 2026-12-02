@@ -25,6 +25,9 @@ import { createHash } from 'node:crypto';
 
 export const CONFIRM_PHRASE = (n) => `DELETE-${n}-ORPHAN-JOURNALS`;
 const LINE_TABLES = new Set(['journal_lines', 'journal_entry_lines']);
+// journal_entry_lines was dropped on 2026-11-27 (migration 20261127000004).
+// Where it no longer exists its "legacy lines" are simply none.
+const hasLegacy = async (db) => (await db.query(`SELECT to_regclass('public.journal_entry_lines') IS NOT NULL AS ok`)).rows[0].ok;
 
 /** Every (table, column) with a foreign key to journal_entries.id. */
 export async function journalDependents(db) {
@@ -39,6 +42,7 @@ export async function journalDependents(db) {
 
 /** Re-check every criterion for every id. Returns { ok, failures[], rows }. */
 export async function revalidate(db, ids, { lock = false } = {}) {
+  const legacy = await hasLegacy(db);
   const { rows } = await db.query(`
     SELECT je.id, je.entry_number, je.entry_type, je.reference_type, je.reference_id, je.status, je.company_id,
            je.total_debit::float AS total_debit, je.total_credit::float AS total_credit, je.created_at,
@@ -53,7 +57,7 @@ export async function revalidate(db, ids, { lock = false } = {}) {
            (SELECT COALESCE(SUM(l.debit), 0) FROM journal_lines l WHERE l.entry_id = je.id)::float AS line_debit,
            (SELECT COALESCE(SUM(l.credit), 0) FROM journal_lines l WHERE l.entry_id = je.id)::float AS line_credit,
            (SELECT COUNT(*) FROM journal_lines l WHERE l.entry_id = je.id)::int AS lines,
-           (SELECT COUNT(*) FROM journal_entry_lines l WHERE l.journal_entry_id = je.id)::int AS legacy_lines
+           ${legacy ? '(SELECT COUNT(*) FROM journal_entry_lines l WHERE l.journal_entry_id = je.id)::int' : '0'} AS legacy_lines
       FROM journal_entries je
      WHERE je.id = ANY($1::uuid[])
      ORDER BY je.id
@@ -88,8 +92,8 @@ async function snapshot(db, ids) {
     `SELECT row_to_json(je)::jsonb AS r FROM journal_entries je WHERE je.id = ANY($1::uuid[]) ORDER BY je.id`, [ids]);
   const { rows: lines } = await db.query(
     `SELECT row_to_json(l)::jsonb AS r FROM journal_lines l WHERE l.entry_id = ANY($1::uuid[]) ORDER BY l.entry_id, l.id`, [ids]);
-  const { rows: legacy } = await db.query(
-    `SELECT row_to_json(l)::jsonb AS r FROM journal_entry_lines l WHERE l.journal_entry_id = ANY($1::uuid[]) ORDER BY l.journal_entry_id, l.id`, [ids]);
+  const { rows: legacy } = (await hasLegacy(db)) ? await db.query(
+    `SELECT row_to_json(l)::jsonb AS r FROM journal_entry_lines l WHERE l.journal_entry_id = ANY($1::uuid[]) ORDER BY l.journal_entry_id, l.id`, [ids]) : { rows: [] };
   return { headers: headers.map(x => x.r), lines: lines.map(x => x.r), legacy_lines: legacy.map(x => x.r) };
 }
 const totals = (snap) => ({
@@ -145,7 +149,9 @@ export async function execute(client, ids, bk, { approvedBy, confirm } = {}) {
        WHERE je.company_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM companies co WHERE co.id = je.company_id)`)).rows[0].n);
     const before = { orphans: await orphanCount(), ...bk.totals };
     const l1 = await client.query(`DELETE FROM journal_lines WHERE entry_id = ANY($1::uuid[])`, [ids]);
-    const l2 = await client.query(`DELETE FROM journal_entry_lines WHERE journal_entry_id = ANY($1::uuid[])`, [ids]);
+    const l2 = (await hasLegacy(client))
+      ? await client.query(`DELETE FROM journal_entry_lines WHERE journal_entry_id = ANY($1::uuid[])`, [ids])
+      : { rowCount: 0 };
     const h = await client.query(`DELETE FROM journal_entries WHERE id = ANY($1::uuid[])`, [ids]);
     if (h.rowCount !== ids.length || l1.rowCount !== bk.totals.lines || l2.rowCount !== bk.totals.legacy_lines) {
       throw new Error(`deleted ${h.rowCount} headers / ${l1.rowCount} lines / ${l2.rowCount} legacy lines, expected `

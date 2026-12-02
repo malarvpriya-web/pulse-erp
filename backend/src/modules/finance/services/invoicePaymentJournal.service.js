@@ -1,82 +1,43 @@
 /**
  * invoicePaymentJournal.service.js
  *
- * Posts a double-entry GL journal (DR 1001 Cash/Bank, CR 1002 Accounts
- * Receivable) for an invoice payment. Reuses the same 1001/1002 pair and
- * journal_lines ledger that accounting.routes.js's manual
- * POST /auto-entries/from-payment/:paymentId and the Receipts screen
- * (receipt.service.js) already post through.
+ * Posts Dr bank / Cr 1002 Accounts Receivable for an invoice payment recorded
+ * outside the Receipts screen: Invoices "Mark Paid", the gateway checkout
+ * (/payments/verify) and the Razorpay webhook. Idempotent on the
+ * payment_transactions row, so a retried webhook or verify posts nothing more.
  *
- * Previously only the formal Receipts screen posted a journal entry at all —
- * PATCH /invoices/:id/mark-paid (finance.routes.js), PATCH /payments/mark-paid
- * (manual cash/cheque override), and POST /payments/verify (Razorpay webhook)
- * all flipped an invoice to 'paid' with no journal entry, so cash/bank and AR
- * balances silently drifted from what Finance actually collected. All three
- * now call this helper inside the same transaction as their invoice update.
+ * 01 Dec 26: the bank side is resolved by cashLedger.service — the approved
+ * payment mapping's ledger for `bankAccountId` when given, else 1001 — and the
+ * entry now carries its company (it was created with none, so company ledgers
+ * and reports could not see it).
  */
-
-import journalRepo from '../repositories/journal.repository.js';
-
-const CASH_ACCOUNT_CODE = '1001';
-const AR_ACCOUNT_CODE = '1002';
+import { resolveCashLedger, postTwoLine, AR_CODE } from './cashLedger.service.js';
 
 export async function postInvoicePaymentJournal(client, {
   paymentTransactionId, invoiceId, invoiceNumber, amount, paymentDate,
-  paymentMode = 'payment', companyId = null, userId = null,
+  paymentMode = 'payment', companyId = null, userId = null, bankAccountId = null,
 }) {
   if (!paymentTransactionId || !invoiceId) {
     throw new Error('paymentTransactionId and invoiceId are required');
   }
   const amt = parseFloat(amount || 0);
-  if (amt <= 0) {
-    return { skipped: true, reason: 'Payment amount must be greater than zero' };
-  }
+  if (amt <= 0) return { skipped: true, reason: 'Payment amount must be greater than zero' };
 
-  // Idempotent — a transaction already posted (e.g. a retried webhook) is left alone.
-  const { rows: existing } = await client.query(
-    `SELECT id FROM journal_entries WHERE reference_type = 'payment_transaction' AND reference_id = $1`,
-    [String(paymentTransactionId)]
-  );
-  if (existing.length > 0) {
-    return { skipped: true, reason: 'already_posted', journal_entry_id: existing[0].id };
-  }
-
-  const { rows: accts } = await client.query(
-    `SELECT id, code, name FROM chart_of_accounts WHERE code IN ($1,$2) AND is_active = true`,
-    [CASH_ACCOUNT_CODE, AR_ACCOUNT_CODE]
-  );
-  const am = accts.reduce((m, a) => { m[a.code] = a; return m; }, {});
-  if (!am[CASH_ACCOUNT_CODE] || !am[AR_ACCOUNT_CODE]) {
-    return { skipped: true, reason: `Required accounts ${CASH_ACCOUNT_CODE} (Cash/Bank) and ${AR_ACCOUNT_CODE} (Accounts Receivable) not found in COA` };
-  }
-
+  const bank = await resolveCashLedger(client, companyId, bankAccountId);
   const label = invoiceNumber || invoiceId;
-  const entryNumber = await journalRepo.getNextEntryNumber(client);
-  const entry = await journalRepo.createEntry(client, {
-    entry_number: entryNumber,
-    entry_date: paymentDate || new Date().toISOString().split('T')[0],
-    entry_type: 'Payment',
-    reference_type: 'payment_transaction',
-    reference_id: String(paymentTransactionId),
+  const d = new Date();
+  const today = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const r = await postTwoLine(client, {
+    companyId,
+    date: paymentDate || today,
+    entryType: 'Payment',
+    referenceType: 'payment_transaction',
+    referenceId: paymentTransactionId,
     description: `Invoice payment (${paymentMode}) — ${label}`,
-    created_by: userId,
+    debit: bank,
+    credit: AR_CODE,
+    amount: amt,
+    userId,
   });
-
-  await journalRepo.createLine(client, {
-    journal_entry_id: entry.id,
-    account_code: CASH_ACCOUNT_CODE,
-    description: `Payment received — invoice ${label}`,
-    debit: amt, credit: 0,
-    company_id: companyId,
-  });
-  await journalRepo.createLine(client, {
-    journal_entry_id: entry.id,
-    account_code: AR_ACCOUNT_CODE,
-    description: `Accounts Receivable cleared — invoice ${label}`,
-    debit: 0, credit: amt,
-    company_id: companyId,
-  });
-
-  const posted = await journalRepo.postEntry(client, entry.id);
-  return { success: true, journal_entry_id: posted.id, entry_number: entryNumber };
+  return r.skipped ? r : { success: true, ...r };
 }

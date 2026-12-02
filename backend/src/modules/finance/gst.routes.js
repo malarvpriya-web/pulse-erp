@@ -8,6 +8,11 @@ import { toCsvObjects } from '../../shared/csv.js';
 import {
   buildIrpPayload, buildEwbPayload, irpConfigured, submitToIrp,
 } from './services/eInvoice.service.js';
+import { gstr1Data, gstr3bData, parsePeriod } from './services/gstReturns.service.js';
+import { TDS_SECTIONS } from './services/tdsCompute.service.js';
+import { taxSettings, dueDateFor, gstPeriod } from './services/taxCalendar.service.js';
+import { gstPeriods, gstDue, payGst, cancelGst } from './services/gstPayment.service.js';
+import { logAudit } from '../../services/AuditService.js';
 
 const router = express.Router();
 // The router-level requirePermission('finance','view') below is a floor, not a
@@ -61,14 +66,29 @@ function isIGST(sellerState, buyerState) {
 }
 
 
+// ── Company tax identity (GSTIN / PAN / TAN) ─────────────────────────────────
+// The page read /company-profile, which is closed to the Finance role, so a
+// Finance user always saw "GSTIN not configured". finance:view is enough here;
+// editing stays on Settings → Company Profile.
+router.get('/company-tax-ids', async (req, res) => {
+  try {
+    const { rows: [c] } = await pool.query(
+      `SELECT name, gstin, pan, tan, state, state_code FROM companies WHERE id = $1`, [companyOf(req)]);
+    if (!c) return res.status(404).json({ error: 'Company not found' });
+    const gstinState = c.gstin ? c.gstin.slice(0, 2) : null;
+    return res.json({ ...c, gstin_state_code: gstinState });
+  } catch (err) { return res.status(500).json({ error: err.message }); }
+});
+
 // ── Filing status endpoints ───────────────────────────────────────────────────
+const RETURN_TYPES = ['gstr1', 'gstr3b'];
 router.get('/filing-status', async (req, res) => {
   const { period, type = 'gstr1' } = req.query;
   if (!period) return res.status(400).json({ error: 'period required' });
   const company_id = companyOf(req);
   try {
     const { rows } = await pool.query(
-      `SELECT status, reference_no, filed_at FROM gst_filings
+      `SELECT status, reference_no, filed_at, notes, updated_at FROM gst_filings
        WHERE company_id=$1 AND period=$2 AND return_type=$3`,
       [company_id, period, type]
     );
@@ -78,20 +98,55 @@ router.get('/filing-status', async (req, res) => {
   }
 });
 
-router.post('/filing-status', requirePermission('finance', 'edit'), async (req, res) => {
-  const { period, return_type, status, reference_no, filed_at, notes } = req.body;
-  if (!period || !return_type || !status) {
-    return res.status(400).json({ error: 'period, return_type, status required' });
-  }
-  const company_id = companyOf(req);
+// GET /filing-status/list?financial_year=2026 — every month of the FY, both returns
+router.get('/filing-status/list', async (req, res) => {
+  const now = new Date();
+  const fy = Number(req.query.financial_year) || (now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1);
+  const periods = Array.from({ length: 12 }, (_, i) => { const m = ((i + 3) % 12) + 1; const y = m >= 4 ? fy : fy + 1; return `${String(m).padStart(2, '0')}${y}`; });
   try {
+    const { rows } = await pool.query(
+      `SELECT period, return_type, status, reference_no, filed_at FROM gst_filings WHERE company_id = $1 AND period = ANY($2)`,
+      [companyOf(req), periods]);
+    return res.json({ financial_year: fy, periods, filings: rows });
+  } catch (err) { return res.status(500).json({ error: err.message }); }
+});
+
+// POST /filing-status — mark filed (ARN required), nil-filed (only when the
+// period really has no documents), or back to draft ("Reopen").
+router.post('/filing-status', requirePermission('finance', 'edit'), async (req, res) => {
+  const { period, return_type, status, reference_no, filed_at, notes } = req.body || {};
+  const company_id = companyOf(req);
+  const p = parsePeriod(period);
+  if (!p) return res.status(422).json({ error: 'period must be MMYYYY (e.g. 102026)' });
+  if (!RETURN_TYPES.includes(return_type)) return res.status(422).json({ error: 'return_type must be gstr1 or gstr3b' });
+  if (!['draft', 'filed', 'nil_filed'].includes(status)) return res.status(422).json({ error: 'status must be draft, filed or nil_filed' });
+  const today = new Date().toLocaleDateString('en-CA');
+  const filedOn = filed_at ? String(filed_at).slice(0, 10) : today;
+  if (status !== 'draft') {
+    const periodEnd = new Date(p.year, p.month, 0).toLocaleDateString('en-CA');
+    if (today <= periodEnd) return res.status(422).json({ error: 'A return can be filed only after its month has ended.' });
+    if (filedOn > today) return res.status(422).json({ error: 'The filing date cannot be in the future.' });
+  }
+  if (status === 'filed' && !String(reference_no || '').trim()) {
+    return res.status(422).json({ error: 'Enter the ARN (acknowledgement number) the GST portal gave you.' });
+  }
+  try {
+    if (status === 'nil_filed') {
+      const data = return_type === 'gstr1' ? await gstr1Data(pool, company_id, period) : await gstr3bData(pool, company_id, period);
+      const docs = return_type === 'gstr1'
+        ? data.invoices.length + data.credit_notes.length
+        : data.sales_before_notes.docs + data.itc_gross.docs + data.rcm_inward.docs;
+      if (docs > 0) return res.status(422).json({ error: `This period has ${docs} document(s) — it is not a nil return.`, code: 'NOT_NIL' });
+    }
     const { rows } = await pool.query(`
-      INSERT INTO gst_filings (company_id, period, return_type, status, reference_no, filed_at, notes, updated_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,NOW())
+      INSERT INTO gst_filings (company_id, period, return_type, status, reference_no, filed_at, notes, created_by, updated_at)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NOW())
       ON CONFLICT (company_id, period, return_type)
       DO UPDATE SET status=$4, reference_no=$5, filed_at=$6, notes=$7, updated_at=NOW()
       RETURNING *
-    `, [company_id, period, return_type, status, reference_no || null, filed_at || null, notes || null]);
+    `, [company_id, period, return_type, status,
+        status === 'draft' ? null : (String(reference_no || '').trim() || null),
+        status === 'draft' ? null : filedOn, notes || null, req.user?.userId ?? req.user?.id ?? null]);
     return res.json(rows[0]);
   } catch (err) {
     return res.status(500).json({ error: err.message });
@@ -100,45 +155,9 @@ router.post('/filing-status', requirePermission('finance', 'edit'), async (req, 
 
 // ── GSTR-1 Data (Outward Supplies) ────────────────────────────────────────────
 router.get('/gstr1', async (req, res) => {
-  const { period } = req.query; // format: MMYYYY e.g. "032026"
-  if (!period) return res.status(400).json({ error: 'period required (MMYYYY)' });
-
+  if (!parsePeriod(req.query.period)) return res.status(400).json({ error: 'period required (MMYYYY)' });
   try {
-    const company_id = companyOf(req);
-    const month = parseInt(period.slice(0, 2));
-    const year  = parseInt(period.slice(2));
-
-    const { rows } = await pool.query(`
-      SELECT
-        i.id, i.invoice_number, i.invoice_date, i.total_amount,
-        p.name as party_name, p.gstin as party_gstin, p.state as party_state,
-        COALESCE(i.cgst, 0) as cgst, COALESCE(i.sgst, 0) as sgst,
-        COALESCE(i.igst, 0) as igst,
-        i.total_amount - COALESCE(i.cgst,0) - COALESCE(i.sgst,0) - COALESCE(i.igst,0) as taxable_value
-      FROM invoices i
-      LEFT JOIN parties p ON i.customer_id = p.id
-      WHERE EXTRACT(MONTH FROM i.invoice_date) = $1
-        AND EXTRACT(YEAR FROM i.invoice_date) = $2
-        AND i.company_id = $3
-        AND i.status != 'cancelled'
-      ORDER BY i.invoice_date
-    `, [month, year, company_id]);
-
-    // Categorise into B2B, B2C, exports
-    const b2b      = rows.filter(r => r.party_gstin);
-    const b2c      = rows.filter(r => !r.party_gstin);
-
-    const summary = {
-      period,
-      b2b_invoices:       b2b.length,
-      b2c_invoices:       b2c.length,
-      total_taxable_value: rows.reduce((s, r) => s + parseFloat(r.taxable_value || 0), 0),
-      total_igst:         rows.reduce((s, r) => s + parseFloat(r.igst || 0), 0),
-      total_cgst:         rows.reduce((s, r) => s + parseFloat(r.cgst || 0), 0),
-      total_sgst:         rows.reduce((s, r) => s + parseFloat(r.sgst || 0), 0),
-    };
-
-    return res.json({ summary, b2b, b2c, invoices: rows });
+    return res.json(await gstr1Data(pool, companyOf(req), req.query.period));
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
@@ -146,113 +165,52 @@ router.get('/gstr1', async (req, res) => {
 
 // ── GSTR-3B Summary ───────────────────────────────────────────────────────────
 router.get('/gstr3b', async (req, res) => {
-  const { period } = req.query;
-  if (!period) return res.status(400).json({ error: 'period required (MMYYYY)' });
-
+  if (!parsePeriod(req.query.period)) return res.status(400).json({ error: 'period required (MMYYYY)' });
   try {
-    const company_id = companyOf(req);
-    const month = parseInt(period.slice(0, 2));
-    const year  = parseInt(period.slice(2));
-
-    // Outward supplies (sales)
-    const salesRes = await pool.query(`
-      SELECT
-        COALESCE(SUM(total_amount - COALESCE(cgst,0) - COALESCE(sgst,0) - COALESCE(igst,0)), 0) as taxable_value,
-        COALESCE(SUM(igst), 0) as igst,
-        COALESCE(SUM(cgst), 0) as cgst,
-        COALESCE(SUM(sgst), 0) as sgst
-      FROM invoices
-      WHERE EXTRACT(MONTH FROM invoice_date) = $1
-        AND EXTRACT(YEAR FROM invoice_date) = $2
-        AND company_id = $3
-        AND status != 'cancelled'
-    `, [month, year, company_id]);
-
-    // Inward supplies ITC (purchases)
-    const purchaseRes = await pool.query(`
-      SELECT
-        COALESCE(SUM(total_amount - COALESCE(cgst,0) - COALESCE(sgst,0) - COALESCE(igst,0)), 0) as taxable_value,
-        COALESCE(SUM(igst), 0) as igst,
-        COALESCE(SUM(cgst), 0) as cgst,
-        COALESCE(SUM(sgst), 0) as sgst
-      FROM bills
-      WHERE EXTRACT(MONTH FROM bill_date) = $1
-        AND EXTRACT(YEAR FROM bill_date) = $2
-        AND company_id = $3
-        AND status != 'cancelled'
-    `, [month, year, company_id]).catch(() => ({ rows: [{ taxable_value: 0, igst: 0, cgst: 0, sgst: 0 }] }));
-
-    const sales    = salesRes.rows[0];
-    const purchase = purchaseRes.rows[0];
-
-    const outputTax = parseFloat(sales.igst) + parseFloat(sales.cgst) + parseFloat(sales.sgst);
-    const itcTax    = parseFloat(purchase.igst) + parseFloat(purchase.cgst) + parseFloat(purchase.sgst);
-
-    // ── ITC set-off per Section 49, CGST Act (cross-utilization rules) ──────────
-    // IGST ITC → IGST first, then CGST, then SGST
-    // CGST ITC → CGST first, then IGST (NEVER SGST)
-    // SGST ITC → SGST first, then IGST (NEVER CGST)
-    let igst_itc = parseFloat(purchase.igst);
-    let cgst_itc = parseFloat(purchase.cgst);
-    let sgst_itc = parseFloat(purchase.sgst);
-
-    let igst_liab = parseFloat(sales.igst);
-    let cgst_liab = parseFloat(sales.cgst);
-    let sgst_liab = parseFloat(sales.sgst);
-
-    // Step 1 – IGST ITC against IGST
-    const used_igst_on_igst = Math.min(igst_liab, igst_itc);
-    igst_liab -= used_igst_on_igst; igst_itc -= used_igst_on_igst;
-    // Step 2 – remaining IGST ITC against CGST
-    const used_igst_on_cgst = Math.min(cgst_liab, igst_itc);
-    cgst_liab -= used_igst_on_cgst; igst_itc -= used_igst_on_cgst;
-    // Step 3 – remaining IGST ITC against SGST
-    const used_igst_on_sgst = Math.min(sgst_liab, igst_itc);
-    sgst_liab -= used_igst_on_sgst;
-
-    // Step 4 – CGST ITC against CGST
-    const used_cgst_on_cgst = Math.min(cgst_liab, cgst_itc);
-    cgst_liab -= used_cgst_on_cgst; cgst_itc -= used_cgst_on_cgst;
-    // Step 5 – remaining CGST ITC against IGST
-    const used_cgst_on_igst = Math.min(igst_liab, cgst_itc);
-    igst_liab -= used_cgst_on_igst;
-
-    // Step 6 – SGST ITC against SGST
-    const used_sgst_on_sgst = Math.min(sgst_liab, sgst_itc);
-    sgst_liab -= used_sgst_on_sgst; sgst_itc -= used_sgst_on_sgst;
-    // Step 7 – remaining SGST ITC against IGST
-    const used_sgst_on_igst = Math.min(igst_liab, sgst_itc);
-    igst_liab -= used_sgst_on_igst;
-
-    const igst_payable = Math.max(0, igst_liab);
-    const cgst_payable = Math.max(0, cgst_liab);
-    const sgst_payable = Math.max(0, sgst_liab);
-    const netTax = igst_payable + cgst_payable + sgst_payable;
-
-    return res.json({
-      period,
-      outward_supplies: {
-        taxable_value: parseFloat(sales.taxable_value),
-        igst: parseFloat(sales.igst),
-        cgst: parseFloat(sales.cgst),
-        sgst: parseFloat(sales.sgst),
-        total_tax: outputTax,
-      },
-      itc_available: {
-        igst: parseFloat(purchase.igst),
-        cgst: parseFloat(purchase.cgst),
-        sgst: parseFloat(purchase.sgst),
-        total_itc: itcTax,
-      },
-      net_tax_payable: netTax,
-      igst_payable,
-      cgst_payable,
-      sgst_payable,
-    });
+    return res.json(await gstr3bData(pool, companyOf(req), req.query.period));
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
 });
+
+// ── GST calendar — due dates + filing status for every month of the FY ────────
+router.get('/calendar', async (req, res) => {
+  const companyId = companyOf(req);
+  const now = new Date();
+  const fy = Number(req.query.financial_year) || (now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1);
+  try {
+    const settings = await taxSettings(pool, companyId);
+    const months = Array.from({ length: 12 }, (_, i) => { const m = ((i + 3) % 12) + 1; return { m, y: m >= 4 ? fy : fy + 1 }; });
+    const periods = months.map(({ y, m }) => gstPeriod(y, m));
+    const { rows: filings } = await pool.query(
+      `SELECT period, return_type, status, reference_no, filed_at FROM gst_filings WHERE company_id = $1 AND period = ANY($2)`,
+      [companyId, periods]);
+    const today = now.toLocaleDateString('en-CA');
+    const out = [];
+    for (const { y, m } of months) {
+      for (const kind of RETURN_TYPES) {
+        const due = dueDateFor(kind, y, m, settings);
+        if (!due) continue;
+        const period = gstPeriod(y, m);
+        const f = filings.find(x => x.period === period && x.return_type === kind);
+        const done = f && ['filed', 'nil_filed'].includes(f.status);
+        const label = new Date(y, m - 1, 1).toLocaleString('en-IN', { month: 'short', year: 'numeric' });
+        out.push({
+          kind, period, due_date: due,
+          description: `${kind === 'gstr1' ? 'GSTR-1' : 'GSTR-3B'} — ${settings.gst_filing_frequency === 'Quarterly' ? `quarter ending ${label}` : label}`,
+          filing_status: f?.status || 'draft', reference_no: f?.reference_no || null, filed_at: f?.filed_at || null,
+          status: done ? 'filed' : due < today ? 'overdue' : due === today ? 'due_today' : 'upcoming',
+          days_remaining: Math.round((new Date(`${due}T00:00:00`) - new Date(`${today}T00:00:00`)) / 86400000),
+        });
+      }
+    }
+    out.push({ kind: 'gstr9', period: `${fy}-${fy + 1}`, due_date: `${fy + 1}-12-31`, description: `GSTR-9 annual return ${fy}-${String(fy + 1).slice(2)}`,
+      filing_status: 'draft', status: `${fy + 1}-12-31` < today ? 'overdue' : 'upcoming',
+      days_remaining: Math.round((new Date(`${fy + 1}-12-31T00:00:00`) - new Date(`${today}T00:00:00`)) / 86400000) });
+    return res.json({ financial_year: fy, frequency: settings.gst_filing_frequency, items: out.sort((a, b) => a.due_date.localeCompare(b.due_date)) });
+  } catch (err) { return res.status(500).json({ error: err.message }); }
+});
+
 
 // ── Compute GST on invoice ────────────────────────────────────────────────────
 // Calculator only — reads the request body, writes nothing. 'view' is correct.
@@ -278,175 +236,47 @@ router.post('/compute', (req, res) => {
   });
 });
 
-// ── TDS section master ────────────────────────────────────────────────────────
-// rate_with_pan / rate_without_pan in percent.
-// threshold = per-transaction limit (annual for 194Q).
-const TDS_SECTIONS = {
-  '192':  { description: 'Salary',                       rate_with_pan: 0,   rate_without_pan: 0,  threshold: 250000, note: 'Slab-based; computed by payroll engine' },
-  '194A': { description: 'Interest (non-bank)',           rate_with_pan: 10,  rate_without_pan: 20, threshold: 40000  },
-  '194B': { description: 'Lottery / game show winnings',  rate_with_pan: 30,  rate_without_pan: 30, threshold: 10000  },
-  '194C': { description: 'Contractor / sub-contractor',   rate_with_pan: 1,   rate_without_pan: 20, threshold: 30000  },
-  '194D': { description: 'Insurance commission',          rate_with_pan: 5,   rate_without_pan: 20, threshold: 15000  },
-  '194H': { description: 'Commission / brokerage',        rate_with_pan: 5,   rate_without_pan: 20, threshold: 15000  },
-  '194I': { description: 'Rent (land / building)',        rate_with_pan: 10,  rate_without_pan: 20, threshold: 240000 },
-  '194IA':{ description: 'Rent (plant / machinery)',      rate_with_pan: 2,   rate_without_pan: 20, threshold: 240000 },
-  '194J': { description: 'Professional / technical fees', rate_with_pan: 10,  rate_without_pan: 20, threshold: 30000  },
-  '194Q': { description: 'Purchase of goods (>₹50L/yr)', rate_with_pan: 0.1, rate_without_pan: 5,  threshold: 5000000, note: 'Annual cumulative threshold per seller; buyer turnover must exceed ₹10Cr' },
-  '194R': { description: 'Perquisites / benefits in kind',rate_with_pan: 10,  rate_without_pan: 20, threshold: 20000  },
-  '206C': { description: 'TCS — scrap sales',             rate_with_pan: 1,   rate_without_pan: 1,  threshold: 0, note: 'Tax collected at source; credited to buyer' },
-};
-
-// Surcharge rates for TDS (company deductees, section 195/194J etc.)
-// Applies when single payment > threshold stated below
-function computeSurcharge(section, tdsAmount, paymentAmount, deducteeType = 'company') {
-  // Surcharge is rare for most sections; applies mainly for 194J/194C above ₹1Cr
-  if (deducteeType === 'individual' || deducteeType === 'huf') {
-    if (paymentAmount > 10000000) return Math.round(tdsAmount * 0.15); // >₹1Cr → 15%
-    if (paymentAmount > 5000000)  return Math.round(tdsAmount * 0.10); // >₹50L → 10%
-  } else {
-    if (paymentAmount > 100000000) return Math.round(tdsAmount * 0.12); // >₹10Cr → 12%
-    if (paymentAmount > 10000000)  return Math.round(tdsAmount * 0.07); // >₹1Cr  → 7%
-  }
-  return 0;
-}
-
-router.get('/tds/sections', (req, res) => res.json(TDS_SECTIONS));
-
-// Calculator only — reads the request body, writes nothing. 'view' is correct.
-router.post('/tds/compute', (req, res) => {
-  const { section, amount, pan_available = true, deductee_type = 'company' } = req.body;
-  const sectionData = TDS_SECTIONS[section];
-  if (!sectionData) return res.status(400).json({ error: `Unknown TDS section: ${section}` });
-
-  const amt = parseFloat(amount);
-  const rate = pan_available ? sectionData.rate_with_pan : Math.max(20, sectionData.rate_without_pan);
-  const tdsAmount  = Math.round(amt * rate / 100 * 100) / 100;
-  const surcharge  = computeSurcharge(section, tdsAmount, amt, deductee_type);
-  // Education cess is 4% of (TDS + surcharge), not just TDS
-  const ec = Math.round((tdsAmount + surcharge) * 0.04 * 100) / 100;
-
-  return res.json({
-    section,
-    description: sectionData.description,
-    payment_amount: amt,
-    tds_rate: rate,
-    tds_amount: tdsAmount,
-    surcharge,
-    education_cess: ec,
-    total_tds: tdsAmount + surcharge + ec,
-    net_payment: Math.round((amt - tdsAmount - surcharge - ec) * 100) / 100,
-    threshold: sectionData.threshold,
-    tds_applicable: amt >= sectionData.threshold,
-    note: sectionData.note,
-  });
+// ── TDS — moved (1 Dec 26) ────────────────────────────────────────────────────
+// /gst/tds* was a SECOND TDS register next to /tds/*: POST /gst/tds wrote rows
+// with no company_id and a rate that was always 10% (it read sectionData.rate,
+// a field the master never had), and /gst/tds/compute was a third calculator.
+// The section master is kept here for old callers; everything else answers 410.
+router.get('/tds/sections', (req, res) => {
+  const out = {};
+  for (const [k, v] of Object.entries(TDS_SECTIONS)) if (k !== '192') out[k] = v;
+  res.json(out);
 });
-
-router.get('/tds', async (req, res) => {
-  const { quarter, financial_year } = req.query;
-  const companyId = companyOf(req) ?? req.scope?.company_id ?? null;
-  try {
-
-    const { rows } = await pool.query(`
-      SELECT * FROM tds_transactions
-      WHERE ($1::varchar IS NULL OR quarter = $1)
-        AND ($2::varchar IS NULL OR financial_year = $2)
-        AND ($3::int IS NULL OR company_id = $3)
-      ORDER BY payment_date DESC
-      LIMIT 100
-    `, [quarter || null, financial_year || null, companyId]);
-    return res.json(rows);
-  } catch (err) {
-    return res.status(500).json({ error: err.message });
-  }
+const TDS_MOVED = (req, res) => res.status(410).json({
+  error: 'TDS moved to Finance → Tax & Compliance → TDS (/api/v1/tds).', code: 'TDS_MOVED',
 });
-
-router.post('/tds', requirePermission('finance', 'add'), async (req, res) => {
-  const {
-    party_id, party_name, party_pan, section,
-    payment_date, payment_amount, challan_number,
-  } = req.body;
-
-  try {
-
-    const sectionData = TDS_SECTIONS[section];
-    const rate = party_pan ? sectionData?.rate || 10 : (sectionData?.rate || 10) * 2;
-    const tdsAmount = Math.round(parseFloat(payment_amount) * rate / 100);
-    const ec = Math.round(tdsAmount * 0.04);
-    const totalTDS = tdsAmount + ec;
-
-    const pDate = new Date(payment_date);
-    const month = pDate.getMonth() + 1;
-    const year  = pDate.getFullYear();
-    const quarter = month <= 6 ? (month <= 3 ? 'Q4' : 'Q1') : (month <= 9 ? 'Q2' : 'Q3');
-    const fy = month <= 3
-      ? `${year - 1}-${year}`
-      : `${year}-${year + 1}`;
-
-    const { rows } = await pool.query(`
-      INSERT INTO tds_transactions
-        (party_id, section, payment_date, payment_amount,
-         tds_rate, tds_amount, education_cess, total_tds, challan_number, quarter, financial_year)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-      RETURNING *
-    `, [party_id || null, section, payment_date,
-        parseFloat(payment_amount), rate, tdsAmount, ec, totalTDS,
-        challan_number || null, quarter, fy]);
-
-    return res.status(201).json(rows[0]);
-  } catch (err) {
-    return res.status(500).json({ error: err.message });
-  }
-});
-
-// ── 26AS / TDS summary ────────────────────────────────────────────────────────
-router.get('/tds/summary', async (req, res) => {
-  const { financial_year } = req.query;
-  const fy = financial_year || `${new Date().getFullYear() - 1}-${new Date().getFullYear()}`;
-  const companyId = companyOf(req) ?? req.scope?.company_id ?? null;
-  try {
-
-    const { rows } = await pool.query(`
-      SELECT
-        section,
-        COUNT(*) as transactions,
-        SUM(payment_amount) as total_payments,
-        SUM(total_tds) as total_tds,
-        SUM(CASE WHEN deposited THEN total_tds ELSE 0 END) as deposited_tds,
-        SUM(CASE WHEN NOT deposited THEN total_tds ELSE 0 END) as pending_tds
-      FROM tds_transactions
-      WHERE financial_year = $1
-        AND ($2::int IS NULL OR company_id = $2)
-      GROUP BY section
-      ORDER BY section
-    `, [fy, companyId]);
-    return res.json({ financial_year: fy, sections: rows });
-  } catch (err) {
-    return res.status(500).json({ error: err.message });
-  }
-});
+router.post('/tds/compute', TDS_MOVED);
+router.get('/tds', TDS_MOVED);
+router.post('/tds', TDS_MOVED);
+router.get('/tds/summary', TDS_MOVED);
 
 // ── RCM: list bills pending self-invoice generation ───────────────────────────
 // Section 9(3)/9(4) CGST Act: registered buyers must pay GST on purchases from
 // unregistered suppliers or notified services on reverse charge basis.
+// Was unscoped — every tenant's RCM bills.
 router.get('/rcm/bills', async (req, res) => {
   const { month, year, pending_only } = req.query;
   try {
     let q = `
       SELECT
-        b.id, b.bill_number, b.bill_date, b.party_name,
-        b.subtotal AS taxable_value,
+        b.id, b.bill_number, b.bill_date, COALESCE(p.name, b.party_name) AS party_name,
+        COALESCE(b.subtotal, 0) AS taxable_value,
         COALESCE(b.cgst, 0) AS cgst, COALESCE(b.sgst, 0) AS sgst,
         COALESCE(b.igst, 0) AS igst,
-        b.total_amount, b.supply_type, b.is_rcm,
+        b.total_amount, b.supply_type, b.is_rcm, b.status,
         b.rcm_self_invoice_id,
-        rsi.self_invoice_number,
+        rsi.self_invoice_number, rsi.total_gst AS rcm_tax,
         p.gstin AS supplier_gstin
       FROM bills b
       LEFT JOIN rcm_self_invoices rsi ON rsi.id = b.rcm_self_invoice_id
       LEFT JOIN parties p ON p.id = b.supplier_id
-      WHERE b.is_rcm = true
+      WHERE b.is_rcm = true AND b.company_id = $1 AND b.deleted_at IS NULL
     `;
-    const params = [];
+    const params = [companyOf(req)];
     if (month)  { params.push(parseInt(month));  q += ` AND EXTRACT(MONTH FROM b.bill_date) = $${params.length}`; }
     if (year)   { params.push(parseInt(year));   q += ` AND EXTRACT(YEAR  FROM b.bill_date) = $${params.length}`; }
     if (pending_only === 'true') q += ` AND b.rcm_self_invoice_id IS NULL`;
@@ -458,6 +288,7 @@ router.get('/rcm/bills', async (req, res) => {
     return res.status(500).json({ error: err.message });
   }
 });
+
 
 // ── RCM: generate self-invoice for a bill ─────────────────────────────────────
 // Creates the self-invoice document and posts the double-sided RCM journal:
@@ -474,8 +305,8 @@ router.post('/rcm/self-invoice', requirePermission('finance', 'add'), async (req
     const { rows: [bill] } = await pool.query(
       `SELECT b.*, p.name AS p_name, p.gstin AS p_gstin
        FROM bills b LEFT JOIN parties p ON p.id = b.supplier_id
-       WHERE b.id = $1`,
-      [bill_id]
+       WHERE b.id = $1 AND b.company_id = $2 AND b.deleted_at IS NULL`,
+      [bill_id, companyOf(req)]
     );
     if (!bill) return res.status(404).json({ error: 'Bill not found' });
     if (!bill.is_rcm) return res.status(400).json({ error: 'This bill is not flagged as RCM.' });
@@ -490,8 +321,10 @@ router.post('/rcm/self-invoice', requirePermission('finance', 'add'), async (req
     const { cgst, sgst, igst, total_gst: totalGst } = computeGST(taxableValue, rate, isIGSTSupply, roundingMethod);
 
     // Generate sequential self-invoice number
-    const { rows: [{ cnt }] } = await pool.query('SELECT COUNT(*)::int AS cnt FROM rcm_self_invoices');
-    const selfInvNumber = `RCM-SI-${String(cnt + 1).padStart(4, '0')}`;
+    // Numbered per company; the UNIQUE(self_invoice_number) index is global, so
+    // the company id is part of the number.
+    const { rows: [{ cnt }] } = await pool.query('SELECT COUNT(*)::int AS cnt FROM rcm_self_invoices WHERE company_id = $1', [companyOf(req)]);
+    const selfInvNumber = `RCM-SI-${companyOf(req)}-${String(cnt + 1).padStart(4, '0')}`;
 
     const client = await pool.connect();
     try {
@@ -502,12 +335,12 @@ router.post('/rcm/self-invoice', requirePermission('finance', 'add'), async (req
         `INSERT INTO rcm_self_invoices
            (self_invoice_number, bill_id, invoice_date, supplier_name, supply_type,
             taxable_value, gst_rate, cgst_amount, sgst_amount, igst_amount, total_gst,
-            total_amount, notes, created_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *`,
+            total_amount, notes, created_by, company_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING *`,
         [selfInvNumber, bill_id, invoice_date,
          bill.p_name || bill.party_name || 'Unregistered Supplier',
          supply_type, taxableValue, rate, cgst, sgst, igst, totalGst,
-         taxableValue + totalGst, notes || null, created_by || null]
+         taxableValue + totalGst, notes || null, req.user?.userId ?? req.user?.id ?? created_by ?? null, companyOf(req)]
       );
 
       // Journal entry — DR ITC accounts, CR GST payable accounts
@@ -606,7 +439,7 @@ router.get('/rcm/gstr3b-table', async (req, res) => {
       FROM rcm_self_invoices
       WHERE EXTRACT(MONTH FROM invoice_date) = $1
         AND EXTRACT(YEAR  FROM invoice_date) = $2
-        AND ($3::int IS NULL OR company_id = $3)
+        AND company_id = $3
     `, [month, year, companyId]);
 
     const r = rows[0];
@@ -647,53 +480,22 @@ function fmtDate(d) {
 function fmtAmt(v) { return parseFloat(v || 0).toFixed(2); }
 
 // ── GET /gstr1/export?period=MMYYYY ──────────────────────────────────────────
-// Generates a GSTN offline-tool compatible B2B CSV for GSTR-1 filing.
+// GSTN offline-tool style CSV: B2B, B2C, credit notes (CDNR) and HSN summary.
+// Same figures as GET /gstr1 (gstReturns.service.js).
 router.get('/gstr1/export', async (req, res) => {
   const { period } = req.query;
-  if (!period || !/^\d{6}$/.test(period)) {
+  if (!parsePeriod(period)) {
     return res.status(400).json({ error: 'period required in MMYYYY format (e.g. 032026)' });
   }
-
   try {
-    const company_id = companyOf(req);
-    const month = parseInt(period.slice(0, 2));
-    const year  = parseInt(period.slice(2));
-
-    const { rows } = await pool.query(`
-      SELECT
-        i.invoice_number,
-        i.invoice_date,
-        i.total_amount,
-        p.name    AS receiver_name,
-        p.gstin         AS receiver_gstin,
-        p.state         AS place_of_supply,
-        COALESCE(i.cgst, 0)  AS cgst,
-        COALESCE(i.sgst, 0)  AS sgst,
-        COALESCE(i.igst, 0)  AS igst,
-        i.total_amount - COALESCE(i.cgst,0) - COALESCE(i.sgst,0) - COALESCE(i.igst,0) AS taxable_value,
-        COALESCE(i.gst_rate, 18)  AS gst_rate,
-        COALESCE(i.hsn_sac, '')   AS hsn_sac,
-        COALESCE(i.reverse_charge, false) AS reverse_charge
-      FROM invoices i
-      LEFT JOIN parties p ON i.customer_id = p.id
-      WHERE EXTRACT(MONTH FROM i.invoice_date) = $1
-        AND EXTRACT(YEAR  FROM i.invoice_date) = $2
-        AND i.company_id = $3
-        AND i.status != 'cancelled'
-      ORDER BY i.invoice_date, i.invoice_number
-    `, [month, year, company_id]);
-
-    const b2bRows = rows.filter(r => r.receiver_gstin);
-    const b2cRows = rows.filter(r => !r.receiver_gstin);
-
-    // GSTN offline tool B2B CSV format
-    const b2bCsv = toCSV(b2bRows.map(r => ({
-      'GSTIN of Recipient':  r.receiver_gstin || '',
-      'Receiver Name':       r.receiver_name  || 'Unknown',
+    const d = await gstr1Data(pool, companyOf(req), period);
+    const b2bCsv = toCSV(d.b2b.map(r => ({
+      'GSTIN of Recipient':  r.party_gstin || '',
+      'Receiver Name':       r.party_name  || 'Unknown',
       'Invoice Number':      r.invoice_number,
       'Invoice Date':        fmtDate(r.invoice_date),
       'Invoice Value':       fmtAmt(r.total_amount),
-      'Place of Supply':     r.place_of_supply || '',
+      'Place of Supply':     r.party_state || '',
       'Reverse Charge':      r.reverse_charge ? 'Y' : 'N',
       'Applicable % of Tax Rate': '',
       'Invoice Type':        'Regular',
@@ -705,107 +507,77 @@ router.get('/gstr1/export', async (req, res) => {
       'State/UT Tax Amt':    fmtAmt(r.sgst),
       'Cess Amount':         '0.00',
     })));
-
-    // B2C large (>2.5L) — simplified format for GSTN
-    const b2cCsv = toCSV(b2cRows.map(r => ({
-      'Type':                parseFloat(r.total_amount) > 250000 ? 'B2CL' : 'B2CS',
-      'Place of Supply':     r.place_of_supply || '',
-      'Applicable % of Tax Rate': '',
+    // B2C Large = inter-state invoice to an unregistered buyer above ₹1 lakh.
+    const b2cCsv = toCSV(d.b2c.map(r => ({
+      'Type':                Number(r.igst) > 0 && Number(r.total_amount) > 100000 ? 'B2CL' : 'B2CS',
+      'Invoice Number':      r.invoice_number,
+      'Place of Supply':     r.party_state || '',
       'Rate':                fmtAmt(r.gst_rate),
       'Taxable Value':       fmtAmt(r.taxable_value),
       'Integrated Tax Amt':  fmtAmt(r.igst),
       'Central Tax Amt':     fmtAmt(r.cgst),
       'State/UT Tax Amt':    fmtAmt(r.sgst),
       'Cess Amount':         '0.00',
-      'E-Commerce GSTIN':    '',
     })));
-
-    const filename = `GSTR1_B2B_${period}.csv`;
+    const cdnCsv = toCSV(d.credit_notes.map(r => ({
+      'GSTIN of Recipient': r.party_gstin || '',
+      'Receiver Name':      r.party_name || '',
+      'Note Number':        r.note_number,
+      'Note Date':          fmtDate(r.note_date),
+      'Note Type':          'C',
+      'Original Invoice':   r.original_invoice || '',
+      'Note Value':         fmtAmt(r.total_amount),
+      'Taxable Value':      fmtAmt(r.taxable_value),
+      'Integrated Tax Amt': fmtAmt(r.igst),
+      'Central Tax Amt':    fmtAmt(r.cgst),
+      'State/UT Tax Amt':   fmtAmt(r.sgst),
+    })));
+    const hsnCsv = toCSV(d.hsn.map(h => ({
+      'HSN/SAC': h.hsn_sac, 'Rate': fmtAmt(h.gst_rate), 'Invoices': h.invoices, 'Taxable Value': fmtAmt(h.taxable_value),
+      'Integrated Tax Amt': fmtAmt(h.igst), 'Central Tax Amt': fmtAmt(h.cgst), 'State/UT Tax Amt': fmtAmt(h.sgst),
+    })));
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-
-    // Emit both sections in one file, clearly delimited
-    const output = [
-      `# GSTR-1 Export — Period: ${period.slice(0,2)}/${period.slice(2)} — Generated: ${new Date().toISOString()}`,
-      `# B2B Invoices (${b2bRows.length} records)`,
-      b2bCsv || '(none)',
-      '',
-      `# B2C Invoices (${b2cRows.length} records)`,
-      b2cCsv || '(none)',
-    ].join('\r\n');
-
-    res.send(output);
+    res.setHeader('Content-Disposition', `attachment; filename="GSTR1_${period}.csv"`);
+    res.send([
+      `# GSTR-1 Export — Period: ${period.slice(0, 2)}/${period.slice(2)} — Generated: ${new Date().toISOString()}`,
+      `# B2B Invoices (${d.b2b.length} records)`, b2bCsv || '(none)', '',
+      `# B2C Invoices (${d.b2c.length} records)`, b2cCsv || '(none)', '',
+      `# Credit Notes — CDNR (${d.credit_notes.length} records)`, cdnCsv || '(none)', '',
+      `# HSN Summary (${d.hsn.length} rows)`, hsnCsv || '(none)',
+    ].join('\r\n'));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
 // ── GET /gstr3b/export?period=MMYYYY ─────────────────────────────────────────
-// Generates a GSTR-3B summary CSV for the period — matches Table 3.1 through 4.
+// Table 3.1 – 6.1 CSV. Same figures (and the same Section 49 set-off) as GET /gstr3b.
 router.get('/gstr3b/export', async (req, res) => {
   const { period } = req.query;
-  if (!period || !/^\d{6}$/.test(period)) {
-    return res.status(400).json({ error: 'period required in MMYYYY format (e.g. 032026)' });
-  }
-
+  const p = parsePeriod(period);
+  if (!p) return res.status(400).json({ error: 'period required in MMYYYY format (e.g. 032026)' });
   try {
-    const company_id = companyOf(req);
-    const month = parseInt(period.slice(0, 2));
-    const year  = parseInt(period.slice(2));
-
-    const salesRes = await pool.query(`
-      SELECT
-        COALESCE(SUM(total_amount - COALESCE(cgst,0) - COALESCE(sgst,0) - COALESCE(igst,0)), 0) AS taxable_value,
-        COALESCE(SUM(igst), 0) AS igst,
-        COALESCE(SUM(cgst), 0) AS cgst,
-        COALESCE(SUM(sgst), 0) AS sgst
-      FROM invoices
-      WHERE EXTRACT(MONTH FROM invoice_date) = $1
-        AND EXTRACT(YEAR  FROM invoice_date) = $2
-        AND company_id = $3
-        AND status != 'cancelled'
-    `, [month, year, company_id]);
-
-    const purchaseRes = await pool.query(`
-      SELECT
-        COALESCE(SUM(total_amount - COALESCE(cgst,0) - COALESCE(sgst,0) - COALESCE(igst,0)), 0) AS taxable_value,
-        COALESCE(SUM(igst), 0) AS igst,
-        COALESCE(SUM(cgst), 0) AS cgst,
-        COALESCE(SUM(sgst), 0) AS sgst
-      FROM bills
-      WHERE EXTRACT(MONTH FROM bill_date) = $1
-        AND EXTRACT(YEAR  FROM bill_date) = $2
-        AND company_id = $3
-        AND status != 'cancelled'
-    `, [month, year, company_id]).catch(() => ({ rows: [{ taxable_value: 0, igst: 0, cgst: 0, sgst: 0 }] }));
-
-    const s = salesRes.rows[0];
-    const p = purchaseRes.rows[0];
-
-    const outTax = parseFloat(s.igst) + parseFloat(s.cgst) + parseFloat(s.sgst);
-    const itcTax = parseFloat(p.igst) + parseFloat(p.cgst) + parseFloat(p.sgst);
-    const net    = Math.max(0, outTax - itcTax);
-
-    const mmm  = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][month - 1];
+    const d = await gstr3bData(pool, companyOf(req), period);
+    const o = d.outward_supplies, r = d.rcm_inward, i = d.itc_gross, rv = d.itc_reversed;
+    const row = (Section, Description, tv, ig, cg, sg) => ({ Section, Description, 'Taxable Value': tv === '' ? '' : fmtAmt(tv), 'Integrated Tax': fmtAmt(ig), 'Central Tax': fmtAmt(cg), 'State/UT Tax': fmtAmt(sg), Cess: '0.00' });
     const rows = [
-      { Section: '3.1(a)', Description: 'Outward taxable supplies (other than zero rated, nil and exempted)', 'Taxable Value': fmtAmt(s.taxable_value), 'Integrated Tax': fmtAmt(s.igst), 'Central Tax': fmtAmt(s.cgst), 'State/UT Tax': fmtAmt(s.sgst), Cess: '0.00' },
-      { Section: '3.1(b)', Description: 'Outward taxable supplies (zero rated)',                               'Taxable Value': '0.00', 'Integrated Tax': '0.00', 'Central Tax': '0.00', 'State/UT Tax': '0.00', Cess: '0.00' },
-      { Section: '3.1(c)', Description: 'Other outward supplies (nil rated, exempted)',                        'Taxable Value': '0.00', 'Integrated Tax': '0.00', 'Central Tax': '0.00', 'State/UT Tax': '0.00', Cess: '0.00' },
-      { Section: '3.1(d)', Description: 'Inward supplies (liable to reverse charge)',                         'Taxable Value': '0.00', 'Integrated Tax': '0.00', 'Central Tax': '0.00', 'State/UT Tax': '0.00', Cess: '0.00' },
-      { Section: '4(A)(5)', Description: 'ITC Available — All other ITC',                                     'Taxable Value': '',     'Integrated Tax': fmtAmt(p.igst), 'Central Tax': fmtAmt(p.cgst), 'State/UT Tax': fmtAmt(p.sgst), Cess: '0.00' },
-      { Section: '6.1',    Description: 'Net Tax Payable (Output Tax − ITC)',                                  'Taxable Value': '',     'Integrated Tax': fmtAmt(Math.max(0, parseFloat(s.igst) - parseFloat(p.igst))), 'Central Tax': fmtAmt(Math.max(0, parseFloat(s.cgst) - parseFloat(p.cgst))), 'State/UT Tax': fmtAmt(Math.max(0, parseFloat(s.sgst) - parseFloat(p.sgst))), Cess: '0.00' },
+      row('3.1(a)', 'Outward taxable supplies (net of credit notes)', o.taxable_value, o.igst, o.cgst, o.sgst),
+      row('3.1(d)', 'Inward supplies liable to reverse charge', r.taxable_value, r.igst, r.cgst, r.sgst),
+      row('4(A)(3)', 'ITC — inward supplies liable to reverse charge', '', r.igst, r.cgst, r.sgst),
+      row('4(A)(5)', 'ITC — all other ITC', '', i.igst - r.igst, i.cgst - r.cgst, i.sgst - r.sgst),
+      row('4(B)(2)', 'ITC reversed — debit notes', '', rv.igst, rv.cgst, rv.sgst),
+      row('4(C)', 'Net ITC available', '', d.itc_available.igst, d.itc_available.cgst, d.itc_available.sgst),
+      row('6.1', 'Tax payable after set-off (incl. RCM in cash)', '', d.igst_payable, d.cgst_payable, d.sgst_payable),
     ];
-
-    const filename = `GSTR3B_${period}.csv`;
+    const mmm = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][p.month - 1];
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-
-    const header = `# GSTR-3B Summary — Period: ${mmm} ${year} — Generated: ${new Date().toISOString()}\r\n`;
-    res.send(header + toCSV(rows));
+    res.setHeader('Content-Disposition', `attachment; filename="GSTR3B_${period}.csv"`);
+    res.send(`# GSTR-3B Summary — Period: ${mmm} ${p.year} — Generated: ${new Date().toISOString()}\r\n` + toCSV(rows));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
+
 
 // ── POST /gst/e-invoice/generate — E-Invoice (IRN) ───────────────────────────
 // Legal mandate under GST Rule 48(4) for businesses with turnover > ₹5 Cr.
@@ -1030,6 +802,138 @@ router.get('/itc-ledger', requirePermission('finance', 'view'), async (req, res)
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+});
+
+// ── Portal route without GSP credentials (27 Nov 26) ─────────────────────────
+// Until a GSP is configured, Finance downloads the validated payload from
+// /e-invoice/generate (irp_payload), uploads it on the IRP portal (Bulk
+// Generation), and records here what the portal returns. Same for the e-way bill.
+const IRN_RE = /^[0-9a-f]{64}$/i;
+router.post('/e-invoice/record', requirePermission('finance', 'edit'), async (req, res) => {
+  const companyId = companyOf(req) ?? req.scope?.company_id ?? null;
+  const { invoice_id, irn, ack_no, ack_date } = req.body || {};
+  if (!IRN_RE.test(String(irn || '').trim())) return res.status(422).json({ error: 'The IRN is the 64-character code the portal shows.' });
+  if (!String(ack_no || '').trim()) return res.status(422).json({ error: 'Acknowledgement number is required.' });
+  if (!/^[0-9]{4}-[0-9]{2}-[0-9]{2}/.test(ack_date || '')) return res.status(422).json({ error: 'Acknowledgement date is required.' });
+  try {
+    const { rows: [saved] } = await pool.query(
+      `UPDATE invoices SET irn = $2, irn_ack_no = $3, irn_ack_date = $4::timestamptz, irn_status = 'active'
+        WHERE id = $1 AND irn IS NULL AND ($5::int IS NULL OR company_id = $5::int)
+        RETURNING id, invoice_number, irn, irn_ack_no, irn_ack_date`,
+      [invoice_id, String(irn).trim().toLowerCase(), String(ack_no).trim(), ack_date, companyId]);
+    if (!saved) return res.status(409).json({ error: 'Invoice not found, or it already has an IRN.' });
+    res.json(saved);
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+router.post('/e-way-bill/record', requirePermission('finance', 'edit'), async (req, res) => {
+  const companyId = companyOf(req) ?? req.scope?.company_id ?? null;
+  const { invoice_id, ewb_no, ewb_date, valid_until } = req.body || {};
+  if (!/^[0-9]{12}$/.test(String(ewb_no || '').trim())) return res.status(422).json({ error: 'The e-way bill number has 12 digits.' });
+  if (!/^[0-9]{4}-[0-9]{2}-[0-9]{2}/.test(ewb_date || '') || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}/.test(valid_until || '')) {
+    return res.status(422).json({ error: 'E-way bill date and valid-until date are required.' });
+  }
+  try {
+    const { rows: [saved] } = await pool.query(
+      `UPDATE invoices SET ewb_no = $2, ewb_date = $3::timestamptz, ewb_valid_until = $4::timestamptz
+        WHERE id = $1 AND ewb_no IS NULL AND ($5::int IS NULL OR company_id = $5::int)
+        RETURNING id, invoice_number, ewb_no, ewb_date, ewb_valid_until`,
+      [invoice_id, String(ewb_no).trim(), ewb_date, valid_until, companyId]);
+    if (!saved) return res.status(409).json({ error: 'Invoice not found, or it already has an e-way bill.' });
+    res.json(saved);
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ── POST /gst/gstr2b/reconcile — GSTR-2B vs purchase bills (27 Nov 26) ────────
+// Body: { period: 'YYYY-MM', rows: [{ gstin, invoice_number, invoice_date,
+// taxable, igst, cgst, sgst }] } — the 2B the GST portal published for the
+// month (the page parses the portal JSON or a CSV). Read-only: nothing is
+// stored or posted. Matching key = supplier GSTIN + invoice number (case and
+// punctuation ignored); amounts agree within ₹1.
+const invKey = (g, n) => `${String(g || '').toUpperCase().trim()}|${String(n || '').toUpperCase().replace(/[^A-Z0-9]/g, '')}`;
+router.post('/gstr2b/reconcile', async (req, res) => {
+  try {
+    const companyId = companyOf(req);
+    const { period, rows } = req.body || {};
+    if (!/^[0-9]{4}-[0-9]{2}$/.test(period || '')) return res.status(422).json({ error: 'period must look like 2026-10.' });
+    if (!Array.isArray(rows)) return res.status(422).json({ error: 'rows must be a list.' });
+    const from = `${period}-01`;
+    const { rows: bills } = await pool.query(`
+      SELECT b.id, b.bill_number, b.bill_date, COALESCE(p.name, b.party_name) AS supplier, p.gstin,
+             COALESCE(b.subtotal, 0)::float AS taxable, COALESCE(b.igst, 0)::float AS igst,
+             COALESCE(b.cgst, 0)::float AS cgst, COALESCE(b.sgst, 0)::float AS sgst
+        FROM bills b
+        LEFT JOIN parties p ON p.id = b.supplier_id
+       WHERE b.deleted_at IS NULL AND LOWER(COALESCE(b.status, '')) NOT IN ('draft','cancelled','rejected')
+         AND b.bill_date >= $2::date AND b.bill_date < ($2::date + INTERVAL '1 month')
+         AND ($1::int IS NULL OR b.company_id = $1::int)`, [companyId, from]);
+    const book = new Map(bills.map(b => [invKey(b.gstin, b.bill_number), b]));
+    const num = (v) => Math.round((Number(v) || 0) * 100) / 100;
+    const matched = [], mismatched = [], notInBooks = [];
+    const seen = new Set();
+    for (const r of rows) {
+      const k = invKey(r.gstin, r.invoice_number);
+      const b = book.get(k);
+      const portal = { gstin: r.gstin, invoice_number: r.invoice_number, invoice_date: r.invoice_date || null,
+        taxable: num(r.taxable), igst: num(r.igst), cgst: num(r.cgst), sgst: num(r.sgst) };
+      if (!b) { notInBooks.push(portal); continue; }
+      seen.add(k);
+      const diffs = ['taxable', 'igst', 'cgst', 'sgst'].filter(f => Math.abs(num(b[f]) - portal[f]) > 1)
+        .map(f => ({ field: f, books: num(b[f]), portal: portal[f] }));
+      const row = { ...portal, bill_id: b.id, bill_number: b.bill_number, supplier: b.supplier };
+      (diffs.length ? mismatched : matched).push(diffs.length ? { ...row, diffs } : row);
+    }
+    const notIn2b = bills.filter(b => !seen.has(invKey(b.gstin, b.bill_number))).map(b => ({
+      bill_id: b.id, bill_number: b.bill_number, supplier: b.supplier, gstin: b.gstin, bill_date: b.bill_date,
+      taxable: num(b.taxable), igst: b.igst, cgst: b.cgst, sgst: b.sgst, itc_at_risk: num(b.igst + b.cgst + b.sgst),
+      reason: b.gstin ? 'Supplier has not filed this invoice yet' : 'Supplier has no GSTIN in Pulse',
+    }));
+    const tax = (list) => num(list.reduce((t, x) => t + (x.igst || 0) + (x.cgst || 0) + (x.sgst || 0), 0));
+    res.json({ period, summary: {
+      matched: matched.length, mismatched: mismatched.length, not_in_books: notInBooks.length, not_in_2b: notIn2b.length,
+      itc_in_2b: tax(rows.map(r => ({ igst: num(r.igst), cgst: num(r.cgst), sgst: num(r.sgst) }))),
+      itc_in_books: tax(bills), itc_at_risk: tax(notIn2b),
+    }, matched, mismatched, not_in_books: notInBooks, not_in_2b: notIn2b });
+  } catch (e) {
+    console.error('[POST /gst/gstr2b/reconcile]', e.message);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ── GST payments (2 Dec 26) ───────────────────────────────────────────────────
+// What each ended month owes (GSTR-3B split: liability, input credit set off,
+// cash), and the payment recorded against it. Paying the cash part needs a
+// super-admin-approved Daily Payment Request line for the period. Rules in
+// services/gstPayment.service.js.
+const gstFail = (res, e) => (e.status && e.status < 500
+  ? res.status(e.status).json({ error: e.message, ...(e.code ? { code: e.code } : {}) })
+  : res.status(500).json({ error: e.message }));
+const uidOf = (req) => req.user?.userId ?? req.user?.id ?? null;
+
+router.get('/payments', async (req, res) => {
+  try { res.json(await gstPeriods(companyOf(req), { months: Math.min(24, Math.max(1, Number(req.query.months) || 12)) })); }
+  catch (e) { gstFail(res, e); }
+});
+
+router.get('/payments/due/:period', async (req, res) => {
+  try { res.json(await gstDue(pool, companyOf(req), req.params.period)); }
+  catch (e) { gstFail(res, e); }
+});
+
+router.post('/payments', requirePermission('finance', 'edit'), async (req, res) => {
+  try {
+    const row = await payGst(companyOf(req), req.body || {}, uidOf(req));
+    logAudit({ userId: uidOf(req), module: 'finance', recordId: row.id, recordType: 'gst_payment', action: 'create', newData: row, req });
+    res.status(201).json(row);
+  } catch (e) { gstFail(res, e); }
+});
+
+router.post('/payments/:id/cancel', requirePermission('finance', 'approve'), async (req, res) => {
+  try {
+    const row = await cancelGst(companyOf(req), req.params.id, req.body?.reason, uidOf(req));
+    logAudit({ userId: uidOf(req), module: 'finance', recordId: row.id, recordType: 'gst_payment', action: 'cancel', newData: row, req });
+    res.json(row);
+  } catch (e) { gstFail(res, e); }
 });
 
 export default router;

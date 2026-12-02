@@ -149,9 +149,9 @@ const SECTIONS = {
         {
           key: 'lock_date',
           label: 'Transaction Lock Date',
-          type: 'text',
-          placeholder: 'YYYY-MM-DD',
-          helpText: 'Entries dated on or before this date are blocked. Leave blank to allow all dates.',
+          type: 'readonly',
+          placeholder: 'No periods closed yet',
+          helpText: 'Set by Period Closing: the end of the last closed period. Close or reopen periods in Finance → Accounting → Period Closing.',
         },
         {
           key: 'auto_close_reminder_days',
@@ -540,6 +540,12 @@ function SectionCard({ section, values, set }) {
             style={{ ...inputBase, width: 240 }}
             autoComplete="new-password"
           />
+        );
+      case 'readonly':
+        return (
+          <span style={{ fontSize: 13.5, color: val ? '#111827' : '#9ca3af', fontWeight: val ? 600 : 400 }}>
+            {val || field.placeholder || '—'}
+          </span>
         );
       default:
         return (

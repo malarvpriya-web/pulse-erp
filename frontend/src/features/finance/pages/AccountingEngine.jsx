@@ -1,8 +1,7 @@
 // frontend/src/features/finance/pages/AccountingEngine.jsx
-import React, { useState, useEffect, useCallback, lazy, Suspense } from 'react';
+import React, { useState, useEffect, useCallback, Suspense } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { Contact } from 'lucide-react';
-
-const FinancialRatios = lazy(() => import('./FinancialRatios'));
 import api from '@/services/api/client';
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend,
@@ -13,6 +12,7 @@ import { useFY } from '@/context/FYContext';
 import FYSelector from '@/components/core/FYSelector';
 import ConfirmDialog from '@/components/core/ConfirmDialog';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import VoucherImport from '../components/VoucherImport';
 
 // ─── Currency formatter ────────────────────────────────────────────────────────
 function formatINR(val) {
@@ -22,6 +22,20 @@ function formatINR(val) {
   if (abs >= 10000000) return `${sign}₹${(abs / 10000000).toFixed(2)} Cr`;
   if (abs >= 100000) return `${sign}₹${(abs / 100000).toFixed(2)} L`;
   return `${sign}₹${abs.toLocaleString('en-IN')}`;
+}
+
+// Local calendar date. toISOString() is UTC, so between 00:00 and 05:30 IST
+// it gave yesterday as "today" (1 Dec 26).
+const MON = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+/** DD Mon YY (the app's date standard) from a 'YYYY-MM-DD…' value. */
+function fmtDate(v) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(v || ''));
+  return m ? `${m[3]} ${MON[+m[2] - 1]} ${m[1].slice(2)}` : (v || '—');
+}
+
+function localToday() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
 // ─── Status badge ──────────────────────────────────────────────────────────────
@@ -51,20 +65,30 @@ function StatusBadge({ status, reversed = false }) {
 }
 
 // ─── Tab bar ───────────────────────────────────────────────────────────────────
-const TABS = ['Journal Entries', 'Trial Balance', 'P&L Statement', 'Balance Sheet', 'General Ledger', 'Financial Ratios', 'Contra', 'Day Book', 'Cash/Bank Book', 'Interest', 'Advanced Vouchers', 'Cheque Print', 'Funds Flow'];
+// Index-keyed: the tab bodies below test `activeTab === n`. Slots 1, 2, 3 and 5
+// (Trial Balance, P&L, Balance Sheet, Ratios) were copies of Financial Reports
+// and were removed 2026-11-27; they stay as null so the other indexes hold.
+// Slot 12 (Funds Flow) moved to Financial Reports on 2026-12-01.
+// The API defaults to 50 rows; a whole financial year silently showed only the
+// latest 50 vouchers. Ask for more and say so when the cap is reached.
+const JE_PAGE_LIMIT = 1000;
+
+const TABS = ['Journal Entries', null, null, null, 'General Ledger', null, 'Contra', 'Day Book', 'Cash/Bank Book', 'Interest', 'Advanced Vouchers', 'Cheque Print', null];
 
 
 // ─── Main Component ────────────────────────────────────────────────────────────
-export default function AccountingEngine() {
+export default function AccountingEngine({ embedded = false }) {
   const toast = useToast();
+  const navigate = useNavigate();
   const { fyParams, isCurrentFY } = useFY();
   const [activeTab, setActiveTab] = useState(0);
-  const today = new Date().toISOString().split('T')[0];
+  const today = localToday();
   const currentYear = new Date().getMonth() >= 3 ? new Date().getFullYear() : new Date().getFullYear() - 1;
   const fyStart = `${currentYear}-04-01`;
 
   // Shared
   const [accounts, setAccounts] = useState([]);
+  const [showImport, setShowImport] = useState(false);
 
   // Tab 0 — Journal Entries
   const [journalEntries, setJournalEntries] = useState([]);
@@ -74,28 +98,9 @@ export default function AccountingEngine() {
   const [jeFilterStatus, setJeFilterStatus] = useState('');
   const [jeSearch, setJeSearch] = useState('');
   const [showJEForm, setShowJEForm] = useState(false);
+  const [editingEntry, setEditingEntry] = useState(null); // a draft being edited
   const [selectedEntry, setSelectedEntry] = useState(null);
   const [showDrawer, setShowDrawer] = useState(false);
-
-  // Tab 1 — Trial Balance
-  const [trialBalance, setTrialBalance] = useState(null);
-  const [tbLoading, setTbLoading] = useState(false);
-  const [tbDateFrom, setTbDateFrom] = useState(fyStart);
-  const [tbDateTo, setTbDateTo] = useState(today);
-
-  // Tab 2 — P&L
-  const [plData, setPlData] = useState(null);
-  const [plLoading, setPlLoading] = useState(false);
-  const [plPeriodFrom, setPlPeriodFrom] = useState(fyStart);
-  const [plPeriodTo, setPlPeriodTo] = useState(today);
-  const [plCompare, setPlCompare] = useState(false);
-  const [plCmpFrom, setPlCmpFrom] = useState(`${currentYear - 1}-04-01`);
-  const [plCmpTo, setPlCmpTo] = useState(`${currentYear}-03-31`);
-
-  // Tab 3 — Balance Sheet
-  const [balanceSheet, setBalanceSheet] = useState(null);
-  const [bsLoading, setBsLoading] = useState(false);
-  const [bsAsOfDate, setBsAsOfDate] = useState(today);
 
   // Tab 4 — General Ledger
   const [glAccountId, setGlAccountId] = useState('');
@@ -144,24 +149,14 @@ export default function AccountingEngine() {
   const [cheque, setCheque] = useState({ payee: '', amount: '', date: today, bank_name: '', reference: '' });
   const [chequeData, setChequeData] = useState(null);
 
-  // Tab 12 — Funds Flow
-  const [ffFrom, setFfFrom] = useState(fyStart);
-  const [ffTo, setFfTo] = useState(today);
-  const [fundsFlow, setFundsFlow] = useState(null);
-  const [ffLoading, setFfLoading] = useState(false);
-
   // Snap all financial-year-based date ranges when the global FY changes.
   // "To" caps at today for the current FY so we never query into the future.
   useEffect(() => {
     const from = fyParams.fyStart;
     const to   = isCurrentFY ? today : fyParams.fyEnd;
     setJeFilterFrom(from); setJeFilterTo(to);
-    setTbDateFrom(from);   setTbDateTo(to);
-    setPlPeriodFrom(from); setPlPeriodTo(to);
     setGlDateFrom(from);   setGlDateTo(to);
     setCbFrom(from);       setCbTo(to);
-    setFfFrom(from);       setFfTo(to);
-    setBsAsOfDate(to);
   }, [fyParams.fyStart, fyParams.fyEnd, isCurrentFY]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Load accounts and journal entries on mount
@@ -171,13 +166,16 @@ export default function AccountingEngine() {
       api.get('/accounting/cash-bank-accounts'),
     ]).then(([accRes, cbRes]) => {
       if (accRes.status === 'fulfilled' && Array.isArray(accRes.value?.data)) {
-        setAccounts(accRes.value.data);
+        // The API returns code / name; this page reads account_code /
+        // account_name — the GL account picker listed blank rows (1 Dec 26).
+        setAccounts(accRes.value.data.map(a => ({
+          ...a, account_code: a.account_code ?? a.code, account_name: a.account_name ?? a.name,
+        })));
       }
       if (cbRes.status === 'fulfilled' && Array.isArray(cbRes.value?.data)) {
         setCashBankAccounts(cbRes.value.data);
       }
     });
-    fetchJournalEntries();
   }, []);
 
   // ── Contra Voucher ────────────────────────────────────────────────────────────
@@ -193,8 +191,10 @@ export default function AccountingEngine() {
     setContraSaving(true);
     const [res] = await Promise.allSettled([api.post('/accounting/contra', {
       entry_date: contra.entry_date,
-      from_account_id: parseInt(contra.from_account_id),
-      to_account_id: parseInt(contra.to_account_id),
+      // chart_of_accounts.id is a UUID: parseInt() sent NaN (null), so a
+      // contra voucher could never be saved (1 Dec 26).
+      from_account_id: contra.from_account_id,
+      to_account_id: contra.to_account_id,
       amount: parseFloat(contra.amount),
       reference_number: contra.reference_number || undefined,
       narration: contra.narration || undefined,
@@ -289,21 +289,11 @@ export default function AccountingEngine() {
   // Lazy-load advanced-voucher data when the tabs open
   useEffect(() => { if (activeTab === 10) { fetchSpecial(specialType); fetchRecurring(); } }, [activeTab, specialType, fetchSpecial, fetchRecurring]);
 
-  // ── Funds Flow ────────────────────────────────────────────────────────────────
-  async function fetchFundsFlow() {
-    setFfLoading(true);
-    const [res] = await Promise.allSettled([
-      api.get('/statements/funds-flow', { params: { fyStart: ffFrom, fyEnd: ffTo, from_date: ffFrom, to_date: ffTo } })
-    ]);
-    setFundsFlow(res.status === 'fulfilled' ? res.value.data : null);
-    setFfLoading(false);
-  }
-
   // ── Fetch Journal Entries ────────────────────────────────────────────────────
   const fetchJournalEntries = useCallback(async () => {
     setJeLoading(true);
     try {
-      const params = {};
+      const params = { limit: JE_PAGE_LIMIT };
       if (jeFilterFrom) params.date_from = jeFilterFrom;
       if (jeFilterTo) params.date_to = jeFilterTo;
       if (jeFilterStatus) params.status = jeFilterStatus;
@@ -312,11 +302,17 @@ export default function AccountingEngine() {
         setJournalEntries(res.value?.data?.entries || []);
       } else {
         setJournalEntries([]);
+        toast.error(res.reason?.response?.data?.error || 'Could not load journal entries.');
       }
     } finally {
       setJeLoading(false);
     }
   }, [jeFilterFrom, jeFilterTo, jeFilterStatus]);
+
+  // Reload whenever the period / status filter changes — including when the
+  // global FY selector moves them. The list used to load once on mount, so
+  // after an FY change it showed one year while the filters showed another.
+  useEffect(() => { fetchJournalEntries(); }, [fetchJournalEntries]);
 
   const filteredEntries = journalEntries.filter(e => {
     if (!jeSearch) return true;
@@ -349,49 +345,15 @@ export default function AccountingEngine() {
     }
   }
 
-  // ── Trial Balance ─────────────────────────────────────────────────────────────
-  async function fetchTrialBalance() {
-    setTbLoading(true);
-    const [res] = await Promise.allSettled([
-      api.get('/accounting/trial-balance', { params: { date_from: tbDateFrom, date_to: tbDateTo } })
-    ]);
-    setTrialBalance(res.status === 'fulfilled' ? res.value.data : null);
-    setTbLoading(false);
-  }
-
-  function exportTBCsv() {
-    if (!trialBalance) return;
-    const rows = [['Account Code', 'Account Name', 'Type', 'Opening DR', 'Opening CR', 'Movement DR', 'Movement CR', 'Closing DR', 'Closing CR']];
-    Object.entries(trialBalance.accounts_by_type).forEach(([type, accs]) => {
-      accs.forEach(a => rows.push([a.account_code, a.account_name, type, a.opening_dr, a.opening_cr, a.movement_debit, a.movement_credit, a.closing_dr, a.closing_cr]));
-    });
-    rows.push(['', 'GRAND TOTAL', '', '', '', trialBalance.grand_total_debit, trialBalance.grand_total_credit, '', '']);
-    const csv = rows.map(r => r.join(',')).join('\n');
-    const blob = new Blob([csv], { type: 'text/csv' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `trial-balance-${tbDateFrom}-${tbDateTo}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
-  }
-
-  // ── P&L ───────────────────────────────────────────────────────────────────────
-  async function fetchPL() {
-    setPlLoading(true);
-    const params = { period_from: plPeriodFrom, period_to: plPeriodTo };
-    if (plCompare) { params.compare_from = plCmpFrom; params.compare_to = plCmpTo; }
-    const [res] = await Promise.allSettled([api.get('/accounting/profit-loss', { params })]);
-    setPlData(res.status === 'fulfilled' ? res.value.data : null);
-    setPlLoading(false);
-  }
-
-  // ── Balance Sheet ─────────────────────────────────────────────────────────────
-  async function fetchBalanceSheet() {
-    setBsLoading(true);
-    const [res] = await Promise.allSettled([api.get('/accounting/balance-sheet', { params: { as_of_date: bsAsOfDate } })]);
-    setBalanceSheet(res.status === 'fulfilled' ? res.value.data : null);
-    setBsLoading(false);
+  // ── Delete a draft ───────────────────────────────────────────────────────────
+  const [pendingDeleteEntry, setPendingDeleteEntry] = useState(null);
+  async function deleteEntry() {
+    if (!pendingDeleteEntry) return;
+    const id = pendingDeleteEntry;
+    setPendingDeleteEntry(null);
+    const [res] = await Promise.allSettled([api.delete(`/accounting/journal-entries/${id}`)]);
+    if (res.status === 'fulfilled') { toast.success('Draft deleted.'); setShowDrawer(false); fetchJournalEntries(); }
+    else toast.error(res.reason?.response?.data?.error || 'Failed to delete the draft');
   }
 
   // ── General Ledger ────────────────────────────────────────────────────────────
@@ -403,35 +365,60 @@ export default function AccountingEngine() {
     ]);
     if (res.status === 'fulfilled') {
       setGlData(res.value.data);
+      // A deep-linked account has no picker text yet — show which one it is.
+      const acc = res.value.data?.account;
+      if (acc) setGlSearch(s => s || `${acc.code ?? acc.account_code} - ${acc.name ?? acc.account_name}`);
     } else {
-      // Sample fallback
-      setGlData({
-        account: accounts.find(a => String(a.id) === String(glAccountId)) || accounts[0],
-        opening_balance: 500000,
-        transactions: [
-          { id: 1, entry_date: '2025-04-15', entry_number: 'JE-2025-0002', je_description: 'Sales Invoice INV-001', reference_type: 'invoice', debit: 118000, credit: 0, running_balance: 618000, balance_indicator: 'DR' },
-          { id: 2, entry_date: '2025-05-01', entry_number: 'JE-2025-0003', je_description: 'Salary payment May 2025', reference_type: 'payment', debit: 0, credit: 350000, running_balance: 268000, balance_indicator: 'DR' },
-          { id: 3, entry_date: '2025-06-10', entry_number: 'JE-2025-0004', je_description: 'Rent payment June 2025', reference_type: 'payment', debit: 0, credit: 75000, running_balance: 193000, balance_indicator: 'DR' },
-        ],
-        closing_balance: 193000,
-      });
+      // No made-up rows: a failed load shows nothing and says so.
+      setGlData(null);
+      toast.error(res.reason?.response?.data?.error || 'Could not load the ledger.');
     }
     setGlLoading(false);
   }
 
-  const plVariance = (plData && plData.comparison)
-    ? (() => {
-      const base = parseFloat(plData.comparison.net_profit) || 0;
-      const current = parseFloat(plData.net_profit) || 0;
-      const varianceAmount = current - base;
-      const variancePct = base === 0 ? null : (varianceAmount / Math.abs(base)) * 100;
-      return { varianceAmount, variancePct };
-    })()
-    : null;
+  // Ledger row → the journal entry behind it (lines, post / reverse).
+  async function openEntryById(id) {
+    const [res] = await Promise.allSettled([api.get(`/accounting/journal-entries/${id}`)]);
+    if (res.status === 'fulfilled' && res.value?.data) {
+      setSelectedEntry(res.value.data);
+      setShowDrawer(true);
+    } else {
+      toast.error(res.reason?.response?.data?.error || 'Could not open the journal entry.');
+    }
+  }
+
+  // The ledger API returns NATURAL balances (positive = the account's normal
+  // side), so a positive revenue / liability / equity balance is a CREDIT.
+  // "positive ⇒ DR" showed a ₹5.6 L sales account as a debit (1 Dec 26).
+  const glSide = (bal) => {
+    const debitNormal = ['asset', 'expense'].includes(String(glData?.account?.account_type || '').toLowerCase());
+    const onNormal = (parseFloat(bal) || 0) >= 0;
+    return (debitNormal ? onNormal : !onNormal) ? 'DR' : 'CR';
+  };
+
+  // Deep link (1 Dec 26): Financial Reports opens an account's ledger with
+  // ?gl=<account id>&from=YYYY-MM-DD&to=YYYY-MM-DD — jump to the General
+  // Ledger tab with that account and period, then load it once.
+  const [glDeepLink, setGlDeepLink] = useState(false);
+  useEffect(() => {
+    const sp = new URLSearchParams(window.location.search);
+    const gl = sp.get('gl');
+    if (!gl) return;
+    const isDate = (v) => /^\d{4}-\d{2}-\d{2}$/.test(v || '');
+    setActiveTab(4);
+    setGlAccountId(gl);
+    if (isDate(sp.get('from'))) setGlDateFrom(sp.get('from'));
+    if (isDate(sp.get('to'))) setGlDateTo(sp.get('to'));
+    setGlDeepLink(true);
+  }, []);
+  useEffect(() => {
+    if (glDeepLink && glAccountId) { setGlDeepLink(false); fetchGL(); }
+  }, [glDeepLink, glAccountId]); // eslint-disable-line react-hooks/exhaustive-deps
+
 
   // ─── Render ────────────────────────────────────────────────────────────────────
   return (
-    <PageShell dock={
+    <PageShell embedded={embedded} dock={
       <PageHero
         icon={Contact}
         eyebrow="Finance"
@@ -440,6 +427,15 @@ export default function AccountingEngine() {
       />
     }>
 
+      <ConfirmDialog
+        open={!!pendingDeleteEntry}
+        title="Delete draft entry"
+        message="Delete this draft journal entry? It was never posted, so the books do not change."
+        confirmLabel="Delete"
+        variant="danger"
+        onConfirm={deleteEntry}
+        onCancel={() => setPendingDeleteEntry(null)}
+      />
       <ConfirmDialog
         open={!!pendingReverseEntry}
         title="Reverse Journal Entry"
@@ -452,7 +448,7 @@ export default function AccountingEngine() {
 
       {/* Tab Bar */}
       <div style={{ display: 'flex', gap: 4, background: '#fff', borderRadius: 10, padding: 4, border: '1px solid #e9e4ff', marginBottom: 24, width: 'fit-content' }}>
-        {TABS.map((tab, i) => (
+        {TABS.map((tab, i) => tab && (
           <button key={i} onClick={() => setActiveTab(i)} style={{
             padding: '8px 18px', borderRadius: 8, border: 'none', cursor: 'pointer', fontWeight: 500, fontSize: 14,
             background: activeTab === i ? '#6B3FDB' : 'transparent',
@@ -463,6 +459,11 @@ export default function AccountingEngine() {
           </button>
         ))}
       </div>
+      <div style={{ fontSize: 12.5, color: '#6b7280', margin: '-14px 0 18px' }}>
+        Trial Balance, P&amp;L, Balance Sheet, Funds Flow and ratios are in{' '}
+        <button type="button" onClick={() => navigate('/FinanceReports?tab=ff')}
+          style={{ background: 'none', border: 'none', padding: 0, color: '#6B3FDB', cursor: 'pointer', textDecoration: 'underline', font: 'inherit' }}>Finance → Financial Reports</button>.
+      </div>
 
       {/* ─── Tab 0: Journal Entries ─────────────────────────────────────────── */}
       {activeTab === 0 && (
@@ -470,10 +471,17 @@ export default function AccountingEngine() {
           {/* Header row */}
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
             <h2 style={{ margin: 0, fontSize: 20, fontWeight: 600, color: '#1e1b4b' }}>Journal Entries</h2>
-            <button onClick={() => setShowJEForm(true)} style={{ background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8, padding: '9px 20px', fontWeight: 600, cursor: 'pointer', fontSize: 14 }}>
-              + New Entry
-            </button>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button onClick={() => setShowImport(true)} style={btnSecondary}>Import vouchers</button>
+              <button onClick={() => setShowJEForm(true)} style={{ background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8, padding: '9px 20px', fontWeight: 600, cursor: 'pointer', fontSize: 14 }}>
+                + New Entry
+              </button>
+            </div>
           </div>
+          {showImport && (
+            <VoucherImport accounts={accounts} onClose={() => setShowImport(false)}
+              onImported={(m) => { setShowImport(false); toast.success(m); fetchJournalEntries(); }} />
+          )}
 
           {/* Filter bar */}
           <div style={{ display: 'flex', gap: 10, marginBottom: 16, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -512,7 +520,7 @@ export default function AccountingEngine() {
                   <tr key={entry.id} style={{ borderBottom: '1px solid #f0f0f4', background: idx % 2 === 0 ? '#fff' : '#fafafa' }}
                       onClick={() => { setSelectedEntry(entry); setShowDrawer(true); }}>
                     <td style={tdStyle}><span style={{ color: '#6B3FDB', fontWeight: 600, cursor: 'pointer' }}>{entry.entry_number}</span></td>
-                    <td style={tdStyle}>{entry.entry_date}</td>
+                    <td style={tdStyle}>{fmtDate(entry.entry_date)}</td>
                     <td style={{ ...tdStyle, maxWidth: 250, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{entry.description}</td>
                     <td style={tdStyle}><span style={{ textTransform: 'capitalize', fontSize: 12, color: '#6b7280' }}>{entry.reference_type || '—'}</span></td>
                     <td style={tdStyle}><StatusBadge status={entry.status} reversed={entry.is_reversed} /></td>
@@ -524,7 +532,13 @@ export default function AccountingEngine() {
                         {entry.status === 'draft' && (
                           <button onClick={() => postEntry(entry.id)} style={{ ...btnActionGhost, color: '#16a34a', border: '1px solid #bbf7d0' }}>Post</button>
                         )}
-                        {entry.status === 'posted' && (
+                        {entry.status === 'draft' && !entry.reversal_of_id && (
+                          <button onClick={() => { setEditingEntry(entry); setShowJEForm(true); }} style={btnActionGhost}>Edit</button>
+                        )}
+                        {entry.status === 'draft' && !entry.reversal_of_id && (
+                          <button onClick={() => setPendingDeleteEntry(entry.id)} style={{ ...btnActionGhost, color: '#dc2626', border: '1px solid #fecaca' }}>Delete</button>
+                        )}
+                        {entry.status === 'posted' && !entry.is_reversed && !entry.reversal_pending && !entry.reversal_of_id && (
                           <button onClick={() => setPendingReverseEntry(entry.id)} style={{ ...btnActionGhost, color: '#dc2626', border: '1px solid #fecaca' }}>Reverse</button>
                         )}
                       </div>
@@ -534,364 +548,10 @@ export default function AccountingEngine() {
               </tbody>
             </table>
           </div>
-        </div>
-      )}
-
-      {/* ─── Tab 1: Trial Balance ──────────────────────────────────────────── */}
-      {activeTab === 1 && (
-        <div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-            <h2 style={{ margin: 0, fontSize: 20, fontWeight: 600, color: '#1e1b4b' }}>Trial Balance</h2>
-            {trialBalance && (
-              <button onClick={exportTBCsv} style={btnSecondary}>Export Excel (CSV)</button>
-            )}
-          </div>
-          <div style={{ display: 'flex', gap: 10, marginBottom: 20, alignItems: 'center' }}>
-            <label style={labelStyle}>From</label>
-            <input type="date" value={tbDateFrom} onChange={e => setTbDateFrom(e.target.value)} style={inputStyle} />
-            <label style={labelStyle}>To</label>
-            <input type="date" value={tbDateTo} onChange={e => setTbDateTo(e.target.value)} style={inputStyle} />
-            <button onClick={fetchTrialBalance} style={btnPrimary}>{tbLoading ? 'Generating...' : 'Generate'}</button>
-          </div>
-
-          {trialBalance && (
-            <div style={tableWrap}>
-              <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-                <thead>
-                  <tr style={{ background: '#6B3FDB' }}>
-                    {['Account Code', 'Account Name', 'Type', 'Opening DR', 'Opening CR', 'Movement DR', 'Movement CR', 'Closing DR', 'Closing CR'].map(h => (
-                      <th key={h} style={{ ...thStyle, color: '#fff', background: 'transparent' }}>{h}</th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {Object.entries(trialBalance.accounts_by_type).map(([type, accs]) => {
-                    const subtotalODr = accs.reduce((s, a) => s + (a.opening_dr || 0), 0);
-                    const subtotalOCr = accs.reduce((s, a) => s + (a.opening_cr || 0), 0);
-                    const subtotalMDr = accs.reduce((s, a) => s + (a.movement_debit || 0), 0);
-                    const subtotalMCr = accs.reduce((s, a) => s + (a.movement_credit || 0), 0);
-                    const subtotalCDr = accs.reduce((s, a) => s + (a.closing_dr || 0), 0);
-                    const subtotalCCr = accs.reduce((s, a) => s + (a.closing_cr || 0), 0);
-                    return (
-                      <React.Fragment key={type}>
-                        <tr style={{ background: '#f5f3ff' }}>
-                          <td colSpan={9} style={{ ...tdStyle, fontWeight: 700, color: '#6B3FDB', fontSize: 13 }}>{type} Accounts</td>
-                        </tr>
-                        {accs.map(a => (
-                          <tr key={a.account_code} style={{ borderBottom: '1px solid #f0f0f4' }}>
-                            <td style={{ ...tdStyle, color: '#6B3FDB', fontWeight: 500 }}>{a.account_code}</td>
-                            <td style={tdStyle}>{a.account_name}</td>
-                            <td style={{ ...tdStyle, fontSize: 12, color: '#6b7280' }}>{a.account_type || type}</td>
-                            <td style={{ ...tdStyle, textAlign: 'right' }}>{a.opening_dr > 0 ? formatINR(a.opening_dr) : '—'}</td>
-                            <td style={{ ...tdStyle, textAlign: 'right' }}>{a.opening_cr > 0 ? formatINR(a.opening_cr) : '—'}</td>
-                            <td style={{ ...tdStyle, textAlign: 'right' }}>{a.movement_debit > 0 ? formatINR(a.movement_debit) : '—'}</td>
-                            <td style={{ ...tdStyle, textAlign: 'right' }}>{a.movement_credit > 0 ? formatINR(a.movement_credit) : '—'}</td>
-                            <td style={{ ...tdStyle, textAlign: 'right', fontWeight: 500 }}>{a.closing_dr > 0 ? formatINR(a.closing_dr) : '—'}</td>
-                            <td style={{ ...tdStyle, textAlign: 'right', fontWeight: 500 }}>{a.closing_cr > 0 ? formatINR(a.closing_cr) : '—'}</td>
-                          </tr>
-                        ))}
-                        <tr style={{ background: '#f9f9fc', fontWeight: 600 }}>
-                          <td colSpan={3} style={{ ...tdStyle, fontSize: 12, color: '#6b7280' }}>Subtotal — {type}</td>
-                          <td style={{ ...tdStyle, textAlign: 'right', fontSize: 12 }}>{formatINR(subtotalODr)}</td>
-                          <td style={{ ...tdStyle, textAlign: 'right', fontSize: 12 }}>{formatINR(subtotalOCr)}</td>
-                          <td style={{ ...tdStyle, textAlign: 'right', fontSize: 12 }}>{formatINR(subtotalMDr)}</td>
-                          <td style={{ ...tdStyle, textAlign: 'right', fontSize: 12 }}>{formatINR(subtotalMCr)}</td>
-                          <td style={{ ...tdStyle, textAlign: 'right', fontSize: 12 }}>{formatINR(subtotalCDr)}</td>
-                          <td style={{ ...tdStyle, textAlign: 'right', fontSize: 12 }}>{formatINR(subtotalCCr)}</td>
-                        </tr>
-                      </React.Fragment>
-                    );
-                  })}
-                  {/* Grand total */}
-                  <tr style={{ background: '#1e1b4b', color: '#fff', fontWeight: 700 }}>
-                    <td colSpan={5} style={{ ...tdStyle, color: '#fff', fontSize: 13 }}>
-                      GRAND TOTAL
-                      <span style={{ marginLeft: 12, fontSize: 12, padding: '2px 8px', borderRadius: 12, background: trialBalance.balanced ? '#16a34a' : '#dc2626' }}>
-                        {trialBalance.balanced ? '✓ Balanced' : '✗ Out of Balance'}
-                      </span>
-                    </td>
-                    <td style={{ ...tdStyle, textAlign: 'right', color: '#fff' }}>{formatINR(trialBalance.grand_total_debit)}</td>
-                    <td style={{ ...tdStyle, textAlign: 'right', color: '#fff' }}>{formatINR(trialBalance.grand_total_credit)}</td>
-                    <td colSpan={2} style={{ ...tdStyle, color: '#a5b4fc', fontSize: 12, textAlign: 'right' }}>
-                      {trialBalance.date_range?.date_from} → {trialBalance.date_range?.date_to}
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
+          {journalEntries.length >= JE_PAGE_LIMIT && (
+            <div style={{ fontSize: 12.5, color: '#b45309', marginTop: 8 }}>
+              Showing the latest {JE_PAGE_LIMIT} entries only — narrow the date range to see older ones.
             </div>
-          )}
-          {!trialBalance && !tbLoading && (
-            <div style={{ textAlign: 'center', padding: 60, color: '#9ca3af' }}>Select date range and click Generate to view trial balance.</div>
-          )}
-        </div>
-      )}
-
-      {/* ─── Tab 2: P&L Statement ──────────────────────────────────────────── */}
-      {activeTab === 2 && (
-        <div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-            <h2 style={{ margin: 0, fontSize: 20, fontWeight: 600, color: '#1e1b4b' }}>Profit & Loss Statement</h2>
-          </div>
-
-          {/* Controls */}
-          <div style={{ background: '#fff', borderRadius: 12, padding: 16, border: '1px solid #e9e4ff', marginBottom: 20 }}>
-            <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
-              <div>
-                <label style={labelStyle}>Period From</label>
-                <input type="date" value={plPeriodFrom} onChange={e => setPlPeriodFrom(e.target.value)} style={inputStyle} />
-              </div>
-              <div>
-                <label style={labelStyle}>Period To</label>
-                <input type="date" value={plPeriodTo} onChange={e => setPlPeriodTo(e.target.value)} style={inputStyle} />
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginLeft: 8 }}>
-                <input type="checkbox" checked={plCompare} onChange={e => setPlCompare(e.target.checked)} id="plCompare" />
-                <label htmlFor="plCompare" style={{ fontSize: 14, color: '#374151', cursor: 'pointer' }}>Compare Period</label>
-              </div>
-              {plCompare && (
-                <>
-                  <div>
-                    <label style={labelStyle}>Compare From</label>
-                    <input type="date" value={plCmpFrom} onChange={e => setPlCmpFrom(e.target.value)} style={inputStyle} />
-                  </div>
-                  <div>
-                    <label style={labelStyle}>Compare To</label>
-                    <input type="date" value={plCmpTo} onChange={e => setPlCmpTo(e.target.value)} style={inputStyle} />
-                  </div>
-                </>
-              )}
-              <button onClick={fetchPL} style={btnPrimary}>{plLoading ? 'Generating...' : 'Generate'}</button>
-            </div>
-          </div>
-
-          {plVariance && (
-            <div style={{ background: '#fff', borderRadius: 12, border: '1px solid #e9e4ff', padding: 14, marginBottom: 16 }}>
-              <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 4 }}>Net Profit Variance (Current vs Comparison)</div>
-              <div style={{ display: 'flex', gap: 18, alignItems: 'baseline' }}>
-                <span style={{ fontSize: 20, fontWeight: 700, color: plVariance.varianceAmount >= 0 ? '#16a34a' : '#dc2626' }}>
-                  {formatINR(plVariance.varianceAmount)}
-                </span>
-                <span style={{ fontSize: 13, fontWeight: 600, color: plVariance.varianceAmount >= 0 ? '#16a34a' : '#dc2626' }}>
-                  {plVariance.variancePct === null ? 'N/A' : `${plVariance.variancePct >= 0 ? '+' : ''}${plVariance.variancePct.toFixed(2)}%`}
-                </span>
-              </div>
-            </div>
-          )}
-
-          {plData && (
-            <>
-              {/* P&L Statement table */}
-              <div style={{ display: 'grid', gridTemplateColumns: plData.comparison ? '1fr 1fr' : '1fr', gap: 20, marginBottom: 24 }}>
-                {[{ data: plData, label: 'Current Period' }, plData.comparison ? { data: plData.comparison, label: 'Comparison Period' } : null].filter(Boolean).map(({ data, label }) => (
-                  <div key={label} style={{ background: '#fff', borderRadius: 12, border: '1px solid #e9e4ff', overflow: 'hidden' }}>
-                    <div style={{ background: '#6B3FDB', color: '#fff', padding: '12px 16px', fontWeight: 700, fontSize: 14 }}>{label}</div>
-                    <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-                      <tbody>
-                        <tr style={{ background: '#f5f3ff' }}>
-                          <td colSpan={2} style={{ ...tdStyle, fontWeight: 700, color: '#6B3FDB' }}>Revenue</td>
-                        </tr>
-                        {(data.revenue_accounts || []).map(a => (
-                          <tr key={a.account_code} style={{ borderBottom: '1px solid #f5f3ff' }}>
-                            <td style={{ ...tdStyle, paddingLeft: 24, color: '#374151' }}>{a.account_name}</td>
-                            <td style={{ ...tdStyle, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>{formatINR(a.net_amount)}</td>
-                          </tr>
-                        ))}
-                        <tr style={{ fontWeight: 700 }}>
-                          <td style={tdStyle}>Total Revenue</td>
-                          <td style={{ ...tdStyle, textAlign: 'right', fontWeight: 700 }}>{formatINR(data.total_revenue)}</td>
-                        </tr>
-                        <tr style={{ borderBottom: '1px solid #f0f0f4' }}>
-                          <td style={tdStyle}>Less: Cost of Goods Sold</td>
-                          <td style={{ ...tdStyle, textAlign: 'right', color: '#dc2626' }}>({formatINR(data.cogs)})</td>
-                        </tr>
-                        <tr style={{ background: '#f0fdf4', fontWeight: 700 }}>
-                          <td style={tdStyle}>Gross Profit</td>
-                          <td style={{ ...tdStyle, textAlign: 'right', color: data.gross_profit >= 0 ? '#16a34a' : '#dc2626' }}>{formatINR(data.gross_profit)}</td>
-                        </tr>
-                        <tr style={{ background: '#f5f3ff' }}>
-                          <td colSpan={2} style={{ ...tdStyle, fontWeight: 700, color: '#6B3FDB' }}>Operating Expenses</td>
-                        </tr>
-                        {(data.operating_expenses || []).map(a => (
-                          <tr key={a.account_code} style={{ borderBottom: '1px solid #f5f3ff' }}>
-                            <td style={{ ...tdStyle, paddingLeft: 24, color: '#374151' }}>{a.account_name}</td>
-                            <td style={{ ...tdStyle, textAlign: 'right', color: '#dc2626', fontVariantNumeric: 'tabular-nums' }}>({formatINR(a.net_amount)})</td>
-                          </tr>
-                        ))}
-                        <tr style={{ fontWeight: 700 }}>
-                          <td style={tdStyle}>Total Operating Expenses</td>
-                          <td style={{ ...tdStyle, textAlign: 'right', color: '#dc2626' }}>({formatINR(data.total_opex)})</td>
-                        </tr>
-                        <tr style={{ background: '#eff6ff', fontWeight: 700 }}>
-                          <td style={tdStyle}>Operating Profit</td>
-                          <td style={{ ...tdStyle, textAlign: 'right', color: data.operating_profit >= 0 ? '#1d4ed8' : '#dc2626' }}>{formatINR(data.operating_profit)}</td>
-                        </tr>
-                        <tr>
-                          <td style={tdStyle}>Other Income</td>
-                          <td style={{ ...tdStyle, textAlign: 'right', color: '#16a34a' }}>{formatINR(data.other_income)}</td>
-                        </tr>
-                        <tr style={{ background: data.net_profit >= 0 ? '#f0fdf4' : '#fef2f2', fontWeight: 800 }}>
-                          <td style={{ ...tdStyle, fontSize: 16 }}>Net Profit</td>
-                          <td style={{ ...tdStyle, textAlign: 'right', fontSize: 18, color: data.net_profit >= 0 ? '#16a34a' : '#dc2626' }}>{formatINR(data.net_profit)}</td>
-                        </tr>
-                      </tbody>
-                    </table>
-                  </div>
-                ))}
-              </div>
-
-              {/* Monthly chart */}
-              {plData.monthly_chart && plData.monthly_chart.length > 0 && (
-                <div style={{ background: '#fff', borderRadius: 12, border: '1px solid #e9e4ff', padding: 20 }}>
-                  <h3 style={{ margin: '0 0 16px', fontSize: 15, fontWeight: 600, color: '#374151' }}>Monthly P&L — Last 12 Months</h3>
-                  <ResponsiveContainer width="100%" height={280}>
-                    <BarChart data={plData.monthly_chart} margin={{ top: 5, right: 20, left: 10, bottom: 5 }}>
-                      <CartesianGrid strokeDasharray="3 3" stroke="#f0f0f4" />
-                      <XAxis dataKey="month" tick={{ fontSize: 12 }} />
-                      <YAxis tickFormatter={v => `₹${(v / 100000).toFixed(0)}L`} tick={{ fontSize: 11 }} />
-                      <Tooltip formatter={v => formatINR(v)} />
-                      <Legend />
-                      <Bar dataKey="revenue" name="Revenue" fill="#6B3FDB" radius={[3, 3, 0, 0]} />
-                      <Bar dataKey="expense" name="Expense" fill="#d1d5db" radius={[3, 3, 0, 0]} />
-                      <Line type="monotone" dataKey="profit" name="Net Profit" stroke="#16a34a" strokeWidth={2} dot={false} />
-                    </BarChart>
-                  </ResponsiveContainer>
-                </div>
-              )}
-            </>
-          )}
-          {!plData && !plLoading && (
-            <div style={{ textAlign: 'center', padding: 60, color: '#9ca3af' }}>Select period and click Generate to view P&L statement.</div>
-          )}
-        </div>
-      )}
-
-      {/* ─── Tab 3: Balance Sheet ──────────────────────────────────────────── */}
-      {activeTab === 3 && (
-        <div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-            <h2 style={{ margin: 0, fontSize: 20, fontWeight: 600, color: '#1e1b4b' }}>Balance Sheet</h2>
-            {balanceSheet && (
-              <button onClick={() => window.print()} style={btnSecondary}>Export PDF (Print)</button>
-            )}
-          </div>
-
-          <div style={{ display: 'flex', gap: 12, marginBottom: 20, alignItems: 'center' }}>
-            <label style={labelStyle}>As of Date</label>
-            <input type="date" value={bsAsOfDate} onChange={e => setBsAsOfDate(e.target.value)} style={inputStyle} />
-            <button onClick={fetchBalanceSheet} style={btnPrimary}>{bsLoading ? 'Generating...' : 'Generate'}</button>
-          </div>
-
-          {balanceSheet && (
-            <>
-              {balanceSheet.balanced !== undefined && (
-                <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 12 }}>
-                  <span style={{ padding: '6px 16px', borderRadius: 20, fontWeight: 700, fontSize: 14, background: balanceSheet.balanced ? '#dcfce7' : '#fee2e2', color: balanceSheet.balanced ? '#16a34a' : '#dc2626' }}>
-                    {balanceSheet.balanced ? '✓ Balanced' : '✗ Out of Balance'}
-                  </span>
-                </div>
-              )}
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 20 }}>
-                {/* Assets column */}
-                <div style={{ background: '#fff', borderRadius: 12, border: '1px solid #e9e4ff', overflow: 'hidden' }}>
-                  <div style={{ background: '#6B3FDB', color: '#fff', padding: '12px 16px', fontWeight: 700, fontSize: 15 }}>Assets</div>
-                  <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-                    <tbody>
-                      <tr style={{ background: '#f5f3ff' }}>
-                        <td colSpan={2} style={{ ...tdStyle, fontWeight: 700, color: '#6B3FDB' }}>Current Assets</td>
-                      </tr>
-                      {(balanceSheet.current_assets || []).map(a => (
-                        <tr key={a.account_code} style={{ borderBottom: '1px solid #f5f3ff' }}>
-                          <td style={{ ...tdStyle, paddingLeft: 24 }}>{a.account_name}</td>
-                          <td style={{ ...tdStyle, textAlign: 'right' }}>{formatINR(a.balance)}</td>
-                        </tr>
-                      ))}
-                      <tr style={{ fontWeight: 700, borderBottom: '2px solid #e9e4ff' }}>
-                        <td style={tdStyle}>Total Current Assets</td>
-                        <td style={{ ...tdStyle, textAlign: 'right' }}>{formatINR(balanceSheet.total_current_assets)}</td>
-                      </tr>
-                      <tr style={{ background: '#f5f3ff' }}>
-                        <td colSpan={2} style={{ ...tdStyle, fontWeight: 700, color: '#6B3FDB' }}>Fixed Assets</td>
-                      </tr>
-                      {(balanceSheet.fixed_assets || []).map(a => (
-                        <tr key={a.account_code} style={{ borderBottom: '1px solid #f5f3ff' }}>
-                          <td style={{ ...tdStyle, paddingLeft: 24 }}>{a.account_name}</td>
-                          <td style={{ ...tdStyle, textAlign: 'right', color: a.balance < 0 ? '#dc2626' : 'inherit' }}>{formatINR(a.balance)}</td>
-                        </tr>
-                      ))}
-                      <tr style={{ fontWeight: 700, borderBottom: '2px solid #e9e4ff' }}>
-                        <td style={tdStyle}>Total Fixed Assets</td>
-                        <td style={{ ...tdStyle, textAlign: 'right' }}>{formatINR(balanceSheet.total_fixed_assets)}</td>
-                      </tr>
-                      <tr style={{ background: '#1e1b4b', color: '#fff', fontWeight: 800 }}>
-                        <td style={{ ...tdStyle, color: '#fff', fontSize: 15 }}>TOTAL ASSETS</td>
-                        <td style={{ ...tdStyle, textAlign: 'right', color: '#fff', fontSize: 15 }}>{formatINR(balanceSheet.total_assets)}</td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-
-                {/* Liabilities & Equity column */}
-                <div style={{ background: '#fff', borderRadius: 12, border: '1px solid #e9e4ff', overflow: 'hidden' }}>
-                  <div style={{ background: '#1e1b4b', color: '#fff', padding: '12px 16px', fontWeight: 700, fontSize: 15 }}>Liabilities & Equity</div>
-                  <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-                    <tbody>
-                      <tr style={{ background: '#f5f3ff' }}>
-                        <td colSpan={2} style={{ ...tdStyle, fontWeight: 700, color: '#6B3FDB' }}>Current Liabilities</td>
-                      </tr>
-                      {(balanceSheet.current_liabilities || []).map(a => (
-                        <tr key={a.account_code} style={{ borderBottom: '1px solid #f5f3ff' }}>
-                          <td style={{ ...tdStyle, paddingLeft: 24 }}>{a.account_name}</td>
-                          <td style={{ ...tdStyle, textAlign: 'right' }}>{formatINR(a.balance)}</td>
-                        </tr>
-                      ))}
-                      <tr style={{ fontWeight: 700, borderBottom: '2px solid #e9e4ff' }}>
-                        <td style={tdStyle}>Total Current Liabilities</td>
-                        <td style={{ ...tdStyle, textAlign: 'right' }}>{formatINR(balanceSheet.total_current_liabilities)}</td>
-                      </tr>
-                      <tr style={{ background: '#f5f3ff' }}>
-                        <td colSpan={2} style={{ ...tdStyle, fontWeight: 700, color: '#6B3FDB' }}>Long-term Liabilities</td>
-                      </tr>
-                      {(balanceSheet.long_term_liabilities || []).map(a => (
-                        <tr key={a.account_code} style={{ borderBottom: '1px solid #f5f3ff' }}>
-                          <td style={{ ...tdStyle, paddingLeft: 24 }}>{a.account_name}</td>
-                          <td style={{ ...tdStyle, textAlign: 'right' }}>{formatINR(a.balance)}</td>
-                        </tr>
-                      ))}
-                      <tr style={{ fontWeight: 700, borderBottom: '2px solid #e9e4ff' }}>
-                        <td style={tdStyle}>Total Long-term Liabilities</td>
-                        <td style={{ ...tdStyle, textAlign: 'right' }}>{formatINR(balanceSheet.total_long_term_liabilities)}</td>
-                      </tr>
-                      <tr style={{ background: '#f5f3ff' }}>
-                        <td colSpan={2} style={{ ...tdStyle, fontWeight: 700, color: '#6B3FDB' }}>Equity</td>
-                      </tr>
-                      {(balanceSheet.equity_accounts || []).map(a => (
-                        <tr key={a.account_code} style={{ borderBottom: '1px solid #f5f3ff' }}>
-                          <td style={{ ...tdStyle, paddingLeft: 24 }}>{a.account_name}</td>
-                          <td style={{ ...tdStyle, textAlign: 'right' }}>{formatINR(a.balance)}</td>
-                        </tr>
-                      ))}
-                      {balanceSheet.retained_earnings !== undefined && (
-                        <tr style={{ borderBottom: '1px solid #f5f3ff' }}>
-                          <td style={{ ...tdStyle, paddingLeft: 24, color: '#6b7280', fontSize: 13 }}>Retained Earnings (Current Year)</td>
-                          <td style={{ ...tdStyle, textAlign: 'right', color: '#6b7280', fontSize: 13 }}>{formatINR(balanceSheet.retained_earnings)}</td>
-                        </tr>
-                      )}
-                      <tr style={{ fontWeight: 700, borderBottom: '2px solid #e9e4ff' }}>
-                        <td style={tdStyle}>Total Equity</td>
-                        <td style={{ ...tdStyle, textAlign: 'right' }}>{formatINR(balanceSheet.total_equity)}</td>
-                      </tr>
-                      <tr style={{ background: '#1e1b4b', color: '#fff', fontWeight: 800 }}>
-                        <td style={{ ...tdStyle, color: '#fff', fontSize: 15 }}>TOTAL LIABILITIES + EQUITY</td>
-                        <td style={{ ...tdStyle, textAlign: 'right', color: '#fff', fontSize: 15 }}>{formatINR(balanceSheet.total_liabilities_equity)}</td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </>
-          )}
-          {!balanceSheet && !bsLoading && (
-            <div style={{ textAlign: 'center', padding: 60, color: '#9ca3af' }}>Select a date and click Generate to view the balance sheet.</div>
           )}
         </div>
       )}
@@ -942,7 +602,7 @@ export default function AccountingEngine() {
               <div style={{ display: 'flex', gap: 16, marginBottom: 16, flexWrap: 'wrap' }}>
                 <div style={infoCard}>
                   <div style={{ fontSize: 12, color: '#6b7280' }}>Account</div>
-                  <div style={{ fontWeight: 700, color: '#6B3FDB' }}>{glData.account?.account_code} — {glData.account?.account_name}</div>
+                  <div style={{ fontWeight: 700, color: '#6B3FDB' }}>{glData.account?.code ?? glData.account?.account_code} — {glData.account?.name ?? glData.account?.account_name}</div>
                 </div>
                 <div style={infoCard}>
                   <div style={{ fontSize: 12, color: '#6b7280' }}>Type</div>
@@ -951,13 +611,13 @@ export default function AccountingEngine() {
                 <div style={infoCard}>
                   <div style={{ fontSize: 12, color: '#6b7280' }}>Opening Balance</div>
                   <div style={{ fontWeight: 700, color: glData.opening_balance >= 0 ? '#16a34a' : '#dc2626' }}>
-                    {formatINR(Math.abs(glData.opening_balance))} {glData.opening_balance >= 0 ? 'DR' : 'CR'}
+                    {formatINR(Math.abs(glData.opening_balance))} {glSide(glData.opening_balance)}
                   </div>
                 </div>
                 <div style={infoCard}>
                   <div style={{ fontSize: 12, color: '#6b7280' }}>Closing Balance</div>
                   <div style={{ fontWeight: 700, color: glData.closing_balance >= 0 ? '#16a34a' : '#dc2626' }}>
-                    {formatINR(Math.abs(glData.closing_balance))} {glData.closing_balance >= 0 ? 'DR' : 'CR'}
+                    {formatINR(Math.abs(glData.closing_balance))} {glSide(glData.closing_balance)}
                   </div>
                 </div>
               </div>
@@ -982,7 +642,7 @@ export default function AccountingEngine() {
                       <td style={{ ...tdStyle, textAlign: 'right' }}>—</td>
                       <td style={{ ...tdStyle, textAlign: 'right', fontWeight: 700 }}>
                         {formatINR(Math.abs(glData.opening_balance))}
-                        <span style={{ marginLeft: 4, fontSize: 11, color: '#6b7280' }}>{glData.opening_balance >= 0 ? 'DR' : 'CR'}</span>
+                        <span style={{ marginLeft: 4, fontSize: 11, color: '#6b7280' }}>{glSide(glData.opening_balance)}</span>
                       </td>
                     </tr>
 
@@ -993,7 +653,14 @@ export default function AccountingEngine() {
                     ) : (glData.transactions || []).map((tx, i) => (
                       <tr key={tx.id || i} style={{ borderBottom: '1px solid #f0f0f4', background: i % 2 === 0 ? '#fff' : '#fafafa' }}>
                         <td style={tdStyle}>{tx.entry_date?.toString().slice(0, 10)}</td>
-                        <td style={{ ...tdStyle, color: '#6B3FDB', fontWeight: 500 }}>{tx.entry_number}</td>
+                        <td style={{ ...tdStyle, color: '#6B3FDB', fontWeight: 500 }}>
+                          {tx.entry_id ? (
+                            <button type="button" onClick={() => openEntryById(tx.entry_id)} title="Open this journal entry"
+                              style={{ background: 'none', border: 'none', padding: 0, color: '#6B3FDB', fontWeight: 600, cursor: 'pointer', textDecoration: 'underline' }}>
+                              {tx.entry_number}
+                            </button>
+                          ) : tx.entry_number}
+                        </td>
                         <td style={{ ...tdStyle, maxWidth: 240, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{tx.je_description || tx.narration}</td>
                         <td style={{ ...tdStyle, fontSize: 12, color: '#6b7280', textTransform: 'capitalize' }}>{tx.reference_type || '—'}</td>
                         <td style={{ ...tdStyle, textAlign: 'right', color: '#16a34a', fontVariantNumeric: 'tabular-nums' }}>
@@ -1019,7 +686,7 @@ export default function AccountingEngine() {
                       <td style={{ ...tdStyle, color: '#fff', textAlign: 'right' }}>—</td>
                       <td style={{ ...tdStyle, textAlign: 'right', color: '#fff', fontWeight: 700 }}>
                         {formatINR(Math.abs(glData.closing_balance))}
-                        <span style={{ marginLeft: 4, fontSize: 11, color: '#a5b4fc' }}>{glData.closing_balance >= 0 ? 'DR' : 'CR'}</span>
+                        <span style={{ marginLeft: 4, fontSize: 11, color: '#a5b4fc' }}>{glSide(glData.closing_balance)}</span>
                       </td>
                     </tr>
                   </tbody>
@@ -1031,13 +698,6 @@ export default function AccountingEngine() {
             <div style={{ textAlign: 'center', padding: 60, color: '#9ca3af' }}>Search and select an account, then click Fetch Ledger.</div>
           )}
         </div>
-      )}
-
-      {/* ─── Tab 5: Financial Ratios ─────────────────────────────────────── */}
-      {activeTab === 5 && (
-        <Suspense fallback={<div style={{ textAlign:'center', padding:60, color:'#9ca3af' }}>Loading ratios…</div>}>
-          <FinancialRatios />
-        </Suspense>
       )}
 
       {/* ─── Tab 6: Contra Voucher ──────────────────────────────────────────── */}
@@ -1511,83 +1171,14 @@ export default function AccountingEngine() {
         </div>
       )}
 
-      {/* ─── Tab 12: Funds Flow ──────────────────────────────────────────────── */}
-      {activeTab === 12 && (
-        <div>
-          <h2 style={{ margin: '0 0 16px', fontSize: 20, fontWeight: 600, color: '#1e1b4b' }}>Funds Flow Statement</h2>
-          <div style={{ display: 'flex', gap: 10, marginBottom: 20, flexWrap: 'wrap', alignItems: 'flex-end' }}>
-            <div><label style={labelStyle}>From</label><input type="date" value={ffFrom} onChange={e => setFfFrom(e.target.value)} style={inputStyle} /></div>
-            <div><label style={labelStyle}>To</label><input type="date" value={ffTo} onChange={e => setFfTo(e.target.value)} style={inputStyle} /></div>
-            <button onClick={fetchFundsFlow} style={btnPrimary}>{ffLoading ? 'Generating…' : 'Generate'}</button>
-          </div>
-
-          {fundsFlow && (
-            <>
-              <div style={{ display: 'flex', gap: 16, marginBottom: 16, flexWrap: 'wrap' }}>
-                <div style={infoCard}><div style={{ fontSize: 12, color: '#6b7280' }}>Funds from Operations</div><div style={{ fontWeight: 700, color: fundsFlow.fundsFromOperations >= 0 ? '#16a34a' : '#dc2626' }}>{formatINR(fundsFlow.fundsFromOperations)}</div></div>
-                <div style={infoCard}><div style={{ fontSize: 12, color: '#6b7280' }}>Total Sources</div><div style={{ fontWeight: 700, color: '#6B3FDB' }}>{formatINR(fundsFlow.totalSources)}</div></div>
-                <div style={infoCard}><div style={{ fontSize: 12, color: '#6b7280' }}>Total Applications</div><div style={{ fontWeight: 700, color: '#6d28d9' }}>{formatINR(fundsFlow.totalApplications)}</div></div>
-                <div style={infoCard}><div style={{ fontSize: 12, color: '#6b7280' }}>Net Δ Working Capital</div><div style={{ fontWeight: 700 }}>{formatINR(fundsFlow.workingCapital?.netIncrease)}</div></div>
-                <div style={infoCard}><div style={{ fontSize: 12, color: '#6b7280' }}>Reconciled</div><div style={{ fontWeight: 700, color: fundsFlow.reconciliation?.reconciled ? '#16a34a' : '#6d28d9' }}>{fundsFlow.reconciliation?.reconciled ? '✓ Yes' : `Δ ${formatINR(fundsFlow.reconciliation?.difference)}`}</div></div>
-              </div>
-
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 20, marginBottom: 20 }}>
-                <div style={{ ...tableWrap, padding: 16 }}>
-                  <div style={{ fontWeight: 700, color: '#6B3FDB', marginBottom: 10 }}>Sources of Funds</div>
-                  {(fundsFlow.sources || []).length === 0 ? <div style={{ color: '#9ca3af', fontSize: 13 }}>No sources.</div> :
-                    (fundsFlow.sources || []).map((s, i) => (
-                      <div key={i} style={{ display: 'flex', justifyContent: 'space-between', padding: '7px 0', fontSize: 13, borderBottom: '1px solid #f0f0f4' }}>
-                        <span>{s.name}{s.detail ? <span style={{ display: 'block', color: '#9ca3af', fontSize: 11 }}>{s.detail}</span> : null}</span>
-                        <span style={{ fontWeight: 600 }}>{formatINR(s.value)}</span>
-                      </div>
-                    ))}
-                  <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 10, fontWeight: 700, color: '#6B3FDB' }}><span>Total Sources</span><span>{formatINR(fundsFlow.totalSources)}</span></div>
-                </div>
-                <div style={{ ...tableWrap, padding: 16 }}>
-                  <div style={{ fontWeight: 700, color: '#6d28d9', marginBottom: 10 }}>Applications of Funds</div>
-                  {(fundsFlow.applications || []).length === 0 ? <div style={{ color: '#9ca3af', fontSize: 13 }}>No applications.</div> :
-                    (fundsFlow.applications || []).map((a, i) => (
-                      <div key={i} style={{ display: 'flex', justifyContent: 'space-between', padding: '7px 0', fontSize: 13, borderBottom: '1px solid #f0f0f4' }}>
-                        <span>{a.name}</span><span style={{ fontWeight: 600 }}>{formatINR(a.value)}</span>
-                      </div>
-                    ))}
-                  <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 10, fontWeight: 700, color: '#6d28d9' }}><span>Total Applications</span><span>{formatINR(fundsFlow.totalApplications)}</span></div>
-                </div>
-              </div>
-
-              <div style={{ ...tableWrap, padding: 16 }}>
-                <div style={{ fontWeight: 700, color: '#1e1b4b', marginBottom: 10 }}>Change in Working Capital</div>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 20 }}>
-                  <div>
-                    <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 6 }}>Current Assets (Δ {formatINR(fundsFlow.workingCapital?.increaseInCurrentAssets)})</div>
-                    {(fundsFlow.workingCapital?.assets || []).map((x, i) => (
-                      <div key={i} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, padding: '4px 0' }}><span>{x.name}</span><span>{formatINR(x.change)}</span></div>
-                    ))}
-                  </div>
-                  <div>
-                    <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 6 }}>Current Liabilities (Δ {formatINR(fundsFlow.workingCapital?.increaseInCurrentLiabilities)})</div>
-                    {(fundsFlow.workingCapital?.liabilities || []).map((x, i) => (
-                      <div key={i} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, padding: '4px 0' }}><span>{x.name}</span><span>{formatINR(x.change)}</span></div>
-                    ))}
-                  </div>
-                </div>
-                <div style={{ marginTop: 12, fontSize: 11, color: '#9ca3af' }}>{fundsFlow.note}</div>
-              </div>
-            </>
-          )}
-          {!fundsFlow && !ffLoading && (
-            <div style={{ textAlign: 'center', padding: 60, color: '#9ca3af' }}>Select a period and click “Generate” to view the funds flow statement.</div>
-          )}
-        </div>
-      )}
-
       {/* ─── New Journal Entry Modal ──────────────────────────────────────── */}
       {showJEForm && (
         <JournalEntryModal
           accounts={accounts}
           toast={toast}
-          onClose={() => setShowJEForm(false)}
-          onSaved={() => { setShowJEForm(false); fetchJournalEntries(); if (activeTab === 10) fetchSpecial(specialType); }}
+          editEntry={editingEntry}
+          onClose={() => { setShowJEForm(false); setEditingEntry(null); }}
+          onSaved={() => { setShowJEForm(false); setEditingEntry(null); setShowDrawer(false); fetchJournalEntries(); if (activeTab === 10) fetchSpecial(specialType); }}
         />
       )}
 
@@ -1597,7 +1188,9 @@ export default function AccountingEngine() {
           entry={selectedEntry}
           onClose={() => setShowDrawer(false)}
           onPost={() => postEntry(selectedEntry.id)}
-          onReverse={() => reverseEntry(selectedEntry.id)}
+          onReverse={() => setPendingReverseEntry(selectedEntry.id)}
+          onDelete={() => setPendingDeleteEntry(selectedEntry.id)}
+          onEdit={() => { setEditingEntry(selectedEntry); setShowDrawer(false); setShowJEForm(true); }}
         />
       )}
     </PageShell>
@@ -1605,18 +1198,50 @@ export default function AccountingEngine() {
 }
 
 // ─── Journal Entry Modal ───────────────────────────────────────────────────────
-function JournalEntryModal({ accounts, onClose, onSaved, toast }) {
-  const today = new Date().toISOString().split('T')[0];
-  const [entryDate, setEntryDate] = useState(today);
-  const [description, setDescription] = useState('');
-  const [refType, setRefType] = useState('manual');
-  const [refNum, setRefNum] = useState('');
+function JournalEntryModal({ accounts, onClose, onSaved, toast, editEntry = null }) {
+  const today = localToday();
+  const isEdit = !!editEntry;
+  const [entryDate, setEntryDate] = useState(isEdit ? String(editEntry.entry_date || today).slice(0, 10) : today);
+  const [description, setDescription] = useState(isEdit ? (editEntry.description || '') : '');
+  const [refType, setRefType] = useState(isEdit ? (editEntry.reference_type || 'manual') : 'manual');
+  const [refNum, setRefNum] = useState(isEdit ? String(editEntry.reference_id ?? '') : '');
   const [bookEffect, setBookEffect] = useState('regular'); // regular | memorandum | optional
-  const [lines, setLines] = useState([
-    { account_id: '', debit: '', credit: '', narration: '', cost_centre: '' },
-    { account_id: '', debit: '', credit: '', narration: '', cost_centre: '' },
-  ]);
+  // Daily Payment Request (2 Dec 26): a voucher that pays money out of a bank /
+  // cash ledger names the super-admin-approved GST / other line it pays.
+  const [payLineId, setPayLineId] = useState(isEdit && editEntry.payment_request_line_id ? String(editEntry.payment_request_line_id) : '');
+  const [payLines, setPayLines] = useState([]);
+  useEffect(() => {
+    let live = true;
+    api.get('/finance/daily-payments/approved-lines', { params: { types: 'other' } })
+      .then(r => { if (live) setPayLines(Array.isArray(r.data) ? r.data : []); }).catch(() => {});
+    return () => { live = false; };
+  }, []);
+  const blankLine = { account_id: '', debit: '', credit: '', narration: '', cost_center_id: '', project_id: '' };
+  const [lines, setLines] = useState(() => {
+    const src = isEdit ? (editEntry.lines || []) : [];
+    const mapped = src.map(l => ({
+      account_id: l.account_id || '',
+      debit: parseFloat(l.debit) > 0 ? String(parseFloat(l.debit)) : '',
+      credit: parseFloat(l.credit) > 0 ? String(parseFloat(l.credit)) : '',
+      narration: l.narration || '',
+      cost_center_id: l.cost_center_id != null ? String(l.cost_center_id) : '',
+      project_id: l.project_id != null ? String(l.project_id) : '',
+    }));
+    while (mapped.length < 2) mapped.push({ ...blankLine });
+    return mapped;
+  });
   const [saving, setSaving] = useState(false);
+  // Cost centres and projects for the line pickers (1 Dec 26) — journal lines
+  // never carried a real cost centre, so cost-centre reporting was always empty.
+  const [dimOpts, setDimOpts] = useState({ cost_centers: [], projects: [] });
+  useEffect(() => {
+    let live = true;
+    api.get('/finance/dashboard/filters').then(r => { if (live) setDimOpts(r.data || { cost_centers: [], projects: [] }); }).catch(() => {});
+    return () => { live = false; };
+  }, []);
+  // The chart-of-accounts API returns code / name (older lists used account_code / account_name).
+  const accCode = (a) => a?.code ?? a?.account_code ?? '';
+  const accName = (a) => a?.name ?? a?.account_name ?? '';
   const [accSearch, setAccSearch] = useState({});
   const [showAccDrop, setShowAccDrop] = useState({});
 
@@ -1630,7 +1255,7 @@ function JournalEntryModal({ accounts, onClose, onSaved, toast }) {
   }
 
   function addLine() {
-    setLines(prev => [...prev, { account_id: '', debit: '', credit: '', narration: '', cost_centre: '' }]);
+    setLines(prev => [...prev, { account_id: '', debit: '', credit: '', narration: '', cost_center_id: '', project_id: '' }]);
   }
 
   function removeLine(idx) {
@@ -1641,11 +1266,13 @@ function JournalEntryModal({ accounts, onClose, onSaved, toast }) {
   async function save(postAfter) {
     if (postAfter && !balanced) return;
     const mappedLines = lines.filter(l => l.account_id).map(l => ({
-      account_id: parseInt(l.account_id),
+      // chart_of_accounts.id is a UUID — parseInt() turned it into NaN or a wrong number.
+      account_id: l.account_id,
       debit: parseFloat(l.debit) || 0,
       credit: parseFloat(l.credit) || 0,
       narration: l.narration,
-      cost_centre: l.cost_centre,
+      cost_center_id: l.cost_center_id || null,
+      project_id: l.project_id ? Number(l.project_id) : null,
     }));
     setSaving(true);
     try {
@@ -1660,18 +1287,40 @@ function JournalEntryModal({ accounts, onClose, onSaved, toast }) {
         return;
       }
 
+      if (isEdit) {
+        const [res] = await Promise.allSettled([api.put(`/accounting/journal-entries/${editEntry.id}`, {
+          entry_date: entryDate, description, reference_type: refType,
+          reference_id: refNum.trim() || null, lines: mappedLines,
+          payment_request_line_id: payLineId || null,
+        })]);
+        if (res.status === 'rejected') { toast?.error?.(res.reason?.response?.data?.error || 'Failed to save the changes'); return; }
+        if (postAfter) {
+          const [posted] = await Promise.allSettled([api.post(`/accounting/journal-entries/${editEntry.id}/post`)]);
+          if (posted.status === 'rejected') toast?.info?.(posted.reason?.response?.data?.error || 'Saved. It could not be posted yet.');
+        }
+        onSaved();
+        return;
+      }
+
       const payload = {
         entry_date: entryDate,
         description,
         reference_type: refType,
-        reference_id: refNum ? parseInt(refNum) : undefined,
+        // reference_id is text: parseInt('INV-001') dropped every typed reference.
+        reference_id: refNum.trim() || undefined,
         lines: mappedLines,
+        payment_request_line_id: payLineId || undefined,
       };
       const [res] = await Promise.allSettled([api.post('/accounting/journal-entries', payload)]);
       if (res.status === 'fulfilled') {
         const entry = res.value.data;
         if (postAfter) {
-          await Promise.allSettled([api.post(`/accounting/journal-entries/${entry.id}/post`)]);
+          const [posted] = await Promise.allSettled([api.post(`/accounting/journal-entries/${entry.id}/post`)]);
+          if (posted.status === 'rejected') {
+            // Maker-checker: the person who keyed a voucher cannot post it.
+            toast?.info?.(posted.reason?.response?.data?.error
+              || 'Saved as draft. It could not be posted yet.');
+          }
         }
         onSaved();
       } else {
@@ -1684,10 +1333,10 @@ function JournalEntryModal({ accounts, onClose, onSaved, toast }) {
 
   return (
     <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.45)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-      <div style={{ background: '#fff', borderRadius: 16, width: 760, maxHeight: '90vh', display: 'flex', flexDirection: 'column', boxShadow: '0 20px 60px rgba(0,0,0,0.2)' }}>
+      <div style={{ background: '#fff', borderRadius: 16, width: 'min(1060px, 96vw)', maxHeight: '90vh', display: 'flex', flexDirection: 'column', boxShadow: '0 20px 60px rgba(0,0,0,0.2)' }}>
         {/* Modal header */}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '18px 24px', borderBottom: '1px solid #e9e4ff' }}>
-          <h3 style={{ margin: 0, fontWeight: 700, color: '#1e1b4b', fontSize: 18 }}>New Journal Entry</h3>
+          <h3 style={{ margin: 0, fontWeight: 700, color: '#1e1b4b', fontSize: 18 }}>{isEdit ? `Edit Draft ${editEntry.entry_number}` : 'New Journal Entry'}</h3>
           <button onClick={onClose} style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 22, color: '#6b7280' }}>×</button>
         </div>
 
@@ -1698,14 +1347,14 @@ function JournalEntryModal({ accounts, onClose, onSaved, toast }) {
               <label style={labelStyle}>Entry Date *</label>
               <input type="date" value={entryDate} onChange={e => setEntryDate(e.target.value)} style={{ ...inputStyle, width: '100%' }} />
             </div>
-            <div>
+            {!isEdit && <div>
               <label style={labelStyle}>Book Effect</label>
               <select value={bookEffect} onChange={e => setBookEffect(e.target.value)} style={{ ...inputStyle, width: '100%' }}>
                 <option value="regular">Regular (affects books)</option>
                 <option value="memorandum">Memorandum (out of books)</option>
                 <option value="optional">Optional (out of books)</option>
               </select>
-            </div>
+            </div>}
             {bookEffect === 'regular' && (
               <div>
                 <label style={labelStyle}>Reference Type</label>
@@ -1726,6 +1375,19 @@ function JournalEntryModal({ accounts, onClose, onSaved, toast }) {
               <label style={labelStyle}>Reference #</label>
               <input value={refNum} onChange={e => setRefNum(e.target.value)} style={{ ...inputStyle, width: '100%' }} placeholder="e.g. INV-001" />
             </div>
+            {bookEffect === 'regular' && (
+              <div style={{ gridColumn: '1 / -1' }}>
+                <label style={labelStyle}>Approved payment (Daily Payment Request) — needed when money leaves a bank or cash account</label>
+                <select value={payLineId} onChange={e => setPayLineId(e.target.value)} style={{ ...inputStyle, width: '100%' }}>
+                  <option value="">— Not a payment —</option>
+                  {payLines.map(l => (
+                    <option key={l.id} value={String(l.id)}>
+                      {l.type_label}: {l.payee_name}{l.reference ? ` · ${l.reference}` : ''} — ₹{Number(l.remaining).toLocaleString('en-IN')} left
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
 
           {/* Lines table */}
@@ -1735,6 +1397,8 @@ function JournalEntryModal({ accounts, onClose, onSaved, toast }) {
                 <tr style={{ background: '#f5f3ff' }}>
                   <th style={thStyle}>Account</th>
                   <th style={thStyle}>Narration</th>
+                  <th style={thStyle}>Cost centre</th>
+                  <th style={thStyle}>Project</th>
                   <th style={{ ...thStyle, textAlign: 'right' }}>Debit (₹)</th>
                   <th style={{ ...thStyle, textAlign: 'right' }}>Credit (₹)</th>
                   <th style={{ ...thStyle, width: 40 }}></th>
@@ -1745,7 +1409,7 @@ function JournalEntryModal({ accounts, onClose, onSaved, toast }) {
                   <tr key={idx} style={{ borderBottom: '1px solid #f0f0f4' }}>
                     <td style={{ padding: '8px 12px', width: 220, position: 'relative' }}>
                       <input
-                        value={accSearch[idx] !== undefined ? accSearch[idx] : (accounts.find(a => String(a.id) === String(line.account_id)) ? `${accounts.find(a => String(a.id) === String(line.account_id)).account_code} - ${accounts.find(a => String(a.id) === String(line.account_id)).account_name}` : '')}
+                        value={accSearch[idx] !== undefined ? accSearch[idx] : (() => { const a = accounts.find(x => String(x.id) === String(line.account_id)); return a ? `${accCode(a)} - ${accName(a)}` : ''; })()}
                         onChange={e => { setAccSearch(p => ({ ...p, [idx]: e.target.value })); setShowAccDrop(p => ({ ...p, [idx]: true })); updateLine(idx, 'account_id', ''); }}
                         onFocus={() => setShowAccDrop(p => ({ ...p, [idx]: true }))}
                         placeholder="Search account..."
@@ -1755,18 +1419,18 @@ function JournalEntryModal({ accounts, onClose, onSaved, toast }) {
                         <div style={{ position: 'absolute', top: '100%', left: 0, right: 0, zIndex: 200, background: '#fff', border: '1px solid #e9e4ff', borderRadius: 8, maxHeight: 180, overflowY: 'auto', boxShadow: '0 4px 12px rgba(0,0,0,0.1)' }}>
                           {accounts.filter(a => {
                             const q = (accSearch[idx] || '').toLowerCase();
-                            return `${a.account_code} ${a.account_name}`.toLowerCase().includes(q);
+                            return `${accCode(a)} ${accName(a)}`.toLowerCase().includes(q);
                           }).slice(0, 10).map(a => (
                             <div key={a.id}
                               onClick={() => {
                                 updateLine(idx, 'account_id', a.id);
-                                setAccSearch(p => ({ ...p, [idx]: `${a.account_code} - ${a.account_name}` }));
+                                setAccSearch(p => ({ ...p, [idx]: `${accCode(a)} - ${accName(a)}` }));
                                 setShowAccDrop(p => ({ ...p, [idx]: false }));
                               }}
                               style={{ padding: '7px 12px', cursor: 'pointer', fontSize: 13, borderBottom: '1px solid #f0f0f4' }}
                               onMouseEnter={e => e.currentTarget.style.background = '#f5f3ff'}
                               onMouseLeave={e => e.currentTarget.style.background = '#fff'}>
-                              <span style={{ color: '#6B3FDB', fontWeight: 600 }}>{a.account_code}</span> — {a.account_name}
+                              <span style={{ color: '#6B3FDB', fontWeight: 600 }}>{accCode(a)}</span> — {accName(a)}
                             </div>
                           ))}
                         </div>
@@ -1774,6 +1438,20 @@ function JournalEntryModal({ accounts, onClose, onSaved, toast }) {
                     </td>
                     <td style={{ padding: '8px 12px' }}>
                       <input value={line.narration} onChange={e => updateLine(idx, 'narration', e.target.value)} placeholder="Narration" style={{ ...inputStyle, width: '100%', fontSize: 13 }} />
+                    </td>
+                    <td style={{ padding: '8px 12px' }}>
+                      <select value={line.cost_center_id} onChange={e => updateLine(idx, 'cost_center_id', e.target.value)}
+                        aria-label="Cost centre" style={{ ...inputStyle, width: 150, fontSize: 13 }}>
+                        <option value="">—</option>
+                        {dimOpts.cost_centers.map(c => <option key={c.id} value={c.id}>{c.name}{c.department ? ` · ${c.department}` : ''}</option>)}
+                      </select>
+                    </td>
+                    <td style={{ padding: '8px 12px' }}>
+                      <select value={line.project_id} onChange={e => updateLine(idx, 'project_id', e.target.value)}
+                        aria-label="Project" style={{ ...inputStyle, width: 150, fontSize: 13 }}>
+                        <option value="">—</option>
+                        {dimOpts.projects.map(pr => <option key={pr.id} value={pr.id}>{pr.project_code || pr.project_name}</option>)}
+                      </select>
                     </td>
                     <td style={{ padding: '8px 12px', textAlign: 'right' }}>
                       <input type="number" value={line.debit} onChange={e => updateLine(idx, 'debit', e.target.value)} placeholder="0.00" style={{ ...inputStyle, width: 110, textAlign: 'right', fontSize: 13 }} min="0" />
@@ -1822,7 +1500,7 @@ function JournalEntryModal({ accounts, onClose, onSaved, toast }) {
             </button>
           ) : (
             <>
-              <button onClick={() => save(false)} disabled={saving} style={btnSecondary}>{saving ? 'Saving...' : 'Save Draft'}</button>
+              <button onClick={() => save(false)} disabled={saving} style={btnSecondary}>{saving ? 'Saving...' : isEdit ? 'Save Changes' : 'Save Draft'}</button>
               <button onClick={() => save(true)} disabled={saving || !balanced}
                 title={!balanced ? 'Entry must be balanced before posting' : ''}
                 style={{ ...btnPrimary, opacity: (!balanced || saving) ? 0.5 : 1, cursor: (!balanced || saving) ? 'not-allowed' : 'pointer' }}>
@@ -1837,7 +1515,54 @@ function JournalEntryModal({ accounts, onClose, onSaved, toast }) {
 }
 
 // ─── Entry Drawer ──────────────────────────────────────────────────────────────
-function EntryDrawer({ entry, onClose, onPost, onReverse }) {
+const HISTORY_VERB = { create: 'Created', update: 'Edited', post: 'Posted', reverse: 'Reversed', delete: 'Deleted' };
+
+/** What an edit changed: header fields and the lines, before → after. */
+function historyChanges(h) {
+  const b = h.before || {}, a = h.after || {};
+  const out = [];
+  for (const [k, label] of [['entry_date', 'Date'], ['description', 'Description'], ['total_debit', 'Total']]) {
+    const bv = b[k] != null ? String(b[k]).slice(0, k === 'entry_date' ? 10 : 200) : null;
+    const av = a[k] != null ? String(a[k]).slice(0, k === 'entry_date' ? 10 : 200) : null;
+    if (h.action === 'update' && bv !== av) out.push(`${label}: ${bv ?? '—'} → ${av ?? '—'}`);
+  }
+  if (h.action === 'update') {
+    const sig = (ls) => (ls || []).map(l => `${l.account_code} Dr ${Number(l.debit) || 0} Cr ${Number(l.credit) || 0}`).join('; ');
+    if (sig(b.lines) !== sig(a.lines)) out.push(`Lines: ${sig(b.lines) || '—'} → ${sig(a.lines) || '—'}`);
+  }
+  if (h.action === 'reverse' && a.reversed_by) out.push(`Reversed by ${a.reversed_by}`);
+  return out;
+}
+
+function VoucherHistory({ entryId }) {
+  const [rows, setRows] = useState(null);
+  useEffect(() => {
+    let live = true;
+    api.get(`/accounting/journal-entries/${entryId}/history`)
+      .then(r => { if (live) setRows(Array.isArray(r.data) ? r.data : []); })
+      .catch(() => { if (live) setRows([]); });
+    return () => { live = false; };
+  }, [entryId]);
+  return (
+    <div style={{ marginTop: 20 }}>
+      <h4 style={{ margin: '0 0 8px', color: '#374151', fontSize: 14, fontWeight: 600 }}>History</h4>
+      {rows == null ? <div style={{ fontSize: 13, color: '#9ca3af' }}>Loading…</div>
+        : rows.length === 0 ? <div style={{ fontSize: 13, color: '#9ca3af' }}>No changes recorded for this voucher (entries made before 27 Nov 2026 were not logged per voucher).</div>
+        : (
+          <ol style={{ margin: 0, paddingLeft: 18, fontSize: 13, color: '#374151' }}>
+            {rows.map(h => (
+              <li key={h.id} style={{ marginBottom: 8 }}>
+                <strong>{HISTORY_VERB[h.action] || h.action}</strong> by {h.by_name || `user #${h.user_id ?? '?'}`} · {String(h.created_at).slice(0, 16).replace('T', ' ')}
+                {historyChanges(h).map((c, i) => <div key={i} style={{ color: '#6b7280', fontSize: 12.5 }}>{c}</div>)}
+              </li>
+            ))}
+          </ol>
+        )}
+    </div>
+  );
+}
+
+function EntryDrawer({ entry, onClose, onPost, onReverse, onDelete, onEdit }) {
   return (
     <>
       <div onClick={onClose} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.3)', zIndex: 900 }} />
@@ -1846,7 +1571,8 @@ function EntryDrawer({ entry, onClose, onPost, onReverse }) {
         <div style={{ padding: '18px 24px', borderBottom: '1px solid #e9e4ff', display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: '#f5f3ff' }}>
           <div>
             <div style={{ fontWeight: 700, color: '#6B3FDB', fontSize: 16 }}>{entry.entry_number}</div>
-            <div style={{ fontSize: 13, color: '#6b7280', marginTop: 2 }}>{entry.entry_date?.toString().slice(0, 10)}</div>
+            <div style={{ fontSize: 13, color: '#6b7280', marginTop: 2 }}>{fmtDate(entry.entry_date)}</div>
+            {entry.reversed_by_number && <div style={{ fontSize: 12, color: '#dc2626', marginTop: 2 }}>Reversed by {entry.reversed_by_number}</div>}
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
             <StatusBadge status={entry.status} reversed={entry.is_reversed} />
@@ -1898,6 +1624,7 @@ function EntryDrawer({ entry, onClose, onPost, onReverse }) {
               </tbody>
             </table>
           </div>
+          <VoucherHistory entryId={entry.id} />
         </div>
 
         {/* Drawer footer */}
@@ -1905,7 +1632,13 @@ function EntryDrawer({ entry, onClose, onPost, onReverse }) {
           {entry.status === 'draft' && (
             <button onClick={() => { onPost(); onClose(); }} style={btnPrimary}>Post Entry</button>
           )}
-          {entry.status === 'posted' && (
+          {entry.status === 'draft' && !entry.reversal_of_id && (
+            <button onClick={onEdit} style={btnSecondary}>Edit Draft</button>
+          )}
+          {entry.status === 'draft' && !entry.reversal_of_id && (
+            <button onClick={onDelete} style={{ ...btnSecondary, color: '#dc2626', border: '1px solid #fecaca' }}>Delete Draft</button>
+          )}
+          {entry.status === 'posted' && !entry.is_reversed && !entry.reversal_pending && !entry.reversal_of_id && (
             <button onClick={() => { onReverse(); }} style={{ ...btnSecondary, color: '#dc2626', border: '1px solid #fecaca' }}>Reverse Entry</button>
           )}
           <button onClick={onClose} style={btnSecondary}>Close</button>

@@ -85,7 +85,7 @@ class PaymentBatchRepository {
       `SELECT pb.*,
               ba.account_name AS bank_account,
               ba.bank_name,
-              ba.account_number,
+              ba.account_number_last4,
               ${BANK_FILE_META}
        FROM payment_batches pb
        LEFT JOIN bank_accounts ba ON pb.bank_account_id = ba.id
@@ -125,7 +125,7 @@ class PaymentBatchRepository {
       SELECT pb.*,
              ba.account_name AS bank_account,
              ba.bank_name,
-             ba.account_number,
+             ba.account_number_last4,
              ${BANK_FILE_META}
       FROM payment_batches pb
       LEFT JOIN bank_accounts ba ON pb.bank_account_id = ba.id

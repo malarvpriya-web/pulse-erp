@@ -3,6 +3,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { ReceiptIndianRupee } from 'lucide-react';
 import api from '@/services/api/client';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import { today, localDate, csvCell } from '../financeUtils';
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 function formatINR(n) {
@@ -32,12 +33,16 @@ const LINK_BADGE = {
   failed:   { bg: '#fee2e2', color: '#dc2626', label: 'Failed'        },
 };
 
+// collection_status comes from the server, derived from the amounts and the
+// due date — invoices keep status 'sent' when part-paid and nothing writes
+// 'overdue', so filtering on the raw status matched nothing.
 const STATUS_BADGE = {
-  sent:     { bg: '#dbeafe', color: '#2563eb' },
-  overdue:  { bg: '#fee2e2', color: '#dc2626' },
-  partial:  { bg: '#ede9fe', color: '#6d28d9' },
-  paid:     { bg: '#dcfce7', color: '#16a34a' },
+  open:     { bg: '#dbeafe', color: '#2563eb', label: 'Open'    },
+  overdue:  { bg: '#fee2e2', color: '#dc2626', label: 'Overdue' },
+  partial:  { bg: '#ede9fe', color: '#6d28d9', label: 'Part paid' },
 };
+const fmtD = (d) => d ? new Date(String(d).length === 10 ? `${d}T00:00:00` : d).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—';
+const monthStart = () => { const d = new Date(); d.setDate(1); return localDate(d); };
 
 // ── component ─────────────────────────────────────────────────────────────────
 export default function PaymentGateway({ embedded = false }) {
@@ -52,8 +57,6 @@ export default function PaymentGateway({ embedded = false }) {
   // action state
   const [sending,     setSending]     = useState(null);   // invoice id being link-sent
   const [paying,      setPaying]      = useState(null);   // invoice id in checkout
-  const [marking,     setMarking]     = useState(null);   // invoice id being marked paid
-  const [markModal,   setMarkModal]   = useState(null);   // invoice for mark-paid modal
   const [msg,         setMsg]         = useState({ text: '', type: '' });
 
   // filters (client-side)
@@ -62,8 +65,10 @@ export default function PaymentGateway({ embedded = false }) {
   const [dueFilter,   setDueFilter]   = useState('all');
 
   // history date range
-  const [histFrom, setHistFrom] = useState('');
-  const [histTo,   setHistTo]   = useState('');
+  const [histFrom, setHistFrom] = useState(monthStart);
+  const [histTo,   setHistTo]   = useState(today);
+  const [histSource, setHistSource] = useState('all');
+  const [histError, setHistError] = useState('');
 
   const abortRef = useRef(null);
 
@@ -108,8 +113,12 @@ export default function PaymentGateway({ embedded = false }) {
       const params = {};
       if (histFrom) params.from = histFrom;
       if (histTo)   params.to   = histTo;
-      const res = await api.get('/payments/history', { params }).catch(() => null);
+      setHistError('');
+      const res = await api.get('/payments/history', { params });
       setHistory(res?.data?.data || []);
+    } catch (e) {
+      setHistory([]);
+      setHistError(e.response?.data?.message || 'Payment history could not be loaded');
     } finally {
       setHistLoading(false);
     }
@@ -122,16 +131,18 @@ export default function PaymentGateway({ embedded = false }) {
   const filtered = invoices.filter(inv => {
     const q = search.toLowerCase();
     if (q && !inv.invoice_number?.toLowerCase().includes(q) && !inv.client_name?.toLowerCase().includes(q)) return false;
-    if (statusFilter !== 'all' && inv.status?.toLowerCase() !== statusFilter) return false;
-    if (dueFilter === 'overdue' && inv.days_overdue <= 0) return false;
+    if (statusFilter !== 'all' && inv.collection_status !== statusFilter) return false;
+    if (dueFilter === 'overdue' && !(inv.days_overdue > 0)) return false;
     if (dueFilter === 'this_week') {
-      const due = new Date(inv.due_date);
-      const now = new Date();
-      const week = new Date(now); week.setDate(now.getDate() + 7);
-      if (due < now || due > week) return false;
+      // Calendar dates as strings — new Date('Y-M-D') is UTC midnight.
+      const due = String(inv.due_date || '').slice(0, 10);
+      const t = today();
+      const wk = new Date(); wk.setDate(wk.getDate() + 7);
+      if (!due || due < t || due > localDate(wk)) return false;
     }
     return true;
   });
+  const filteredHistory = history.filter(h => histSource === 'all' || h.source === histSource);
 
   // ── actions ──
   const sendLink = async (inv) => {
@@ -156,16 +167,16 @@ export default function PaymentGateway({ embedded = false }) {
   const collectNow = async (inv) => {
     setPaying(inv.id);
     try {
+      // The server charges the invoice's balance; the screen used to send the
+      // full total, so a part-paid invoice was charged in full again.
       const orderRes = await api.post('/payments/create-order', {
-        amount:      inv.total_amount,
-        currency:    inv.currency || 'INR',
         invoice_id:  inv.id,
         description: `Invoice ${inv.invoice_number}`,
       });
       const { order_id, amount, currency, key_id, simulated } = orderRes.data;
 
       if (simulated) {
-        flash(`Demo: Payment of ${formatINR(inv.total_amount)} simulated for ${inv.invoice_number}.`);
+        flash(`Demo mode: a checkout for ${formatINR(inv.amount_due)} on ${inv.invoice_number} was simulated — nothing was recorded.`);
         setPaying(null);
         return;
       }
@@ -186,7 +197,7 @@ export default function PaymentGateway({ embedded = false }) {
               razorpay_payment_id: response.razorpay_payment_id,
               razorpay_signature:  response.razorpay_signature,
             });
-            flash(`Payment of ${formatINR(inv.total_amount)} received from ${inv.client_name}!`);
+            flash(`Payment of ${formatINR(inv.amount_due)} received from ${inv.client_name}.`);
             loadCollect();
           } catch {
             flash('Payment received but verification failed. Contact support.', 'error');
@@ -204,33 +215,18 @@ export default function PaymentGateway({ embedded = false }) {
     }
   };
 
-  const markPaid = async ({ invoice_id, payment_mode, reference_number, paid_date }) => {
-    setMarking(invoice_id);
-    try {
-      await api.patch('/payments/mark-paid', { invoice_id, payment_mode, reference_number, paid_date });
-      flash('Invoice marked as paid.');
-      setMarkModal(null);
-      loadCollect();
-    } catch (e) {
-      flash(e.response?.data?.message || 'Failed to mark as paid', 'error');
-    } finally {
-      setMarking(null);
-    }
-  };
-
   // ── CSV export for history ──
   const exportCSV = () => {
-    if (!history.length) return;
-    const hdr = 'Invoice,Client,Amount,Mode,Transaction ID,Paid At,Status';
-    const rows = history.map(h =>
-      [h.invoice_number, h.party_name, h.amount, h.payment_mode, h.transaction_id || h.razorpay_payment_id, h.paid_at ? new Date(h.paid_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '', h.status]
-        .map(v => `"${String(v ?? '').replace(/"/g, '""')}"`)
-        .join(',')
+    if (!filteredHistory.length) return;
+    const hdr = ['Invoice', 'Client', 'Amount', 'Mode', 'Reference', 'Paid On', 'Recorded In'].map(csvCell).join(',');
+    const rows = filteredHistory.map(h =>
+      [h.invoice_number, h.party_name, h.amount, h.payment_mode, h.transaction_id, fmtD(h.paid_at), h.source]
+        .map(csvCell).join(',')
     );
     const blob = new Blob([[hdr, ...rows].join('\n')], { type: 'text/csv' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `payment-history-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `payment-history-${today()}.csv`;
     a.click();
   };
 
@@ -265,11 +261,10 @@ export default function PaymentGateway({ embedded = false }) {
   };
 
   const statusBadge = (status, daysOverdue) => {
-    const s = (status || '').toLowerCase();
-    const m = STATUS_BADGE[s] || { bg: '#f3f4f6', color: '#6b7280' };
+    const m = STATUS_BADGE[status] || STATUS_BADGE.open;
     return (
       <span style={{ padding: '2px 8px', borderRadius: 10, fontSize: 11, fontWeight: 700, background: m.bg, color: m.color }}>
-        {s === 'overdue' ? `Overdue ${daysOverdue}d` : status}
+        {status === 'overdue' ? `Overdue ${daysOverdue}d` : m.label}
       </span>
     );
   };
@@ -329,7 +324,7 @@ export default function PaymentGateway({ embedded = false }) {
       {tab === 'collect' && kpis && (
         <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', marginBottom: 16 }}>
           {kpiCard('Total Outstanding',     formatINR(kpis.total_outstanding),    'across open invoices',   '#dc2626')}
-          {kpiCard('Collected This Month',  formatINR(kpis.collected_this_month), 'via all payment modes',  '#16a34a')}
+          {kpiCard('Collected This Month',  formatINR(kpis.collected_this_month), 'gateway + Receivables receipts', '#16a34a')}
           {kpiCard('Overdue Invoices',      kpis.overdue_count,                   'past due date',          '#6d28d9')}
           {kpiCard('Payment Links Sent',    kpis.links_sent,                      'this month',             '#2563eb')}
         </div>
@@ -357,9 +352,9 @@ export default function PaymentGateway({ embedded = false }) {
               <select value={statusFilter} onChange={e => setStatusFilter(e.target.value)}
                 style={{ padding: '6px 10px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 13 }}>
                 <option value="all">All Status</option>
-                <option value="sent">Sent</option>
+                <option value="open">Open</option>
+                <option value="partial">Part paid</option>
                 <option value="overdue">Overdue</option>
-                <option value="partial">Partial</option>
               </select>
               <select value={dueFilter} onChange={e => setDueFilter(e.target.value)}
                 style={{ padding: '6px 10px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 13 }}>
@@ -369,6 +364,9 @@ export default function PaymentGateway({ embedded = false }) {
               </select>
               <button onClick={loadCollect} style={{ ...btn('secondary'), padding: '6px 12px' }}>↻ Refresh</button>
             </div>
+            <p style={{ margin: '0 0 12px', fontSize: 12, color: '#6b7280' }}>
+              Cash, cheque or bank-transfer receipts are recorded in <strong>Finance → Receivables → Customer Outstanding</strong> (Record Payment), where a part payment and the bank account can be entered. This tab collects online through the gateway.
+            </p>
 
             {loading ? (
               <div style={{ textAlign: 'center', padding: 40, color: '#6B3FDB' }}>Loading…</div>
@@ -377,7 +375,7 @@ export default function PaymentGateway({ embedded = false }) {
                 <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
                   <thead>
                     <tr style={{ background: '#f5f3ff' }}>
-                      {['Invoice', 'Client', 'Amount', 'Due Date', 'Status', 'Link Status', 'Actions'].map(h => (
+                      {['Invoice', 'Client', 'Invoice Total', 'Amount Due', 'Due Date', 'Status', 'Link Status', 'Actions'].map(h => (
                         <th key={h} style={{ padding: '9px 10px', textAlign: 'left', borderBottom: '1px solid #e9e4ff', color: '#4c1d95', fontWeight: 600, whiteSpace: 'nowrap' }}>{h}</th>
                       ))}
                     </tr>
@@ -390,9 +388,10 @@ export default function PaymentGateway({ embedded = false }) {
                         <tr key={inv.id} style={{ borderBottom: '1px solid #f0ebff' }}>
                           <td style={{ padding: '8px 10px', fontWeight: 600, color: '#6B3FDB', whiteSpace: 'nowrap' }}>{inv.invoice_number}</td>
                           <td style={{ padding: '8px 10px' }}>{inv.client_name}</td>
-                          <td style={{ padding: '8px 10px', fontWeight: 700, whiteSpace: 'nowrap' }}>{formatINR(inv.total_amount)}</td>
-                          <td style={{ padding: '8px 10px', color: '#6b7280', whiteSpace: 'nowrap' }}>{inv.due_date?.split('T')[0]}</td>
-                          <td style={{ padding: '8px 10px' }}>{statusBadge(inv.status, inv.days_overdue)}</td>
+                          <td style={{ padding: '8px 10px', color: '#6b7280', whiteSpace: 'nowrap' }}>{formatINR(inv.total_amount)}</td>
+                          <td style={{ padding: '8px 10px', fontWeight: 700, whiteSpace: 'nowrap' }}>{formatINR(inv.amount_due)}</td>
+                          <td style={{ padding: '8px 10px', color: '#6b7280', whiteSpace: 'nowrap' }}>{fmtD(inv.due_date)}</td>
+                          <td style={{ padding: '8px 10px' }}>{statusBadge(inv.collection_status, inv.days_overdue)}</td>
                           <td style={{ padding: '8px 10px' }}>{linkBadge(linkStatus)}</td>
                           <td style={{ padding: '8px 10px' }}>
                             <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
@@ -422,10 +421,6 @@ export default function PaymentGateway({ embedded = false }) {
                               >
                                 {paying === inv.id ? 'Opening…' : '💳 Collect Now'}
                               </button>
-                              {/* Mark as Paid */}
-                              <button onClick={() => setMarkModal(inv)} style={btn('success', true)} title="Record manual payment (cash/cheque)">
-                                ✓ Mark Paid
-                              </button>
                             </div>
                           </td>
                         </tr>
@@ -433,7 +428,7 @@ export default function PaymentGateway({ embedded = false }) {
                     })}
                     {filtered.length === 0 && (
                       <tr>
-                        <td colSpan={7} style={{ textAlign: 'center', padding: 30, color: '#9ca3af' }}>
+                        <td colSpan={8} style={{ textAlign: 'center', padding: 30, color: '#9ca3af' }}>
                           {loading ? 'Loading…' : invoices.length === 0 ? 'No unpaid invoices found.' : 'No invoices match the current filters.'}
                         </td>
                       </tr>
@@ -457,18 +452,28 @@ export default function PaymentGateway({ embedded = false }) {
                 <input type="date" value={histTo} onChange={e => setHistTo(e.target.value)}
                   style={{ marginLeft: 6, padding: '4px 8px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 13 }} />
               </label>
+              <select value={histSource} onChange={e => setHistSource(e.target.value)} aria-label="Recorded in"
+                style={{ padding: '5px 10px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 13 }}>
+                <option value="all">All sources</option>
+                <option value="Gateway">Gateway</option>
+                <option value="Receivables">Receivables receipts</option>
+                <option value="Invoices">Invoices (marked paid)</option>
+              </select>
               <button onClick={loadHistory} style={{ ...btn('secondary'), padding: '6px 12px' }}>↻ Refresh</button>
-              <button onClick={exportCSV} disabled={!history.length}
-                style={{ ...btn('primary'), padding: '6px 12px', opacity: history.length ? 1 : 0.5 }}>
+              <button onClick={exportCSV} disabled={!filteredHistory.length}
+                style={{ ...btn('primary'), padding: '6px 12px', opacity: filteredHistory.length ? 1 : 0.5 }}>
                 ⬇ Export CSV
               </button>
-              <div style={{ marginLeft: 'auto', fontSize: 13, color: '#6b7280' }}>{history.length} records</div>
-              {history.length > 0 && (
+              <div style={{ marginLeft: 'auto', fontSize: 13, color: '#6b7280' }}>{filteredHistory.length} records</div>
+              {filteredHistory.length > 0 && (
                 <div style={{ fontSize: 13, fontWeight: 700, color: '#16a34a' }}>
-                  Total: {formatINR(history.reduce((s, h) => s + parseFloat(h.amount || 0), 0))}
+                  Total: {formatINR(filteredHistory.reduce((s, h) => s + parseFloat(h.amount || 0), 0))}
                 </div>
               )}
             </div>
+            {histError && (
+              <div role="alert" style={{ marginBottom: 12, padding: '8px 12px', borderRadius: 6, background: '#fef2f2', color: '#dc2626', fontSize: 13 }}>{histError}</div>
+            )}
 
             {histLoading ? (
               <div style={{ textAlign: 'center', padding: 40, color: '#6B3FDB' }}>Loading…</div>
@@ -477,32 +482,30 @@ export default function PaymentGateway({ embedded = false }) {
                 <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
                   <thead>
                     <tr style={{ background: '#f5f3ff' }}>
-                      {['Invoice', 'Client', 'Amount', 'Mode', 'Transaction ID', 'Paid At', 'Status'].map(h => (
+                      {['Invoice', 'Client', 'Amount', 'Mode', 'Reference', 'Paid On', 'Recorded In'].map(h => (
                         <th key={h} style={{ padding: '9px 10px', textAlign: 'left', borderBottom: '1px solid #e9e4ff', color: '#4c1d95', fontWeight: 600 }}>{h}</th>
                       ))}
                     </tr>
                   </thead>
                   <tbody>
-                    {history.map((p, i) => (
-                      <tr key={i} style={{ borderBottom: '1px solid #f0ebff' }}>
-                        <td style={{ padding: '8px 10px', fontWeight: 600, color: '#6B3FDB' }}>{p.invoice_number}</td>
+                    {filteredHistory.map((p, i) => (
+                      <tr key={p.key || i} style={{ borderBottom: '1px solid #f0ebff' }}>
+                        <td style={{ padding: '8px 10px', fontWeight: 600, color: '#6B3FDB' }}>{p.invoice_number || '—'}</td>
                         <td style={{ padding: '8px 10px' }}>{p.party_name}</td>
                         <td style={{ padding: '8px 10px', fontWeight: 700 }}>{formatINR(p.amount)}</td>
                         <td style={{ padding: '8px 10px', textTransform: 'capitalize' }}>{p.payment_mode}</td>
                         <td style={{ padding: '8px 10px', fontFamily: 'monospace', fontSize: 11, color: '#6b7280' }}>
-                          {p.transaction_id || p.razorpay_payment_id || '—'}
+                          {p.transaction_id || '—'}
                         </td>
-                        <td style={{ padding: '8px 10px', color: '#6b7280' }}>
-                          {p.paid_at ? new Date(p.paid_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—'}
-                        </td>
+                        <td style={{ padding: '8px 10px', color: '#6b7280' }}>{fmtD(p.paid_at)}</td>
                         <td style={{ padding: '8px 10px' }}>
-                          <span style={{ padding: '2px 8px', borderRadius: 10, fontSize: 11, fontWeight: 700, background: p.status === 'captured' ? '#d1fae5' : '#ede9fe', color: p.status === 'captured' ? '#16a34a' : '#6d28d9' }}>
-                            {p.status}
+                          <span style={{ padding: '2px 8px', borderRadius: 10, fontSize: 11, fontWeight: 700, background: p.source === 'Gateway' ? '#d1fae5' : '#ede9fe', color: p.source === 'Gateway' ? '#16a34a' : '#6d28d9' }}>
+                            {p.source}
                           </span>
                         </td>
                       </tr>
                     ))}
-                    {history.length === 0 && (
+                    {filteredHistory.length === 0 && (
                       <tr><td colSpan={7} style={{ textAlign: 'center', padding: 30, color: '#9ca3af' }}>No payment transactions found for this period.</td></tr>
                     )}
                   </tbody>
@@ -513,67 +516,6 @@ export default function PaymentGateway({ embedded = false }) {
         )}
       </div>
 
-      {/* ── Mark as Paid modal ── */}
-      {markModal && (
-        <MarkPaidModal
-          invoice={markModal}
-          onClose={() => setMarkModal(null)}
-          onConfirm={markPaid}
-          loading={marking === markModal?.id}
-        />
-      )}
     </PageShell>
-  );
-}
-
-// ── Mark as Paid modal ────────────────────────────────────────────────────────
-function MarkPaidModal({ invoice, onClose, onConfirm, loading }) {
-  const [mode, setMode]  = useState('cash');
-  const [ref,  setRef]   = useState('');
-  const [date, setDate]  = useState(new Date().toISOString().slice(0, 10));
-
-  const submit = () => {
-    onConfirm({ invoice_id: invoice.id, payment_mode: mode, reference_number: ref, paid_date: date });
-  };
-
-  const labelStyle = { fontSize: 12, color: '#6b7280', display: 'block', marginBottom: 3 };
-  const inputStyle = { width: '100%', padding: '7px 10px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 13, boxSizing: 'border-box' };
-
-  return (
-    <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.4)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000 }}>
-      <div style={{ background: '#fff', borderRadius: 12, padding: 24, width: 360, boxShadow: '0 20px 60px rgba(0,0,0,0.2)' }}>
-        <h3 style={{ margin: '0 0 4px', color: '#4c1d95' }}>Mark as Paid</h3>
-        <p style={{ margin: '0 0 16px', fontSize: 13, color: '#6b7280' }}>
-          {invoice.invoice_number} — {invoice.client_name} — <strong>{invoice.total_amount ? `₹${Number(invoice.total_amount).toLocaleString('en-IN')}` : ''}</strong>
-        </p>
-
-        <div style={{ marginBottom: 12 }}>
-          <label style={labelStyle}>Payment Mode</label>
-          <select value={mode} onChange={e => setMode(e.target.value)} style={inputStyle}>
-            {['cash', 'cheque', 'bank_transfer', 'upi', 'neft', 'rtgs', 'other'].map(m => (
-              <option key={m} value={m}>{m.replace('_', ' ').toUpperCase()}</option>
-            ))}
-          </select>
-        </div>
-        <div style={{ marginBottom: 12 }}>
-          <label style={labelStyle}>Reference / Cheque Number (optional)</label>
-          <input value={ref} onChange={e => setRef(e.target.value)} placeholder="CHQ-001 / UTR / Ref" style={inputStyle} />
-        </div>
-        <div style={{ marginBottom: 20 }}>
-          <label style={labelStyle}>Payment Date</label>
-          <input type="date" value={date} onChange={e => setDate(e.target.value)} style={inputStyle} />
-        </div>
-
-        <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
-          <button onClick={onClose} style={{ padding: '8px 18px', border: '1px solid #d1d5db', borderRadius: 6, background: '#fff', cursor: 'pointer', fontSize: 13 }}>
-            Cancel
-          </button>
-          <button onClick={submit} disabled={loading}
-            style={{ padding: '8px 18px', border: 'none', borderRadius: 6, background: '#6B3FDB', color: '#fff', fontWeight: 700, cursor: loading ? 'not-allowed' : 'pointer', fontSize: 13, opacity: loading ? 0.7 : 1 }}>
-            {loading ? 'Saving…' : 'Confirm'}
-          </button>
-        </div>
-      </div>
-    </div>
   );
 }

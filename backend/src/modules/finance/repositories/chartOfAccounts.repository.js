@@ -15,16 +15,36 @@ function buildTree(rows) {
   return roots;
 }
 
+// Posted ledger balance per account, on the account's NORMAL side (positive =
+// debit for assets / expenses, credit for the rest). The Chart of Accounts page
+// has a Balance column that was always "—" because no balance was returned.
+const BALANCE_SQL = `
+  (SELECT CASE WHEN LOWER(coa.account_type) IN ('asset','expense')
+               THEN COALESCE(SUM(jl.debit - jl.credit), 0)
+               ELSE COALESCE(SUM(jl.credit - jl.debit), 0) END
+     FROM journal_lines jl
+     JOIN journal_entries je ON je.id = jl.entry_id
+    WHERE jl.account_id = coa.id AND je.status = 'posted' AND je.deleted_at IS NULL
+      AND ($1::int IS NULL OR je.company_id = $1::int)) AS balance`;
+
+// Sub-types the posting engine reads. 'cash' / 'bank' drive the Contra
+// voucher and Cash/Bank Book, which listed nothing because no screen could set it.
+const SUB_TYPE_RE = /^[a-z_]{1,40}$/;
+const cleanSubType = (v) => {
+  const t = String(v ?? '').trim().toLowerCase();
+  return t && SUB_TYPE_RE.test(t) ? t : null;
+};
+
 class ChartOfAccountsRepository {
   async create(data) {
-    const { code, name, account_type, parent_id, description, is_active, company_id } = data;
+    const { code, name, account_type, parent_id, description, is_active, company_id, sub_type } = data;
     const result = await pool.query(
       `INSERT INTO chart_of_accounts
-         (code, name, account_type, parent_id, description, is_active, company_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7)
+         (code, name, account_type, parent_id, description, is_active, company_id, sub_type)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
        RETURNING *`,
       [code, name, account_type, parent_id || null, description || null,
-       is_active !== false, company_id || null]
+       is_active !== false, company_id || null, cleanSubType(sub_type)]
     );
     return result.rows[0];
   }
@@ -39,10 +59,10 @@ class ChartOfAccountsRepository {
 
   async findAll(companyId) {
     const result = await pool.query(
-      `SELECT * FROM chart_of_accounts
-       WHERE deleted_at IS NULL
-         AND (company_id = $1 OR company_id IS NULL)
-       ORDER BY code`,
+      `SELECT coa.*, ${BALANCE_SQL} FROM chart_of_accounts coa
+       WHERE coa.deleted_at IS NULL
+         AND (coa.company_id = $1 OR coa.company_id IS NULL)
+       ORDER BY coa.code`,
       [companyId ?? null]
     );
     return result.rows;
@@ -50,32 +70,39 @@ class ChartOfAccountsRepository {
 
   async findTree(companyId) {
     const result = await pool.query(
-      `SELECT * FROM chart_of_accounts
-       WHERE deleted_at IS NULL
-         AND (company_id = $1 OR company_id IS NULL)
-       ORDER BY code`,
+      `SELECT coa.*, ${BALANCE_SQL} FROM chart_of_accounts coa
+       WHERE coa.deleted_at IS NULL
+         AND (coa.company_id = $1 OR coa.company_id IS NULL)
+       ORDER BY coa.code`,
       [companyId ?? null]
     );
     return buildTree(result.rows);
   }
 
-  async update(id, data) {
-    const { name, is_active, parent_id, description } = data;
+  // Scoped to the caller's company (or the shared template rows it reads).
+  // The id alone let one company rename or deactivate another's account.
+  async update(id, data, companyId = null) {
+    const { name, is_active, parent_id, description, sub_type } = data;
     const result = await pool.query(
       `UPDATE chart_of_accounts
        SET name = $1, is_active = $2, parent_id = $3, description = $4,
+           sub_type = CASE WHEN $7::boolean THEN $8 ELSE sub_type END,
            updated_at = NOW()
        WHERE id = $5 AND deleted_at IS NULL
+         AND ($6::int IS NULL OR company_id = $6::int OR company_id IS NULL)
        RETURNING *`,
-      [name, is_active !== false, parent_id || null, description || null, id]
+      [name, is_active !== false, parent_id || null, description || null, id, companyId,
+       sub_type !== undefined, cleanSubType(sub_type)]
     );
     return result.rows[0];
   }
 
-  async softDelete(id) {
+  async softDelete(id, companyId = null) {
     const result = await pool.query(
-      'UPDATE chart_of_accounts SET deleted_at = NOW() WHERE id = $1 RETURNING *',
-      [id]
+      `UPDATE chart_of_accounts SET deleted_at = NOW()
+        WHERE id = $1 AND ($2::int IS NULL OR company_id = $2::int OR company_id IS NULL)
+        RETURNING *`,
+      [id, companyId]
     );
     return result.rows[0];
   }

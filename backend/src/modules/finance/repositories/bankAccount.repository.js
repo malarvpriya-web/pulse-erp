@@ -58,6 +58,19 @@ function withDerivedBalance(row) {
   };
 }
 
+/**
+ * The company's own bank account number is never sent to the screen: list and
+ * detail reads carry only the last four digits (01 Dec 26 — the comment on
+ * POST said so, but GET returned ba.* with the full number to every
+ * finance:view holder). Nothing on the screen needs more.
+ */
+export function maskAccount(row) {
+  if (!row) return row;
+  const { account_number, ...rest } = row;
+  const digits = String(account_number ?? '').replace(/D/g, '');
+  return { ...rest, account_number_last4: row.account_number_last4 || (digits ? digits.slice(-4) : null) };
+}
+
 export function rejectLedgerLink(data) {
   if (data && Object.prototype.hasOwnProperty.call(data, 'chart_account_id')) {
     throw Object.assign(new Error('The ledger account of a bank account is set through Finance\'s payment account mapping (PUT /finance/accounting/payment-gl-mapping), not here'),
@@ -69,7 +82,9 @@ class BankAccountRepository {
   // chart_account_id (the ledger link, B-03) is NOT accepted here: it is kept in
   // step with Finance's approved payment mapping (paymentGlMapping.service.js)
   // and only that writes it (D3). A caller supplying it gets LEDGER_LINK_FROM_MAPPING.
-  async create(data) {
+  // executor: the caller's transaction (POST /bank-accounts posts the opening
+  // balance in the same one), else the pool.
+  async create(data, executor = pool) {
     rejectLedgerLink(data);
     const {
       account_name, account_number, bank_name, branch, ifsc_code,
@@ -80,7 +95,7 @@ class BankAccountRepository {
     const rawNum = (account_number || '').replace(/\D/g, '');
     const last4  = account_number_last4
       || (rawNum.length >= 4 ? rawNum.slice(-4) : rawNum || null);
-    const result = await pool.query(
+    const result = await executor.query(
       `INSERT INTO bank_accounts (
          account_name, account_number, account_number_last4, bank_name, branch, ifsc_code,
          account_type, currency, opening_balance, current_balance, opening_date,
@@ -105,11 +120,20 @@ class BankAccountRepository {
     rejectLedgerLink(data);
     const allowed = [
       'account_name','account_number','bank_name','branch','ifsc_code',
-      'account_type','currency','opening_balance','opening_date',
+      // opening_balance / opening_date are not editable: the opening was
+      // journalised when the account was added, and changing the column
+      // afterwards moved nothing in the ledger.
+      'account_type','currency',
       'is_primary','od_limit','swift_code','micr_code','is_active',
     ];
     const sets = [];
     const params = [];
+    if (data.account_number !== undefined) {
+      const digits = String(data.account_number ?? '').replace(/D/g, '');
+      if (!digits) delete data.account_number;          // blank on the form = keep the stored number
+      else data = { ...data, account_number_last4: digits.slice(-4) };
+    }
+    if (data.account_number_last4 !== undefined) allowed.push('account_number_last4');
     for (const key of allowed) {
       if (data[key] !== undefined) {
         params.push(data[key]);
@@ -127,7 +151,7 @@ class BankAccountRepository {
         RETURNING *`,
       params
     );
-    return result.rows[0];
+    return maskAccount(result.rows[0]);
   }
 
   async softDelete(id, companyId = null) {
@@ -198,7 +222,7 @@ class BankAccountRepository {
        ORDER BY ba.is_primary DESC, ba.account_name`,
       params
     );
-    return linked ? result.rows.map(withDerivedBalance) : result.rows;
+    return (linked ? result.rows.map(withDerivedBalance) : result.rows).map(maskAccount);
   }
 
   async findById(id, companyId = null) {
@@ -208,7 +232,7 @@ class BankAccountRepository {
         'SELECT * FROM bank_accounts WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2::int)',
         [id, companyId ?? null]
       );
-      return r.rows[0];
+      return maskAccount(r.rows[0]);
     }
     const result = await pool.query(
       `SELECT ba.*, coa.opening_balance AS coa_opening_balance,
@@ -229,7 +253,7 @@ class BankAccountRepository {
        WHERE ba.id = $1 AND ba.deleted_at IS NULL AND ($2::int IS NULL OR ba.company_id = $2::int)`,
       [id, companyId ?? null]
     );
-    return result.rows[0] ? withDerivedBalance(result.rows[0]) : result.rows[0];
+    return result.rows[0] ? maskAccount(withDerivedBalance(result.rows[0])) : result.rows[0];
   }
 
   async updateBalance(client, id, amount, type) {
@@ -310,18 +334,29 @@ class BankAccountRepository {
       if (!own.length) { await client.query('ROLLBACK'); return null; }
       const inserted = [];
       for (const line of lines) {
+        // Re-importing an overlapping statement must not double the lines:
+        // a line with the same date, amounts, reference and description that is
+        // already on this account is skipped (27 Nov 26).
+        const ref = line.ref_number || line.reference || null;
         const r = await client.query(
           `INSERT INTO bank_statement_lines
              (bank_account_id, stmt_date, description, debit, credit, balance, ref_number)
-           VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+           SELECT $1::int, $2::date, $3::text, $4::numeric, $5::numeric, $6::numeric, $7::varchar
+            WHERE NOT EXISTS (
+              SELECT 1 FROM bank_statement_lines x
+               WHERE x.bank_account_id = $1::int AND x.stmt_date = $2::date
+                 AND x.debit = $4::numeric AND x.credit = $5::numeric
+                 AND COALESCE(x.ref_number, '') = COALESCE($7::varchar, '')
+                 AND COALESCE(x.description, '') = COALESCE($3::text, ''))
+           RETURNING *`,
           [
             bankAccountId, line.date, line.description,
             parseFloat(line.debit || 0), parseFloat(line.credit || 0),
             line.balance != null ? parseFloat(line.balance) : null,
-            line.ref_number || null,
+            ref,
           ]
         );
-        inserted.push(r.rows[0]);
+        if (r.rows[0]) inserted.push(r.rows[0]);
       }
       await client.query('COMMIT');
       return inserted;
@@ -353,7 +388,13 @@ class BankAccountRepository {
     let matched = 0;
     for (const line of stmtLines.rows) {
       const amount = parseFloat(line.credit) > 0 ? line.credit : line.debit;
-      const txnType = parseFloat(line.credit) > 0 ? 'Debit' : 'Credit'; // bank credit = book debit
+      // Same direction on both sides: in bank_transactions 'Credit' is money IN
+      // (createTransaction adds it to the balance; MTD inflow sums it) and
+      // 'Debit' is money OUT — exactly the statement's credit/debit columns.
+      // This used to be inverted ("bank credit = book debit", the accountant's
+      // view of the BANK's ledger), so a deposit could only match a payment of
+      // the same amount and real pairs never matched.
+      const txnType = parseFloat(line.credit) > 0 ? 'Credit' : 'Debit';
       const txn = await pool.query(
         `SELECT * FROM bank_transactions
          WHERE bank_account_id = $1

@@ -30,6 +30,7 @@ import pool from '../../config/db.js';
 import { requirePermission, can } from '../../middlewares/auth.middleware.js';
 import { companyOf } from '../../shared/scope.js';
 import { logAudit } from '../../services/AuditService.js';
+import { consumeApproval } from '../finance/services/dailyPaymentRequest.service.js';
 
 const router = express.Router();
 
@@ -215,6 +216,14 @@ router.post('/:id/pay', requirePermission('payroll_payment', 'approve'), async (
     const { rows: [dupe] } = await client.query(
       `SELECT 1 FROM intern_stipend_payments WHERE company_id = $1 AND utr = $2 AND id <> $3`, [cid, utr, id]);
     if (dupe) { await client.query('ROLLBACK'); return res.status(409).json({ code: 'UTR_USED', error: 'This bank reference is already recorded against another stipend.' }); }
+    // Daily Payment Request: the super admin must have approved this stipend's payment.
+    try {
+      await consumeApproval(client, { companyId: cid, type: 'intern_stipend', sourceId: id, amount: Number(row.amount),
+        reference: utr, userId: req.user?.userId ?? null, label: 'This stipend' });
+    } catch (e) {
+      if (String(e.code || '').startsWith('PAYMENT_')) { await client.query('ROLLBACK'); return res.status(e.status).json({ code: e.code, error: e.message }); }
+      throw e;
+    }
     const { rows: [after] } = await client.query(
       `UPDATE intern_stipend_payments
           SET status = 'paid', paid_by = $3, paid_at = NOW(), utr = $4, value_date = $5::date, bank_account_id = $6

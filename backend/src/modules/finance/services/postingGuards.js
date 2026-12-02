@@ -75,14 +75,25 @@ export async function assertPeriodOpen(executor, companyId, entryDate) {
   );
   if (count[0].n === 0) return;
 
-  const { rows: open } = await executor.query(
-    `SELECT id FROM accounting_periods
-      WHERE start_date <= $1 AND end_date >= $1 AND status = 'open'
-        AND ($2::int IS NULL OR company_id = $2::int)
-      LIMIT 1`,
+  // Monthly periods sit inside the financial-year period (1 Dec 26). A date is
+  // postable only when NO covering period is closed — a closed month inside an
+  // open year is closed, and a closed year closes all of its months.
+  const { rows: [cover] } = await executor.query(
+    `SELECT BOOL_OR(status = 'open')   AS any_open,
+            BOOL_OR(status = 'closed') AS any_closed,
+            STRING_AGG(name, ', ') FILTER (WHERE status = 'closed') AS closed_names
+       FROM accounting_periods
+      WHERE start_date <= $1 AND end_date >= $1
+        AND ($2::int IS NULL OR company_id = $2::int)`,
     [entryDate, companyId ?? null]
   );
-  if (open.length === 0) {
+  if (cover?.any_closed) {
+    const e = new Error(`${normaliseDate(entryDate)} falls in a closed accounting period (${cover.closed_names}). Reopen it in Period Closing first.`);
+    e.status = 403;
+    e.code = 'PERIOD_CLOSED';
+    throw e;
+  }
+  if (!cover?.any_open) {
     const e = new Error(`No open accounting period found for date ${normaliseDate(entryDate)}. Please open the period first.`);
     e.status = 400;
     e.code = 'PERIOD_NOT_OPEN';

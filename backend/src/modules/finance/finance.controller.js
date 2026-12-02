@@ -1,5 +1,10 @@
 import pool from "../../config/db.js";
 import { logAudit } from '../../services/AuditService.js';
+import { companyOf } from '../../shared/scope.js';
+import { hasRole } from '../../middlewares/auth.middleware.js';
+import {
+  periodKind, syncLockDate, createMonthlyPeriods, setChecklistItem, assertReadyToClose, REOPEN_ROLES,
+} from './services/periodClose.service.js';
 import {
   notIn, INVOICE_VOID, INVOICE_PAID, BILL_VOID, BILL_PAID,
 } from '../../shared/statusSets.js';
@@ -224,30 +229,37 @@ export const getInvoiceStats = async (req, res) => {
 // ── P0-04 FIX: Real bill stats ────────────────────────────────────────────────
 export const getBillStats = async (req, res) => {
   try {
-    const companyId = req.scope?.company_id ?? null;
-    const cFilter   = companyId != null ? ' AND company_id = $1' : '';
-    const params    = companyId != null ? [companyId] : [];
-    const rows = await safeRows(`
+    // 2 Dec 26 (Payables): "this year" was the CALENDAR year, "pending payment"
+    // and "overdue" counted bills nobody had approved (not payables yet — they
+    // are not in the ledger), and "paid this month" was bills whose row was
+    // last touched this month, at their gross. Now: the selected FY (fy_start /
+    // fy_end, default the current Indian FY), open = approved with a balance,
+    // and paid = what was actually paid against bills, by payment date.
+    const companyId = companyOf(req);
+    const isD = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || ''));
+    const now = new Date();
+    const fy0 = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
+    const fyStart = isD(req.query.fy_start) ? req.query.fy_start : `${fy0}-04-01`;
+    const fyEnd   = isD(req.query.fy_end)   ? req.query.fy_end   : `${fy0 + 1}-03-31`;
+    const { rows } = await pool.query(`
+      WITH b AS (SELECT * FROM bills WHERE deleted_at IS NULL AND ($1::int IS NULL OR company_id = $1)),
+           open AS (SELECT * FROM b WHERE LOWER(status) NOT IN ('draft','pending','rejected','paid','cancelled','void') AND balance > 0)
       SELECT
-        COUNT(*)                                                                             AS total,
-        COALESCE(SUM(total_amount)
-          FILTER (WHERE EXTRACT(YEAR FROM bill_date) = EXTRACT(YEAR FROM CURRENT_DATE)), 0) AS total_amount_ytd,
-        COUNT(*) FILTER (WHERE LOWER(status) IN ('pending','approved'))                     AS pending_count,
-        COALESCE(SUM(balance) FILTER (WHERE LOWER(status) IN ('pending','approved')), 0)    AS pending_amount,
-        COUNT(*) FILTER (WHERE LOWER(status) = 'pending')                                   AS awaiting_approval,
-        COUNT(*) FILTER (WHERE due_date < NOW()
-                           AND LOWER(status) NOT IN ('paid','cancelled','rejected'))         AS overdue_count,
-        COALESCE(SUM(balance) FILTER (WHERE due_date < NOW()
-                           AND LOWER(status) NOT IN ('paid','cancelled','rejected')), 0)    AS overdue_amount,
-        COUNT(*) FILTER (WHERE LOWER(status) = 'paid'
-                           AND EXTRACT(MONTH FROM updated_at) = EXTRACT(MONTH FROM CURRENT_DATE)
-                           AND EXTRACT(YEAR  FROM updated_at) = EXTRACT(YEAR  FROM CURRENT_DATE)) AS paid_month_count,
-        COALESCE(SUM(total_amount) FILTER (WHERE LOWER(status) = 'paid'
-                           AND EXTRACT(MONTH FROM updated_at) = EXTRACT(MONTH FROM CURRENT_DATE)
-                           AND EXTRACT(YEAR  FROM updated_at) = EXTRACT(YEAR  FROM CURRENT_DATE)), 0) AS paid_month_amount
-      FROM bills
-      WHERE deleted_at IS NULL${cFilter}
-    `, params);
+        (SELECT COUNT(*) FROM b WHERE bill_date BETWEEN $2 AND $3 AND LOWER(status) NOT IN ('draft','rejected','cancelled','void'))                   AS total,
+        (SELECT COALESCE(SUM(total_amount), 0) FROM b WHERE bill_date BETWEEN $2 AND $3 AND LOWER(status) NOT IN ('draft','rejected','cancelled','void')) AS total_amount_ytd,
+        (SELECT COUNT(*) FROM open)                                       AS pending_count,
+        (SELECT COALESCE(SUM(balance), 0) FROM open)                      AS pending_amount,
+        (SELECT COUNT(*) FROM b WHERE LOWER(status) = 'pending')          AS awaiting_approval,
+        (SELECT COUNT(*) FROM b WHERE LOWER(status) = 'draft')            AS draft_count,
+        (SELECT COUNT(*) FROM open WHERE due_date < CURRENT_DATE)         AS overdue_count,
+        (SELECT COALESCE(SUM(balance), 0) FROM open WHERE due_date < CURRENT_DATE) AS overdue_amount,
+        (SELECT COUNT(*) FROM open WHERE due_date BETWEEN CURRENT_DATE AND CURRENT_DATE + 7) AS due_week_count,
+        (SELECT COALESCE(SUM(balance), 0) FROM open WHERE due_date BETWEEN CURRENT_DATE AND CURRENT_DATE + 7) AS due_week_amount,
+        (SELECT COUNT(DISTINCT a.bill_id) FROM payment_allocations a JOIN payments p ON p.id = a.payment_id JOIN b ON b.id = a.bill_id
+          WHERE p.deleted_at IS NULL AND date_trunc('month', p.payment_date) = date_trunc('month', CURRENT_DATE)) AS paid_month_count,
+        (SELECT COALESCE(SUM(a.allocated_amount), 0) FROM payment_allocations a JOIN payments p ON p.id = a.payment_id JOIN b ON b.id = a.bill_id
+          WHERE p.deleted_at IS NULL AND date_trunc('month', p.payment_date) = date_trunc('month', CURRENT_DATE)) AS paid_month_amount
+    `, [companyId, fyStart, fyEnd]);
     const r = rows[0] || {};
     res.json({
       totalBills:       parseInt(r.total)            || 0,
@@ -259,6 +271,10 @@ export const getBillStats = async (req, res) => {
       overdueAmount:    parseFloat(r.overdue_amount) || 0,
       paidMonthCount:   parseInt(r.paid_month_count) || 0,
       paidMonthAmount:  parseFloat(r.paid_month_amount) || 0,
+      draftCount:       parseInt(r.draft_count) || 0,
+      dueWeekCount:     parseInt(r.due_week_count) || 0,
+      dueWeekAmount:    parseFloat(r.due_week_amount) || 0,
+      fyStart, fyEnd,
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -374,9 +390,13 @@ export const getPeriods = async (req, res) => {
     const companyId = req.scope?.company_id ?? null;
     const params = [];
     let where = '';
-    if (companyId != null) { params.push(companyId); where = ` WHERE company_id = $${params.length}`; }
+    if (companyId != null) { params.push(companyId); where = ` WHERE ap.company_id = $${params.length}`; }
+    // closed_by is a user id; the page showed the bare number.
     const result = await pool.query(
-      `SELECT * FROM accounting_periods${where} ORDER BY start_date DESC`,
+      `SELECT ap.*, u.name AS closed_by_name
+         FROM accounting_periods ap
+         LEFT JOIN users u ON u.id = ap.closed_by${where}
+        ORDER BY ap.start_date DESC`,
       params
     );
     res.json(result.rows);
@@ -385,91 +405,168 @@ export const getPeriods = async (req, res) => {
   }
 };
 
+// ── Period close / reopen (rebuilt 1 Dec 26) ─────────────────────────────────
+// Periods are the one control over posting dates — see periodClose.service.js.
+const userIdOf = (req) => req.user?.userId ?? req.user?.id ?? null;
+const sendErr = (res, err) => res.status(err.status || 500).json({ error: err.message, code: err.code });
+
+async function loadPeriod(id, companyId) {
+  const { rows: [p] } = await pool.query(
+    `SELECT * FROM accounting_periods WHERE id = $1 AND ($2::int IS NULL OR company_id = $2::int)`,
+    [id, companyId]);
+  return p || null;
+}
+
+async function draftCount(period, companyId) {
+  const { rows: [d] } = await pool.query(
+    `SELECT COUNT(*)::int AS n FROM journal_entries
+      WHERE status = 'draft' AND deleted_at IS NULL AND entry_date BETWEEN $1 AND $2
+        AND ($3::int IS NULL OR company_id = $3::int)`,
+    [period.start_date, period.end_date, companyId]);
+  return d.n;
+}
+
 export const closePeriod = async (req, res) => {
   try {
     const { id } = req.params;
-    const companyId = req.scope?.company_id ?? null;
+    const companyId = companyOf(req);
+    const period = await loadPeriod(id, companyId);
+    if (!period) return res.status(404).json({ error: 'Period not found.' });
+    if (period.status !== 'open') return res.status(409).json({ error: `This period is already ${period.status}.` });
 
-    const periodParams = [id];
-    let periodScope = '';
-    if (companyId != null) { periodParams.push(companyId); periodScope = ` AND company_id = $${periodParams.length}`; }
-    const { rows: periods } = await pool.query(
-      `SELECT * FROM accounting_periods WHERE id = $1 AND status = 'open'${periodScope}`,
-      periodParams
-    );
-    if (!periods.length) {
-      return res.status(404).json({ error: "Period not found or already closed" });
-    }
-    const period = periods[0];
-
-    // Refuse to close over an inconsistent ledger — everything in range must be posted or reversed first.
-    const draftParams = [period.start_date, period.end_date];
-    let draftScope = '';
-    if (companyId != null) { draftParams.push(companyId); draftScope = ` AND company_id = $${draftParams.length}`; }
-    const { rows: drafts } = await pool.query(
-      `SELECT COUNT(*) FROM journal_entries WHERE status = 'draft' AND entry_date BETWEEN $1 AND $2${draftScope}`,
-      draftParams
-    );
-    if (parseInt(drafts[0].count) > 0) {
-      return res.status(400).json({ error: `Cannot close period: ${drafts[0].count} draft journal entries exist within this period.` });
+    // A financial-year period is closed by the year-end close, which also posts
+    // the closing journal (P&L → retained earnings). Closing it here would
+    // lock the year without that entry.
+    if (periodKind(period) === 'year') {
+      return res.status(409).json({ code: 'USE_YEAR_END_CLOSE',
+        error: 'A financial year is closed with Year-End Close, which also posts the closing entry.' });
     }
 
-    const summaryParams = [period.start_date, period.end_date];
-    let summaryScope = '';
-    if (companyId != null) { summaryParams.push(companyId); summaryScope = ` AND je.company_id = $${summaryParams.length}`; }
-    const { rows: summary } = await pool.query(
-      `SELECT
-         COALESCE(SUM(jl.debit),0) AS total_debits,
-         COALESCE(SUM(jl.credit),0) AS total_credits,
-         SUM(CASE WHEN coa.account_type='Revenue' THEN jl.credit - jl.debit ELSE 0 END) -
-         SUM(CASE WHEN coa.account_type='Expense' THEN jl.debit - jl.credit ELSE 0 END) AS net_income
-       FROM journal_entries je
-       JOIN journal_lines jl ON jl.entry_id = je.id
-       JOIN chart_of_accounts coa ON coa.id = jl.account_id
-       WHERE je.status = 'posted' AND je.entry_date BETWEEN $1 AND $2${summaryScope}`,
-      summaryParams
-    );
+    const drafts = await draftCount(period, companyId);
+    if (drafts > 0) {
+      return res.status(409).json({ code: 'DRAFTS_IN_PERIOD',
+        error: `Cannot close: ${drafts} draft journal entr${drafts === 1 ? 'y is' : 'ies are'} dated in this period. Post or delete them first.` });
+    }
+    await assertReadyToClose(pool, period, 'month');
+
+    const { rows: [summary] } = await pool.query(
+      `SELECT COALESCE(SUM(jl.debit),0) AS total_debits, COALESCE(SUM(jl.credit),0) AS total_credits,
+              COALESCE(SUM(CASE WHEN LOWER(coa.account_type) IN ('revenue','income') THEN jl.credit - jl.debit ELSE 0 END), 0)
+            - COALESCE(SUM(CASE WHEN LOWER(coa.account_type) = 'expense' THEN jl.debit - jl.credit ELSE 0 END), 0) AS net_income
+         FROM journal_entries je
+         JOIN journal_lines jl ON jl.entry_id = je.id
+         JOIN chart_of_accounts coa ON coa.id = jl.account_id
+        WHERE je.status = 'posted' AND je.deleted_at IS NULL AND je.entry_date BETWEEN $1 AND $2
+          AND ($3::int IS NULL OR je.company_id = $3::int)`,
+      [period.start_date, period.end_date, companyId]);
     const periodSummary = {
-      total_debits: parseFloat(summary[0]?.total_debits) || 0,
-      total_credits: parseFloat(summary[0]?.total_credits) || 0,
-      net_income: parseFloat(summary[0]?.net_income) || 0,
+      total_debits: parseFloat(summary.total_debits) || 0,
+      total_credits: parseFloat(summary.total_credits) || 0,
+      net_income: parseFloat(summary.net_income) || 0,
     };
 
-    const result = await pool.query(
-      `UPDATE accounting_periods
-       SET status = 'closed', closed_by = $1, closed_at = NOW(), period_summary = $2
-       WHERE id = $3
-       RETURNING *`,
-      [req.user?.userId ?? req.user?.id ?? req.user?.email, JSON.stringify(periodSummary), id]
-    );
-    logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'Finance', recordId: id, recordType: 'accounting_period', action: 'close_period', oldData: period, newData: result.rows[0], req });
-    res.json(result.rows[0]);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+    const client = await pool.connect();
+    let closed, lockDate;
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query(
+        `UPDATE accounting_periods
+            SET status = 'closed', closed_by = $1, closed_at = NOW(), period_summary = $2
+          WHERE id = $3 AND status = 'open' RETURNING *`,
+        [userIdOf(req), JSON.stringify(periodSummary), id]);
+      closed = rows[0];
+      lockDate = await syncLockDate(client, period.company_id);
+      await client.query('COMMIT');
+    } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
+
+    logAudit({ userId: userIdOf(req), module: 'Finance', recordId: id, recordType: 'accounting_period', action: 'close_period', oldData: period, newData: closed, req });
+    res.json({ ...closed, lock_date: lockDate });
+  } catch (err) { sendErr(res, err); }
 };
 
 export const reopenPeriod = async (req, res) => {
   try {
     const { id } = req.params;
-    const companyId = req.scope?.company_id ?? null;
-    const params = [id];
-    let scope = '';
-    if (companyId != null) { params.push(companyId); scope = ` AND company_id = $${params.length}`; }
-    const result = await pool.query(
-      `UPDATE accounting_periods
-       SET status = 'open', closed_by = NULL, closed_at = NULL
-       WHERE id = $1 AND status = 'closed'${scope}
-       RETURNING *`,
-      params
-    );
-    if (!result.rows.length) {
-      return res.status(404).json({ error: 'Period not found or already open' });
+    const companyId = companyOf(req);
+    if (!hasRole(req, ...REOPEN_ROLES)) {
+      return res.status(403).json({ code: 'REOPEN_ROLE',
+        error: 'Only a Finance Manager or the Super Admin can reopen a closed period.' });
     }
-    res.json(result.rows[0]);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+    const reason = String(req.body?.reason || '').trim();
+    if (reason.length < 5) return res.status(422).json({ code: 'REASON_REQUIRED', error: 'Give a reason for reopening (at least 5 characters).' });
+
+    const period = await loadPeriod(id, companyId);
+    if (!period) return res.status(404).json({ error: 'Period not found.' });
+    if (period.status !== 'closed') return res.status(409).json({ error: 'This period is already open.' });
+
+    // A month inside a closed year stays closed while the year is closed.
+    const { rows: outer } = await pool.query(
+      `SELECT name FROM accounting_periods
+        WHERE company_id IS NOT DISTINCT FROM $1 AND id <> $2 AND status = 'closed'
+          AND start_date <= $3 AND end_date >= $4
+          AND (start_date < $3 OR end_date > $4)`,
+      [period.company_id, period.id, period.start_date, period.end_date]);
+    if (outer.length) {
+      return res.status(409).json({ code: 'OUTER_PERIOD_CLOSED',
+        error: `${outer[0].name} is closed and covers this period. Reopen ${outer[0].name} first.` });
+    }
+
+    const client = await pool.connect();
+    let reopened, lockDate;
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query(
+        `UPDATE accounting_periods
+            SET status = 'open', closed_by = NULL, closed_at = NULL,
+                reopened_by = $2, reopened_at = NOW(), reopen_reason = $3
+          WHERE id = $1 AND status = 'closed' RETURNING *`,
+        [id, userIdOf(req), reason]);
+      reopened = rows[0];
+      lockDate = await syncLockDate(client, period.company_id);
+      await client.query('COMMIT');
+    } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
+
+    // A reopened year keeps its closing journal; say so, because re-closing
+    // the year refuses until that journal is reversed.
+    let note = null;
+    if (periodKind(period) === 'year') {
+      const { rows: [je] } = await pool.query(
+        `SELECT entry_number FROM journal_entries
+          WHERE reference_type = 'year_end_close' AND entry_date = $1 AND status = 'posted' AND deleted_at IS NULL
+            AND company_id IS NOT DISTINCT FROM $2 LIMIT 1`, [period.end_date, period.company_id]);
+      if (je) note = `The year's closing entry ${je.entry_number} is still posted. Reverse it before closing the year again.`;
+    }
+    logAudit({ userId: userIdOf(req), module: 'Finance', recordId: id, recordType: 'accounting_period', action: 'reopen_period', oldData: period, newData: { ...reopened, reason }, req });
+    res.json({ ...reopened, lock_date: lockDate, note });
+  } catch (err) { sendErr(res, err); }
+};
+
+// POST /finance/periods/create-monthly { fy_start_year }
+export const createMonthlyPeriodsHandler = async (req, res) => {
+  try {
+    const companyId = companyOf(req);
+    if (companyId == null) return res.status(400).json({ error: 'No company in scope.' });
+    const created = await createMonthlyPeriods(pool, companyId, req.body?.fy_start_year);
+    logAudit({ userId: userIdOf(req), module: 'Finance', recordId: String(req.body?.fy_start_year), recordType: 'accounting_period', action: 'create_monthly_periods', oldData: null, newData: { created: created.map(p => p.name) }, req });
+    res.status(201).json({ created: created.length, periods: created });
+  } catch (err) { sendErr(res, err); }
+};
+
+// PUT /finance/periods/:id/checklist { item_id, done }
+export const saveChecklistItemHandler = async (req, res) => {
+  try {
+    let userName = null;
+    try {
+      const { rows: [u] } = await pool.query(`SELECT name FROM users WHERE id = $1`, [userIdOf(req)]);
+      userName = u?.name ?? null;
+    } catch { /* name is cosmetic */ }
+    const checklist = await setChecklistItem(pool, {
+      companyId: companyOf(req), periodId: req.params.id,
+      itemId: String(req.body?.item_id || ''), done: req.body?.done === true,
+      userId: userIdOf(req), userName,
+    });
+    res.json({ close_checklist: checklist });
+  } catch (err) { sendErr(res, err); }
 };
 
 // ── P1-02 + P2-02 FIX: Correct column names for chart_of_accounts ─────────────

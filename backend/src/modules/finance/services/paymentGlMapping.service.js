@@ -106,6 +106,51 @@ async function syncDisplayLinks(client, companyId, bankLedgers) {
 }
 
 /**
+ * A bank account's opening balance is posted when the account is added, to the
+ * ledger it maps to then — usually 1001, since the mapping names accounts that
+ * already exist. When Finance maps the account to a ledger, the opening moves
+ * with it: whatever the opening (and earlier moves) left in any other account
+ * is transferred to the mapped ledger by a posted journal, in the mapping's own
+ * transaction (01 Dec 26). Otherwise the bank's ledger balance would leave out
+ * its opening, and 1001 would carry it.
+ */
+async function moveOpeningBalances(client, companyId, bankLedgers, userId) {
+  const { postTwoLine, OPENING_EQUITY_CODE } = await import('./cashLedger.service.js');
+  const d = new Date();
+  const today = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  for (const [bankId, target] of Object.entries(bankLedgers)) {
+    const { rows } = await client.query(
+      `SELECT jl.account_id, SUM(jl.debit - jl.credit) AS net
+         FROM journal_lines jl JOIN journal_entries je ON je.id = jl.entry_id
+         JOIN chart_of_accounts c ON c.id = jl.account_id
+        WHERE je.company_id = $1 AND je.status = 'posted'
+          AND ((je.reference_type = 'bank_account' AND je.reference_id = $2)
+               OR (je.reference_type = 'bank_opening_move' AND je.reference_id LIKE $2 || ':%'))
+          AND c.code <> $3
+        GROUP BY jl.account_id
+       HAVING ABS(SUM(jl.debit - jl.credit)) > 0.004`,
+      [companyId, String(bankId), OPENING_EQUITY_CODE]);
+    let n = (await client.query(
+      `SELECT COUNT(*)::int AS n FROM journal_entries WHERE company_id = $1 AND reference_type = 'bank_opening_move' AND reference_id LIKE $2 || ':%'`,
+      [companyId, String(bankId)])).rows[0].n;
+    for (const r of rows) {
+      if (String(r.account_id) === String(target.id)) continue;
+      const net = parseFloat(r.net);
+      n += 1;
+      await postTwoLine(client, {
+        companyId, date: today, entryType: 'Journal',
+        referenceType: 'bank_opening_move', referenceId: `${bankId}:${n}`,
+        description: `Opening balance of bank account ${bankId} moved to its mapped ledger ${target.code}`,
+        // A debit opening sitting in the old account moves Dr target / Cr old.
+        debit:  net > 0 ? target : { id: r.account_id },
+        credit: net > 0 ? { id: r.account_id } : target,
+        amount: Math.abs(net), userId,
+      });
+    }
+  }
+}
+
+/**
  * Finance approves (or replaces) the mapping. Refuses anything that does not
  * validate. The mapping and the bank accounts' display links are written in ONE
  * transaction, the bank accounts locked while it is validated.
@@ -132,6 +177,7 @@ export async function setPaymentGlMapping(companyId, body, userId) {
        ON CONFLICT (company_id, module) DO UPDATE SET settings = EXCLUDED.settings, updated_at = NOW()`,
       [companyId, PAYMENT_GL_SETTINGS_MODULE, JSON.stringify(settings)]);
     await syncDisplayLinks(client, companyId, bankLedgers);
+    await moveOpeningBalances(client, companyId, bankLedgers, userId);
     await client.query('COMMIT');
     return { before: before[0]?.settings ?? null, mapping: await getPaymentGlMapping(companyId) };
   } catch (e) {

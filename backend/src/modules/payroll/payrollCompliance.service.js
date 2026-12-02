@@ -20,6 +20,16 @@ import { loadRules } from './statutoryRules.js';
 import { getMonthName, indianFinancialYear, periodEndDate, parseFinancialYear, oldRegimeDeductions, hraExemption } from './payrollEngine.js';
 import { PayrollHttpError, FINAL_STATUSES, todayIST, fetchPayrollSettings, previewEmployeePayslip } from './payroll.service.js';
 import { normalizeState } from './payrollEngine.js';
+import { consumeApproval } from '../finance/services/dailyPaymentRequest.service.js';
+
+/** The Daily Payment Request gate, its refusal as a payroll error. */
+export async function payrollGate(client, args) {
+  try { return await consumeApproval(client, args); }
+  catch (e) {
+    if (String(e.code || '').startsWith('PAYMENT_')) throw new PayrollHttpError(e.status, e.message, { code: e.code });
+    throw e;
+  }
+}
 
 const num = (v) => { const n = parseFloat(v); return Number.isFinite(n) ? n : 0; };
 const iso = (y, m, d) => `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
@@ -125,6 +135,8 @@ export async function recordRemittance({ company_id, kind, month, year, referenc
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    await payrollGate(client, { companyId: company_id, type: 'payroll_statutory', sourceId: `${kind}:${y}-${String(m).padStart(2, '0')}`,
+      amount: item.amount, reference: ref, userId, label: `${kind.toUpperCase()} for ${label}` });
     const { rows: accts } = await client.query(`
       SELECT DISTINCT ON (code) id, code FROM chart_of_accounts
        WHERE code = ANY($1) AND is_active = true AND (company_id = $2 OR company_id IS NULL)
@@ -405,6 +417,8 @@ export async function recordLoanPayout({ company_id, loan_id, reference, paid_on
        WHERE l.id = $1 AND e.company_id = $2 AND l.is_test = false FOR UPDATE OF l`, [parseInt(loan_id), company_id]);
     if (!loan) throw new PayrollHttpError(404, 'Loan not found');
     if (loan.disbursement_journal_id) throw new PayrollHttpError(409, 'The payout of this loan is already recorded');
+    await payrollGate(client, { companyId: company_id, type: 'employee_loan', sourceId: loan.id, amount: num(loan.principal_amount),
+      reference: ref, userId, label: `Employee ${loan.loan_type || 'loan'} #${loan.id}` });
     const creditCode = mapping.accounts.disbursement?.code || BANK_ACCOUNT;
     const { rows: accts } = await client.query(`
       SELECT DISTINCT ON (code) id, code FROM chart_of_accounts WHERE code = ANY($1) AND is_active = true AND (company_id = $2 OR company_id IS NULL)

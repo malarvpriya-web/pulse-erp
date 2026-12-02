@@ -1,1205 +1,721 @@
-import React, { useCallback, useMemo, useState } from 'react';
-import { IndianRupee } from 'lucide-react';
+/**
+ * Budget Management — rebuilt 1 Dec 26 after the page audit.
+ *
+ * Tabs
+ *   Budgets            every budget of the year: proposals (draft / submitted /
+ *                      rejected) and approved ones. Click a row to open it;
+ *                      create, edit line items, submit, approve, revise, clone.
+ *   Budget vs Actual   approved budgets against the posted ledger, by
+ *                      department and by expense account, with open POs.
+ *   Forecast           where each department ends the year at its recent pace.
+ *
+ * Removed: "vs Actuals" + "Variance Analysis" were the same comparison twice
+ * (now one tab that drills down); "Cash Flow Projection" treated the budget as
+ * money coming in — the real cash position is in Financial Reports → Cash Flow
+ * and the bank balances on the Finance Dashboard.
+ *
+ * Figures: GET /budgets (backend/src/modules/finance/services/budgetFigures.service.js).
+ * What each user may do comes back on each row (`allowed`) — the page never
+ * guesses from a role name.
+ */
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import {
+  IndianRupee, Plus, RefreshCw, Download, Wallet, Receipt, ShoppingCart, PiggyBank, AlertTriangle, Trash2, ExternalLink,
+} from 'lucide-react';
 import api from '@/services/api/client';
 import ConfirmDialog from '@/components/core/ConfirmDialog';
 import { usePageAccess } from '@/hooks/usePageAccess';
 import ReadOnlyBanner from '@/components/ReadOnlyBanner';
-import { PageHero, PageShell } from '@/components/pulse-ui';
+import { PageHero, PageShell, StatBand, Stat, RecordDialog, rowOpen } from '@/components/pulse-ui';
 
-const TAB_LIST = ['Budget List', 'vs Actuals', 'Forecast', 'Variance Analysis', 'Cash Flow Projection'];
+const TABS = ['Budgets', 'Budget vs Actual', 'Forecast'];
+const STATUS = {
+  draft:      { bg: '#f3f4f6', color: '#4b5563', label: 'Draft' },
+  submitted:  { bg: '#f5f3ff', color: '#6B3FDB', label: 'Waiting approval' },
+  approved:   { bg: '#dcfce7', color: '#15803d', label: 'Approved' },
+  rejected:   { bg: '#fee2e2', color: '#b91c1c', label: 'Rejected' },
+  closed:     { bg: '#e5e7eb', color: '#374151', label: 'Closed' },
+  superseded: { bg: '#f3f4f6', color: '#9ca3af', label: 'Replaced' },
+};
+const HEALTH = { over: '#dc2626', warning: '#b45309', ok: '#15803d', none: '#9ca3af' };
+const MONTHS = ['Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec', 'Jan', 'Feb', 'Mar'];
 
-function getCurrentFY() {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = now.getMonth() + 1;
-  return month >= 4 ? `${year}-${year + 1}` : `${year - 1}-${year}`;
+const inr = (v) => {
+  const n = Number(v) || 0, a = Math.abs(n), s = n < 0 ? '-' : '';
+  if (a >= 1e7) return `${s}₹${(a / 1e7).toFixed(2)} Cr`;
+  if (a >= 1e5) return `${s}₹${(a / 1e5).toFixed(2)} L`;
+  return `${s}₹${Math.round(a).toLocaleString('en-IN')}`;
+};
+const inrFull = (v) => `₹${(Number(v) || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+const pctTxt = (v) => (v == null ? '—' : `${Math.round(v)}%`);
+const fmtD = (v) => {
+  if (!v) return '—';
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? String(v) : d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' });
+};
+const errText = (e, fallback) => e?.response?.data?.error || fallback;
+const fyShort = (fy) => (/^\d{4}-\d{4}$/.test(fy || '') ? `${fy.slice(0, 4)}-${fy.slice(7)}` : fy);
+const fyOfLabel = (fy) => {
+  const s = Number(String(fy || '').slice(0, 4));
+  return { from: `${s}-04-01`, to: `${s + 1}-03-31` };
+};
+
+function downloadCsv(name, rows) {
+  const esc = (v) => { const s = v == null ? '' : String(v); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+  const blob = new Blob([rows.map(r => r.map(esc).join(',')).join('\n')], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
-function getFYOptions() {
-  const now = new Date();
-  const startYear = now.getMonth() + 1 >= 4 ? now.getFullYear() : now.getFullYear() - 1;
-  const options = [];
-  for (let y = startYear - 2; y <= startYear + 1; y++) {
-    options.push(`${y}-${y + 1}`);
-  }
-  return options;
+function Badge({ status }) {
+  const s = STATUS[String(status || '').toLowerCase()] || { bg: '#f3f4f6', color: '#6b7280', label: status || '—' };
+  return <span style={{ background: s.bg, color: s.color, borderRadius: 999, fontSize: 11.5, fontWeight: 700, padding: '3px 9px', whiteSpace: 'nowrap' }}>{s.label}</span>;
 }
 
-function formatINR(value) {
-  const amount = Number(value) || 0;
-  const abs = Math.abs(amount);
-  const sign = amount < 0 ? '-' : '';
-  if (abs >= 10000000) return `${sign}₹${(abs / 10000000).toFixed(2)} Cr`;
-  if (abs >= 100000) return `${sign}₹${(abs / 100000).toFixed(2)} L`;
-  return `${sign}₹${abs.toLocaleString('en-IN')}`;
-}
-
-function utilizationColor(pct) {
-  if (pct > 90) return '#dc2626';
-  if (pct > 75) return '#6d28d9';
-  return '#15803d';
-}
-
-function parseRevisionCount(budget) {
-  const match = String(budget?.name || '').match(/\[Rev\s+(\d+)\]/i);
-  if (match) return parseInt(match[1], 10) || 0;
-  return 0;
-}
-
-function getFYMonthRows(financialYear) {
-  const fyMatch = /^(\d{4})-(\d{4})$/.exec(String(financialYear || ''));
-  if (!fyMatch) return [];
-  const startYear = Number(fyMatch[1]);
-  const rows = [];
-  for (let i = 0; i < 12; i += 1) {
-    const date = new Date(startYear, 3 + i, 1);
-    rows.push({
-      key: `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`,
-      label: date.toLocaleString('en-IN', { month: 'short', year: 'numeric' }),
-      date,
-    });
-  }
-  return rows;
-}
-
-function normalizeForecastPayload(payload, fallbackFy, fallbackDepartment) {
-  return {
-    financial_year: payload?.financial_year || fallbackFy,
-    department: payload?.department || fallbackDepartment || 'All Departments',
-    as_of_date: payload?.as_of_date || new Date().toISOString().slice(0, 10),
-    total_budgeted: Number(payload?.total_budgeted) || 0,
-    actual_to_date: Number(payload?.actual_to_date) || 0,
-    last_3_month_trend_average: Number(payload?.last_3_month_trend_average) || 0,
-    projected_remaining_months: Array.isArray(payload?.projected_remaining_months) ? payload.projected_remaining_months : [],
-    projected_remaining_total: Number(payload?.projected_remaining_total) || 0,
-    annual_forecast: Number(payload?.annual_forecast) || 0,
-    forecast_variance_vs_budget: Number(payload?.forecast_variance_vs_budget) || 0,
-  };
-}
-
-function normalizeVariancePayload(payload, fallbackFy, fallbackDepartment) {
-  const rows = Array.isArray(payload?.rows) ? payload.rows : [];
-  return {
-    financial_year: payload?.financial_year || fallbackFy,
-    department: payload?.department || fallbackDepartment || 'All Departments',
-    rows: rows.map((row) => ({
-      ...row,
-      budget_amount: Number(row?.budget_amount) || 0,
-      actual_amount: Number(row?.actual_amount) || 0,
-      variance_amount: Number(row?.variance_amount) || 0,
-      variance_pct: Number(row?.variance_pct) || 0,
-      overspend_flag: Boolean(row?.overspend_flag),
-      root_cause_category: String(row?.root_cause_category || 'timing variance'),
-    })),
-  };
-}
-
-function normalizeCashflowPayload(payload, fallbackFy, fallbackDepartment) {
-  const metadata = payload?.metadata || {};
-  return {
-    financial_year: payload?.financial_year || fallbackFy,
-    department: payload?.department || fallbackDepartment || 'All Departments',
-    metadata: {
-      as_of_date: metadata?.as_of_date || new Date().toISOString().slice(0, 10),
-      opening_cash_balance: Number(metadata?.opening_cash_balance) || 0,
-      minimum_cash_balance: Number(metadata?.minimum_cash_balance) || 0,
-      assumptions: Array.isArray(metadata?.assumptions) ? metadata.assumptions : [],
-      total_budgeted: Number(metadata?.total_budgeted) || 0,
-      last_3_month_average_outflow: Number(metadata?.last_3_month_average_outflow) || 0,
-    },
-    monthly_projection: Array.isArray(payload?.monthly_projection)
-      ? payload.monthly_projection.map((row) => ({
-        ...row,
-        inflow: Number(row?.inflow) || 0,
-        outflow: Number(row?.outflow) || 0,
-        net_movement: Number(row?.net_movement) || 0,
-        net_cash_position: Number(row?.net_cash_position) || 0,
-      }))
-      : [],
-    alerts: Array.isArray(payload?.alerts)
-      ? payload.alerts.map((a) => ({
-        ...a,
-        net_cash_position: Number(a?.net_cash_position) || 0,
-        minimum_cash_balance: Number(a?.minimum_cash_balance) || 0,
-        shortfall: Number(a?.shortfall) || 0,
-      }))
-      : [],
-  };
-}
-
-function noticeStyle(type) {
-  if (type === 'success') return { marginBottom: 12, border: '1px solid #bbf7d0', background: '#f0fdf4', color: '#15803d', borderRadius: 10, padding: '10px 12px', fontSize: 13 };
-  if (type === 'error')   return { marginBottom: 12, border: '1px solid #fecaca', background: '#fef2f2', color: '#b91c1c', borderRadius: 10, padding: '10px 12px', fontSize: 13 };
-  return { marginBottom: 12, border: '1px solid #e9e4ff', background: '#f5f3ff', color: '#5b21b6', borderRadius: 10, padding: '10px 12px', fontSize: 13 };
-}
-
-function StatusBadge({ status }) {
-  const s = String(status || '').toLowerCase();
-  const map = {
-    draft:        { bg: '#f3f4f6', color: '#6b7280', label: 'Draft' },
-    submitted:    { bg: '#f5f3ff', color: '#6B3FDB', label: 'Submitted' },
-    under_review: { bg: '#ede9fe', color: '#6d28d9', label: 'Under Review' },
-    approved:     { bg: '#dcfce7', color: '#15803d', label: 'Approved' },
-    active:       { bg: '#dbeafe', color: '#1d4ed8', label: 'Active' },
-    closed:       { bg: '#f3f4f6', color: '#374151', label: 'Closed' },
-    rejected:     { bg: '#fee2e2', color: '#b91c1c', label: 'Rejected' },
-  };
-  const chosen = map[s] || { bg: '#f3f4f6', color: '#6b7280', label: status || 'Unknown' };
+function UsedBar({ pct, health }) {
+  const color = HEALTH[health] || HEALTH.ok;
   return (
-    <span style={{ background: chosen.bg, color: chosen.color, borderRadius: 999, fontSize: 12, fontWeight: 700, padding: '4px 10px', textTransform: 'capitalize' }}>
-      {chosen.label}
-    </span>
-  );
-}
-
-function DeptSelect({ value, onChange, departments, placeholder = 'All Departments', width = 180 }) {
-  return (
-    <select value={value} onChange={(e) => onChange(e.target.value)} style={{ ...inputStyle, width }}>
-      <option value="">{placeholder}</option>
-      {departments.map((d) => <option key={d} value={d}>{d}</option>)}
-    </select>
-  );
-}
-
-function FYSelect({ value, onChange, fyOptions, width = 140 }) {
-  return (
-    <select value={value} onChange={(e) => onChange(e.target.value)} style={{ ...inputStyle, width }}>
-      {fyOptions.map((fy) => <option key={fy} value={fy}>{fy}</option>)}
-    </select>
-  );
-}
-
-function NewBudgetModal({ onClose, onSave, saving, departments, fyOptions, initial = null }) {
-  const isEdit = initial !== null;
-  const [form, setForm] = useState({
-    name:           initial?.name           || '',
-    financial_year: initial?.financial_year || getCurrentFY(),
-    department:     initial?.department     || '',
-    budget_type:    initial?.budget_type    || 'annual',
-    total_amount:   initial ? String(initial.total_amount ?? '') : '',
-    notes:          initial?.notes          || '',
-  });
-
-  const canSave = form.name.trim() && form.financial_year.trim() && form.department.trim() && String(form.total_amount).trim();
-
-  return (
-    <div style={{ position: 'fixed', inset: 0, background: 'rgba(17,24,39,0.45)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-      <div style={{ width: 620, maxWidth: '94vw', background: '#fff', borderRadius: 16, border: '1px solid #e9e4ff', overflow: 'hidden' }}>
-        <div style={{ padding: '14px 18px', borderBottom: '1px solid #e9e4ff', background: '#f5f3ff', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <div style={{ fontSize: 16, fontWeight: 700, color: '#1f2937' }}>{isEdit ? 'Edit Budget' : 'New Budget'}</div>
-          <button onClick={onClose} style={{ border: 'none', background: 'transparent', cursor: 'pointer', fontSize: 22, color: '#6b7280', lineHeight: 1 }}>×</button>
-        </div>
-
-        <div style={{ padding: 18, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-          <div style={{ gridColumn: '1 / -1' }}>
-            <label style={labelStyle}>Budget Name</label>
-            <input value={form.name} onChange={(e) => setForm((p) => ({ ...p, name: e.target.value }))} style={inputStyle} placeholder="e.g. Marketing FY 2026-2027" />
-          </div>
-          <div>
-            <label style={labelStyle}>Financial Year</label>
-            <select
-              value={form.financial_year}
-              onChange={(e) => setForm((p) => ({ ...p, financial_year: e.target.value }))}
-              style={{ ...inputStyle, ...(isEdit ? { opacity: 0.6, cursor: 'not-allowed' } : {}) }}
-              disabled={isEdit}
-            >
-              {fyOptions.map((fy) => <option key={fy} value={fy}>{fy}</option>)}
-            </select>
-          </div>
-          <div>
-            <label style={labelStyle}>Department</label>
-            <select value={form.department} onChange={(e) => setForm((p) => ({ ...p, department: e.target.value }))} style={inputStyle}>
-              <option value="">Select Department</option>
-              {departments.map((d) => <option key={d} value={d}>{d}</option>)}
-            </select>
-          </div>
-          <div>
-            <label style={labelStyle}>Budget Type</label>
-            <select value={form.budget_type} onChange={(e) => setForm((p) => ({ ...p, budget_type: e.target.value }))} style={inputStyle}>
-              <option value="annual">Annual</option>
-              <option value="quarterly">Quarterly</option>
-              <option value="monthly">Monthly</option>
-              <option value="project">Project</option>
-              <option value="ad_hoc">Ad-hoc</option>
-            </select>
-          </div>
-          <div>
-            <label style={labelStyle}>Total Amount (₹)</label>
-            <input type="number" value={form.total_amount} onChange={(e) => setForm((p) => ({ ...p, total_amount: e.target.value }))} style={inputStyle} placeholder="0" min="0" />
-          </div>
-          <div style={{ gridColumn: '1 / -1' }}>
-            <label style={labelStyle}>Notes</label>
-            <textarea rows={3} value={form.notes} onChange={(e) => setForm((p) => ({ ...p, notes: e.target.value }))} style={{ ...inputStyle, resize: 'vertical' }} placeholder="Optional notes" />
-          </div>
-        </div>
-
-        <div style={{ padding: '14px 18px', borderTop: '1px solid #e9e4ff', display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
-          <button onClick={onClose} style={secondaryBtn}>Cancel</button>
-          <button
-            onClick={() => onSave(form)}
-            disabled={!canSave || saving}
-            style={{ ...primaryBtn, opacity: !canSave || saving ? 0.6 : 1, cursor: !canSave || saving ? 'not-allowed' : 'pointer' }}
-          >
-            {saving ? 'Saving...' : isEdit ? 'Save Changes' : 'Save Budget'}
-          </button>
-        </div>
+    <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 140 }}>
+      <div style={{ flex: 1, height: 7, borderRadius: 999, background: '#ede9fe', overflow: 'hidden' }}>
+        <div style={{ width: `${Math.min(Number(pct) || 0, 100)}%`, height: '100%', background: color }} />
       </div>
+      <span style={{ fontSize: 12, fontWeight: 700, color, minWidth: 38, textAlign: 'right' }}>{pctTxt(pct)}</span>
     </div>
   );
 }
 
-export default function BudgetManagement() {
-  const { readOnly } = usePageAccess();
-  const fyOptions = useMemo(() => getFYOptions(), []);
+function Notice({ tone = 'info', children }) {
+  const t = { success: ['#f0fdf4', '#bbf7d0', '#15803d'], error: ['#fef2f2', '#fecaca', '#b91c1c'], warn: ['#fffbeb', '#fde68a', '#92400e'], info: ['#f5f3ff', '#e9e4ff', '#5b21b6'] }[tone];
+  return <div style={{ marginBottom: 12, border: `1px solid ${t[1]}`, background: t[0], color: t[2], borderRadius: 10, padding: '10px 12px', fontSize: 13, lineHeight: 1.45 }}>{children}</div>;
+}
 
-  // Role check: only these roles can approve/reject budgets
-  const canApprove = useMemo(() => {
-    const role = localStorage.getItem('role');
-    return ['admin', 'super_admin', 'finance_admin', 'cfo', 'manager'].includes(role);
-  }, []);
+// ── Small reason prompt (reject / revise) ───────────────────────────────────
+function ReasonDialog({ title, label, confirmLabel, danger, onConfirm, onClose, busy }) {
+  const [text, setText] = useState('');
+  return (
+    <RecordDialog title={title} onClose={onClose} width={460}
+      actions={<>
+        <button className="pulse-btn-secondary" onClick={onClose}>Cancel</button>
+        <button className="pulse-btn-primary" disabled={!text.trim() || busy} onClick={() => onConfirm(text.trim())}
+          style={danger ? { background: '#dc2626', borderColor: '#dc2626' } : undefined}>{busy ? 'Saving…' : confirmLabel}</button>
+      </>}>
+      <label style={lbl}>{label}</label>
+      <textarea autoFocus rows={3} value={text} onChange={e => setText(e.target.value)} style={{ ...inp, resize: 'vertical' }} />
+    </RecordDialog>
+  );
+}
 
-  const [activeTab, setActiveTab]   = useState(0);
-  const [globalFY, setGlobalFY]     = useState(getCurrentFY);   // shared across all tabs
-  const [loading, setLoading]       = useState(false);
-  const [saving, setSaving]         = useState(false);
-  const [budgets, setBudgets]       = useState([]);
-  const [departments, setDepartments] = useState([]);
-  const [showModal, setShowModal]   = useState(false);
-  const [editBudget, setEditBudget] = useState(null);           // null = create, object = edit
-  const [notice, setNotice]         = useState({ msg: '', type: '' });
-  const [reviseModal, setReviseModal] = useState({ open: false, id: null, reason: '' });
+// ── Create / edit form ───────────────────────────────────────────────────────
+function BudgetForm({ initial, meta, departments, defaultFy, onClose, onSaved }) {
+  const isEdit = !!initial?.id;
+  const [f, setF] = useState(() => ({
+    name: initial?.name || '',
+    financial_year: initial?.financial_year || defaultFy,
+    department: initial?.department || '',
+    alert_pct: String(initial?.alert_pct ?? 90),
+    notes: initial?.notes || '',
+    total_amount: initial?.total_amount != null ? String(initial.total_amount) : '',
+    lines: (initial?.lines || []).map(l => ({
+      account_id: l.account_id || '', description: l.description || '',
+      q1: String(Number(l.q1_amount) || 0), q2: String(Number(l.q2_amount) || 0), q3: String(Number(l.q3_amount) || 0), q4: String(Number(l.q4_amount) || 0),
+    })),
+  }));
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState('');
+  const set = (k, v) => setF(p => ({ ...p, [k]: v }));
+  const setLine = (i, k, v) => setF(p => ({ ...p, lines: p.lines.map((l, j) => (j === i ? { ...l, [k]: v } : l)) }));
+  const addLine = () => setF(p => ({ ...p, lines: [...p.lines, { account_id: '', description: '', q1: '0', q2: '0', q3: '0', q4: '0' }] }));
+  const delLine = (i) => setF(p => ({ ...p, lines: p.lines.filter((_, j) => j !== i) }));
+  const lineTotal = (l) => ['q1', 'q2', 'q3', 'q4'].reduce((s, k) => s + (Number(l[k]) || 0), 0);
+  const total = f.lines.length ? f.lines.reduce((s, l) => s + lineTotal(l), 0) : Number(f.total_amount) || 0;
+  const hasCc = !f.department || (meta?.departments_with_cost_centres || []).some(d => d.toLowerCase() === f.department.toLowerCase());
+  const usedAccounts = new Set(f.lines.map(l => l.account_id).filter(Boolean));
 
-  const [actualsLoading, setActualsLoading] = useState(false);
-  const [actualsData, setActualsData]       = useState(null);
-  const [actualsFilters, setActualsFilters] = useState({ department: '' });
-
-  const [forecastLoading, setForecastLoading] = useState(false);
-  const [forecastNotice, setForecastNotice]   = useState('');
-  const [forecastData, setForecastData]       = useState(() => normalizeForecastPayload(null, getCurrentFY(), 'All Departments'));
-
-  const [varianceLoading, setVarianceLoading]       = useState(false);
-  const [varianceNotice, setVarianceNotice]         = useState('');
-  const [varianceData, setVarianceData]             = useState(() => normalizeVariancePayload(null, getCurrentFY(), 'All Departments'));
-  const [selectedVarianceRow, setSelectedVarianceRow] = useState(null);
-
-  const [cashflowLoading, setCashflowLoading] = useState(false);
-  const [cashflowNotice, setCashflowNotice]   = useState('');
-  const [cashflowData, setCashflowData]       = useState(() => normalizeCashflowPayload(null, getCurrentFY(), 'All Departments'));
-
-  // Per-tab filters (financial_year is now globalFY — shared)
-  const [filters, setFilters]               = useState({ department: '', status: '' });
-  const [forecastFilters, setForecastFilters]   = useState({ department: '' });
-  const [varianceFilters, setVarianceFilters]   = useState({ department: '' });
-  const [cashflowFilters, setCashflowFilters]   = useState({ department: '', opening_cash_balance: '0', minimum_cash_balance: '0' });
-  const [pendingHandleDeleteBudget, setPendingHandleDeleteBudget] = useState(null);
-
-  // Load departments once
-  React.useEffect(() => {
-    api.get('/orgchart/departments').then((res) => {
-      const raw = res.data?.data || res.data || [];
-      const list = Array.isArray(raw) ? raw.map((d) => d.department || d.name || d).filter(Boolean) : [];
-      setDepartments([...new Set(list)].sort());
-    }).catch(() => {});
-  }, []);
-
-  const loadBudgets = useCallback(async () => {
-    setLoading(true);
-    const params = {
-      financial_year: globalFY || undefined,
-      department: filters.department || undefined,
-      status: filters.status || undefined,
-    };
-    const [result] = await Promise.allSettled([api.get('/budgets', { params })]);
-    if (result.status === 'fulfilled' && Array.isArray(result.value?.data)) {
-      setBudgets(result.value.data);
-      setNotice({ msg: '', type: '' });
-    } else {
-      setBudgets([]);
-      setNotice({ msg: '', type: '' });
-    }
-    setLoading(false);
-  }, [filters.department, filters.status, globalFY]);
-
-  React.useEffect(() => {
-    loadBudgets();
-  }, [loadBudgets]);
-
-  const loadActuals = useCallback(async () => {
-    setActualsLoading(true);
-    const [result] = await Promise.allSettled([
-      api.get('/budgets/report/vs-actuals', {
-        params: {
-          financial_year: globalFY || undefined,
-          department: actualsFilters.department || undefined,
-        },
-      }),
-    ]);
-    setActualsData(result.status === 'fulfilled' ? (result.value?.data ?? null) : null);
-    setActualsLoading(false);
-  }, [actualsFilters.department, globalFY]);
-
-  React.useEffect(() => {
-    if (activeTab === 1) loadActuals();
-  }, [activeTab, loadActuals]);
-
-  const loadForecast = useCallback(async () => {
-    setForecastLoading(true);
-    const [result] = await Promise.allSettled([
-      api.get('/budgets/forecast', {
-        params: { financial_year: globalFY || undefined, department: forecastFilters.department || undefined },
-      }),
-    ]);
-    setForecastData(normalizeForecastPayload(
-      result.status === 'fulfilled' ? result.value?.data : null,
-      globalFY, forecastFilters.department || 'All Departments',
-    ));
-    setForecastNotice('');
-    setForecastLoading(false);
-  }, [forecastFilters.department, globalFY]);
-
-  React.useEffect(() => {
-    if (activeTab === 2) loadForecast();
-  }, [activeTab, loadForecast]);
-
-  const loadVarianceAnalysis = useCallback(async () => {
-    setVarianceLoading(true);
-    const [result] = await Promise.allSettled([
-      api.get('/budgets/variance-analysis', {
-        params: { financial_year: globalFY || undefined, department: varianceFilters.department || undefined },
-      }),
-    ]);
-    setVarianceData(normalizeVariancePayload(
-      result.status === 'fulfilled' ? result.value?.data : null,
-      globalFY, varianceFilters.department || 'All Departments',
-    ));
-    setVarianceNotice('');
-    setVarianceLoading(false);
-  }, [varianceFilters.department, globalFY]);
-
-  React.useEffect(() => {
-    if (activeTab === 3) {
-      setSelectedVarianceRow(null);
-      loadVarianceAnalysis();
-    }
-  }, [activeTab, loadVarianceAnalysis]);
-
-  const loadCashflowProjection = useCallback(async () => {
-    setCashflowLoading(true);
-    const params = {
-      financial_year: globalFY || undefined,
-      department: cashflowFilters.department || undefined,
-      opening_cash_balance: cashflowFilters.opening_cash_balance === '' ? undefined : cashflowFilters.opening_cash_balance,
-      minimum_cash_balance: cashflowFilters.minimum_cash_balance === '' ? undefined : cashflowFilters.minimum_cash_balance,
-    };
-    const [result] = await Promise.allSettled([api.get('/budgets/cashflow-projection', { params })]);
-    setCashflowData(normalizeCashflowPayload(
-      result.status === 'fulfilled' ? result.value?.data : null,
-      globalFY, cashflowFilters.department || 'All Departments',
-    ));
-    setCashflowNotice('');
-    setCashflowLoading(false);
-  }, [cashflowFilters.department, cashflowFilters.minimum_cash_balance, cashflowFilters.opening_cash_balance, globalFY]);
-
-  React.useEffect(() => {
-    if (activeTab === 4) loadCashflowProjection();
-  }, [activeTab, loadCashflowProjection]);
-
-  const listRows = useMemo(() => {
-    return budgets.map((b) => ({
-      ...b,
-      revision_count: parseRevisionCount(b),
-      total_amount_num: Number(b.total_amount) || 0,
-      total_actual_num: Number(b.total_actual) || 0,
-      utilization_pct_num: Math.max(0, Number(b.utilization_pct) || 0),
-    }));
-  }, [budgets]);
-
-  const kpi = useMemo(() => {
-    const total      = listRows.length;
-    const allocated  = listRows.reduce((s, r) => s + r.total_amount_num, 0);
-    const utilized   = listRows.reduce((s, r) => s + r.total_actual_num, 0);
-    const overBudget = listRows.filter((r) => r.utilization_pct_num > 100).length;
-    return { total, allocated, utilized, overBudget };
-  }, [listRows]);
-
-  const forecastRows = useMemo(() => {
-    const rows = getFYMonthRows(forecastData.financial_year);
-    if (rows.length === 0) return [];
-
-    const projectedMap = new Map();
-    forecastData.projected_remaining_months.forEach((item) => {
-      const monthDate = new Date(`${item.month} 01`);
-      if (!Number.isNaN(monthDate.getTime())) {
-        const key = `${monthDate.getFullYear()}-${String(monthDate.getMonth() + 1).padStart(2, '0')}`;
-        projectedMap.set(key, Number(item.projected_amount) || 0);
-      }
-    });
-
-    const asOf = new Date(forecastData.as_of_date);
-    const asOfMonthKey = Number.isNaN(asOf.getTime()) ? null : `${asOf.getFullYear()}-${String(asOf.getMonth() + 1).padStart(2, '0')}`;
-    const elapsedMonths = Math.max(1, rows.filter((row) => !asOfMonthKey || row.key <= asOfMonthKey).length);
-    const estimatedActualPerMonth = forecastData.actual_to_date > 0 ? forecastData.actual_to_date / elapsedMonths : 0;
-
-    return rows.map((row) => {
-      const isPastOrCurrent = !asOfMonthKey || row.key <= asOfMonthKey;
-      return { month: row.label, actual: isPastOrCurrent ? estimatedActualPerMonth : 0, projected: projectedMap.get(row.key) || 0 };
-    });
-  }, [forecastData]);
-
-  // Handles both create (showModal) and edit (editBudget) flows
-  async function handleSaveBudget(formData) {
+  async function save() {
+    setErr('');
+    if (!f.department) return setErr('Pick a department.');
+    if (f.lines.some(l => !l.account_id)) return setErr('Every line needs an expense account.');
     setSaving(true);
-    if (editBudget) {
-      const payload = {
-        name: formData.name,
-        department: formData.department,
-        budget_type: formData.budget_type,
-        total_amount: Number(formData.total_amount),
-        notes: formData.notes,
-      };
-      const [result] = await Promise.allSettled([api.put(`/budgets/${editBudget.id}`, payload)]);
-      setSaving(false);
-      if (result.status === 'fulfilled') {
-        setEditBudget(null);
-        setNotice({ msg: 'Budget updated successfully.', type: 'success' });
-        loadBudgets();
-      } else {
-        setNotice({ msg: result.reason?.response?.data?.error || 'Unable to update budget.', type: 'error' });
-      }
-    } else {
-      const payload = { ...formData, total_amount: Number(formData.total_amount), line_items: [] };
-      const [result] = await Promise.allSettled([api.post('/budgets', payload)]);
-      setSaving(false);
-      if (result.status === 'fulfilled') {
-        setShowModal(false);
-        setNotice({ msg: 'Budget created successfully.', type: 'success' });
-        loadBudgets();
-      } else {
-        setNotice({ msg: result.reason?.response?.data?.error || 'Unable to create budget right now.', type: 'error' });
-      }
-    }
-  }
-
-  async function handleDeleteBudget() {
-    if (!pendingHandleDeleteBudget) return;
-    const budgetId = pendingHandleDeleteBudget;
-    setPendingHandleDeleteBudget(null);
-    const [result] = await Promise.allSettled([api.delete(`/budgets/${budgetId}`)]);
-    if (result.status === 'fulfilled') {
-      setNotice({ msg: 'Budget deleted.', type: 'success' });
-      loadBudgets();
-    } else {
-      setNotice({ msg: result.reason?.response?.data?.error || 'Unable to delete budget.', type: 'error' });
-    }
-  }
-
-  async function handleCloneNextFY(budget) {
-    const parts = String(budget.financial_year || '').split('-').map(Number);
-    if (parts.length < 2 || !parts[1]) {
-      setNotice({ msg: 'Cannot determine next FY from this budget.', type: 'error' });
-      return;
-    }
-    const nextFY   = `${parts[1]}-${parts[1] + 1}`;
-    const baseName = String(budget.name || '').replace(/\s*\[Rev\s*\d+\]/i, '').replace(/\s*\(Clone\)\s*$/i, '').trim();
-    const payload  = {
-      name:           `${baseName} (Clone)`,
-      financial_year: nextFY,
-      department:     budget.department,
-      budget_type:    budget.budget_type,
-      total_amount:   Number(budget.total_amount),
-      notes:          `Cloned from FY ${budget.financial_year} (Budget ID: ${budget.id})`,
-      line_items:     [],
+    const body = {
+      name: f.name, financial_year: f.financial_year, department: f.department, notes: f.notes,
+      alert_pct: Number(f.alert_pct), lines: f.lines.map(l => ({ ...l, q1: Number(l.q1) || 0, q2: Number(l.q2) || 0, q3: Number(l.q3) || 0, q4: Number(l.q4) || 0 })),
+      total_amount: f.lines.length ? undefined : Number(f.total_amount) || 0,
     };
-    const [result] = await Promise.allSettled([api.post('/budgets', payload)]);
-    if (result.status === 'fulfilled') {
-      setNotice({ msg: `Cloned as draft for FY ${nextFY}.`, type: 'success' });
-      loadBudgets();
-    } else {
-      setNotice({ msg: result.reason?.response?.data?.error || 'Unable to clone budget.', type: 'error' });
+    try {
+      const r = isEdit ? await api.put(`/budgets/${initial.id}`, body) : await api.post('/budgets', body);
+      onSaved(r.data, isEdit ? 'Budget saved.' : 'Budget created as a draft. Submit it for approval when it is ready.');
+    } catch (e) {
+      setErr(errText(e, 'Could not save the budget.'));
+    } finally {
+      setSaving(false);
     }
   }
-
-  async function handleWorkflowAction(budgetId, action) {
-    const [result] = await Promise.allSettled([
-      api.post('/budgets/approval-workflow', { budget_id: budgetId, action }),
-    ]);
-    if (result.status === 'fulfilled') {
-      setNotice({ msg: `Budget ${action} successful.`, type: 'success' });
-      loadBudgets();
-    } else {
-      setNotice({ msg: result.reason?.response?.data?.error || `Unable to perform: ${action}.`, type: 'error' });
-    }
-  }
-
-  async function handleRevise(budgetId) {
-    setReviseModal({ open: true, id: budgetId, reason: '' });
-  }
-
-  async function confirmRevise() {
-    const { id, reason } = reviseModal;
-    setReviseModal({ open: false, id: null, reason: '' });
-    if (!id) return;
-    const [result] = await Promise.allSettled([api.post(`/budgets/${id}/revise`, { revision_reason: reason })]);
-    if (result.status === 'fulfilled') {
-      setNotice({ msg: 'Budget revision created as draft.', type: 'success' });
-      loadBudgets();
-    } else {
-      setNotice({ msg: result.reason?.response?.data?.error || 'Unable to create revision.', type: 'error' });
-    }
-  }
-
-  const isFiltered = filters.department || filters.status || globalFY !== getCurrentFY();
 
   return (
-    <PageShell dock={
-      <PageHero
-        icon={IndianRupee}
-        eyebrow="Finance"
-        title="Budget Management"
-        subtitle="Finance budget controls and approval actions"
-      />
-    }>
-
-      {readOnly && <ReadOnlyBanner />}
-
-      <ConfirmDialog
-        open={!!pendingHandleDeleteBudget}
-        title="Delete Budget"
-        message="Delete this draft budget? This cannot be undone."
-        confirmLabel="Delete"
-        variant="danger"
-        onConfirm={handleDeleteBudget}
-        onCancel={() => setPendingHandleDeleteBudget(null)}
-      />
-
-      {reviseModal.open && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.4)', zIndex: 9999, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-          <div style={{ background: '#fff', borderRadius: 12, padding: 24, width: 400, boxShadow: '0 8px 32px rgba(0,0,0,0.2)' }}>
-            <h3 style={{ margin: '0 0 12px', fontSize: 16, fontWeight: 700 }}>Budget Revision Reason</h3>
-            <textarea
-              autoFocus
-              rows={3}
-              style={{ width: '100%', borderRadius: 8, border: '1px solid #d1d5db', padding: '8px 12px', fontSize: 13, resize: 'vertical' }}
-              placeholder="Enter reason for revision..."
-              value={reviseModal.reason}
-              onChange={e => setReviseModal(m => ({ ...m, reason: e.target.value }))}
-            />
-            <div style={{ display: 'flex', gap: 8, marginTop: 16, justifyContent: 'flex-end' }}>
-              <button onClick={() => setReviseModal({ open: false, id: null, reason: '' })} style={{ padding: '8px 16px', borderRadius: 8, border: '1px solid #d1d5db', background: 'transparent', cursor: 'pointer' }}>Cancel</button>
-              <button onClick={confirmRevise} style={{ padding: '8px 16px', borderRadius: 8, border: 'none', background: '#6B3FDB', color: '#fff', fontWeight: 600, cursor: 'pointer' }}>Revise</button>
-            </div>
-          </div>
+    <RecordDialog title={isEdit ? `Edit budget${initial.revision_no ? ` — revision ${initial.revision_no}` : ''}` : 'New budget'}
+      subtitle="One budget per department per financial year. Split it into expense-account lines to track each account."
+      onClose={onClose} width={900}
+      actions={<>
+        <span style={{ marginRight: 'auto', fontSize: 13, color: '#374151' }}>Total: <strong>{inrFull(total)}</strong></span>
+        <button className="pulse-btn-secondary" onClick={onClose}>Cancel</button>
+        <button className="pulse-btn-primary" onClick={save} disabled={saving}>{saving ? 'Saving…' : isEdit ? 'Save changes' : 'Create draft'}</button>
+      </>}>
+      {err && <Notice tone="error">{err}</Notice>}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12 }}>
+        <div>
+          <label style={lbl}>Department *</label>
+          <select value={f.department} onChange={e => set('department', e.target.value)} style={inp} disabled={isEdit && !!initial.revision_of}>
+            <option value="">Select department…</option>
+            {departments.map(d => <option key={d} value={d}>{d}</option>)}
+          </select>
         </div>
+        <div>
+          <label style={lbl}>Financial year *</label>
+          <select value={f.financial_year} onChange={e => set('financial_year', e.target.value)} style={inp} disabled={isEdit}>
+            {(meta?.fy_options || [defaultFy]).map(fy => <option key={fy} value={fy}>{fyShort(fy)}</option>)}
+          </select>
+        </div>
+        <div>
+          <label style={lbl}>Budget name</label>
+          <input value={f.name} onChange={e => set('name', e.target.value)} style={inp} placeholder={f.department ? `${f.department} FY ${fyShort(f.financial_year)}` : 'e.g. Production FY 2026-27'} />
+        </div>
+        <div>
+          <label style={lbl}>Alert Finance at (% used)</label>
+          <input type="number" min="1" max="100" value={f.alert_pct} onChange={e => set('alert_pct', e.target.value)} style={inp} />
+        </div>
+      </div>
+      {!hasCc && (
+        <Notice tone="warn">
+          <strong>{f.department}</strong> has no cost centre yet, so no spend can be matched to this budget.
+          Add one under Accounting → Cost Centres with this department, and tag vouchers and bills with it.
+        </Notice>
       )}
 
+      <div style={{ marginTop: 16, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+        <div style={{ fontSize: 13, fontWeight: 700, color: '#1f2937' }}>Line items <span style={{ fontWeight: 400, color: '#6b7280' }}>(optional — by expense account, per quarter)</span></div>
+        <button className="pulse-btn-secondary" onClick={addLine}><Plus size={13} /> Add line</button>
+      </div>
+      {f.lines.length === 0 ? (
+        <div style={{ marginTop: 10, maxWidth: 260 }}>
+          <label style={lbl}>Total amount (₹) *</label>
+          <input type="number" min="0" value={f.total_amount} onChange={e => set('total_amount', e.target.value)} style={inp} placeholder="0" />
+          <div style={{ fontSize: 11.5, color: '#6b7280', marginTop: 4 }}>Without lines the budget is spread evenly over 12 months.</div>
+        </div>
+      ) : (
+        <div style={{ overflowX: 'auto', marginTop: 10 }}>
+          <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 760 }}>
+            <thead><tr style={{ background: '#f9f8ff' }}>
+              {['Expense account', 'Description', 'Q1 Apr–Jun', 'Q2 Jul–Sep', 'Q3 Oct–Dec', 'Q4 Jan–Mar', 'Year', ''].map(h => <th key={h} style={thS}>{h}</th>)}
+            </tr></thead>
+            <tbody>
+              {f.lines.map((l, i) => (
+                <tr key={i} style={{ borderTop: '1px solid #f3f4f6' }}>
+                  <td style={{ padding: 4, minWidth: 200 }}>
+                    <select value={l.account_id} onChange={e => setLine(i, 'account_id', e.target.value)} style={inp}>
+                      <option value="">Select account…</option>
+                      {(meta?.accounts || []).map(a => (
+                        <option key={a.id} value={a.id} disabled={usedAccounts.has(a.id) && a.id !== l.account_id}>{a.code} · {a.name}</option>
+                      ))}
+                    </select>
+                  </td>
+                  <td style={{ padding: 4 }}><input value={l.description} onChange={e => setLine(i, 'description', e.target.value)} style={inp} placeholder="Optional" /></td>
+                  {['q1', 'q2', 'q3', 'q4'].map(k => (
+                    <td key={k} style={{ padding: 4, width: 110 }}><input type="number" min="0" value={l[k]} onChange={e => setLine(i, k, e.target.value)} style={{ ...inp, textAlign: 'right' }} /></td>
+                  ))}
+                  <td style={{ padding: '4px 8px', textAlign: 'right', fontSize: 13, fontWeight: 600, whiteSpace: 'nowrap' }}>{inr(lineTotal(l))}</td>
+                  <td style={{ padding: 4 }}><button onClick={() => delLine(i)} title="Remove line" style={iconBtn}><Trash2 size={14} /></button></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div style={{ fontSize: 11.5, color: '#6b7280', marginTop: 4 }}>The budget total is the sum of the lines.</div>
+        </div>
+      )}
+      <div style={{ marginTop: 14 }}>
+        <label style={lbl}>Notes</label>
+        <textarea rows={2} value={f.notes} onChange={e => set('notes', e.target.value)} style={{ ...inp, resize: 'vertical' }} placeholder="Assumptions, what this budget covers…" />
+      </div>
+    </RecordDialog>
+  );
+}
 
-      <div style={{ display: 'flex', gap: 6, background: '#fff', border: '1px solid #e9e4ff', borderRadius: 10, padding: 4, width: 'fit-content', marginBottom: 16 }}>
-        {TAB_LIST.map((tab, index) => (
-          <button
-            key={tab}
-            onClick={() => setActiveTab(index)}
-            style={{
-              border: 'none', borderRadius: 8, padding: '8px 12px',
-              background: activeTab === index ? '#6B3FDB' : 'transparent',
-              color: activeTab === index ? '#fff' : '#6b7280',
-              fontSize: 13, fontWeight: 700, cursor: 'pointer',
-            }}
-          >
-            {tab}
+// ── One budget, opened ───────────────────────────────────────────────────────
+function BudgetDetail({ id, readOnly, onClose, onChanged, onEdit, openLedger, openPo, openBudget }) {
+  const [b, setB] = useState(null);
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [prompt, setPrompt] = useState(null);   // 'reject' | 'revise'
+  const [confirmDel, setConfirmDel] = useState(false);
+
+  const load = useCallback(() => {
+    api.get(`/budgets/${id}`).then(r => setB(r.data)).catch(e => setErr(errText(e, 'Could not load the budget.')));
+  }, [id]);
+  useEffect(() => { load(); }, [load]);
+
+  async function act(path, body, msg) {
+    setBusy(true); setErr('');
+    try {
+      const r = await api.post(`/budgets/${id}/${path}`, body || {});
+      setPrompt(null);
+      onChanged(msg);
+      if (path === 'revise' || path === 'clone') { openBudget(r.data.id); return; }
+      load();
+    } catch (e) { setErr(errText(e, 'That did not work.')); }
+    finally { setBusy(false); }
+  }
+  async function del() {
+    setConfirmDel(false);
+    try { await api.delete(`/budgets/${id}`); onChanged('Budget deleted.'); onClose(); }
+    catch (e) { setErr(errText(e, 'Could not delete.')); }
+  }
+
+  if (!b) return <RecordDialog title="Budget" onClose={onClose}>{err ? <Notice tone="error">{err}</Notice> : <div style={{ color: '#6b7280', fontSize: 13 }}>Loading…</div>}</RecordDialog>;
+  const a = (!readOnly && b.allowed) || {};
+  const fy = fyOfLabel(b.financial_year);
+  const actions = (
+    <>
+      {a.delete && <button className="pulse-btn-secondary" style={{ color: '#b91c1c', marginRight: 'auto' }} onClick={() => setConfirmDel(true)}>Delete</button>}
+      {a.edit && <button className="pulse-btn-secondary" onClick={() => onEdit(b)}>Edit</button>}
+      {a.submit && <button className="pulse-btn-primary" disabled={busy} onClick={() => act('submit', null, 'Submitted for approval. Finance approvers have been notified.')}>Submit for approval</button>}
+      {a.reject && <button className="pulse-btn-secondary" style={{ color: '#b91c1c' }} onClick={() => setPrompt('reject')}>Reject</button>}
+      {a.approve && <button className="pulse-btn-primary" disabled={busy} onClick={() => act('approve', null, 'Budget approved — it now counts against the department’s spend.')}>Approve</button>}
+      {a.revise && <button className="pulse-btn-secondary" onClick={() => setPrompt('revise')}>Revise</button>}
+      {a.close && <button className="pulse-btn-secondary" disabled={busy} onClick={() => act('close', null, 'Budget closed.')}>Close year</button>}
+      {a.clone && <button className="pulse-btn-secondary" disabled={busy} onClick={() => act('clone', null, 'Copied into next year as a draft.')}>Copy to next FY</button>}
+      <button className="pulse-btn-secondary" onClick={onClose}>Close</button>
+    </>
+  );
+
+  return (
+    <>
+      <RecordDialog width={980} onClose={onClose} badge={<Badge status={b.status} />}
+        title={b.name}
+        subtitle={`${b.department} · FY ${fyShort(b.financial_year)}${b.revision_no ? ` · revision ${b.revision_no}` : ''} · figures as of ${fmtD(b.as_of)}`}
+        fields={[]}
+        actions={actions}>
+        {err && <Notice tone="error">{err}</Notice>}
+        {b.allowed?.self_blocked && !readOnly && <Notice tone="info">You drafted or submitted this budget, so another approver has to decide it.</Notice>}
+        {b.status === 'rejected' && b.rejection_reason && <Notice tone="error"><strong>Rejected:</strong> {b.rejection_reason} — edit it and submit again.</Notice>}
+        {!b.counted && b.status !== 'superseded' && <Notice tone="info">This is a proposal: it does not count anywhere until it is approved.</Notice>}
+        {b.cost_centre_count === 0 && <Notice tone="warn">{b.department} has no cost centre, so no spend can be matched to it yet. Add one under Accounting → Cost Centres.</Notice>}
+
+        <StatBand cols={5}>
+          <Stat icon={Wallet} label="Budget" value={inr(b.total_amount)} sub={`${inr(b.budget_to_date)} due by now`} />
+          <Stat icon={Receipt} label="Spent (ledger)" value={inr(b.actual)} tone="info" />
+          <Stat icon={ShoppingCart} label="Open POs" value={inr(b.committed)} sub={`${b.committed_pos?.length || 0} order(s)`} tone="warning" />
+          <Stat icon={PiggyBank} label="Available" value={inr(b.available)} tone={b.available < 0 ? 'danger' : 'success'} />
+          <Stat icon={AlertTriangle} label="Year-end forecast" value={inr(b.forecast?.year_end)} sub={b.forecast?.variance < 0 ? `${inr(-b.forecast.variance)} over` : `${inr(b.forecast?.variance)} under`} tone={b.forecast?.variance < 0 ? 'danger' : 'primary'} />
+        </StatBand>
+
+        <div style={secTitle}>Line items</div>
+        {b.lines?.length ? (
+          <div style={{ overflowX: 'auto' }}>
+            <table style={tbl}>
+              <thead><tr style={{ background: '#f9f8ff' }}>{['Account', 'Q1', 'Q2', 'Q3', 'Q4', 'Budget', 'Spent', 'Left', 'Used'].map(h => <th key={h} style={thS}>{h}</th>)}</tr></thead>
+              <tbody>
+                {b.lines.map(l => (
+                  <tr key={l.id} style={trS}>
+                    <td style={tdS}>
+                      <div style={{ fontWeight: 600 }}>{l.account_code} · {l.account_name}</div>
+                      {l.description && <div style={{ fontSize: 11.5, color: '#6b7280' }}>{l.description}</div>}
+                    </td>
+                    {[l.q1_amount, l.q2_amount, l.q3_amount, l.q4_amount].map((q, i) => <td key={i} style={tdR}>{inr(q)}</td>)}
+                    <td style={{ ...tdR, fontWeight: 600 }}>{inr(l.budget_amount)}</td>
+                    <td style={tdR}>{l.account_id ? <button style={linkBtn} onClick={() => openLedger(l.account_id, fy.from, fy.to)}>{inr(l.actual)}</button> : inr(l.actual)}</td>
+                    <td style={{ ...tdR, color: l.variance < 0 ? '#b91c1c' : '#15803d', fontWeight: 600 }}>{inr(l.variance)}</td>
+                    <td style={tdS}><UsedBar pct={l.used_pct} health={l.used_pct > 100 ? 'over' : 'ok'} /></td>
+                  </tr>
+                ))}
+                {b.other_accounts_actual ? (
+                  <tr style={trS}><td style={{ ...tdS, color: '#6b7280' }} colSpan={6}>Spent on accounts not in the lines</td><td style={tdR}>{inr(b.other_accounts_actual)}</td><td style={tdS} colSpan={2} /></tr>
+                ) : null}
+              </tbody>
+            </table>
+          </div>
+        ) : <div style={muted}>No line items — the whole budget is one amount, spread evenly over the year.</div>}
+
+        <div style={secTitle}>Spend by month (posted ledger)</div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(12, minmax(54px, 1fr))', gap: 4, overflowX: 'auto' }}>
+          {(b.monthly || []).map((m, i) => (
+            <div key={m.month} style={{ textAlign: 'center', fontSize: 11 }}>
+              <div style={{ color: '#6b7280' }}>{MONTHS[i]}</div>
+              <div style={{ fontWeight: 600, color: m.actual ? '#111827' : '#d1d5db' }}>{m.actual ? inr(m.actual) : '—'}</div>
+            </div>
+          ))}
+        </div>
+
+        {b.committed_pos?.length > 0 && (<>
+          <div style={secTitle}>Open purchase orders (not yet billed)</div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            {b.committed_pos.map(p => <button key={p.id} style={chip} onClick={() => openPo(p.po_number)}>{p.po_number || `PO #${p.id}`} · {inr(p.open_amount)}</button>)}
+          </div>
+        </>)}
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 16 }}>
+          <div>
+            <div style={secTitle}>History</div>
+            {(b.history || []).map((h, i) => (
+              <div key={i} style={{ fontSize: 12.5, padding: '5px 0', borderBottom: '1px solid #f3f4f6' }}>
+                <strong>{h.what}</strong>{h.by ? ` — ${h.by}` : ''} <span style={{ color: '#9ca3af' }}>{fmtD(h.at)}</span>
+                {h.note && <div style={{ color: '#6b7280' }}>{h.note}</div>}
+              </div>
+            ))}
+            {b.notes && <div style={{ fontSize: 12.5, color: '#4b5563', marginTop: 8, whiteSpace: 'pre-wrap' }}><strong>Notes:</strong> {b.notes}</div>}
+          </div>
+          {b.versions?.length > 1 && (
+            <div>
+              <div style={secTitle}>Versions of this budget</div>
+              {b.versions.map(v => (
+                <div key={v.id} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, padding: '5px 0', borderBottom: '1px solid #f3f4f6' }}>
+                  <button style={linkBtn} onClick={() => openBudget(v.id)} disabled={v.id === b.id}>{v.revision_no ? `Revision ${v.revision_no}` : 'Original'}</button>
+                  <Badge status={v.status} /><span style={{ marginLeft: 'auto', fontWeight: 600 }}>{inr(v.total_amount)}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </RecordDialog>
+
+      {prompt === 'reject' && <ReasonDialog title="Reject budget" label="Why is it being rejected? The person who drafted it will see this." confirmLabel="Reject" danger busy={busy}
+        onClose={() => setPrompt(null)} onConfirm={(reason) => act('reject', { reason }, 'Budget rejected — the drafter has been told why.')} />}
+      {prompt === 'revise' && <ReasonDialog title="Revise budget" label="Why is it being revised? A new draft version opens; the approved one stays in force until the revision is approved." confirmLabel="Create revision" busy={busy}
+        onClose={() => setPrompt(null)} onConfirm={(reason) => act('revise', { revision_reason: reason }, 'Revision created as a draft.')} />}
+      <ConfirmDialog open={confirmDel} title="Delete budget" message="Delete this budget? This cannot be undone." confirmLabel="Delete" variant="danger"
+        onConfirm={del} onCancel={() => setConfirmDel(false)} />
+    </>
+  );
+}
+
+// ── Page ─────────────────────────────────────────────────────────────────────
+export default function BudgetManagement() {
+  const { readOnly } = usePageAccess();
+  const navigate = useNavigate();
+  const [tab, setTab] = useState(0);
+  const [meta, setMeta] = useState(null);
+  const [departments, setDepartments] = useState([]);
+  const [fy, setFy] = useState('');
+  const [dept, setDept] = useState('');
+  const [status, setStatus] = useState('');
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [loadErr, setLoadErr] = useState('');
+  const [notice, setNotice] = useState('');
+  const [openId, setOpenId] = useState(null);
+  const [form, setForm] = useState(null);      // {} = new, budget = edit
+  const [expanded, setExpanded] = useState(() => new Set());
+
+  useEffect(() => {
+    let alive = true;
+    api.get('/budgets/meta').then(r => { if (!alive) return; setMeta(r.data); setFy(f => f || r.data.current_fy); }).catch(() => {
+      const d = new Date(); const s = d.getMonth() >= 3 ? d.getFullYear() : d.getFullYear() - 1;
+      if (alive) setFy(f => f || `${s}-${s + 1}`);
+    });
+    api.get('/orgchart/departments').then(r => {
+      const raw = r.data?.data || r.data || [];
+      const list = Array.isArray(raw) ? raw.map(d => d.department || d.name || d).filter(x => typeof x === 'string' && x.trim()) : [];
+      if (alive) setDepartments([...new Set(list)].sort());
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, []);
+
+  const load = useCallback(async () => {
+    if (!fy) return;
+    setLoading(true); setLoadErr('');
+    try {
+      const r = await api.get('/budgets', { params: { financial_year: fy, department: dept || undefined, include: 'all' } });
+      setData(r.data);
+    } catch (e) {
+      setLoadErr(errText(e, 'Could not load budgets.'));
+    } finally {
+      setLoading(false);
+    }
+  }, [fy, dept]);
+  useEffect(() => { load(); }, [load]);
+
+  const all = useMemo(() => data?.budgets || [], [data]);
+  const counted = useMemo(() => all.filter(b => b.counted), [all]);
+  const listRows = useMemo(() => all.filter(b => (status ? b.status === status : b.status !== 'superseded')), [all, status]);
+  const proposals = all.filter(b => ['draft', 'submitted', 'rejected'].includes(b.status));
+  const waiting = all.filter(b => b.status === 'submitted' && b.allowed?.approve).length;
+  const canAdd = !readOnly && (data?.permissions?.add ?? meta?.permissions?.add);
+  const totals = data?.totals || {};
+  const range = fyOfLabel(fy);
+
+  const openLedger = (accountId, from = range.from, to = range.to) => navigate(`/FinanceAccounting?tab=engine&gl=${encodeURIComponent(accountId)}&from=${from}&to=${to}`);
+  const openPo = (q) => navigate(`/PurchaseOrders${q ? `?q=${encodeURIComponent(q)}` : ''}`);
+  const changed = (msg) => { setNotice(msg); load(); };
+  const toggle = (id) => setExpanded(s => { const n = new Set(s); n.has(id) ? n.delete(id) : n.add(id); return n; });
+
+  function exportCsv() {
+    const rows = [['Department', 'Budget', 'Status', 'FY', 'Budget (₹)', 'Due to date (₹)', 'Spent (₹)', 'Open POs (₹)', 'Available (₹)', 'Used %', 'Year-end forecast (₹)']];
+    for (const b of listRows) rows.push([b.department, b.name, STATUS[b.status]?.label || b.status, b.financial_year, b.total_amount, b.budget_to_date, b.actual, b.committed, b.available, b.used_pct ?? '', b.forecast?.year_end]);
+    downloadCsv(`budgets_${fy}.csv`, rows);
+  }
+
+  const filters = (
+    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginBottom: 14, alignItems: 'center' }}>
+      <select value={fy} onChange={e => setFy(e.target.value)} style={{ ...inp, width: 130 }} aria-label="Financial year">
+        {(meta?.fy_options || (fy ? [fy] : [])).map(o => <option key={o} value={o}>FY {fyShort(o)}</option>)}
+      </select>
+      <select value={dept} onChange={e => setDept(e.target.value)} style={{ ...inp, width: 190 }} aria-label="Department">
+        <option value="">All departments</option>
+        {departments.map(d => <option key={d} value={d}>{d}</option>)}
+      </select>
+      {tab === 0 && (
+        <select value={status} onChange={e => setStatus(e.target.value)} style={{ ...inp, width: 170 }} aria-label="Status">
+          <option value="">All (except replaced)</option>
+          {Object.entries(STATUS).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
+        </select>
+      )}
+      <button className="pulse-btn-secondary" onClick={load}><RefreshCw size={13} /> Refresh</button>
+      <button className="pulse-btn-secondary" onClick={exportCsv} disabled={!listRows.length}><Download size={13} /> CSV</button>
+      {canAdd && tab === 0 && <button className="pulse-btn-primary" onClick={() => setForm({})}><Plus size={13} /> New budget</button>}
+    </div>
+  );
+
+  return (
+    <PageShell dock={<PageHero icon={IndianRupee} eyebrow="Finance" title="Budget Management"
+      subtitle="Department budgets for the year, checked against posted spend and open purchase orders" />}>
+      {readOnly && <ReadOnlyBanner />}
+
+      <div style={{ display: 'flex', gap: 6, background: '#fff', border: '1px solid #e9e4ff', borderRadius: 10, padding: 4, width: 'fit-content', marginBottom: 16, flexWrap: 'wrap' }}>
+        {TABS.map((t, i) => (
+          <button key={t} onClick={() => setTab(i)} style={{ border: 'none', borderRadius: 8, padding: '8px 14px', background: tab === i ? 'var(--color-primary, #6B3FDB)' : 'transparent', color: tab === i ? '#fff' : '#6b7280', fontSize: 13, fontWeight: 700, cursor: 'pointer' }}>
+            {t}{i === 0 && waiting > 0 ? ` · ${waiting} to approve` : ''}
           </button>
         ))}
       </div>
 
-      {/* ── TAB 0: Budget List ─────────────────────────────────────────────── */}
-      {activeTab === 0 && (
-        <div>
-          {/* KPI cards */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 10, marginBottom: 14 }}>
-            {[
-              { label: 'Total Budgets',   value: String(kpi.total),         color: '#111827' },
-              { label: 'Total Allocated', value: formatINR(kpi.allocated),  color: '#111827' },
-              { label: 'Total Utilized',  value: formatINR(kpi.utilized),   color: '#111827' },
-              { label: 'Over Budget',     value: String(kpi.overBudget),    color: kpi.overBudget > 0 ? '#dc2626' : '#15803d' },
-            ].map((card) => (
-              <div key={card.label} style={{ background: '#fff', borderRadius: 10, border: '1px solid #f0f0f4', padding: '12px 14px' }}>
-                <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 4 }}>{card.label}</div>
-                <div style={{ fontSize: 20, fontWeight: 800, color: card.color }}>{card.value}</div>
-              </div>
-            ))}
-          </div>
+      {filters}
+      {notice && <Notice tone="success">{notice}</Notice>}
+      {loadErr && <Notice tone="error">{loadErr}</Notice>}
 
-          {/* Filters */}
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginBottom: 14, alignItems: 'center' }}>
-            <FYSelect value={globalFY} onChange={setGlobalFY} fyOptions={fyOptions} />
-            <DeptSelect value={filters.department} onChange={(v) => setFilters((p) => ({ ...p, department: v }))} departments={departments} />
-            <select value={filters.status} onChange={(e) => setFilters((p) => ({ ...p, status: e.target.value }))} style={{ ...inputStyle, width: 150 }}>
-              <option value="">All Status</option>
-              <option value="draft">Draft</option>
-              <option value="submitted">Submitted</option>
-              <option value="approved">Approved</option>
-              <option value="active">Active</option>
-              <option value="closed">Closed</option>
-              <option value="rejected">Rejected</option>
-            </select>
-            <button onClick={loadBudgets} style={secondaryBtn}>Refresh</button>
-            {!readOnly && <button onClick={() => setShowModal(true)} style={primaryBtn}>+ New Budget</button>}
-          </div>
+      <StatBand cols={5}>
+        <Stat icon={Wallet} label="Approved budget" value={inr(totals.budget)} sub={`${counted.length} department${counted.length === 1 ? '' : 's'} · ${inr(totals.budget_to_date)} due by now`} loading={loading && !data} />
+        <Stat icon={Receipt} label="Spent (ledger)" value={inr(totals.actual)} tone="info" loading={loading && !data} />
+        <Stat icon={ShoppingCart} label="Open POs" value={inr(totals.committed)} tone="warning" loading={loading && !data} />
+        <Stat icon={PiggyBank} label="Available" value={inr(totals.available)} sub={pctTxt(totals.used_pct) + ' used'} tone={totals.available < 0 ? 'danger' : 'success'} loading={loading && !data} />
+        <Stat icon={AlertTriangle} label="Over / near budget" value={`${totals.over_count || 0} / ${totals.warning_count || 0}`} tone={totals.over_count ? 'danger' : 'primary'} onClick={() => setTab(1)} loading={loading && !data} />
+      </StatBand>
 
-          {notice.msg ? (
-            <div style={noticeStyle(notice.type)}>{notice.msg}</div>
-          ) : null}
+      {data?.unallocated > 0.5 && (
+        <Notice tone="warn">
+          {inr(data.unallocated)} of expense posted in FY {fyShort(fy)} has no cost centre, so no budget can see it.
+          Tag cost centres on vouchers and bills (Accounting → Cost Centres maps each one to a department).
+        </Notice>
+      )}
+      {data?.unbudgeted?.length > 0 && (
+        <Notice tone="warn">Spending with no approved budget: {data.unbudgeted.map(u => `${u.department} ${inr(u.actual)}`).join(' · ')}.</Notice>
+      )}
 
-          <div style={{ background: '#fff', border: '1px solid #f0f0f4', borderRadius: 12, overflow: 'hidden' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-              <thead>
-                <tr style={{ background: '#f5f3ff' }}>
-                  {['Budget', 'Status', 'FY', 'Department', 'Total Amount', 'Utilization', 'Revision', 'Actions'].map((h) => (
-                    <th key={h} style={{ padding: '10px 12px', fontSize: 12, textAlign: 'left', color: '#374151', fontWeight: 700 }}>{h}</th>
-                  ))}
-                </tr>
-              </thead>
+      {/* ── Budgets ─────────────────────────────────────────────────────── */}
+      {tab === 0 && (
+        <div style={card}>
+          <div style={{ overflowX: 'auto' }}>
+            <table style={tbl}>
+              <thead><tr style={{ background: '#f5f3ff' }}>
+                {['Department', 'Budget', 'Status', 'Amount', 'Spent', 'Open POs', 'Available', 'Used'].map(h => <th key={h} style={thS}>{h}</th>)}
+              </tr></thead>
               <tbody>
-                {loading ? (
-                  <tr><td colSpan={8} style={{ padding: 28, textAlign: 'center', color: '#6b7280', fontSize: 13 }}>Loading budgets...</td></tr>
-                ) : listRows.length === 0 ? (
-                  <tr>
-                    <td colSpan={8}>
-                      <div style={{ padding: 36, textAlign: 'center' }}>
-                        {isFiltered ? (
-                          <>
-                            <div style={{ fontSize: 14, color: '#374151', marginBottom: 10 }}>No budgets match the current filters.</div>
-                            <button
-                              onClick={() => { setFilters({ department: '', status: '' }); setGlobalFY(getCurrentFY()); }}
-                              style={secondaryBtn}
-                            >
-                              Clear Filters
-                            </button>
-                          </>
-                        ) : (
-                          <>
-                            <div style={{ fontSize: 14, color: '#374151', fontWeight: 600, marginBottom: 6 }}>No budgets created yet for FY {globalFY}</div>
-                            <div style={{ fontSize: 13, color: '#6b7280', marginBottom: 12 }}>Create your first budget to start tracking spend against targets.</div>
-                            {!readOnly && <button onClick={() => setShowModal(true)} style={primaryBtn}>+ New Budget</button>}
-                          </>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                ) : listRows.map((row, idx) => {
-                  const st = String(row.status || '').toLowerCase();
-                  return (
-                    <tr key={row.id} style={{ borderTop: '1px solid #f3f4f6', background: idx % 2 === 0 ? '#fff' : '#fcfcff' }}>
-                      <td style={{ padding: '10px 12px', fontSize: 13, color: '#111827', fontWeight: 600 }}>{row.name}</td>
-                      <td style={{ padding: '10px 12px' }}><StatusBadge status={row.status} /></td>
-                      <td style={{ padding: '10px 12px', fontSize: 13, color: '#4b5563' }}>{row.financial_year}</td>
-                      <td style={{ padding: '10px 12px', fontSize: 13, color: '#4b5563' }}>{row.department || 'Unassigned'}</td>
-                      <td style={{ padding: '10px 12px', fontSize: 13, color: '#111827', textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 600 }}>{formatINR(row.total_amount_num)}</td>
-                      <td style={{ padding: '10px 12px', minWidth: 200 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                          <div style={{ flex: 1, height: 8, borderRadius: 999, background: '#ede9fe', overflow: 'hidden' }}>
-                            <div style={{ width: `${Math.min(row.utilization_pct_num, 100)}%`, height: '100%', background: utilizationColor(row.utilization_pct_num) }} />
-                          </div>
-                          <span style={{ fontSize: 12, color: utilizationColor(row.utilization_pct_num), fontWeight: 700, minWidth: 36 }}>
-                            {Math.round(row.utilization_pct_num)}%
-                          </span>
-                        </div>
+                {loading && !data ? <tr><td colSpan={8} style={emptyTd}>Loading budgets…</td></tr>
+                  : listRows.length === 0 ? (
+                    <tr><td colSpan={8} style={emptyTd}>
+                      <div style={{ fontWeight: 600, color: '#374151', marginBottom: 6 }}>{status || dept ? 'No budgets match these filters.' : `No budgets for FY ${fyShort(fy)} yet.`}</div>
+                      {canAdd && !status && <button className="pulse-btn-primary" onClick={() => setForm({})}><Plus size={13} /> New budget</button>}
+                    </td></tr>
+                  ) : listRows.map(b => (
+                    <tr key={b.id} {...rowOpen(() => setOpenId(b.id))} style={{ ...trS, cursor: 'pointer' }}>
+                      <td style={{ ...tdS, fontWeight: 600 }}>{b.department}</td>
+                      <td style={tdS}>
+                        <div>{b.name}</div>
+                        {b.revision_no > 0 && <div style={{ fontSize: 11, color: '#6d28d9' }}>Revision {b.revision_no}</div>}
                       </td>
-                      <td style={{ padding: '10px 12px' }}>
-                        <span style={{ border: '1px solid #e9e4ff', background: '#f5f3ff', color: '#6d28d9', borderRadius: 999, padding: '4px 10px', fontSize: 12, fontWeight: 700 }}>
-                          Rev {row.revision_count}
-                        </span>
-                      </td>
-                      <td style={{ padding: '10px 12px' }}>
-                        <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
-                          {readOnly ? (
-                            <span style={{ fontSize: 11, color: '#9ca3af' }}>View only</span>
-                          ) : (<>
-                          {st === 'draft' && (
-                            <>
-                              <button onClick={() => handleWorkflowAction(row.id, 'submit')} style={miniBtn}>Submit</button>
-                              <button onClick={() => setEditBudget(row)} style={{ ...miniBtn, borderColor: '#bfdbfe', color: '#1d4ed8' }}>Edit</button>
-                              <button onClick={() => setPendingHandleDeleteBudget(row.id)} style={{ ...miniBtn, borderColor: '#fecaca', color: '#b91c1c' }}>Delete</button>
-                            </>
-                          )}
-                          {st === 'submitted' && canApprove && (
-                            <>
-                              <button onClick={() => handleWorkflowAction(row.id, 'approve')} style={{ ...miniBtn, borderColor: '#bbf7d0', color: '#15803d' }}>Approve</button>
-                              <button onClick={() => handleWorkflowAction(row.id, 'reject')} style={{ ...miniBtn, borderColor: '#fecaca', color: '#b91c1c' }}>Reject</button>
-                            </>
-                          )}
-                          {st === 'submitted' && !canApprove && (
-                            <span style={{ fontSize: 11, color: '#9ca3af', fontStyle: 'italic' }}>Awaiting approval</span>
-                          )}
-                          {st === 'approved' && (
-                            <>
-                              <button onClick={() => handleWorkflowAction(row.id, 'activate')} style={{ ...miniBtn, borderColor: '#bfdbfe', color: '#1d4ed8' }}>Activate</button>
-                              <button onClick={() => handleRevise(row.id)} style={miniBtn}>Revise</button>
-                            </>
-                          )}
-                          {st === 'active' && (
-                            <>
-                              <button onClick={() => handleWorkflowAction(row.id, 'close')} style={miniBtn}>Close</button>
-                              <button onClick={() => handleRevise(row.id)} style={miniBtn}>Revise</button>
-                            </>
-                          )}
-                          {st === 'closed' && (
-                            <button onClick={() => handleCloneNextFY(row)} style={{ ...miniBtn, borderColor: '#a5f3fc', color: '#0369a1' }}>Clone for Next FY</button>
-                          )}
-                          {st === 'rejected' && (
-                            <span style={{ fontSize: 11, color: '#9ca3af', fontStyle: 'italic' }}>Rejected</span>
-                          )}
-                          </>)}
-                        </div>
-                      </td>
+                      <td style={tdS}><Badge status={b.status} />{b.allowed?.approve && !readOnly && <div style={{ fontSize: 11, color: '#6B3FDB', marginTop: 3 }}>Needs your approval</div>}</td>
+                      <td style={{ ...tdR, fontWeight: 600 }}>{inr(b.total_amount)}</td>
+                      <td style={tdR}>{b.counted ? inr(b.actual) : '—'}</td>
+                      <td style={tdR}>{b.counted ? inr(b.committed) : '—'}</td>
+                      <td style={{ ...tdR, color: b.counted && b.available < 0 ? '#b91c1c' : undefined }}>{b.counted ? inr(b.available) : '—'}</td>
+                      <td style={tdS}>{b.counted ? <UsedBar pct={b.used_pct} health={b.health} /> : <span style={muted}>Proposal</span>}</td>
                     </tr>
-                  );
-                })}
+                  ))}
               </tbody>
             </table>
           </div>
-
-          {(showModal || editBudget) && (
-            <NewBudgetModal
-              onClose={() => { setShowModal(false); setEditBudget(null); }}
-              onSave={handleSaveBudget}
-              saving={saving}
-              departments={departments}
-              fyOptions={fyOptions}
-              initial={editBudget}
-            />
-          )}
+          {proposals.length > 0 && <div style={{ ...muted, padding: '8px 12px' }}>Drafts, submitted and rejected budgets are proposals — they don't count in any total until approved.</div>}
         </div>
       )}
 
-      {/* ── TAB 1: vs Actuals ─────────────────────────────────────────────── */}
-      {activeTab === 1 && (
-        <div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginBottom: 14, alignItems: 'center' }}>
-            <FYSelect value={globalFY} onChange={setGlobalFY} fyOptions={fyOptions} />
-            <DeptSelect value={actualsFilters.department} onChange={(v) => setActualsFilters((p) => ({ ...p, department: v }))} departments={departments} />
-            <button onClick={loadActuals} style={secondaryBtn}>Refresh</button>
-          </div>
-
-          {actualsLoading ? (
-            <div style={{ textAlign: 'center', padding: 40, color: '#6b7280', fontSize: 13 }}>Loading actuals data...</div>
-          ) : !actualsData ? (
-            <div style={{ textAlign: 'center', padding: 40, color: '#6b7280', fontSize: 13 }}>No actuals data available for the selected period.</div>
-          ) : (
-            <>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 10, marginBottom: 14 }}>
-                {[
-                  { label: 'Total Budgeted',      value: formatINR(actualsData.summary?.total_budgeted ?? 0),       color: '#111827' },
-                  { label: 'Total Actual Spend',  value: formatINR(actualsData.summary?.total_actual ?? 0),         color: '#111827' },
-                  { label: 'Total Variance',      value: formatINR(actualsData.summary?.total_variance ?? 0),       color: (actualsData.summary?.total_variance ?? 0) >= 0 ? '#15803d' : '#dc2626' },
-                  { label: 'Overall Utilization', value: `${actualsData.summary?.overall_utilization ?? 0}%`,       color: utilizationColor(actualsData.summary?.overall_utilization ?? 0) },
-                ].map((card) => (
-                  <div key={card.label} style={{ background: '#fff', borderRadius: 10, border: '1px solid #f0f0f4', padding: '12px 14px' }}>
-                    <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 4 }}>{card.label}</div>
-                    <div style={{ fontSize: 20, fontWeight: 800, color: card.color }}>{card.value}</div>
-                  </div>
-                ))}
-              </div>
-
-              <div style={{ background: '#fff', border: '1px solid #f0f0f4', borderRadius: 12, overflow: 'hidden', marginBottom: 14 }}>
-                <div style={{ padding: '10px 14px', borderBottom: '1px solid #f3f4f6', background: '#f5f3ff' }}>
-                  <span style={{ fontSize: 13, fontWeight: 700, color: '#374151' }}>Department Breakdown</span>
-                </div>
-                <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-                  <thead>
-                    <tr style={{ background: '#f9f8ff' }}>
-                      {['Department', 'Budgeted', 'Actual', 'Variance', 'Utilization'].map((h) => (
-                        <th key={h} style={{ padding: '9px 12px', fontSize: 12, textAlign: h === 'Department' ? 'left' : 'right', color: '#374151', fontWeight: 700 }}>{h}</th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {(actualsData.by_department ?? []).length === 0 ? (
-                      <tr><td colSpan={5} style={{ padding: 20, textAlign: 'center', color: '#6b7280', fontSize: 13 }}>No department data available.</td></tr>
-                    ) : (actualsData.by_department ?? []).map((row, idx) => {
-                      const pct      = Number(row.utilization_pct) || 0;
-                      const variance = Number(row.variance) || 0;
-                      return (
-                        <tr key={`dept-${idx}`} style={{ borderTop: '1px solid #f3f4f6', background: idx % 2 === 0 ? '#fff' : '#fcfcff' }}>
-                          <td style={{ padding: '10px 12px', fontSize: 13, color: '#111827', fontWeight: 600 }}>{row.department || 'Unassigned'}</td>
-                          <td style={{ padding: '10px 12px', fontSize: 13, textAlign: 'right', whiteSpace: 'nowrap' }}>{formatINR(row.budgeted)}</td>
-                          <td style={{ padding: '10px 12px', fontSize: 13, textAlign: 'right', whiteSpace: 'nowrap' }}>{formatINR(row.actual)}</td>
-                          <td style={{ padding: '10px 12px', fontSize: 13, textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 700, color: variance >= 0 ? '#15803d' : '#dc2626' }}>{formatINR(variance)}</td>
-                          <td style={{ padding: '10px 12px', minWidth: 150 }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                              <div style={{ flex: 1, height: 6, borderRadius: 999, background: '#ede9fe', overflow: 'hidden' }}>
-                                <div style={{ width: `${Math.min(pct, 100)}%`, height: '100%', background: utilizationColor(pct) }} />
-                              </div>
-                              <span style={{ fontSize: 11, fontWeight: 700, color: utilizationColor(pct), minWidth: 36 }}>{pct}%</span>
-                            </div>
+      {/* ── Budget vs Actual ────────────────────────────────────────────── */}
+      {tab === 1 && (
+        <div style={card}>
+          <div style={{ overflowX: 'auto' }}>
+            <table style={tbl}>
+              <thead><tr style={{ background: '#f5f3ff' }}>
+                {['Department / account', 'Budget', 'Due by now', 'Spent', 'vs due', 'Open POs', 'Available', 'Used'].map(h => <th key={h} style={thS}>{h}</th>)}
+              </tr></thead>
+              <tbody>
+                {counted.length === 0 ? <tr><td colSpan={8} style={emptyTd}>No approved budgets for FY {fyShort(fy)}. Approve one on the Budgets tab to compare it with spend.</td></tr>
+                  : counted.map(b => {
+                    const open = expanded.has(b.id);
+                    const ahead = b.actual - b.budget_to_date;
+                    return (
+                      <React.Fragment key={b.id}>
+                        <tr style={{ ...trS, background: '#fff' }}>
+                          <td style={{ ...tdS, fontWeight: 700 }}>
+                            <button style={linkBtn} onClick={() => toggle(b.id)} aria-expanded={open}>{open ? '▾' : '▸'} {b.department}</button>
+                            <button style={{ ...linkBtn, marginLeft: 8, fontWeight: 400, fontSize: 11.5 }} onClick={() => setOpenId(b.id)}>open</button>
                           </td>
+                          <td style={{ ...tdR, fontWeight: 600 }}>{inr(b.total_amount)}</td>
+                          <td style={tdR}>{inr(b.budget_to_date)}</td>
+                          <td style={tdR}>{inr(b.actual)}</td>
+                          <td style={{ ...tdR, color: ahead > 0 ? '#b91c1c' : '#15803d', fontWeight: 600 }} title="Spent minus what the budget expected by now">{ahead > 0 ? `+${inr(ahead)}` : inr(ahead)}</td>
+                          <td style={tdR}>{inr(b.committed)}</td>
+                          <td style={{ ...tdR, color: b.available < 0 ? '#b91c1c' : undefined, fontWeight: 600 }}>{inr(b.available)}</td>
+                          <td style={tdS}><UsedBar pct={b.used_pct} health={b.health} /></td>
                         </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-
-              {(actualsData.by_category ?? []).length > 0 && (
-                <div style={{ background: '#fff', border: '1px solid #f0f0f4', borderRadius: 12, overflow: 'hidden', marginBottom: 14 }}>
-                  <div style={{ padding: '10px 14px', borderBottom: '1px solid #f3f4f6', background: '#f5f3ff' }}>
-                    <span style={{ fontSize: 13, fontWeight: 700, color: '#374151' }}>Category Breakdown</span>
-                  </div>
-                  <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-                    <thead>
-                      <tr style={{ background: '#f9f8ff' }}>
-                        {['Category', 'Budgeted', 'Actual', 'Variance'].map((h) => (
-                          <th key={h} style={{ padding: '9px 12px', fontSize: 12, textAlign: h === 'Category' ? 'left' : 'right', color: '#374151', fontWeight: 700 }}>{h}</th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {(actualsData.by_category ?? []).map((row, idx) => {
-                        const variance = Number(row.variance) || 0;
-                        return (
-                          <tr key={`cat-${idx}`} style={{ borderTop: '1px solid #f3f4f6', background: idx % 2 === 0 ? '#fff' : '#fcfcff' }}>
-                            <td style={{ padding: '10px 12px', fontSize: 13, color: '#111827', fontWeight: 600 }}>{row.category || 'Uncategorized'}</td>
-                            <td style={{ padding: '10px 12px', fontSize: 13, textAlign: 'right', whiteSpace: 'nowrap' }}>{formatINR(row.budgeted)}</td>
-                            <td style={{ padding: '10px 12px', fontSize: 13, textAlign: 'right', whiteSpace: 'nowrap' }}>{formatINR(row.actual)}</td>
-                            <td style={{ padding: '10px 12px', fontSize: 13, textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 700, color: variance >= 0 ? '#15803d' : '#dc2626' }}>{formatINR(variance)}</td>
+                        {open && (b.lines.length ? b.lines : []).map(l => (
+                          <tr key={`l${l.id}`} style={{ ...trS, background: '#fcfcff' }}>
+                            <td style={{ ...tdS, paddingLeft: 30 }}>{l.account_code} · {l.account_name}</td>
+                            <td style={tdR}>{inr(l.budget_amount)}</td>
+                            <td style={tdR}>—</td>
+                            <td style={tdR}>{l.account_id ? <button style={linkBtn} onClick={() => openLedger(l.account_id)}>{inr(l.actual)} <ExternalLink size={10} /></button> : inr(l.actual)}</td>
+                            <td style={tdR}>—</td><td style={tdR}>—</td>
+                            <td style={{ ...tdR, color: l.variance < 0 ? '#b91c1c' : undefined }}>{inr(l.variance)}</td>
+                            <td style={tdS}><UsedBar pct={l.used_pct} health={l.used_pct > 100 ? 'over' : 'ok'} /></td>
                           </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-
-              {(actualsData.alerts ?? []).length > 0 && (
-                <div style={{ background: '#fff', border: '1px solid #fee2e2', borderRadius: 12, padding: 14 }}>
-                  <div style={{ fontSize: 13, fontWeight: 700, color: '#b91c1c', marginBottom: 10 }}>High Utilization Alerts</div>
-                  <div style={{ display: 'grid', gap: 8 }}>
-                    {actualsData.alerts.map((a, idx) => (
-                      <div key={`alert-${idx}`} style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '8px 10px', background: '#fff7f7', border: '1px solid #fecaca', borderRadius: 8 }}>
-                        <span style={{ fontSize: 12, fontWeight: 700, color: a.severity === 'critical' ? '#b91c1c' : '#6d28d9' }}>{String(a.severity || 'warning').toUpperCase()}</span>
-                        <span style={{ fontSize: 13, color: '#111827', flex: 1 }}>{a.department || 'Unknown'}</span>
-                        <span style={{ fontSize: 13, fontWeight: 700, color: utilizationColor(Number(a.utilization_pct)) }}>{Number(a.utilization_pct ?? 0).toFixed(1)}% utilized</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </>
-          )}
-        </div>
-      )}
-
-      {/* ── TAB 2: Forecast ───────────────────────────────────────────────── */}
-      {activeTab === 2 && (
-        <div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginBottom: 14, alignItems: 'center' }}>
-            <FYSelect value={globalFY} onChange={setGlobalFY} fyOptions={fyOptions} />
-            <DeptSelect value={forecastFilters.department} onChange={(v) => setForecastFilters((p) => ({ ...p, department: v }))} departments={departments} />
-            <button onClick={loadForecast} style={secondaryBtn}>Generate Forecast</button>
-          </div>
-
-          {forecastNotice ? <div style={noticeStyle('info')}>{forecastNotice}</div> : null}
-
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 10, marginBottom: 14 }}>
-            {[
-              { label: 'Budgeted Total',      value: forecastData.total_budgeted,             color: '#111827' },
-              { label: 'Actual To Date',       value: forecastData.actual_to_date,             color: '#111827' },
-              { label: 'Projected Remaining', value: forecastData.projected_remaining_total,  color: '#111827' },
-              { label: 'Annual Forecast',      value: forecastData.annual_forecast,            color: '#111827' },
-              { label: 'Variance vs Budget',  value: forecastData.forecast_variance_vs_budget, color: forecastData.forecast_variance_vs_budget >= 0 ? '#15803d' : '#b91c1c' },
-            ].map((item) => (
-              <div key={item.label} style={{ background: '#fff', border: '1px solid #f0f0f4', borderRadius: 12, padding: 12 }}>
-                <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 6 }}>{item.label}</div>
-                <div style={{ fontSize: 20, color: item.color, fontWeight: 800 }}>{formatINR(item.value)}</div>
-              </div>
-            ))}
-          </div>
-
-          <div style={{ background: '#fff', border: '1px solid #f0f0f4', borderRadius: 12, padding: 14, marginBottom: 14 }}>
-            <div style={{ marginBottom: 10, fontSize: 13, color: '#374151', fontWeight: 700 }}>Forecast Waterfall</div>
-            {forecastLoading ? <div style={{ color: '#6b7280', fontSize: 13 }}>Loading forecast...</div> : (
-              <div style={{ display: 'grid', gap: 8 }}>
-                {[
-                  { label: 'Budgeted Total',      value: forecastData.total_budgeted,            color: '#6B3FDB' },
-                  { label: 'Actual To Date',       value: forecastData.actual_to_date,            color: '#4338ca' },
-                  { label: 'Projected Remaining', value: forecastData.projected_remaining_total, color: '#0ea5e9' },
-                  { label: 'Annual Forecast',      value: forecastData.annual_forecast,           color: '#111827' },
-                ].map((bar) => {
-                  const base = Math.max(forecastData.total_budgeted, forecastData.annual_forecast, 1);
-                  const pct  = Math.max(2, Math.min(100, (bar.value / base) * 100));
-                  return (
-                    <div key={bar.label}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: '#4b5563', marginBottom: 4 }}>
-                        <span>{bar.label}</span><span style={{ fontWeight: 700 }}>{formatINR(bar.value)}</span>
-                      </div>
-                      <div style={{ height: 12, borderRadius: 999, background: '#ede9fe', overflow: 'hidden' }}>
-                        <div style={{ height: '100%', width: `${pct}%`, background: bar.color }} />
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          <div style={{ background: '#fff', border: '1px solid #f0f0f4', borderRadius: 12, overflow: 'hidden' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-              <thead>
-                <tr style={{ background: '#f5f3ff' }}>
-                  <th style={{ padding: '10px 12px', fontSize: 12, textAlign: 'left',  color: '#374151', fontWeight: 700 }}>Month</th>
-                  <th style={{ padding: '10px 12px', fontSize: 12, textAlign: 'right', color: '#374151', fontWeight: 700 }}>Actual</th>
-                  <th style={{ padding: '10px 12px', fontSize: 12, textAlign: 'right', color: '#374151', fontWeight: 700 }}>Projected</th>
-                </tr>
-              </thead>
-              <tbody>
-                {forecastLoading ? (
-                  <tr><td colSpan={3} style={{ padding: 24, textAlign: 'center', color: '#6b7280', fontSize: 13 }}>Loading monthly forecast...</td></tr>
-                ) : forecastRows.length === 0 ? (
-                  <tr><td colSpan={3} style={{ padding: 24, textAlign: 'center', color: '#6b7280', fontSize: 13 }}>No monthly forecast data available.</td></tr>
-                ) : forecastRows.map((row, idx) => (
-                  <tr key={row.month} style={{ borderTop: '1px solid #f3f4f6', background: idx % 2 === 0 ? '#fff' : '#fcfcff' }}>
-                    <td style={{ padding: '10px 12px', fontSize: 13, color: '#111827', fontWeight: 600 }}>{row.month}</td>
-                    <td style={{ padding: '10px 12px', fontSize: 13, textAlign: 'right', whiteSpace: 'nowrap' }}>{row.actual > 0 ? formatINR(row.actual) : '-'}</td>
-                    <td style={{ padding: '10px 12px', fontSize: 13, textAlign: 'right', whiteSpace: 'nowrap' }}>{row.projected > 0 ? formatINR(row.projected) : '-'}</td>
+                        ))}
+                        {open && b.lines.length > 0 && b.other_accounts_actual ? (
+                          <tr style={{ ...trS, background: '#fcfcff' }}><td style={{ ...tdS, paddingLeft: 30, color: '#6b7280' }}>Other accounts (no line)</td><td style={tdR}>—</td><td style={tdR}>—</td><td style={tdR}>{inr(b.other_accounts_actual)}</td><td colSpan={4} /></tr>
+                        ) : null}
+                        {open && !b.lines.length && <tr style={{ ...trS, background: '#fcfcff' }}><td colSpan={8} style={{ ...tdS, paddingLeft: 30, color: '#6b7280' }}>No line items — open the budget and add expense-account lines to see spend by account.</td></tr>}
+                      </React.Fragment>
+                    );
+                  })}
+                {counted.length > 0 && (
+                  <tr style={{ borderTop: '2px solid #e9e4ff', background: '#f9f8ff' }}>
+                    <td style={{ ...tdS, fontWeight: 700 }}>Total</td>
+                    <td style={{ ...tdR, fontWeight: 700 }}>{inr(totals.budget)}</td>
+                    <td style={{ ...tdR, fontWeight: 700 }}>{inr(totals.budget_to_date)}</td>
+                    <td style={{ ...tdR, fontWeight: 700 }}>{inr(totals.actual)}</td>
+                    <td style={tdR} />
+                    <td style={{ ...tdR, fontWeight: 700 }}>{inr(totals.committed)}</td>
+                    <td style={{ ...tdR, fontWeight: 700 }}>{inr(totals.available)}</td>
+                    <td style={tdS}><UsedBar pct={totals.used_pct} health={totals.used_pct > 100 ? 'over' : 'ok'} /></td>
                   </tr>
-                ))}
+                )}
               </tbody>
             </table>
           </div>
-          <div style={{ marginTop: 10, fontSize: 12, color: '#6b7280' }}>As-of date: {forecastData.as_of_date}. Monthly actual values are evenly derived from actual-to-date.</div>
+          <div style={{ ...muted, padding: '8px 12px' }}>
+            Spent = posted ledger expense on the department's cost centres (click an amount to open the General Ledger). Open POs = approved orders not yet billed, before GST.
+            "Due by now" follows the line items' quarters, or an even monthly split.
+          </div>
         </div>
       )}
 
-      {/* ── TAB 3: Variance Analysis ──────────────────────────────────────── */}
-      {activeTab === 3 && (
-        <div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginBottom: 14, alignItems: 'center' }}>
-            <FYSelect value={globalFY} onChange={setGlobalFY} fyOptions={fyOptions} />
-            <DeptSelect value={varianceFilters.department} onChange={(v) => setVarianceFilters((p) => ({ ...p, department: v }))} departments={departments} />
-            <button onClick={loadVarianceAnalysis} style={secondaryBtn}>Refresh Analysis</button>
+      {/* ── Forecast ────────────────────────────────────────────────────── */}
+      {tab === 2 && (
+        <>
+          <div style={card}>
+            <div style={{ overflowX: 'auto' }}>
+              <table style={tbl}>
+                <thead><tr style={{ background: '#f5f3ff' }}>
+                  {['Department', 'Budget', 'Spent so far', 'Avg / month (last 3)', 'Months left', 'Year-end forecast', 'Open POs', 'Forecast vs budget'].map(h => <th key={h} style={thS}>{h}</th>)}
+                </tr></thead>
+                <tbody>
+                  {counted.length === 0 ? <tr><td colSpan={8} style={emptyTd}>No approved budgets for FY {fyShort(fy)}.</td></tr>
+                    : counted.map(b => (
+                      <tr key={b.id} {...rowOpen(() => setOpenId(b.id))} style={{ ...trS, cursor: 'pointer' }}>
+                        <td style={{ ...tdS, fontWeight: 600 }}>{b.department}</td>
+                        <td style={tdR}>{inr(b.total_amount)}</td>
+                        <td style={tdR}>{inr(b.actual)}</td>
+                        <td style={tdR}>{inr(b.forecast.trend_avg)}</td>
+                        <td style={tdR}>{b.forecast.months_left}</td>
+                        <td style={{ ...tdR, fontWeight: 600 }}>{inr(b.forecast.year_end)}</td>
+                        <td style={tdR}>{inr(b.committed)}</td>
+                        <td style={{ ...tdR, fontWeight: 700, color: b.forecast.variance < 0 ? '#b91c1c' : '#15803d' }}>
+                          {b.forecast.variance < 0 ? `${inr(-b.forecast.variance)} over` : `${inr(b.forecast.variance)} under`}
+                        </td>
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+            </div>
           </div>
-
-          {varianceNotice ? <div style={noticeStyle('info')}>{varianceNotice}</div> : null}
-
-          <div style={{ background: '#fff', border: '1px solid #f0f0f4', borderRadius: 12, overflow: 'hidden' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-              <thead>
-                <tr style={{ background: '#f5f3ff' }}>
-                  {['Budget Line', 'Budget Amount', 'Actual', 'Variance Amount', 'Variance %', 'Root Cause', 'Overspend'].map((h) => (
-                    <th key={h} style={{ padding: '10px 12px', fontSize: 12, textAlign: h === 'Budget Line' || h === 'Root Cause' || h === 'Overspend' ? 'left' : 'right', color: '#374151', fontWeight: 700 }}>{h}</th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {varianceLoading ? (
-                  <tr><td colSpan={7} style={{ padding: 24, textAlign: 'center', color: '#6b7280', fontSize: 13 }}>Loading variance analysis...</td></tr>
-                ) : varianceData.rows.length === 0 ? (
-                  <tr><td colSpan={7} style={{ padding: 24, textAlign: 'center', color: '#6b7280', fontSize: 13 }}>No variance rows found for current filters.</td></tr>
-                ) : varianceData.rows.map((row, idx) => {
-                  const root = String(row.root_cause_category || '').toLowerCase();
-                  const rootBadge = root.includes('price')
-                    ? { bg: '#dbeafe', color: '#1d4ed8', label: 'Price Variance' }
-                    : root.includes('volume')
-                      ? { bg: '#ede9fe', color: '#6d28d9', label: 'Volume Variance' }
-                      : { bg: '#f5f3ff', color: '#6d28d9', label: 'Timing Variance' };
-                  return (
-                    <tr
-                      key={`${row.budget_id}-${row.category}-${idx}`}
-                      style={{ borderTop: '1px solid #f3f4f6', background: idx % 2 === 0 ? '#fff' : '#fcfcff', cursor: 'pointer' }}
-                      onClick={() => setSelectedVarianceRow(row)}
-                    >
-                      <td style={{ padding: '10px 12px', fontSize: 13, color: '#111827', fontWeight: 600 }}>
-                        <div>{row.category || row.budget_name || 'Uncategorized'}</div>
-                        <div style={{ marginTop: 2, fontSize: 11, color: '#6b7280' }}>{row.department || 'All Departments'}</div>
-                      </td>
-                      <td style={{ padding: '10px 12px', fontSize: 13, textAlign: 'right', whiteSpace: 'nowrap' }}>{formatINR(row.budget_amount)}</td>
-                      <td style={{ padding: '10px 12px', fontSize: 13, textAlign: 'right', whiteSpace: 'nowrap' }}>{formatINR(row.actual_amount)}</td>
-                      <td style={{ padding: '10px 12px', fontSize: 13, color: row.variance_amount >= 0 ? '#15803d' : '#b91c1c', textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 700 }}>{formatINR(row.variance_amount)}</td>
-                      <td style={{ padding: '10px 12px', fontSize: 13, color: row.variance_pct >= 0 ? '#15803d' : '#b91c1c', textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 700 }}>{row.variance_pct.toFixed(2)}%</td>
-                      <td style={{ padding: '10px 12px' }}>
-                        <span style={{ background: rootBadge.bg, color: rootBadge.color, borderRadius: 999, fontSize: 12, fontWeight: 700, padding: '4px 10px' }}>{rootBadge.label}</span>
-                      </td>
-                      <td style={{ padding: '10px 12px' }}>
-                        {row.overspend_flag
-                          ? <span style={{ background: '#fee2e2', color: '#b91c1c', borderRadius: 999, fontSize: 12, fontWeight: 700, padding: '4px 10px' }}>Overspend</span>
-                          : <span style={{ background: '#dcfce7', color: '#15803d', borderRadius: 999, fontSize: 12, fontWeight: 700, padding: '4px 10px' }}>Within Limit</span>
-                        }
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-
-          {selectedVarianceRow && (
-            <div style={{ marginTop: 14, background: '#fff', border: '1px solid #f0f0f4', borderRadius: 12, overflow: 'hidden' }}>
-              <div style={{ padding: '10px 12px', borderBottom: '1px solid #f3f4f6', background: '#f5f3ff', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <div style={{ fontSize: 14, fontWeight: 700, color: '#1f2937' }}>Variance Drill-down</div>
-                <button onClick={() => setSelectedVarianceRow(null)} style={{ border: 'none', background: 'transparent', color: '#6b7280', cursor: 'pointer', fontSize: 18, lineHeight: 1 }}>×</button>
-              </div>
-              <div style={{ padding: 12, display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
-                {[
-                  { label: 'Budget',         value: selectedVarianceRow.budget_name },
-                  { label: 'Category',       value: selectedVarianceRow.category },
-                  { label: 'Department',     value: selectedVarianceRow.department },
-                  { label: 'Budget Amount',  value: formatINR(selectedVarianceRow.budget_amount) },
-                  { label: 'Actual Amount',  value: formatINR(selectedVarianceRow.actual_amount) },
-                  { label: 'Variance',       value: `${formatINR(selectedVarianceRow.variance_amount)} (${selectedVarianceRow.variance_pct.toFixed(2)}%)`, color: selectedVarianceRow.variance_amount >= 0 ? '#15803d' : '#b91c1c' },
-                ].map((item) => (
-                  <div key={item.label} style={{ border: '1px solid #ede9fe', borderRadius: 10, padding: 10, background: '#fff' }}>
-                    <div style={{ fontSize: 11, fontWeight: 700, color: '#6b7280', marginBottom: 4 }}>{item.label}</div>
-                    <div style={{ fontSize: 13, fontWeight: 600, color: item.color || '#111827' }}>{item.value || '-'}</div>
-                  </div>
-                ))}
-              </div>
+          {counted.length > 0 && (
+            <div style={{ ...card, marginTop: 14, padding: 14 }}>
+              <div style={{ fontSize: 13, fontWeight: 700, color: '#374151', marginBottom: 10 }}>Month by month — all approved budgets</div>
+              <MonthlyForecast budgets={counted} elapsed={data?.elapsed_months || 0} />
             </div>
           )}
-        </div>
+          <div style={{ ...muted, marginTop: 8 }}>
+            Forecast = spent so far + the average of the last 3 complete months × months left. Open POs are added on top when comparing with the budget.
+            Figures as of {fmtD(data?.as_of)}.
+          </div>
+        </>
       )}
 
-      {/* ── TAB 4: Cash Flow Projection ───────────────────────────────────── */}
-      {activeTab === 4 && (
-        <div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginBottom: 14, alignItems: 'center' }}>
-            <FYSelect value={globalFY} onChange={setGlobalFY} fyOptions={fyOptions} />
-            <DeptSelect value={cashflowFilters.department} onChange={(v) => setCashflowFilters((p) => ({ ...p, department: v }))} departments={departments} />
-            <input type="number" value={cashflowFilters.opening_cash_balance} onChange={(e) => setCashflowFilters((p) => ({ ...p, opening_cash_balance: e.target.value }))} style={{ ...inputStyle, width: 170 }} placeholder="Opening Cash Balance" />
-            <input type="number" value={cashflowFilters.minimum_cash_balance} onChange={(e) => setCashflowFilters((p) => ({ ...p, minimum_cash_balance: e.target.value }))} style={{ ...inputStyle, width: 180 }} placeholder="Minimum Cash Balance" />
-            <button onClick={loadCashflowProjection} style={secondaryBtn}>Run Projection</button>
-          </div>
-
-          {cashflowNotice ? <div style={noticeStyle('info')}>{cashflowNotice}</div> : null}
-
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10, marginBottom: 14 }}>
-            {[
-              { label: 'Opening Cash Balance',    value: cashflowData.metadata.opening_cash_balance },
-              { label: 'Minimum Cash Threshold',  value: cashflowData.metadata.minimum_cash_balance },
-              { label: 'Total Budgeted (FY)',      value: cashflowData.metadata.total_budgeted },
-              { label: 'Recent Avg Outflow',       value: cashflowData.metadata.last_3_month_average_outflow },
-            ].map((card) => (
-              <div key={card.label} style={{ background: '#fff', border: '1px solid #f0f0f4', borderRadius: 12, padding: 12 }}>
-                <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 6 }}>{card.label}</div>
-                <div style={{ fontSize: 20, color: '#111827', fontWeight: 800 }}>{formatINR(card.value)}</div>
-              </div>
-            ))}
-          </div>
-
-          <div style={{ background: '#fff', border: '1px solid #f0f0f4', borderRadius: 12, overflow: 'hidden', marginBottom: 14 }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-              <thead>
-                <tr style={{ background: '#f5f3ff' }}>
-                  {['Month', 'Inflow', 'Outflow', 'Net Movement', 'Net Cash Position', 'Risk'].map((h) => (
-                    <th key={h} style={{ padding: '10px 12px', fontSize: 12, textAlign: h === 'Month' || h === 'Risk' ? 'left' : 'right', color: '#374151', fontWeight: 700 }}>{h}</th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {cashflowLoading ? (
-                  <tr><td colSpan={6} style={{ padding: 24, textAlign: 'center', color: '#6b7280', fontSize: 13 }}>Loading cashflow projection...</td></tr>
-                ) : cashflowData.monthly_projection.length === 0 ? (
-                  <tr><td colSpan={6} style={{ padding: 24, textAlign: 'center', color: '#6b7280', fontSize: 13 }}>No projection rows available.</td></tr>
-                ) : cashflowData.monthly_projection.map((row, idx) => {
-                  const belowMinimum = row.net_cash_position < cashflowData.metadata.minimum_cash_balance;
-                  const belowZero    = row.net_cash_position < 0;
-                  return (
-                    <tr key={`${row.year}-${row.month}-${idx}`} style={{ borderTop: '1px solid #f3f4f6', background: belowZero ? '#fef2f2' : (belowMinimum ? '#fff7ed' : (idx % 2 === 0 ? '#fff' : '#fcfcff')) }}>
-                      <td style={{ padding: '10px 12px', fontSize: 13, color: '#111827', fontWeight: 600 }}>{row.month_label}</td>
-                      <td style={{ padding: '10px 12px', fontSize: 13, textAlign: 'right', whiteSpace: 'nowrap' }}>{formatINR(row.inflow)}</td>
-                      <td style={{ padding: '10px 12px', fontSize: 13, textAlign: 'right', whiteSpace: 'nowrap' }}>{formatINR(row.outflow)}</td>
-                      <td style={{ padding: '10px 12px', fontSize: 13, color: row.net_movement >= 0 ? '#15803d' : '#b91c1c', textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 700 }}>{formatINR(row.net_movement)}</td>
-                      <td style={{ padding: '10px 12px', fontSize: 13, color: belowZero ? '#b91c1c' : (belowMinimum ? '#6d28d9' : '#111827'), textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 700 }}>{formatINR(row.net_cash_position)}</td>
-                      <td style={{ padding: '10px 12px' }}>
-                        {belowZero
-                          ? <span style={{ background: '#fee2e2', color: '#b91c1c', borderRadius: 999, fontSize: 12, fontWeight: 700, padding: '4px 10px' }}>Negative Cash</span>
-                          : belowMinimum
-                            ? <span style={{ background: '#ede9fe', color: '#6d28d9', borderRadius: 999, fontSize: 12, fontWeight: 700, padding: '4px 10px' }}>Below Minimum</span>
-                            : <span style={{ background: '#dcfce7', color: '#15803d', borderRadius: 999, fontSize: 12, fontWeight: 700, padding: '4px 10px' }}>Healthy</span>
-                        }
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-
-          <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: 12 }}>
-            <div style={{ background: '#fff', border: '1px solid #f0f0f4', borderRadius: 12, padding: 12 }}>
-              <div style={{ fontSize: 13, fontWeight: 700, color: '#374151', marginBottom: 8 }}>Assumption Metadata</div>
-              <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 8 }}>As of: {cashflowData.metadata.as_of_date}</div>
-              {cashflowData.metadata.assumptions.length === 0
-                ? <div style={{ fontSize: 12, color: '#6b7280' }}>No assumptions provided by API.</div>
-                : <ul style={{ margin: 0, paddingLeft: 18, color: '#4b5563', fontSize: 12, lineHeight: 1.5 }}>{cashflowData.metadata.assumptions.map((item, idx) => <li key={`assumption-${idx}`}>{item}</li>)}</ul>
-              }
-            </div>
-            <div style={{ background: '#fff', border: '1px solid #f0f0f4', borderRadius: 12, padding: 12 }}>
-              <div style={{ fontSize: 13, fontWeight: 700, color: '#374151', marginBottom: 8 }}>Alerts</div>
-              {cashflowData.alerts.length === 0
-                ? <div style={{ fontSize: 12, color: '#15803d', fontWeight: 700 }}>No cash shortfall alerts.</div>
-                : <div style={{ display: 'grid', gap: 8 }}>
-                    {cashflowData.alerts.map((alert, idx) => (
-                      <div key={`alert-${alert.month_label}-${idx}`} style={{ border: '1px solid #fee2e2', background: '#fff7f7', borderRadius: 8, padding: 8 }}>
-                        <div style={{ fontSize: 12, fontWeight: 700, color: alert.severity === 'critical' ? '#b91c1c' : '#6d28d9' }}>{alert.month_label} - {String(alert.severity || 'warning').toUpperCase()}</div>
-                        <div style={{ fontSize: 11, color: '#6b7280', marginTop: 2 }}>Net: {formatINR(alert.net_cash_position)} | Shortfall: {formatINR(alert.shortfall)}</div>
-                      </div>
-                    ))}
-                  </div>
-              }
-            </div>
-          </div>
-        </div>
+      {openId && (
+        <BudgetDetail key={openId} id={openId} readOnly={readOnly} onClose={() => setOpenId(null)}
+          onChanged={changed} onEdit={(b) => { setOpenId(null); setForm(b); }}
+          openLedger={openLedger} openPo={openPo} openBudget={(id) => setOpenId(id)} />
+      )}
+      {form && (
+        <BudgetForm initial={form.id ? form : null} meta={meta} departments={departments} defaultFy={fy}
+          onClose={() => setForm(null)}
+          onSaved={(saved, msg) => { setForm(null); changed(msg); if (saved?.id) setOpenId(saved.id); }} />
       )}
     </PageShell>
   );
 }
 
-const inputStyle = {
-  border: '1px solid #e9e4ff',
-  background: '#fff',
-  borderRadius: 8,
-  padding: '8px 10px',
-  fontSize: 13,
-  color: '#111827',
-  outline: 'none',
-};
+function MonthlyForecast({ budgets, elapsed }) {
+  const rows = MONTHS.map((m, i) => {
+    const actual = budgets.reduce((s, b) => s + (b.monthly?.[i]?.actual || 0), 0);
+    const projected = i >= elapsed ? budgets.reduce((s, b) => s + (b.forecast?.trend_avg || 0), 0) : 0;
+    const plan = budgets.reduce((s, b) => {
+      if (b.lines?.length) return s + b.lines.reduce((a, l) => a + (Number([l.q1_amount, l.q2_amount, l.q3_amount, l.q4_amount][Math.floor(i / 3)]) || 0) / 3, 0);
+      return s + (Number(b.total_amount) || 0) / 12;
+    }, 0);
+    return { m, actual, projected, plan };
+  });
+  const max = Math.max(1, ...rows.map(r => Math.max(r.actual, r.projected, r.plan)));
+  return (
+    <div style={{ overflowX: 'auto' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(12, minmax(58px, 1fr))', gap: 6, alignItems: 'end', height: 150, minWidth: 700 }}>
+        {rows.map(r => (
+          <div key={r.m} style={{ display: 'flex', gap: 2, alignItems: 'end', height: '100%' }} title={`${r.m}: plan ${inr(r.plan)}, actual ${inr(r.actual)}${r.projected ? `, forecast ${inr(r.projected)}` : ''}`}>
+            <div style={{ flex: 1, height: `${(r.plan / max) * 100}%`, background: '#ddd6fe', borderRadius: '3px 3px 0 0' }} />
+            <div style={{ flex: 1, height: `${((r.actual || r.projected) / max) * 100}%`, background: r.actual ? '#6B3FDB' : 'repeating-linear-gradient(45deg,#a78bfa,#a78bfa 3px,#ede9fe 3px,#ede9fe 6px)', borderRadius: '3px 3px 0 0' }} />
+          </div>
+        ))}
+      </div>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(12, minmax(58px, 1fr))', gap: 6, minWidth: 700, fontSize: 11, textAlign: 'center', color: '#6b7280', marginTop: 4 }}>
+        {rows.map(r => <div key={r.m}>{r.m}<div style={{ color: '#111827', fontWeight: 600 }}>{inr(r.actual || r.projected)}</div></div>)}
+      </div>
+      <div style={{ display: 'flex', gap: 14, fontSize: 11.5, color: '#6b7280', marginTop: 8 }}>
+        <span><span style={{ ...dot, background: '#ddd6fe' }} /> Plan</span>
+        <span><span style={{ ...dot, background: '#6B3FDB' }} /> Spent</span>
+        <span><span style={{ ...dot, background: '#a78bfa' }} /> Forecast</span>
+      </div>
+    </div>
+  );
+}
 
-const labelStyle = {
-  fontSize: 12,
-  color: '#6b7280',
-  fontWeight: 600,
-  marginBottom: 4,
-  display: 'block',
-};
-
-const primaryBtn = {
-  border: 'none',
-  borderRadius: 8,
-  padding: '8px 12px',
-  background: '#6B3FDB',
-  color: '#fff',
-  fontWeight: 700,
-  fontSize: 13,
-  cursor: 'pointer',
-};
-
-const secondaryBtn = {
-  border: '1px solid #e9e4ff',
-  borderRadius: 8,
-  padding: '8px 12px',
-  background: '#fff',
-  color: '#374151',
-  fontWeight: 600,
-  fontSize: 13,
-  cursor: 'pointer',
-};
-
-const miniBtn = {
-  border: '1px solid #e9e4ff',
-  borderRadius: 8,
-  padding: '5px 8px',
-  background: '#fff',
-  color: '#374151',
-  fontWeight: 600,
-  fontSize: 11,
-  cursor: 'pointer',
-};
+const inp = { width: '100%', boxSizing: 'border-box', border: '1px solid #e9e4ff', background: '#fff', borderRadius: 8, padding: '8px 10px', fontSize: 13, color: '#111827', outline: 'none' };
+const lbl = { fontSize: 12, color: '#6b7280', fontWeight: 600, marginBottom: 4, display: 'block' };
+const card = { background: '#fff', border: '1px solid #f0f0f4', borderRadius: 12, overflow: 'hidden' };
+const tbl = { width: '100%', borderCollapse: 'collapse' };
+const thS = { padding: '9px 12px', fontSize: 12, textAlign: 'left', color: '#374151', fontWeight: 700, whiteSpace: 'nowrap' };
+const trS = { borderTop: '1px solid #f3f4f6' };
+const tdS = { padding: '9px 12px', fontSize: 13, color: '#111827', verticalAlign: 'middle' };
+const tdR = { ...tdS, textAlign: 'right', whiteSpace: 'nowrap' };
+const emptyTd = { padding: 32, textAlign: 'center', color: '#6b7280', fontSize: 13 };
+const muted = { fontSize: 12, color: '#6b7280' };
+const secTitle = { fontSize: 13, fontWeight: 700, color: '#1f2937', margin: '18px 0 8px' };
+const linkBtn = { background: 'none', border: 'none', padding: 0, color: 'var(--color-primary, #6B3FDB)', cursor: 'pointer', font: 'inherit', fontWeight: 'inherit' };
+const iconBtn = { background: 'none', border: '1px solid #fecaca', color: '#b91c1c', borderRadius: 6, padding: 5, cursor: 'pointer', display: 'inline-flex' };
+const chip = { border: '1px solid #e9e4ff', background: '#f5f3ff', color: '#5b21b6', borderRadius: 999, padding: '4px 10px', fontSize: 12, cursor: 'pointer' };
+const dot = { display: 'inline-block', width: 10, height: 10, borderRadius: 2, marginRight: 4, verticalAlign: 'middle' };

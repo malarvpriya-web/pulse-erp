@@ -13,6 +13,7 @@ import ConfirmDialog from '@/components/core/ConfirmDialog';
 import api from '@/services/api/client';
 import './Invoices.css';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import EInvoicePanel from '../components/EInvoicePanel';
 
 const _fy = currentFY();
 
@@ -44,7 +45,15 @@ export default function Invoices() {
   const [editMode,    setEditMode]   = useState(false);
   const [loading,    setLoading]    = useState(false);
   const [drawer,     setDrawer]     = useState(null); // null | 'create' | invoice object
-  const [search,     setSearch]     = useState('');
+  const [einv,       setEinv]       = useState(null); // invoice in the e-invoice / e-way dialog
+  // Tax & Compliance → Settings → "e-Invoicing applies" (1 Dec 26). Off = no
+  // IRN action on invoices that have none (the company is below the limit).
+  const [einvOn,     setEinvOn]     = useState(false);
+  useEffect(() => {
+    api.get('/settings/tax_compliance').then(r => setEinvOn(!!r.data?.einvoice_enabled)).catch(() => setEinvOn(false));
+  }, []);
+  // ?q= pre-fills the search (Financial Reports → AR aging → a customer).
+  const [search,     setSearch]     = useState(() => new URLSearchParams(window.location.search).get('q') || '');
   const [statusFilter, setStatusFilter] = useState('');
   const [dateFrom,   setDateFrom]   = useState(_fy.start);
   const [dateTo,     setDateTo]     = useState(_fy.end);
@@ -240,6 +249,11 @@ export default function Invoices() {
         onConfirm={handleMarkPaid}
         onCancel={() => setPendingMarkPaid(null)}
       />
+
+      {einv && (
+        <EInvoicePanel invoice={einv} onClose={() => setEinv(null)}
+          onSaved={(m) => { setEinv(null); setDrawer(null); showToast(m); load(); }} />
+      )}
 
       {/* Toast */}
       {toast && (
@@ -448,6 +462,11 @@ export default function Invoices() {
                     <button className="inv-btn-outline" onClick={() => window.print()}>
                       <Printer size={14}/> Print / PDF
                     </button>
+                    {!(drawer.irn && drawer.ewb_no) && (einvOn || drawer.irn) && (
+                      <button className="inv-btn-outline" onClick={() => setEinv(drawer)}>
+                        {drawer.irn ? 'e-Way bill' : 'e-Invoice (IRN)'}
+                      </button>
+                    )}
                     {(drawer.status||'').toLowerCase()!=='paid' && (
                       <button className="inv-btn-green" onClick={() => setPendingMarkPaid(drawer)} disabled={actionLoading}>
                         <CheckCircle size={14}/> Mark as Paid

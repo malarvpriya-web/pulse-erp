@@ -398,3 +398,16 @@
 @media (prefers-reduced-motion: reduce) {
   .cfo-root .cfo-wf-bar, .cfo-root .cfo-cost-bar { transition: none; }
 }
+
+/* ══ Embedded in the Finance Dashboard (30 Nov 26) ══════════════════════════
+ * The CFO page was a viewport-fit cockpit: fixed grid rows sized to the screen.
+ * As the Finance Dashboard's Executive tab it sits inside another page shell,
+ * so its rows flow normally instead. */
+.cfo-root.cfo-embedded { display: flex; flex-direction: column; gap: 10px; }
+.cfo-root.cfo-embedded .cfo-fit {
+  grid-template-rows: none;
+  grid-auto-rows: auto;
+}
+.cfo-root.cfo-embedded .cfo-fit > .cfo-c4 { min-height: 300px; }
+.cfo-root.cfo-embedded .cfo-chart { flex: 0 0 200px; height: 200px; }
+.cfo-root.cfo-embedded .cfo-waterfall { min-height: 200px; }

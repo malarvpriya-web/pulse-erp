@@ -16,7 +16,27 @@ const MONTHS = [
   'July','August','September','October','November','December'
 ];
 
-const YEARS = [2024, 2025, 2026];
+// Period dates arrive as 'YYYY-MM-DD'. new Date() on them is UTC midnight and
+// getMonth() then reads local time — compare the text instead.
+const ymd = (v) => String(v || '').slice(0, 10);
+const pad2 = (n) => String(n).padStart(2, '0');
+const lastDay = (y, m0) => new Date(y, m0 + 1, 0).getDate();
+const monthRange = (y, m0) => [`${y}-${pad2(m0 + 1)}-01`, `${y}-${pad2(m0 + 1)}-${pad2(lastDay(y, m0))}`];
+const fyRange = (y) => [`${y}-04-01`, `${y + 1}-03-31`];
+/** Monthly / Year-end / Custom, from the period's own dates. */
+const periodKind = (p) => {
+  const [s, e] = [ymd(p.start_date), ymd(p.end_date)];
+  const y = +s.slice(0, 4), m0 = +s.slice(5, 7) - 1;
+  if (s === monthRange(y, m0)[0] && e === monthRange(y, m0)[1]) return 'month';
+  if (s === fyRange(y)[0] && e === fyRange(y)[1]) return 'year';
+  return 'custom';
+};
+const periodName = (p) => {
+  const k = periodKind(p), s = ymd(p.start_date), y = +s.slice(0, 4);
+  if (k === 'month') return `${MONTHS[+s.slice(5, 7) - 1]} ${y}`;
+  if (k === 'year') return `FY ${y}-${String(y + 1).slice(2)}`;
+  return p.name || `${s} – ${ymd(p.end_date)}`;
+};
 
 // ── Checklist items per closing type ─────────────────────────────────────────
 const MONTH_CHECKLIST = [
@@ -110,14 +130,14 @@ const YEAR_EXTRA = [
   {
     id:'yr_retain',   category:'Year-End',
     title:'Retained Earnings Transfer',
-    desc:'Net profit transferred to retained earnings',
-    icon: TrendingUp, critical:true,
+    desc:'Net profit transferred to retained earnings — posted by Year-End Close itself',
+    icon: TrendingUp, critical:false, auto:true,
   },
   {
     id:'yr_closing',  category:'Year-End',
     title:'Closing Entries',
-    desc:'Revenue and expense accounts closed to P&L',
-    icon: Lock, critical:true,
+    desc:'The closing journal is posted by Year-End Close itself',
+    icon: Lock, critical:false, auto:true,
   },
   {
     id:'yr_budget',   category:'Year-End',
@@ -134,13 +154,14 @@ const YEAR_EXTRA = [
 // now read from GET /finance/periods/:id/summary, which derives them from the
 // same invoices/bills/journal/bank tables the CFO dashboard uses.
 
-export default function PeriodClosing() {
+export default function PeriodClosing({ embedded = false }) {
   const navigate = useNavigate();
   const now = new Date();
   const [selectedMonth, setSelectedMonth] = useState(now.getMonth());
+  // In Year-End mode the year is the FY's starting year (Apr–Mar).
   const [selectedYear,  setSelectedYear]  = useState(now.getFullYear());
   const [closingType,   setClosingType]   = useState('month'); // month | year
-  const [checkedItems,  setCheckedItems]  = useState({});
+  const [typePicked,    setTypePicked]    = useState(false);
   const [expandedCats,  setExpandedCats]  = useState({ Reconciliation:true, Accruals:true, Tax:true, Review:true, 'Year-End':true });
   const [confirmModal,  setConfirmModal]  = useState(false);
   const [reopenModal,   setReopenModal]   = useState(null); // { id, label }
@@ -153,8 +174,26 @@ export default function PeriodClosing() {
   const [summaryState,  setSummaryState]  = useState('idle'); // idle | loading | ready | none | error
 
   const refreshPeriods = useCallback(() => {
-    api.get('/finance/periods').then(r => setPeriods(Array.isArray(r.data) ? r.data : [])).catch(() => {});
-  }, []);
+    api.get('/finance/periods').then(r => setPeriods(Array.isArray(r.data) ? r.data : []))
+      .catch(() => showToast('Could not load accounting periods.', 'error'));
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Periods here are set up per financial year (Apr–Mar). When no monthly
+  // period exists, open on Year-End Close for the current FY rather than a
+  // monthly screen that can never find its period.
+  useEffect(() => {
+    if (typePicked || !periods.length) return;
+    if (!periods.some(p => periodKind(p) === 'month')) {
+      setClosingType('year');
+      setSelectedYear(now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1);
+    }
+  }, [periods, typePicked]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Years offered: every year a period touches, plus this one and the next.
+  const YEARS = [...new Set([
+    ...periods.flatMap(p => [+ymd(p.start_date).slice(0, 4), +ymd(p.end_date).slice(0, 4)]),
+    now.getFullYear() - 1, now.getFullYear(), now.getFullYear() + 1,
+  ].filter(Boolean))].sort((a, b) => a - b);
 
   useEffect(() => { refreshPeriods(); }, [refreshPeriods]);
 
@@ -163,12 +202,71 @@ export default function PeriodClosing() {
     setTimeout(() => setToast(null), 3500);
   };
 
-  const checklist = closingType === 'year'
+  const checklist = (closingType === 'year'
     ? [...MONTH_CHECKLIST, ...YEAR_EXTRA]
-    : MONTH_CHECKLIST;
+    : MONTH_CHECKLIST).filter(i => !i.auto);
+  const autoItems = closingType === 'year' ? YEAR_EXTRA.filter(i => i.auto) : [];
 
   const categories = [...new Set(checklist.map(i => i.category))];
 
+
+
+  const periodLabel = closingType === 'year'
+    ? `FY ${selectedYear}-${String(selectedYear+1).slice(2)}`
+    : `${MONTHS[selectedMonth]} ${selectedYear}`;
+
+  // Ticks are saved on the period (who and when), so they survive a refresh
+  // and the close is refused on the server until the critical ones are done.
+  const [savingTick, setSavingTick] = useState(null);
+  const toggleCheck = async (id) => {
+    if (!selectedPeriod || selectedPeriod.status !== 'open' || savingTick) return;
+    const done = !checkedItems[id];
+    setSavingTick(id);
+    try {
+      const r = await api.put(`/finance/periods/${selectedPeriod.id}/checklist`, { item_id: id, done });
+      setPeriods(ps => ps.map(p => (p.id === selectedPeriod.id ? { ...p, close_checklist: r.data.close_checklist } : p)));
+    } catch (e) {
+      showToast(e.response?.data?.error || 'Could not save the tick', 'error');
+    } finally { setSavingTick(null); }
+  };
+
+  const toggleCategory = (cat) => {
+    setExpandedCats(p => ({ ...p, [cat]: !p[cat] }));
+  };
+
+
+  // The period this screen closes must be EXACTLY the selected month or FY.
+  // It used to match any period STARTING in the selected month — so "Close
+  // April 2026" found the Apr 2026–Mar 2027 period and locked the whole year,
+  // every other month found nothing, and Year-End Close closed a month.
+  const findPeriodId = useCallback(() => {
+    const [s, e] = closingType === 'year' ? fyRange(selectedYear) : monthRange(selectedYear, selectedMonth);
+    return periods.find(p => ymd(p.start_date) === s && ymd(p.end_date) === e);
+  }, [periods, selectedYear, selectedMonth, closingType]);
+  // The status of a calendar month = the period(s) covering it.
+  const monthStatus = (y, m0) => {
+    const [s, e] = monthRange(y, m0);
+    const covering = periods.filter(p => ymd(p.start_date) <= s && ymd(p.end_date) >= e);
+    if (!covering.length) return { state: 'none' };
+    const closed = covering.find(p => p.status === 'closed');
+    return closed ? { state: 'closed', period: closed } : { state: 'open', period: covering[0] };
+  };
+
+  // Summary follows whichever period the month/year selectors resolve to. When
+  // no accounting period exists for that month there is nothing to summarise,
+  // and the cards say so rather than showing a confident zero.
+  const selectedPeriod = findPeriodId();
+  const selectedPeriodId = selectedPeriod?.id ?? null;
+  const ticks = selectedPeriod?.close_checklist || {};
+  const checkedItems = Object.fromEntries(Object.entries(ticks).map(([k, v]) => [k, !!v?.done]));
+
+  // FY (start year) the selection belongs to — for "Create monthly periods".
+  const fyOfSelection = closingType === 'year' ? selectedYear : (selectedMonth >= 3 ? selectedYear : selectedYear - 1);
+  const fyMonthsMissing = Array.from({ length: 12 }, (_, i) => {
+    const m0 = (3 + i) % 12, y = i < 9 ? fyOfSelection : fyOfSelection + 1;
+    const [s0, e0] = monthRange(y, m0);
+    return !periods.some(p => ymd(p.start_date) === s0 && ymd(p.end_date) === e0);
+  }).filter(Boolean).length;
   const totalItems    = checklist.length;
   const checkedCount  = checklist.filter(i => checkedItems[i.id]).length;
   const criticalItems = checklist.filter(i => i.critical);
@@ -176,39 +274,18 @@ export default function PeriodClosing() {
   const allCriticalDone = criticalDone === criticalItems.length;
   const completionPct = Math.round((checkedCount / totalItems) * 100);
   const canClose      = allCriticalDone;
-
-  const periodLabel = closingType === 'year'
-    ? `FY ${selectedYear}-${String(selectedYear+1).slice(2)}`
-    : `${MONTHS[selectedMonth]} ${selectedYear}`;
-
-  const toggleCheck = (id) => {
-    setCheckedItems(p => ({ ...p, [id]: !p[id] }));
+  const [creating, setCreating] = useState(false);
+  const createMonthly = async () => {
+    setCreating(true);
+    try {
+      const r = await api.post('/finance/periods/create-monthly', { fy_start_year: fyOfSelection });
+      showToast(`${r.data.created} monthly period${r.data.created === 1 ? '' : 's'} created for FY ${fyOfSelection}-${String(fyOfSelection + 1).slice(2)}`);
+      setTypePicked(true);
+      refreshPeriods();
+    } catch (e) {
+      showToast(e.response?.data?.error || 'Could not create the periods', 'error');
+    } finally { setCreating(false); }
   };
-
-  const toggleCategory = (cat) => {
-    setExpandedCats(p => ({ ...p, [cat]: !p[cat] }));
-  };
-
-  const checkAll = () => {
-    const all = {};
-    checklist.forEach(i => { all[i.id] = true; });
-    setCheckedItems(all);
-  };
-
-  const uncheckAll = () => setCheckedItems({});
-
-  const findPeriodId = useCallback(() => {
-    return periods.find(p => {
-      const d = new Date(p.start_date);
-      return d.getFullYear() === selectedYear && d.getMonth() === selectedMonth;
-    });
-  }, [periods, selectedYear, selectedMonth]);
-
-  // Summary follows whichever period the month/year selectors resolve to. When
-  // no accounting period exists for that month there is nothing to summarise,
-  // and the cards say so rather than showing a confident zero.
-  const selectedPeriod = findPeriodId();
-  const selectedPeriodId = selectedPeriod?.id ?? null;
 
   useEffect(() => {
     if (selectedPeriodId == null) {
@@ -227,38 +304,46 @@ export default function PeriodClosing() {
   const handleClose = useCallback(async () => {
     const period = findPeriodId();
     if (!period) {
-      showToast(`No accounting period found for ${periodLabel}. Create one in Accounting Settings first.`, 'error');
+      showToast(`There is no ${closingType === 'year' ? 'financial-year' : 'monthly'} accounting period for ${periodLabel}.`, 'error');
       return;
     }
     setClosing(true);
     try {
-      await api.post(`/finance/periods/${period.id}/close`);
+      if (closingType === 'year') {
+        const r = await api.post('/accounting/year-end-close', { financial_year: `${selectedYear}-${String(selectedYear + 1).slice(2)}` });
+        showToast(r.data?.message || `${periodLabel} closed`);
+      } else {
+        await api.post(`/finance/periods/${period.id}/close`);
+        showToast(`${periodLabel} closed and locked`);
+      }
       setClosing(false);
       setConfirmModal(false);
-      showToast(`${periodLabel} closed and locked`);
       setActiveTab('history');
       refreshPeriods();
     } catch (e) {
       setClosing(false);
       showToast(e.response?.data?.error || 'Failed to close period', 'error');
     }
-  }, [periodLabel, findPeriodId, refreshPeriods]);
+  }, [periodLabel, findPeriodId, refreshPeriods, closingType, selectedYear]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const [reopenReason, setReopenReason] = useState('');
   const handleReopen = useCallback(async ({ id, label }) => {
     try {
-      await api.post(`/finance/periods/${id}/reopen`);
+      const r = await api.post(`/finance/periods/${id}/reopen`, { reason: reopenReason.trim() });
       setReopenModal(null);
-      showToast(`${label} reopened — entries now editable`, 'warning');
+      setReopenReason('');
+      showToast(r.data?.note ? `${label} reopened. ${r.data.note}` : `${label} reopened — entries now editable`, 'warning');
       refreshPeriods();
     } catch (e) {
       showToast(e.response?.data?.error || 'Failed to reopen period', 'error');
     }
-  }, [refreshPeriods]);
+  }, [refreshPeriods, reopenReason]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const exportChecklist = useCallback(() => {
     const rows = [['Task', 'Category', 'Critical', 'Status']];
     checklist.forEach(item => {
-      rows.push([item.title, item.category, item.critical ? 'Yes' : 'No', checkedItems[item.id] ? 'Done' : 'Pending']);
+      const t = ticks[item.id];
+      rows.push([item.title, item.category, item.critical ? 'Yes' : 'No', t?.done ? `Done by ${t.by_name || 'user #' + t.by} on ${String(t.at).slice(0, 10)}` : 'Pending']);
     });
     const csv = rows.map(r => r.map(v => `"${v}"`).join(',')).join('\n');
     const blob = new Blob([csv], { type: 'text/csv' });
@@ -268,7 +353,7 @@ export default function PeriodClosing() {
     a.download = `period-close-checklist-${periodLabel.replace(' ', '-')}.csv`;
     a.click();
     URL.revokeObjectURL(url);
-  }, [checklist, checkedItems, periodLabel]);
+  }, [checklist, ticks, periodLabel]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const getCategoryStatus = (cat) => {
     const items = checklist.filter(i => i.category === cat);
@@ -279,7 +364,7 @@ export default function PeriodClosing() {
   };
 
   return (
-    <PageShell dock={
+    <PageShell embedded={embedded} dock={
       <PageHero
         icon={IndianRupee}
         eyebrow="Finance"
@@ -308,12 +393,12 @@ export default function PeriodClosing() {
           <div className="pc-type-toggle">
             <button
               className={`pc-type-btn${closingType==='month'?' active':''}`}
-              onClick={() => setClosingType('month')}>
+              onClick={() => { setTypePicked(true); setClosingType('month'); }}>
               Monthly Close
             </button>
             <button
               className={`pc-type-btn${closingType==='year'?' active':''}`}
-              onClick={() => setClosingType('year')}>
+              onClick={() => { setTypePicked(true); setClosingType('year'); }}>
               Year-End Close
             </button>
           </div>
@@ -332,14 +417,25 @@ export default function PeriodClosing() {
             value={selectedYear}
             onChange={e=>setSelectedYear(parseInt(e.target.value))}>
             {YEARS.map(y=>(
-              <option key={y} value={y}>{y}</option>
+              <option key={y} value={y}>{closingType === 'year' ? `FY ${y}-${String(y + 1).slice(2)}` : y}</option>
             ))}
           </select>
 
           <div className="pc-period-label">
             <Calendar size={14}/>
             <span>{periodLabel}</span>
+            {selectedPeriod && (
+              <span style={{ marginLeft: 8, fontSize: 12, fontWeight: 600, color: selectedPeriod.status === 'closed' ? '#16a34a' : '#6B3FDB' }}>
+                {selectedPeriod.status === 'closed' ? 'Closed' : 'Open'}
+              </span>
+            )}
           </div>
+          {fyMonthsMissing > 0 && (
+            <button className="pc-btn-sm" onClick={createMonthly} disabled={creating}
+              title={`Adds the ${fyMonthsMissing} missing monthly period${fyMonthsMissing === 1 ? '' : 's'} of FY ${fyOfSelection}-${String(fyOfSelection + 1).slice(2)}`}>
+              {creating ? 'Creating…' : `+ Create monthly periods for FY ${fyOfSelection}-${String(fyOfSelection + 1).slice(2)}`}
+            </button>
+          )}
         </div>
 
         {/* Progress */}
@@ -367,8 +463,8 @@ export default function PeriodClosing() {
       )}
       {summaryState === 'none' && (
         <div className="pc-summary-note">
-          No accounting period exists for {periodLabel}, so there are no figures to summarise.
-          Create the period in Accounting Settings first.
+          There is no {closingType === 'year' ? 'financial-year' : 'monthly'} accounting period for {periodLabel}, so there is nothing to close.
+          {closingType === 'month' ? ' Use “Create monthly periods” above to add the months of this financial year.' : ''}
         </div>
       )}
       {summaryState === 'error' && (
@@ -463,16 +559,19 @@ export default function PeriodClosing() {
 
           {/* Actions */}
           <div className="pc-checklist-actions">
-            <div className="pc-check-actions-l">
-              <button className="pc-btn-sm" onClick={checkAll}>✓ Check All</button>
-              <button className="pc-btn-sm" onClick={uncheckAll}>✕ Uncheck All</button>
+            <div className="pc-check-actions-l" style={{ fontSize: 12.5, color: '#6b7280' }}>
+              {selectedPeriod?.status === 'open'
+                ? 'Tick each task as it is done — ticks are saved with your name.'
+                : selectedPeriod ? 'This period is closed; its checklist is read-only.' : ''}
             </div>
             <button
               className={`pc-close-btn${canClose?' pc-close-ready':' pc-close-disabled'}`}
-              onClick={() => canClose && setConfirmModal(true)}
+              onClick={() => canClose && selectedPeriod?.status === 'open' && setConfirmModal(true)}
               title={!canClose ? 'Complete all critical tasks first' : `Close ${periodLabel}`}>
               <Lock size={15}/>
-              {canClose ? `Close ${periodLabel}` : `${criticalItems.length - criticalDone} critical tasks remaining`}
+              {selectedPeriod?.status === 'closed' ? `${periodLabel} is already closed`
+                : !selectedPeriod ? `No period for ${periodLabel}`
+                : canClose ? `Close ${periodLabel}` : `${criticalItems.length - criticalDone} critical tasks remaining`}
             </button>
           </div>
 
@@ -505,6 +604,9 @@ export default function PeriodClosing() {
                       return (
                         <div key={item.id}
                           className={`pc-check-item ${done?'pc-item-done':''}`}
+                          role="checkbox" aria-checked={done} tabIndex={0}
+                          style={{ cursor: selectedPeriod?.status === 'open' ? 'pointer' : 'default', opacity: savingTick === item.id ? 0.6 : 1 }}
+                          onKeyDown={e => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); toggleCheck(item.id); } }}
                           onClick={() => toggleCheck(item.id)}>
                           <div className={`pc-checkbox ${done?'checked':''}`}>
                             {done && <CheckCircle size={14} color="#fff"/>}
@@ -525,6 +627,11 @@ export default function PeriodClosing() {
                               )}
                             </div>
                             <span className="pc-item-desc">{item.desc}</span>
+                            {done && ticks[item.id]?.at && (
+                              <span className="pc-item-desc" style={{ color: '#16a34a' }}>
+                                Ticked by {ticks[item.id].by_name || `user #${ticks[item.id].by}`} · {String(ticks[item.id].at).slice(0, 10)}
+                              </span>
+                            )}
                           </div>
                         </div>
                       );
@@ -535,8 +642,27 @@ export default function PeriodClosing() {
             );
           })}
 
+          {autoItems.length > 0 && (
+            <div className="pc-category">
+              <div className="pc-cat-header">
+                <div className="pc-cat-left"><span className="pc-cat-name">Done by Year-End Close</span></div>
+              </div>
+              <div className="pc-cat-items">
+                {autoItems.map(item => (
+                  <div key={item.id} className="pc-check-item" style={{ cursor: 'default' }}>
+                    <div className="pc-item-icon"><item.icon size={15} color="#6B3FDB"/></div>
+                    <div className="pc-item-body">
+                      <span className="pc-item-title">{item.title}</span>
+                      <span className="pc-item-desc">{item.desc}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Bottom close button */}
-          {checkedCount === totalItems && (
+          {checkedCount === totalItems && selectedPeriod?.status === 'open' && (
             <div className="pc-ready-banner">
               <CheckCircle size={18} color="#10b981"/>
               <div>
@@ -576,19 +702,19 @@ export default function PeriodClosing() {
                 </tr>
               ) : (
                 periods.filter(p => p.status === 'closed').map(p => {
-                  const sd = new Date(p.start_date);
-                  const label = `${MONTHS[sd.getMonth()]} ${sd.getFullYear()}`;
+                  const label = periodName(p);
+                  const kind = periodKind(p);
                   // net_income is written into period_summary by the close
                   // endpoint, so a closed period carries its own real figure.
                   const ni = p.period_summary?.net_income;
                   return (
                     <tr key={p.id} className="pc-tr">
                       <td className="pc-td-period">{label}</td>
-                      <td><span className="pc-type-badge pc-type-month">Monthly</span></td>
+                      <td><span className={`pc-type-badge pc-type-${kind === 'month' ? 'month' : 'year'}`}>{kind === 'month' ? 'Monthly' : kind === 'year' ? 'Year-End' : 'Custom'}</span></td>
                       <td className={`pc-td-profit ${ni == null ? '' : ni >= 0 ? 'green' : 'red'}`}>
                         {ni == null ? '—' : fmt(ni)}
                       </td>
-                      <td>{p.closed_by || '—'}</td>
+                      <td>{p.closed_by_name || (p.closed_by ? `User #${p.closed_by}` : '—')}</td>
                       <td className="pc-td-date">
                         {p.closed_at ? new Date(p.closed_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—'}
                       </td>
@@ -617,16 +743,19 @@ export default function PeriodClosing() {
             <Shield size={20} color="#6366f1"/>
             <div>
               <h4>Period Lock Protection</h4>
-              <p>Locked periods prevent backdated entries and unauthorized modifications. Only CFO or Finance Manager can reopen a locked period.</p>
+              <p>Locked periods prevent backdated entries and unauthorized modifications. Only a Finance Manager or the Super Admin can reopen a closed period, with a reason. The Finance Settings lock date follows these periods automatically.</p>
             </div>
           </div>
           <div className="pc-locked-grid">
             {MONTHS.map((month, idx) => {
-              const isClosed = idx < now.getMonth();
-              const isCurrent = idx === now.getMonth();
+              // Real status from the accounting periods. This grid used to mark
+              // every month before today "Locked" whatever the books said.
+              const st = monthStatus(selectedYear, idx);
+              const isClosed = st.state === 'closed';
+              const isOpen = st.state === 'open';
               return (
                 <div key={idx}
-                  className={`pc-locked-card ${isClosed?'pc-locked-closed':isCurrent?'pc-locked-current':'pc-locked-future'}`}>
+                  className={`pc-locked-card ${isClosed?'pc-locked-closed':isOpen?'pc-locked-current':'pc-locked-future'}`}>
                   <div className="pc-locked-card-header">
                     <span className="pc-locked-month">{month}</span>
                     <span className="pc-locked-year">{selectedYear}</span>
@@ -634,28 +763,18 @@ export default function PeriodClosing() {
                   <div className="pc-locked-status">
                     {isClosed ? (
                       <><Lock size={14} color="#10b981"/> <span className="green">Locked</span></>
-                    ) : isCurrent ? (
-                      <><Play size={14} color="#7c5cf0"/> <span className="amber">In Progress</span></>
+                    ) : isOpen ? (
+                      <><Play size={14} color="#7c5cf0"/> <span className="amber">Open</span></>
                     ) : (
-                      <><Clock size={14} color="#9ca3af"/> <span className="gray">Future</span></>
+                      <><Clock size={14} color="#9ca3af"/> <span className="gray">No period</span></>
                     )}
                   </div>
-                  {isClosed && (() => {
-                    const lbl = `${month} ${selectedYear}`;
-                    const p = periods.find(pr => {
-                      const d = new Date(pr.start_date);
-                      return d.getMonth() === idx && d.getFullYear() === selectedYear && pr.status === 'closed';
-                    });
-                    return p ? (
-                      <button className="pc-unlock-btn" onClick={() => setReopenModal({ id: p.id, label: lbl })}>
-                        <Unlock size={11}/> Reopen
-                      </button>
-                    ) : null;
-                  })()}
-                  {isCurrent && (
-                    <button className="pc-close-mini"
-                      onClick={() => { setActiveTab('checklist'); }}>
-                      <ChevronRight size={11}/> Close Now
+                  {st.period && (
+                    <div style={{ fontSize: 11, color: '#6b7280', marginTop: 4 }}>{periodName(st.period)}</div>
+                  )}
+                  {isClosed && (
+                    <button className="pc-unlock-btn" onClick={() => setReopenModal({ id: st.period.id, label: periodName(st.period) })}>
+                      <Unlock size={11}/> Reopen
                     </button>
                   )}
                 </div>
@@ -674,8 +793,9 @@ export default function PeriodClosing() {
             </div>
             <h3>Close {periodLabel}?</h3>
             <p className="pc-confirm-desc">
-              This will lock <strong>{periodLabel}</strong> and prevent any new journal entries or modifications for this period.
-              This action requires CFO approval to reverse.
+              This will lock <strong>{periodLabel}</strong>
+              {selectedPeriod ? <> ({ymd(selectedPeriod.start_date)} to {ymd(selectedPeriod.end_date)})</> : null} and prevent any new journal entries or modifications for this period.
+              {closingType === 'year' ? ' It also posts the closing entry that moves the year’s profit to Retained Earnings.' : ''}
             </p>
 
             <div className="pc-confirm-summary">
@@ -704,7 +824,7 @@ export default function PeriodClosing() {
 
             <div className="pc-confirm-warning">
               <AlertTriangle size={13}/>
-              <span>This action cannot be undone without CFO authorization.</span>
+              <span>Only a Finance Manager or the Super Admin can reopen it.</span>
             </div>
 
             <div className="pc-confirm-footer">
@@ -738,13 +858,18 @@ export default function PeriodClosing() {
               Reopening this period will allow backdated journal entries and modifications.
               All changes will be logged in the audit trail.
             </p>
+            <textarea value={reopenReason} onChange={e => setReopenReason(e.target.value)} rows={3}
+              placeholder="Reason for reopening (required)" aria-label="Reason for reopening"
+              style={{ width: '100%', boxSizing: 'border-box', border: '1px solid #e5e7eb', borderRadius: 8, padding: 10, fontFamily: 'inherit', fontSize: 13, margin: '4px 0 12px' }}/>
             <div className="pc-confirm-warning pc-warning-amber">
               <AlertTriangle size={13}/>
-              <span>This action requires CFO authorization and will be logged.</span>
+              <span>Finance Manager or Super Admin only. The reason is saved in the audit trail.</span>
             </div>
             <div className="pc-confirm-footer">
-              <button className="pc-btn-outline" onClick={() => setReopenModal(null)}>Cancel</button>
-              <button className="pc-reopen-confirm-btn" onClick={() => handleReopen(reopenModal)}>
+              <button className="pc-btn-outline" onClick={() => { setReopenModal(null); setReopenReason(''); }}>Cancel</button>
+              <button className="pc-reopen-confirm-btn" disabled={reopenReason.trim().length < 5}
+                style={{ opacity: reopenReason.trim().length < 5 ? 0.5 : 1 }}
+                onClick={() => handleReopen(reopenModal)}>
                 <Unlock size={14}/> Reopen Period
               </button>
             </div>

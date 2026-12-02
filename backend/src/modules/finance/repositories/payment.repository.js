@@ -3,11 +3,11 @@ import { nextPaymentNumber, nextReceiptNumber } from '../../../shared/docNumber.
 
 class PaymentRepository {
   async create(client, data) {
-    const { payment_number, payment_date, payment_type, party_id, amount, payment_method, reference_number, notes, created_by, company_id } = data;
+    const { payment_number, payment_date, payment_type, party_id, amount, payment_method, reference_number, notes, created_by, company_id, bank_account_id = null } = data;
     const result = await client.query(
-      `INSERT INTO payments (payment_number, payment_date, payment_type, party_id, amount, payment_method, reference_number, notes, created_by, company_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
-      [payment_number, payment_date, payment_type, party_id, amount, payment_method, reference_number, notes, created_by, company_id ?? null]
+      `INSERT INTO payments (payment_number, payment_date, payment_type, party_id, amount, payment_method, reference_number, notes, created_by, company_id, bank_account_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
+      [payment_number, payment_date, payment_type, party_id, amount, payment_method, reference_number, notes, created_by, company_id ?? null, bank_account_id || null]
     );
     return result.rows[0];
   }
@@ -23,12 +23,24 @@ class PaymentRepository {
   }
 
   async findAll(filters = {}) {
-    let query = `SELECT p.*, pt.name as party_name 
+    // Company-scoped (2 Dec 26): this listed every tenant's payments.
+    let query = `SELECT p.*, pt.name as party_name, ba.account_name AS bank_account_name
                  FROM payments p
                  LEFT JOIN parties pt ON p.party_id = pt.id
+                 LEFT JOIN bank_accounts ba ON ba.id = p.bank_account_id
                  WHERE p.deleted_at IS NULL`;
     const params = [];
-    
+
+    if (filters.company_id != null) {
+      params.push(filters.company_id);
+      query += ` AND p.company_id = $${params.length}`;
+    }
+
+    if (filters.party_id) {
+      params.push(filters.party_id);
+      query += ` AND p.party_id = $${params.length}`;
+    }
+
     if (filters.payment_type) {
       params.push(filters.payment_type);
       query += ` AND p.payment_type = $${params.length}`;

@@ -57,7 +57,8 @@ const BUCKET_OPTIONS = [
 const EMPTY_SUMMARY = { total: 0, current: 0, days_1_30: 0, days_31_60: 0, days_61_90: 0, days_90plus: 0 };
 
 export default function CustomerOutstanding() {
-  const today = new Date().toISOString().split('T')[0];
+  // Local date — toISOString() is UTC, a day behind in IST before 05:30.
+  const today = (() => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; })();
 
   const toast = useToast();
   const { availableFYs } = useFY();
@@ -70,8 +71,16 @@ export default function CustomerOutstanding() {
   const [bucketFilter,  setBucketFilter]  = useState('all');
   const [view,          setView]          = useState('invoice');
   const [payModal,      setPayModal]      = useState(null);
-  const [payForm,       setPayForm]       = useState({ amount: '', date: today, method: 'bank_transfer', reference: '' });
+  const [payForm,       setPayForm]       = useState({ amount: '', date: today, method: 'bank_transfer', reference: '', bank_account_id: '' });
   const [paying,        setPaying]        = useState(false);
+  // The bank account the money came into: its ledger is debited and a book
+  // line is written for reconciliation. Cash leaves it blank (1001 Cash & Bank).
+  const [bankAccounts,  setBankAccounts]  = useState([]);
+  useEffect(() => {
+    api.get('/finance/bank-accounts', { params: { is_active: true } })
+      .then(r => setBankAccounts(Array.isArray(r.data) ? r.data : []))
+      .catch(() => setBankAccounts([]));
+  }, []);
 
   const fetchData = async () => {
     setLoading(true);
@@ -150,7 +159,8 @@ export default function CustomerOutstanding() {
   };
 
   const openPayModal = (row) => {
-    setPayForm({ amount: row.balance, date: today, method: 'bank_transfer', reference: '' });
+    const primary = bankAccounts.find(b => b.is_primary) || (bankAccounts.length === 1 ? bankAccounts[0] : null);
+    setPayForm({ amount: row.balance, date: today, method: 'bank_transfer', reference: '', bank_account_id: primary ? String(primary.id) : '' });
     setPayModal(row);
   };
 
@@ -164,6 +174,7 @@ export default function CustomerOutstanding() {
         amount:           +payForm.amount,
         payment_method:   payForm.method,
         reference_number: payForm.reference || null,
+        bank_account_id:  payForm.method === 'cash' ? null : (payForm.bank_account_id || null),
         allocations:      [{ invoice_id: payModal.id, allocated_amount: +payForm.amount }],
       });
       setPayModal(null);
@@ -484,6 +495,22 @@ export default function CustomerOutstanding() {
                 <option value="cash">Cash</option>
               </select>
             </div>
+
+            {payForm.method !== 'cash' && (
+              <div style={{ marginBottom: 12 }}>
+                <label style={{ fontSize: 12, fontWeight: 500, color: '#374151', display: 'block', marginBottom: 4 }}>Received Into (Bank Account)</label>
+                <select
+                  value={payForm.bank_account_id}
+                  onChange={e => setPayForm(f => ({ ...f, bank_account_id: e.target.value }))}
+                  style={{ width: '100%', padding: '8px 10px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 14 }}
+                >
+                  <option value="">— Cash & Bank (1001) —</option>
+                  {bankAccounts.map(b => (
+                    <option key={b.id} value={b.id}>{b.account_name}{b.account_number_last4 ? ` ••${b.account_number_last4}` : ''}</option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             <div style={{ marginBottom: 20 }}>
               <label style={{ fontSize: 12, fontWeight: 500, color: '#374151', display: 'block', marginBottom: 4 }}>Reference (UTR / Cheque No.)</label>

@@ -1374,9 +1374,124 @@ const encashment = {
   actions: (r) => ({ open: { page: 'LeaveEncashment', params: { status: 'pending', claim: r.source_id } } }),
 };
 
+// Department budgets (1 Dec 26). Mirror of finance/budget.routes.js decide():
+// finance:approve, and never a budget you drafted or submitted (super admin exempt).
+const budgetSrc = {
+  type: 'budget', label: 'Budget', page: 'BudgetManagement', myPage: 'BudgetManagement',
+  pending(companyId) {
+    return q(`
+      SELECT 'budget:' || b.id AS id, b.id::text AS source_id,
+             CONCAT('Budget · ', b.department, ' FY ', b.financial_year,
+                    CASE WHEN b.revision_no > 0 THEN CONCAT(' (revision ', b.revision_no, ')') ELSE '' END) AS request_title,
+             COALESCE(b.revision_reason, b.notes, b.name) AS description,
+             b.total_amount AS amount, 'INR' AS amount_unit,
+             e.id AS requester_emp_id, COALESCE(${name('e')}, u.email) AS requested_by, u.email AS requester_email,
+             b.department, COALESCE(b.submitted_at, b.created_at) AS request_date, b.company_id,
+             b.created_by AS requester_user_id, b.submitted_by AS submitter_user_id
+        FROM budgets b
+        LEFT JOIN users u ON u.id = COALESCE(b.submitted_by, b.created_by)
+        LEFT JOIN employees e ON e.id = u.employee_id
+       WHERE b.status = 'submitted' AND b.deleted_at IS NULL ${cf(companyId, 'b.company_id')}`, cp(companyId));
+  },
+  stage: () => 'Finance approver',
+  canAct: (ctx, r) => {
+    const owner = holds(ctx, 'super_admin', 'superadmin');
+    if (!owner && !can(ctx, 'finance', 'can_approve')) return false;
+    const me = String(ctx.userId);
+    return owner || (String(r.requester_user_id) !== me && String(r.submitter_user_id) !== me);
+  },
+  actions: (r) => ({
+    approve: req_('post', `/budgets/${r.source_id}/approve`, {}, null),
+    reject:  req_('post', `/budgets/${r.source_id}/reject`,  {}, 'reason', { commentRequired: true }),
+  }),
+  mine(ctx) {
+    return q(`
+      SELECT 'budget:' || b.id AS id, b.id::text AS source_id,
+             CONCAT('Budget · ', b.department, ' FY ', b.financial_year) AS request_title,
+             b.total_amount AS amount, 'INR' AS amount_unit,
+             COALESCE(b.submitted_at, b.created_at) AS request_date,
+             CASE WHEN b.status = 'superseded' THEN 'approved' ELSE b.status END AS raw_status,
+             b.rejection_reason AS comments,
+             CASE WHEN b.status = 'submitted' THEN 'Finance approver' END AS current_approver,
+             COALESCE(b.approved_at, b.rejected_at) AS decided_at
+        FROM budgets b
+       WHERE (b.created_by = $1 OR b.submitted_by = $1) AND b.deleted_at IS NULL
+         AND b.status IN ('submitted','approved','rejected','closed','superseded')`, [ctx.userId]);
+  },
+  decided(ctx) {
+    return q(`
+      SELECT 'budget:' || b.id AS id, b.id::text AS source_id,
+             CONCAT('Budget · ', b.department, ' FY ', b.financial_year) AS request_title, NULL AS requested_by,
+             COALESCE(b.submitted_at, b.created_at) AS request_date,
+             CASE WHEN b.rejected_by = $1 THEN 'rejected' ELSE 'approved' END AS decision,
+             CASE WHEN b.rejected_by = $1 THEN b.rejected_at ELSE b.approved_at END AS decision_date,
+             b.rejection_reason AS comments
+        FROM budgets b
+       WHERE (b.approved_by = $1 OR b.rejected_by = $1) AND b.deleted_at IS NULL`, [ctx.userId]);
+  },
+};
+
+// Daily Payment Request (2 Dec 26). Mirror of finance/dailyPaymentRequest.routes.js
+// managementOnly: the super admin is the only approver (owner's rule). One row
+// per request with lines awaiting a decision; the buttons decide every pending
+// line at once — line-by-line decisions are on the page.
+const dailyPaymentSrc = {
+  type: 'dpr', label: 'Daily payments', page: 'DailyPaymentRequest', myPage: 'DailyPaymentRequest',
+  pending(companyId) {
+    return q(`
+      SELECT 'dpr:' || r.id AS id, r.id::text AS source_id,
+             CONCAT('Payments for ', TO_CHAR(r.request_date, 'DD Mon YY'), ' · ', r.request_number,
+                    ' (', COUNT(l.id), ' payment', CASE WHEN COUNT(l.id) = 1 THEN '' ELSE 's' END, ')') AS request_title,
+             r.notes AS description, SUM(l.amount) AS amount, 'INR' AS amount_unit,
+             e.id AS requester_emp_id, COALESCE(${name('e')}, u.email) AS requested_by, u.email AS requester_email,
+             'Finance' AS department, COALESCE(r.submitted_at, r.created_at) AS request_date, r.company_id,
+             r.submitted_by AS requester_user_id, 'High' AS priority
+        FROM daily_payment_requests r
+        JOIN daily_payment_request_lines l ON l.request_id = r.id AND l.status = 'pending'
+        LEFT JOIN users u ON u.id = COALESCE(r.submitted_by, r.created_by)
+        LEFT JOIN employees e ON e.id = u.employee_id
+       WHERE r.status = 'submitted' ${cf(companyId, 'r.company_id')}
+       GROUP BY r.id, e.id, u.email, e.first_name, e.last_name`, cp(companyId));
+  },
+  stage: () => 'Super admin',
+  canAct: (ctx) => holds(ctx, 'super_admin', 'superadmin'),
+  actions: (r) => ({
+    approve: req_('post', `/finance/daily-payments/${r.source_id}/approve`, {}, 'comment'),
+    reject:  req_('post', `/finance/daily-payments/${r.source_id}/reject`,  {}, 'reason', { commentRequired: true }),
+  }),
+  mine(ctx) {
+    return q(`
+      SELECT 'dpr:' || r.id AS id, r.id::text AS source_id,
+             CONCAT('Payments for ', TO_CHAR(r.request_date, 'DD Mon YY'), ' · ', r.request_number) AS request_title,
+             COALESCE(SUM(l.amount) FILTER (WHERE l.status <> 'cancelled'), 0) AS amount, 'INR' AS amount_unit,
+             COALESCE(r.submitted_at, r.created_at) AS request_date,
+             CASE WHEN r.status = 'submitted' THEN 'pending'
+                  WHEN COUNT(l.id) FILTER (WHERE l.status IN ('approved', 'paid')) > 0 THEN 'approved'
+                  ELSE 'rejected' END AS raw_status,
+             NULL AS comments,
+             CASE WHEN r.status = 'submitted' THEN 'Super admin' END AS current_approver,
+             r.decided_at AS decided_at
+        FROM daily_payment_requests r
+        LEFT JOIN daily_payment_request_lines l ON l.request_id = r.id
+       WHERE (r.submitted_by = $1 OR r.created_by = $1) AND r.status <> 'draft'
+       GROUP BY r.id`, [ctx.userId]);
+  },
+  decided(ctx) {
+    return q(`
+      SELECT 'dpr:' || r.id AS id, r.id::text AS source_id,
+             CONCAT('Payments for ', TO_CHAR(r.request_date, 'DD Mon YY'), ' · ', r.request_number) AS request_title,
+             NULL AS requested_by, COALESCE(r.submitted_at, r.created_at) AS request_date,
+             CASE WHEN COUNT(l.id) FILTER (WHERE l.status IN ('approved', 'paid')) > 0 THEN 'approved' ELSE 'rejected' END AS decision,
+             MAX(l.decided_at) AS decision_date, STRING_AGG(DISTINCT l.decision_note, '; ') AS comments
+        FROM daily_payment_requests r
+        JOIN daily_payment_request_lines l ON l.request_id = r.id AND l.decided_by = $1
+       GROUP BY r.id`, [ctx.userId]);
+  },
+};
+
 export const SOURCES = [leave, regularization, overtime, shiftChange, expense, purchase, ecn, payment, travel, advance, requisition, offer,
   internEval, interviewFeedback, probationReview, probationDecision, gatePass, visitorEntry, itDeclaration, bankChangeSrc, correction, timesheet,
-  fnfSettlement, internStipend, encashment];
+  fnfSettlement, internStipend, encashment, budgetSrc, dailyPaymentSrc];
 export const SOURCE_BY_TYPE = Object.fromEntries(SOURCES.map(s => [s.type, s]));
 
 /** Types whose decision belongs to a module endpoint, never to /approvals. */

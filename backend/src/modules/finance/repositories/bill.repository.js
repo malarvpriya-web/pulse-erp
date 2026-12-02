@@ -4,36 +4,37 @@ import { nextBillNumber } from '../../../shared/docNumber.js';
 class BillRepository {
   async create(client, data) {
     const {
-      bill_number, supplier_id, bill_date, due_date,
-      subtotal, tax_amount, total_amount,
-      notes, created_by, company_id,
+      bill_number, supplier_id, party_name = null, bill_date, due_date, payment_terms = null, reference = null,
+      subtotal, tax_amount, cgst = 0, sgst = 0, igst = 0, total_amount,
+      notes, created_by, company_id, status = 'pending',
       tds_section, tds_rate, tds_amount,
       currency = 'INR', exchange_rate = 1,
       po_id = null,
     } = data;
+    // What the supplier is owed: the gross less TDS (which goes to the government).
     const net_payable = (parseFloat(total_amount) || 0) - (parseFloat(tds_amount) || 0);
     const result = await client.query(
       `INSERT INTO bills (
-         bill_number, supplier_id, bill_date, due_date,
-         subtotal, tax_amount, total_amount, balance,
-         notes, created_by, company_id,
+         bill_number, supplier_id, party_name, bill_date, due_date, payment_terms, reference,
+         subtotal, tax_amount, cgst, sgst, igst, total_amount, balance,
+         notes, created_by, company_id, status,
          tds_section, tds_rate, tds_amount, net_payable,
          currency, exchange_rate, po_id
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $21, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
        RETURNING *`,
       [
-        bill_number, supplier_id, bill_date, due_date,
-        subtotal, tax_amount, total_amount,
-        notes, created_by, company_id ?? null,
+        bill_number, supplier_id, party_name, bill_date, due_date, payment_terms, reference,
+        subtotal, tax_amount, parseFloat(cgst) || 0, parseFloat(sgst) || 0, parseFloat(igst) || 0, total_amount,
+        notes, created_by, company_id ?? null, status,
         tds_section || null,
         parseFloat(tds_rate) || 0,
         parseFloat(tds_amount) || 0,
         net_payable,
         currency || 'INR',
         parseFloat(exchange_rate) || 1,
-        // Validated against the caller's company in bill.service.createBill —
-        // the FK proves the PO exists, not that it is the caller's to reference.
+        // Validated against the caller's company in bill.service — the FK
+        // proves the PO exists, not that it is the caller's to reference.
         po_id ?? null,
       ]
     );
@@ -41,7 +42,9 @@ class BillRepository {
   }
 
   async createItem(client, data) {
-    const { bill_id, description, quantity, unit_price, tax_rate, amount } = data;
+    const { bill_id, description, quantity, unit_price, amount } = data;
+    // The form sends gst_rate; the column is tax_rate (it was always NULL).
+    const tax_rate = data.tax_rate ?? data.gst_rate ?? null;
     const result = await client.query(
       `INSERT INTO bill_items (bill_id, description, quantity, unit_price, tax_rate, amount)
        VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
@@ -50,15 +53,20 @@ class BillRepository {
     return result.rows[0];
   }
 
-  async findById(id) {
+  /** One bill — the caller's company only (null = a global super admin). */
+  async findById(id, companyId = null) {
     const result = await pool.query(
       `SELECT b.*,
               COALESCE(p.name, b.party_name) AS supplier_name,
-              p.email AS supplier_email, p.phone AS supplier_phone
+              p.email AS supplier_email, p.phone AS supplier_phone, p.gstin AS supplier_gstin,
+              po.po_number,
+              u.name AS approved_by_name
        FROM bills b
        LEFT JOIN parties p ON p.id = b.supplier_id
-       WHERE b.id = $1 AND b.deleted_at IS NULL`,
-      [id]
+       LEFT JOIN purchase_orders po ON po.id = b.po_id
+       LEFT JOIN users u ON u.id = b.approved_by
+       WHERE b.id = $1 AND b.deleted_at IS NULL AND ($2::int IS NULL OR b.company_id = $2)`,
+      [id, companyId ?? null]
     );
     return result.rows[0];
   }
@@ -66,9 +74,11 @@ class BillRepository {
   async findAll(filters = {}) {
     let query = `
       SELECT b.*,
-             COALESCE(p.name, b.party_name) AS supplier_name
+             COALESCE(p.name, b.party_name) AS supplier_name,
+             po.po_number
       FROM bills b
       LEFT JOIN parties p ON p.id = b.supplier_id
+      LEFT JOIN purchase_orders po ON po.id = b.po_id
       WHERE b.deleted_at IS NULL`;
     const params = [];
 
@@ -133,12 +143,18 @@ class BillRepository {
     return result.rows[0];
   }
 
+  /**
+   * Apply a payment. The balance is what the supplier is owed — net of TDS and
+   * of any debit note taken off the bill — so it is reduced by the payment,
+   * not recomputed from the gross (which ignored both).
+   */
   async updatePayment(client, id, paidAmount) {
     const result = await client.query(
       `UPDATE bills
-       SET paid_amount = paid_amount + $1,
-           balance = total_amount - (paid_amount + $1),
-           status = CASE WHEN total_amount - (paid_amount + $1) <= 0 THEN 'paid' ELSE status END,
+       SET paid_amount = COALESCE(paid_amount, 0) + $1,
+           balance = GREATEST(COALESCE(balance, COALESCE(net_payable, total_amount) - COALESCE(paid_amount, 0)) - $1, 0),
+           status = CASE WHEN COALESCE(balance, COALESCE(net_payable, total_amount) - COALESCE(paid_amount, 0)) - $1 <= 0.005
+                         THEN 'paid' ELSE status END,
            updated_at = CURRENT_TIMESTAMP
        WHERE id = $2 RETURNING *`,
       [paidAmount, id]
@@ -165,7 +181,8 @@ class BillRepository {
        FROM bills b
        LEFT JOIN parties p ON p.id = b.supplier_id
        WHERE b.due_date BETWEEN CURRENT_DATE AND CURRENT_DATE + $1::integer
-         AND LOWER(b.status) NOT IN ('paid', 'cancelled')
+         AND LOWER(b.status) NOT IN ('paid', 'cancelled', 'draft', 'rejected')
+         AND b.balance > 0
          AND b.deleted_at IS NULL${extra}
        ORDER BY b.due_date`,
       params

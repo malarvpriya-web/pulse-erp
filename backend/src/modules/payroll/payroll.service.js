@@ -951,6 +951,12 @@ export async function markPaid(employeeId, { month, year, payment_mode = 'bank_t
     const { rows: used } = await client.query(
       `SELECT id FROM payroll_runs WHERE UPPER(payment_reference) = $1 AND id <> $2 LIMIT 1`, [utr, run.id]);
     if (used.length) throw new PayrollHttpError(409, 'This bank reference is already recorded against another payroll payment', { code: 'UTR_ALREADY_USED' });
+    // Daily Payment Request: the month's salary must be approved by the super admin.
+    {
+      const { payrollGate } = await import('./payrollCompliance.service.js');
+      await payrollGate(client, { companyId: company_id, type: 'salary', sourceId: `${p.year}-${mm}`, amount: num(run.net_pay),
+        reference: utr, userId, label: `Salary for ${p.year}-${mm}` });
+    }
 
     await client.query(
       `UPDATE payroll_runs

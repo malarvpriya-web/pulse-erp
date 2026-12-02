@@ -3,7 +3,7 @@ import express from 'express';
 import pool from '../../config/db.js';
 import { nextAccountingJournalNumber } from '../../shared/docNumber.js';
 import { numberToWordsINR } from '../../shared/numberToWordsINR.js';
-import { requirePermission } from '../../middlewares/auth.middleware.js';
+import { requirePermission, hasRole } from '../../middlewares/auth.middleware.js';
 import { respondError } from '../../shared/pgErrors.js';
 import { logAudit } from '../../services/AuditService.js';
 import { recoverPayrollJournals, PayrollJournalError } from './services/payrollJournal.service.js';
@@ -18,7 +18,11 @@ import {
   assertPeriodOpen,
 } from './services/postingGuards.js';
 import { computeBalanceSheet } from './services/balanceSheet.service.js';
+import { resolveLedgerDims, dimsSql } from './services/ledgerFigures.service.js';
 import { toCsv } from '../../shared/csv.js';
+import { closePeriod } from './finance.controller.js';
+import { syncLockDate, assertReadyToClose } from './services/periodClose.service.js';
+import { consumeLineById, releasePayment, bankOutflow, getSettings as dprSettings, MANUAL_TYPES as DPR_MANUAL } from './services/dailyPaymentRequest.service.js';
 
 const router = express.Router();
 
@@ -38,6 +42,19 @@ const cid = req => { const n = Number.parseInt(req.scope?.company_id, 10); retur
  * Stashed on `req._auditBefore`, which the audit floor already mounted on
  * /finance/accounting picks up as `oldData`.
  */
+// Voucher edit log (27 Nov 26; MCA audit-trail rule): every create / edit /
+// post / reverse / delete of a journal is written to audit_logs against the
+// voucher's own id, with the full before and after (header + lines). Read back by
+// GET /journal-entries/:id/history.
+function logVoucher(req, action, id, oldData, newData) {
+  // audit writes are asynchronous and can land out of order: the moment of the
+  // action travels with the row and the history sorts on it.
+  const at = new Date().toISOString();
+  if (newData) newData = { ...newData, _logged_at: at }; else if (oldData) oldData = { ...oldData, _logged_at: at };
+  logAudit({ userId: (req.user?.userId ?? req.user?.id ?? null), module: 'finance', recordId: id, recordType: 'journal_entry',
+             action, oldData, newData, req, company_id: cid(req) });
+}
+
 async function captureEntryBefore(req, entry) {
   try {
     const { rows: lines } = await pool.query(
@@ -85,6 +102,65 @@ async function getNextEntryNumber() {
 }
 
 // ─── POST /journal-entries ─────────────────────────────────────────────────────
+/**
+ * Resolve each voucher line's cost centre to a real cost_centers row (1 Dec 26).
+ * Journal lines only ever stored the free-text `cost_centre`, so
+ * journal_lines.cost_center_id stayed NULL and every cost-centre report (the
+ * Cost Centres page, the Finance Dashboard filter) came back empty.
+ *   line.cost_center_id — must belong to the company (else 422)
+ *   line.cost_centre    — text; matched to a cost centre by code or name
+ * Sets line._cost_center_id and line.cost_centre (the centre's name).
+ * Returns an error message, or null.
+ */
+async function resolveLineCostCentres(lines, companyId) {
+  for (const line of lines) {
+    line._cost_center_id = null;
+    const raw = line.cost_center_id;
+    if (raw !== undefined && raw !== null && raw !== '') {
+      const id = Number(raw);
+      const { rows } = Number.isInteger(id) ? await pool.query(
+        `SELECT id, name FROM cost_centers WHERE id = $1 AND ($2::int IS NULL OR company_id = $2::int)`,
+        [id, companyId]) : { rows: [] };
+      if (!rows.length) return `Cost centre ${raw} is not one of this company's cost centres.`;
+      line._cost_center_id = rows[0].id;
+      line.cost_centre = rows[0].name;
+    } else if (line.cost_centre && String(line.cost_centre).trim()) {
+      const t = String(line.cost_centre).trim();
+      const { rows } = await pool.query(
+        `SELECT id, name FROM cost_centers
+          WHERE ($2::int IS NULL OR company_id = $2::int)
+            AND (LOWER(code) = LOWER($1) OR LOWER(name) = LOWER($1))
+          ORDER BY (LOWER(code) = LOWER($1)) DESC LIMIT 1`, [t, companyId]);
+      if (rows.length) line._cost_center_id = rows[0].id;
+    }
+  }
+  return null;
+}
+
+/**
+ * Daily Payment Request (2 Dec 26): a hand-made voucher that takes money out of
+ * a bank / cash ledger is a payment, so it names the approved GST / other line
+ * it pays (payment_request_line_id). Checked when the draft is saved, used when
+ * it is posted. Returns an error { status, body } or null.
+ */
+async function voucherLineProblem(companyId, lines, lineId) {
+  if (companyId == null || !(await dprSettings(companyId)).required) return null;
+  const out = await bankOutflow(pool, companyId, lines);
+  if (!(out > 0.005)) return null;
+  if (!/^\d+$/.test(String(lineId ?? ''))) {
+    return { status: 422, body: { code: 'PAYMENT_LINE_REQUIRED',
+      error: `This voucher pays ₹${out.toLocaleString('en-IN')} out of the bank. Choose the approved Daily Payment Request line it pays (an "other payment" line) — the super admin must approve it first. GST is paid from Tax & Compliance → GST → Payments.` } };
+  }
+  const { rows: [l] } = await pool.query(
+    `SELECT status, source_type, COALESCE(approved_amount, amount) - paid_amount AS remaining FROM daily_payment_request_lines WHERE id = $1 AND company_id = $2`,
+    [lineId, companyId]);
+  if (!l) return { status: 422, body: { code: 'PAYMENT_LINE_INVALID', error: 'That payment request line is not this company\'s.' } };
+  if (!DPR_MANUAL.includes(l.source_type)) return { status: 422, body: { code: 'PAYMENT_LINE_WRONG_TYPE', error: 'Only an "other payment" line is paid by a voucher; pay the rest (GST included) from their own screens.' } };
+  if (l.status !== 'approved') return { status: 409, body: { code: 'PAYMENT_NOT_APPROVED', error: `That payment request line is ${l.status}, not approved and unpaid.` } };
+  if (out > Number(l.remaining) + 0.005) return { status: 409, body: { code: 'PAYMENT_OVER_APPROVED', error: `Only ₹${Number(l.remaining).toLocaleString('en-IN')} is approved and unpaid on that line.` } };
+  return null;
+}
+
 router.post('/journal-entries', requirePermission('finance', 'add'), async (req, res) => {
   try {
     const { entry_date, date, description, entry_type, reference_type, reference_id, lines } = req.body;
@@ -138,6 +214,13 @@ router.post('/journal-entries', requirePermission('finance', 'add'), async (req,
       return res.status(400).json({ error: `Journal entry is not balanced. Debit: ${sumDebit}, Credit: ${sumCredit}` });
     }
 
+    const ccError = await resolveLineCostCentres(lines, companyId);
+    if (ccError) return res.status(422).json({ error: ccError });
+
+    const payLineId = req.body.payment_request_line_id || null;
+    const lineProblem = await voucherLineProblem(companyId, lines, payLineId);
+    if (lineProblem) return res.status(lineProblem.status).json(lineProblem.body);
+
     const entry_number = await getNextEntryNumber();
     const totalDebit = lines.reduce((s, l) => s + parseFloat(l.debit || 0), 0);
     const totalCredit = lines.reduce((s, l) => s + parseFloat(l.credit || 0), 0);
@@ -146,24 +229,25 @@ router.post('/journal-entries', requirePermission('finance', 'add'), async (req,
     try {
       await client.query('BEGIN');
       const { rows: entryRows } = await client.query(
-        `INSERT INTO journal_entries (entry_number, entry_date, description, entry_type, reference_type, reference_id, status, total_debit, total_credit, company_id)
-         VALUES ($1,$2,$3,$4,$5,$6,'draft',$7,$8,$9) RETURNING *`,
-        [entry_number, effectiveDate, description, effectiveEntryType, reference_type || null, reference_id || null, totalDebit, totalCredit, companyId]
+        `INSERT INTO journal_entries (entry_number, entry_date, description, entry_type, reference_type, reference_id, status, total_debit, total_credit, company_id, created_by, payment_request_line_id)
+         VALUES ($1,$2,$3,$4,$5,$6,'draft',$7,$8,$9,$10,$11) RETURNING *`,
+        [entry_number, effectiveDate, description, effectiveEntryType, reference_type || null, reference_id || null, totalDebit, totalCredit, companyId, (req.user?.userId ?? req.user?.id ?? null), /^\d+$/.test(String(payLineId ?? '')) ? payLineId : null]
       );
       const entry = entryRows[0];
 
       const insertedLines = [];
       for (const line of lines) {
         const { rows: lineRows } = await client.query(
-          `INSERT INTO journal_lines (entry_id, account_id, account_code, account_name, debit, credit, narration, cost_centre, project_id, company_id)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
+          `INSERT INTO journal_lines (entry_id, account_id, account_code, account_name, debit, credit, narration, cost_centre, project_id, company_id, cost_center_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
           [entry.id, line.account_id, line._account_code, line._account_name,
            parseFloat(line.debit || 0), parseFloat(line.credit || 0),
-           line.narration || null, line.cost_centre || null, line.project_id || null, companyId]
+           line.narration || null, line.cost_centre || null, line.project_id || null, companyId, line._cost_center_id ?? null]
         );
         insertedLines.push(lineRows[0]);
       }
       await client.query('COMMIT');
+      logVoucher(req, 'create', entry.id, null, { ...entry, lines: insertedLines });
       res.status(201).json({ ...entry, lines: insertedLines });
     } catch (err) {
       await client.query('ROLLBACK');
@@ -202,6 +286,14 @@ router.post('/journal-entries/:id/post', requirePermission('finance', 'approve')
     if (entries.length === 0) return res.status(404).json({ error: 'Journal entry not found.' });
     const entry = entries[0];
     if (entry.status !== 'draft') return res.status(400).json({ error: `Cannot post entry with status '${entry.status}'.` });
+    // Maker-checker (2026-11-27): a hand-made voucher is posted by a second
+    // person, never by the one who keyed it. The super admin (the owner) is
+    // exempt so a one-person accounts team is never stuck.
+    if (entry.created_by != null && Number(entry.created_by) === Number(req.user?.userId ?? req.user?.id)
+        && !hasRole(req, 'super_admin', 'superadmin')) {
+      return res.status(403).json({ code: 'SELF_POST_BLOCKED',
+        error: 'You created this entry, so someone else with posting rights must post it.' });
+    }
     // A reversal is posted only after what it reverses: a posted reversal of a
     // draft would take out of the ledger an amount that was never in it.
     if (entry.reversal_of_id) {
@@ -226,12 +318,29 @@ router.post('/journal-entries/:id/post', requirePermission('finance', 'approve')
     // that report filters written as `is_posted OR status='posted'` treated
     // differently — most visibly after a reversal, where the original's status
     // changes but is_posted does not.
-    const { rows: updated } = await pool.query(
-      `UPDATE journal_entries
-          SET status = 'posted', is_posted = true, posted_at = NOW()
-        WHERE id = $1 AND status = 'draft' RETURNING *`,
-      [id]
-    );
+    // Daily Payment Request: money out of a bank / cash ledger uses the
+    // approved line the voucher names (a reversal is a correction, not a payment).
+    const outflow = entry.reversal_of_id ? 0 : await bankOutflow(pool, entry.company_id, lines);
+    let updated;
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      if (outflow > 0.005 && entry.company_id != null && (await dprSettings(entry.company_id, client)).required) {
+        await consumeLineById(client, { companyId: entry.company_id, lineId: entry.payment_request_line_id, amount: outflow,
+          reference: entry.entry_number, userId: req.user?.userId ?? req.user?.id ?? null, what: `Voucher ${entry.entry_number}` });
+      }
+      ({ rows: updated } = await client.query(
+        `UPDATE journal_entries
+            SET status = 'posted', is_posted = true, posted_at = NOW()
+          WHERE id = $1 AND status = 'draft' RETURNING *`,
+        [id]
+      ));
+      await client.query('COMMIT');
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw e;
+    } finally { client.release(); }
+    logVoucher(req, 'post', id, { ...entry, lines }, { ...updated[0], lines });
     res.json({ ...updated[0], lines });
   } catch (err) {
     console.error('[POST /journal-entries/:id/post]', err.message);
@@ -276,6 +385,13 @@ router.post('/journal-entries/:id/reverse', requirePermission('finance', 'approv
 
     const { rows: originalLines } = await pool.query('SELECT * FROM journal_lines WHERE entry_id=$1', [id]);
 
+    // The reversing leg is posted TODAY, so today must be postable — the same
+    // lock-date and closed-period guards the post route runs. Without them a
+    // reversal could land inside a closed period (1 Dec 26).
+    const { rows: [{ today }] } = await pool.query(`SELECT CURRENT_DATE::text AS today`);
+    await assertNotLocked(pool, original.company_id, today);
+    await assertPeriodOpen(pool, original.company_id, today);
+
     const reversalNumber = await getNextEntryNumber();
     const reversalDescription = `Reversal of ${original.description || original.entry_number}`;
 
@@ -284,22 +400,32 @@ router.post('/journal-entries/:id/reverse', requirePermission('finance', 'approv
       await client.query('BEGIN');
 
       const { rows: reversalRows } = await client.query(
-        `INSERT INTO journal_entries (entry_number, entry_date, description, entry_type, reference_type, reference_id, status, reversal_of_id, total_debit, total_credit, company_id)
-         VALUES ($1, NOW()::date, $2, $3, $4, $5, 'posted', $6, $7, $8, $9) RETURNING *`,
-        [reversalNumber, reversalDescription, original.entry_type || 'reversal', original.reference_type, original.reference_id, original.id, original.total_credit, original.total_debit, original.company_id]
+        `INSERT INTO journal_entries (entry_number, entry_date, description, entry_type, reference_type, reference_id, status, is_posted, posted_at, reversal_of_id, total_debit, total_credit, company_id, created_by)
+         VALUES ($1, $10::date, $2, $3, $4, $5, 'posted', true, NOW(), $6, $7, $8, $9, $11) RETURNING *`,
+        [reversalNumber, reversalDescription, original.entry_type || 'reversal', original.reference_type, original.reference_id, original.id, original.total_credit, original.total_debit, original.company_id, today, (req.user?.userId ?? req.user?.id ?? null)]
       );
       const reversal = reversalRows[0];
 
       const reversalLines = [];
       for (const line of originalLines) {
         const { rows: lineRows } = await client.query(
-          `INSERT INTO journal_lines (entry_id, account_id, account_code, account_name, debit, credit, narration, cost_centre, project_id, company_id)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
+          `INSERT INTO journal_lines (entry_id, account_id, account_code, account_name, debit, credit, narration, cost_centre, project_id, company_id, cost_center_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
           [reversal.id, line.account_id, line.account_code, line.account_name,
            parseFloat(line.credit), parseFloat(line.debit),
-           `Reversal: ${line.narration || ''}`, line.cost_centre, line.project_id, original.company_id]
+           `Reversal: ${line.narration || ''}`, line.cost_centre, line.project_id, original.company_id, line.cost_center_id ?? null]
         );
         reversalLines.push(lineRows[0]);
+      }
+
+      // Daily Payment Request: reversing a payment voucher puts the money back
+      // in the bank, so the approval it used is given back — Finance can pay
+      // the line again without raising a new one.
+      if (original.payment_request_line_id) {
+        const outflow = await bankOutflow(client, original.company_id, originalLines);
+        if (outflow > 0.005) {
+          await releasePayment(client, { companyId: original.company_id, lineId: original.payment_request_line_id, amount: outflow });
+        }
       }
 
       // The original is deliberately left POSTED.
@@ -318,6 +444,8 @@ router.post('/journal-entries/:id/reverse', requirePermission('finance', 'approv
       // posted_at is likewise untouched — the previous code re-stamped the
       // original's posting time with the reversal's.
       await client.query('COMMIT');
+      logVoucher(req, 'reverse', original.id, { ...original, lines: originalLines }, { reversed_by: reversal.entry_number, reversal_id: reversal.id });
+      logVoucher(req, 'create', reversal.id, null, { ...reversal, lines: reversalLines });
       res.status(201).json({ ...reversal, lines: reversalLines });
     } catch (err) {
       await client.query('ROLLBACK');
@@ -327,6 +455,103 @@ router.post('/journal-entries/:id/reverse', requirePermission('finance', 'approv
     }
   } catch (err) {
     console.error('[POST /journal-entries/:id/reverse]', err.message);
+    res.status(err.status || 500).json({ error: err.message, code: err.code });
+  }
+});
+
+// ─── POST /journal-entries/import — vouchers from Excel / Tally (27 Nov 26) ───
+// Body: { vouchers: [{ ref, date, narration, lines: [{ account_id, debit, credit, narration }] }] }
+// (the page reads the CSV and matches ledgers). All or nothing, in one
+// transaction. Every voucher lands as a DRAFT — a second person posts it, as
+// with any hand-made voucher. A voucher number already imported is refused, so
+// the same file cannot be loaded twice.
+router.post('/journal-entries/import', requirePermission('finance', 'add'), async (req, res) => {
+  const companyId = cid(req);
+  const vouchers = Array.isArray(req.body?.vouchers) ? req.body.vouchers : null;
+  if (!vouchers?.length) return res.status(422).json({ error: 'No vouchers to import.' });
+  if (vouchers.length > 2000) return res.status(422).json({ error: 'At most 2,000 vouchers per file.' });
+  const problems = [];
+  const refs = new Set();
+  for (const [i, v] of vouchers.entries()) {
+    const label = v.ref ? `Voucher ${v.ref}` : `Voucher ${i + 1}`;
+    if (!v.ref || !String(v.ref).trim()) problems.push(`${label}: no voucher number`);
+    else if (refs.has(String(v.ref).trim())) problems.push(`${label}: appears twice in the file`);
+    refs.add(String(v.ref || '').trim());
+    if (!/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(v.date || '')) problems.push(`${label}: date missing or unreadable`);
+    const lines = Array.isArray(v.lines) ? v.lines : [];
+    if (lines.length < 2) problems.push(`${label}: needs at least two lines`);
+    if (!validateBalance(lines)) {
+      const dr = lines.reduce((t, l) => t + (parseFloat(l.debit) || 0), 0), cr = lines.reduce((t, l) => t + (parseFloat(l.credit) || 0), 0);
+      problems.push(`${label}: debit ${dr.toFixed(2)} and credit ${cr.toFixed(2)} do not match`);
+    }
+  }
+  if (problems.length) return res.status(422).json({ error: 'The file has problems; nothing was imported.', problems: problems.slice(0, 50) });
+
+  const { rows: dup } = await pool.query(
+    `SELECT reference_id FROM journal_entries WHERE reference_type = 'import' AND deleted_at IS NULL
+        AND reference_id = ANY($1::text[]) AND ($2::int IS NULL OR company_id = $2::int)`, [[...refs], companyId]);
+  if (dup.length) return res.status(409).json({ code: 'ALREADY_IMPORTED',
+    error: `${dup.length} voucher number(s) were imported before (${dup.slice(0, 5).map(d => d.reference_id).join(', ')}${dup.length > 5 ? '…' : ''}). Nothing was imported.` });
+
+  const accountIds = [...new Set(vouchers.flatMap(v => v.lines.map(l => String(l.account_id))))];
+  const { rows: accs } = await pool.query(
+    `SELECT id, code, name FROM chart_of_accounts WHERE id::text = ANY($1::text[]) AND is_active = true
+        AND ($2::int IS NULL OR company_id = $2::int OR company_id IS NULL)`, [accountIds, companyId]);
+  const acc = new Map(accs.map(a => [String(a.id), a]));
+  const missing = accountIds.filter(id => !acc.has(id));
+  if (missing.length) return res.status(422).json({ error: `${missing.length} ledger(s) not found or inactive; nothing was imported.` });
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const created = [];
+    for (const v of vouchers) {
+      const lockErr = await checkLockDate(companyId, v.date);
+      if (lockErr) throw Object.assign(new Error(`Voucher ${v.ref}: ${lockErr}`), { status: 403 });
+      const dr = v.lines.reduce((t, l) => t + (parseFloat(l.debit) || 0), 0);
+      const cr = v.lines.reduce((t, l) => t + (parseFloat(l.credit) || 0), 0);
+      const { rows: [e] } = await client.query(
+        `INSERT INTO journal_entries (entry_number, entry_date, description, entry_type, reference_type, reference_id, status, total_debit, total_credit, company_id, created_by)
+         VALUES ($1,$2,$3,'imported','import',$4,'draft',$5,$6,$7,$8) RETURNING *`,
+        [await getNextEntryNumber(), v.date, v.narration || `Imported voucher ${v.ref}`, String(v.ref).trim(), dr, cr, companyId,
+         req.user?.userId ?? req.user?.id ?? null]);
+      const lines = [];
+      for (const l of v.lines) {
+        const a = acc.get(String(l.account_id));
+        const { rows: [ln] } = await client.query(
+          `INSERT INTO journal_lines (entry_id, account_id, account_code, account_name, debit, credit, narration, company_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+          [e.id, a.id, a.code, a.name, parseFloat(l.debit) || 0, parseFloat(l.credit) || 0, l.narration || null, companyId]);
+        lines.push(ln);
+      }
+      created.push({ ...e, lines });
+    }
+    await client.query('COMMIT');
+    for (const e of created) logVoucher(req, 'create', e.id, null, e);
+    res.status(201).json({ imported: created.length, entries: created.map(e => ({ id: e.id, entry_number: e.entry_number, ref: e.reference_id })) });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(err.status || 500).json({ error: err.message });
+  } finally { client.release(); }
+});
+
+// ─── GET /journal-entries/:id/history — the voucher's edit log ────────────────
+// Who did what and when, with the values before and after. Also works for a
+// deleted draft (its id is still in the log).
+router.get('/journal-entries/:id/history', requirePermission('finance', 'view'), async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT a.id, a.action_type AS action, a.created_at, a.old_data_json AS before, a.new_data_json AS after,
+              a.user_id, COALESCE(e.name, u.name, u.email) AS by_name
+         FROM audit_logs a
+         LEFT JOIN users u ON u.id = a.user_id
+         LEFT JOIN employees e ON e.id = u.employee_id
+        WHERE a.reference_type = 'journal_entry' AND a.reference_id = $1
+          AND ($2::int IS NULL OR a.company_id = $2::int)
+        ORDER BY COALESCE(a.new_data_json->>'_logged_at', a.old_data_json->>'_logged_at', a.created_at::text), a.id`, [String(req.params.id), cid(req)]);
+    res.json(rows);
+  } catch (err) {
+    console.error('[GET /journal-entries/:id/history]', err.message);
     res.status(500).json({ error: err.message });
   }
 });
@@ -335,7 +560,8 @@ router.post('/journal-entries/:id/reverse', requirePermission('finance', 'approv
 router.get('/journal-entries', requirePermission('finance', 'view'), async (req, res) => {
   try {
     const { date_from, date_to, account_id, status, reference_type, limit = 50, offset = 0 } = req.query;
-    let where = [];
+    // A soft-deleted voucher is gone from the list as it is from the reports.
+    let where = ['je.deleted_at IS NULL'];
     let params = [];
     let idx = 1;
 
@@ -594,6 +820,10 @@ router.get('/profit-loss', requirePermission('finance', 'view'), async (req, res
     const companyId = cid(req);
     const jeCidFilter = companyId ? `AND je.company_id = ${parseInt(companyId)}` : '';
     const coaCidFilter = companyId ? `AND (coa.company_id = ${parseInt(companyId)} OR coa.company_id IS NULL)` : '';
+    // 1 Dec 26: ?cost_center_id / ?department / ?project_id narrow the lines
+    // (Financial Reports filters) — current and comparison period alike.
+    const dims = await resolveLedgerDims(req.query, companyId);
+    const d = dimsSql(dims, 3);
 
     async function computePL(from, to) {
       const { rows } = await pool.query(
@@ -607,13 +837,13 @@ router.get('/profit-loss', requirePermission('finance', 'view'), async (req, res
                   SUM(jl.credit) AS total_credit
            FROM journal_lines jl
            JOIN journal_entries je ON je.id = jl.entry_id
-           WHERE je.status='posted' AND je.entry_date BETWEEN $1 AND $2 ${jeCidFilter}
+           WHERE je.status='posted' AND je.entry_date BETWEEN $1 AND $2 ${jeCidFilter}${d.sql}
            GROUP BY jl.account_id
          ) p ON p.account_id = coa.id
          WHERE coa.account_type IN ('Revenue','Expense') ${coaCidFilter}
          GROUP BY coa.id, coa.code, coa.name, coa.account_type, coa.sub_type
          ORDER BY coa.code`,
-        [from, to]
+        [from, to, ...d.params]
       );
 
       const revenue_accounts = [];
@@ -687,7 +917,7 @@ router.get('/profit-loss', requirePermission('finance', 'view'), async (req, res
       comparison = await computePL(compare_from, compare_to);
     }
 
-    res.json({ ...current, comparison, monthly_chart, period_range: { from: period_from, to: period_to } });
+    res.json({ ...current, comparison, monthly_chart, filtered: !!dims, period_range: { from: period_from, to: period_to } });
   } catch (err) {
     console.error('[GET /profit-loss]', err.message);
     res.status(500).json({ error: err.message });
@@ -823,79 +1053,18 @@ router.get('/periods', requirePermission('finance', 'view'), async (req, res) =>
 });
 
 // ─── POST /periods/:id/close ───────────────────────────────────────────────────
-router.post('/periods/:id/close', requirePermission('finance', 'approve'), async (req, res) => {
-  try {
-    const { id } = req.params;
-    // Every query below was unscoped. In order of consequence: a caller could
-    // close another tenant's period; the draft check counted drafts belonging to
-    // every tenant, so one tenant's unposted entry blocked another's close; and
-    // the summary aggregated all tenants' journals into the `period_summary`
-    // net_income that gets WRITTEN to the row -- a cross-tenant total persisted
-    // as this period's closing figure.
-    const companyId = cid(req);
-    const { rows: periods } = await pool.query(
-      `SELECT * FROM accounting_periods
-        WHERE id = $1 AND ($2::int IS NULL OR company_id = $2)`,
-      [id, companyId]
-    );
-    if (periods.length === 0) return res.status(404).json({ error: 'Period not found.' });
-    const period = periods[0];
-    if (period.status !== 'open') return res.status(400).json({ error: `Period is already ${period.status}.` });
-
-    // Check no draft entries in this period
-    const { rows: drafts } = await pool.query(
-      `SELECT COUNT(*) FROM journal_entries
-        WHERE status='draft' AND entry_date BETWEEN $1 AND $2
-          AND ($3::int IS NULL OR company_id = $3)`,
-      [period.start_date, period.end_date, companyId]
-    );
-    if (parseInt(drafts[0].count) > 0) {
-      return res.status(400).json({ error: `Cannot close period: ${drafts[0].count} draft journal entries exist within this period.` });
-    }
-
-    const { rows: summary } = await pool.query(
-      `SELECT
-         COALESCE(SUM(jl.debit),0) AS total_debits,
-         COALESCE(SUM(jl.credit),0) AS total_credits,
-         SUM(CASE WHEN coa.account_type='Revenue' THEN jl.credit - jl.debit ELSE 0 END) -
-         SUM(CASE WHEN coa.account_type='Expense' THEN jl.debit - jl.credit ELSE 0 END) AS net_income
-       FROM journal_entries je
-       JOIN journal_lines jl ON jl.entry_id=je.id
-       JOIN chart_of_accounts coa ON coa.id=jl.account_id
-       WHERE je.status='posted' AND je.entry_date BETWEEN $1 AND $2
-         AND ($3::int IS NULL OR je.company_id = $3)`,
-      [period.start_date, period.end_date, companyId]
-    );
-
-    const periodSummary = {
-      total_debits: parseFloat(summary[0].total_debits) || 0,
-      total_credits: parseFloat(summary[0].total_credits) || 0,
-      net_income: parseFloat(summary[0].net_income) || 0,
-    };
-
-    const userId = req.user?.userId ?? req.user?.id ?? null;
-    const { rows: updated } = await pool.query(
-      `UPDATE accounting_periods
-          SET status='closed', closed_by=$1, closed_at=NOW(), period_summary=$2
-        WHERE id=$3 AND ($4::int IS NULL OR company_id = $4)
-        RETURNING *`,
-      [userId, JSON.stringify(periodSummary), id, companyId]
-    );
-    res.json(updated[0]);
-  } catch (err) {
-    console.error('[POST /periods/:id/close]', err.message);
-    res.status(500).json({ error: err.message });
-  }
-});
+// The same handler as /finance/periods/:id/close. This route had its own copy of
+// the close logic, which skipped the checklist and the lock-date sync.
+router.post('/periods/:id/close', requirePermission('finance', 'approve'), closePeriod);
 
 // ─── PUT /journal-entries/:id ─────────────────────────────────────────────────
 router.put('/journal-entries/:id', requirePermission('finance', 'edit'), async (req, res) => {
   try {
     const { id } = req.params;
-    const { entry_date, description, lines } = req.body;
+    const { entry_date, description, lines, reference_type, reference_id } = req.body;
     const companyId = cid(req);
 
-    const { rows: entries } = await pool.query('SELECT * FROM journal_entries WHERE id=$1', [id]);
+    const { rows: entries } = await pool.query('SELECT * FROM journal_entries WHERE id=$1 AND deleted_at IS NULL', [id]);
     if (entries.length === 0) return res.status(404).json({ error: 'Journal entry not found.' });
     const entry = entries[0];
     if (companyId && parseInt(entry.company_id) !== parseInt(companyId)) {
@@ -910,6 +1079,12 @@ router.put('/journal-entries/:id', requirePermission('finance', 'edit'), async (
         error: `This entry is the ${editPair.role} of a reversal pair; editing it would break the pair.` });
     }
     if (!lines || lines.length === 0) return res.status(400).json({ error: 'At least one line is required.' });
+
+    // An edit may not move a draft into (or out of) a locked date.
+    for (const d of [entry.entry_date, entry_date].filter(Boolean)) {
+      const lockErr = await checkLockDate(companyId, d);
+      if (lockErr) return res.status(403).json({ error: lockErr, code: 'PERIOD_LOCKED' });
+    }
 
     for (const line of lines) {
       const { rows } = await pool.query(
@@ -929,6 +1104,13 @@ router.put('/journal-entries/:id', requirePermission('finance', 'edit'), async (
       return res.status(400).json({ error: `Entry not balanced. Debit: ${sumDebit}, Credit: ${sumCredit}` });
     }
 
+    const ccErr = await resolveLineCostCentres(lines, companyId);
+    if (ccErr) return res.status(422).json({ error: ccErr });
+
+    const payLineId = req.body.payment_request_line_id !== undefined ? (req.body.payment_request_line_id || null) : entry.payment_request_line_id;
+    const lineProblem = await voucherLineProblem(entry.company_id ?? companyId, lines, payLineId);
+    if (lineProblem) return res.status(lineProblem.status).json(lineProblem.body);
+
     const totalDebit  = lines.reduce((s, l) => s + parseFloat(l.debit  || 0), 0);
     const totalCredit = lines.reduce((s, l) => s + parseFloat(l.credit || 0), 0);
 
@@ -938,21 +1120,27 @@ router.put('/journal-entries/:id', requirePermission('finance', 'edit'), async (
     try {
       await client.query('BEGIN');
       const { rows: updated } = await client.query(
-        `UPDATE journal_entries SET entry_date=$1, description=$2, total_debit=$3, total_credit=$4 WHERE id=$5 RETURNING *`,
-        [entry_date || entry.entry_date, description || entry.description, totalDebit, totalCredit, id]
+        `UPDATE journal_entries SET entry_date=$1, description=$2, total_debit=$3, total_credit=$4,
+                reference_type=$6, reference_id=$7, payment_request_line_id=$8 WHERE id=$5 RETURNING *`,
+        [entry_date || entry.entry_date, description ?? entry.description, totalDebit, totalCredit, id,
+         reference_type !== undefined ? (reference_type || null) : entry.reference_type,
+         reference_id !== undefined ? (reference_id == null || reference_id === '' ? null : String(reference_id)) : entry.reference_id,
+         /^\d+$/.test(String(payLineId ?? '')) ? payLineId : null]
       );
       await client.query('DELETE FROM journal_lines WHERE entry_id=$1', [id]);
       const insertedLines = [];
       for (const line of lines) {
         const { rows: lr } = await client.query(
-          `INSERT INTO journal_lines (entry_id, account_id, account_code, account_name, debit, credit, narration, company_id)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+          `INSERT INTO journal_lines (entry_id, account_id, account_code, account_name, debit, credit, narration, cost_centre, project_id, company_id, cost_center_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
           [id, line.account_id, line._account_code, line._account_name,
-           parseFloat(line.debit || 0), parseFloat(line.credit || 0), line.narration || null, companyId]
+           parseFloat(line.debit || 0), parseFloat(line.credit || 0), line.narration || null,
+           line.cost_centre || null, line.project_id || null, companyId, line._cost_center_id ?? null]
         );
         insertedLines.push(lr[0]);
       }
       await client.query('COMMIT');
+      logVoucher(req, 'update', id, req._auditBefore ?? entry, { ...updated[0], lines: insertedLines });
       res.json({ ...updated[0], lines: insertedLines });
     } catch (err) {
       await client.query('ROLLBACK');
@@ -962,7 +1150,7 @@ router.put('/journal-entries/:id', requirePermission('finance', 'edit'), async (
     }
   } catch (err) {
     console.error('[PUT /journal-entries/:id]', err.message);
-    res.status(500).json({ error: err.message });
+    res.status(err.status && err.status < 500 ? err.status : 500).json({ error: err.message, ...(err.code ? { code: err.code } : {}) });
   }
 });
 
@@ -991,6 +1179,7 @@ router.delete('/journal-entries/:id', requirePermission('finance', 'delete'), as
 
     await pool.query('DELETE FROM journal_lines WHERE entry_id=$1', [id]);
     await pool.query('DELETE FROM journal_entries WHERE id=$1', [id]);
+    logVoucher(req, 'delete', id, req._auditBefore ?? entry, null);
     res.json({ message: 'Draft entry deleted successfully.' });
   } catch (err) {
     console.error('[DELETE /journal-entries/:id]', err.message);
@@ -1249,6 +1438,20 @@ router.post('/year-end-close', requirePermission('finance', 'approve'), async (r
       });
     }
 
+    // The FY period's saved checklist must have its critical tasks ticked
+    // (1 Dec 26) — the same rule as a monthly close.
+    const { rows: [fyPeriod] } = await pool.query(
+      `SELECT * FROM accounting_periods
+        WHERE start_date = $1 AND end_date = $2 AND ($3::int IS NULL OR company_id = $3::int) LIMIT 1`,
+      [fyStart, fyEnd, companyId]);
+    if (!fyPeriod) {
+      return res.status(404).json({ code: 'NO_FY_PERIOD', error: `There is no accounting period for FY ${financial_year}.` });
+    }
+    if (fyPeriod.status !== 'open') {
+      return res.status(409).json({ code: 'FY_CLOSED', error: `FY ${financial_year} is already closed.` });
+    }
+    await assertReadyToClose(pool, fyPeriod, 'year');
+
     // Check no open draft entries in this FY
     // `jeCidFilter` is written against the alias `je`, so the table must carry it.
     const { rows: drafts } = await pool.query(
@@ -1263,12 +1466,12 @@ router.post('/year-end-close', requirePermission('finance', 'approve'), async (r
     // Calculate net P&L for the FY
     const { rows: plRows } = await pool.query(
       `SELECT
-         COALESCE(SUM(CASE WHEN coa.account_type='Revenue' THEN jl.credit - jl.debit ELSE 0 END), 0) -
-         COALESCE(SUM(CASE WHEN coa.account_type='Expense' THEN jl.debit - jl.credit ELSE 0 END), 0) AS net_profit
+         COALESCE(SUM(CASE WHEN LOWER(coa.account_type) IN ('revenue','income') THEN jl.credit - jl.debit ELSE 0 END), 0) -
+         COALESCE(SUM(CASE WHEN LOWER(coa.account_type) = 'expense' THEN jl.debit - jl.credit ELSE 0 END), 0) AS net_profit
        FROM journal_lines jl
-       JOIN journal_entries je ON je.id = jl.entry_id AND je.status = 'posted' AND je.entry_date BETWEEN $1 AND $2 ${jeCidFilter}
+       JOIN journal_entries je ON je.id = jl.entry_id AND je.status = 'posted' AND je.deleted_at IS NULL AND je.entry_date BETWEEN $1 AND $2 ${jeCidFilter}
        JOIN chart_of_accounts coa ON coa.id = jl.account_id ${coaCidFilter}
-       WHERE coa.account_type IN ('Revenue', 'Expense')`,
+       WHERE LOWER(coa.account_type) IN ('revenue', 'income', 'expense')`,
       [fyStart, fyEnd]
     );
     const netProfit = parseFloat(plRows[0]?.net_profit) || 0;
@@ -1293,8 +1496,8 @@ router.post('/year-end-close', requirePermission('finance', 'approve'), async (r
       const absProfit = Math.abs(netProfit);
       const { rows: [je] } = await client.query(
         `INSERT INTO journal_entries
-           (entry_number, entry_date, entry_type, description, reference_type, status, total_debit, total_credit, company_id, created_by)
-         VALUES ($1, $2, 'YearEndClose', $3, 'year_end_close', 'posted', $4, $4, $5, $6) RETURNING *`,
+           (entry_number, entry_date, entry_type, description, reference_type, status, is_posted, posted_at, total_debit, total_credit, company_id, created_by)
+         VALUES ($1, $2, 'YearEndClose', $3, 'year_end_close', 'posted', true, NOW(), $4, $4, $5, $6) RETURNING *`,
         [
           entryNumber,
           fyEnd,
@@ -1334,11 +1537,15 @@ router.post('/year-end-close', requirePermission('finance', 'approve'), async (r
       // Without the company predicate, closing one company's year locked every
       // other company's periods over the same dates.
       await client.query(
-        `UPDATE accounting_periods SET status='closed', closed_by=$1, closed_at=NOW()
+        `UPDATE accounting_periods SET status='closed', closed_by=$1, closed_at=NOW(),
+                period_summary = CASE WHEN id = $5 THEN $6::jsonb ELSE period_summary END
           WHERE start_date >= $2 AND end_date <= $3 AND status='open'
             AND ($4::int IS NULL OR company_id = $4::int)`,
-        [userId, fyStart, fyEnd, companyId]
+        [userId, fyStart, fyEnd, companyId, fyPeriod.id, JSON.stringify({ net_income: netProfit, closing_entry: entryNumber })]
       );
+      // Periods are the one lock: move the lock date to the end of the run of
+      // closed periods.
+      await syncLockDate(client, fyPeriod.company_id);
 
       // chart_of_accounts.opening_balance is deliberately NOT touched here.
       // The closing journal above already moves the year's P&L into Retained
@@ -1362,7 +1569,7 @@ router.post('/year-end-close', requirePermission('finance', 'approve'), async (r
     }
   } catch (err) {
     console.error('[POST /year-end-close]', err.message);
-    res.status(500).json({ error: err.message });
+    res.status(err.status || 500).json({ error: err.message, code: err.code });
   }
 });
 
@@ -1391,14 +1598,30 @@ router.post('/opening-balances', requirePermission('finance', 'approve'), async 
     }
     const companyId = cid(req);
 
+    // One opening position per company (27 Nov 26): a second import would
+    // double every balance. Reverse the existing one first to replace it.
+    const { rows: [already] } = await pool.query(
+      `SELECT je.entry_number FROM journal_entries je
+        WHERE je.reference_type = 'opening_balance' AND je.deleted_at IS NULL
+          AND ($1::int IS NULL OR je.company_id = $1::int)
+          AND NOT EXISTS (SELECT 1 FROM journal_entries r WHERE r.reversal_of_id = je.id AND r.deleted_at IS NULL)
+        LIMIT 1`, [companyId]);
+    if (already) {
+      return res.status(409).json({ code: 'OPENING_EXISTS',
+        error: `Opening balances are already posted (${already.entry_number}). Reverse that entry first if you want to replace them.` });
+    }
+
     // Resolve accounts and build JE lines
     const lines = [];
     let totalDebit = 0;
     let totalCredit = 0;
 
     for (const entry of balances) {
+      // Either a signed { balance } on the account's normal side, or Tally's
+      // separate { debit, credit } columns.
       const { account_id, balance } = entry;
-      if (!account_id || balance === undefined || balance === null) continue;
+      const hasDrCr = entry.debit != null || entry.credit != null;
+      if (!account_id || (!hasDrCr && (balance === undefined || balance === null))) continue;
 
       const { rows } = await pool.query(
         `SELECT id, code, name, account_type FROM chart_of_accounts
@@ -1410,8 +1633,13 @@ router.post('/opening-balances', requirePermission('finance', 'approve'), async 
         return res.status(400).json({ error: `Account ID ${account_id} not found or inactive.` });
       }
       const acc = rows[0];
-      const bal = parseFloat(balance);
-      const isDebitNormal = ['Asset', 'Expense'].includes(acc.account_type);
+      // Case-insensitive: the live chart has both 'Expense' and 'expense'.
+      const isDebitNormal = ['asset', 'expense'].includes(String(acc.account_type || '').toLowerCase());
+      const bal = hasDrCr
+        ? (parseFloat(entry.debit || 0) - parseFloat(entry.credit || 0)) * (isDebitNormal ? 1 : -1)
+        : parseFloat(balance);
+      if (!Number.isFinite(bal)) return res.status(400).json({ error: `Balance for account ${acc.code} is not a number.` });
+      if (bal === 0) continue;
 
       // Translate signed balance into a debit or credit line
       let debit = 0;
@@ -1486,6 +1714,7 @@ router.post('/opening-balances', requirePermission('finance', 'approve'), async 
       }
 
       await client.query('COMMIT');
+      logVoucher(req, 'create', entry.id, null, { ...entry, lines: insertedLines });
       res.status(201).json({
         message: `Opening balances set for ${lines.length} accounts.`,
         journal_entry: { ...entry, lines: insertedLines },
@@ -2228,6 +2457,9 @@ router.post('/vouchers/special', requirePermission('finance', 'add'), async (req
       return res.status(400).json({ error: 'Voucher is not balanced (total debit must equal total credit).' });
     }
 
+    const ccError = await resolveLineCostCentres(lines, companyId);
+    if (ccError) return res.status(422).json({ error: ccError });
+
     const entry_number = await getNextEntryNumber();
     const totalDebit = lines.reduce((s, l) => s + parseFloat(l.debit || 0), 0);
 
@@ -2242,11 +2474,11 @@ router.post('/vouchers/special', requirePermission('finance', 'add'), async (req
       const insertedLines = [];
       for (const line of lines) {
         const { rows: [lr] } = await client.query(
-          `INSERT INTO journal_lines (entry_id, account_id, account_code, account_name, debit, credit, narration, cost_centre, project_id, company_id)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
+          `INSERT INTO journal_lines (entry_id, account_id, account_code, account_name, debit, credit, narration, cost_centre, project_id, company_id, cost_center_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
           [entry.id, line.account_id, line._account_code, line._account_name,
            parseFloat(line.debit || 0), parseFloat(line.credit || 0),
-           line.narration || null, line.cost_centre || null, line.project_id || null, companyId]
+           line.narration || null, line.cost_centre || null, line.project_id || null, companyId, line._cost_center_id ?? null]
         );
         insertedLines.push(lr);
       }
@@ -2390,6 +2622,9 @@ router.post('/recurring-vouchers/:id/generate', requirePermission('finance', 'ad
     const lockErr = await checkLockDate(companyId, entryDate);
     if (lockErr) return res.status(403).json({ error: lockErr, code: 'PERIOD_LOCKED' });
 
+    const ccError = await resolveLineCostCentres(lines, companyId);
+    if (ccError) return res.status(422).json({ error: ccError });
+
     const entry_number = await getNextEntryNumber();
     const totalDebit = lines.reduce((s, l) => s + parseFloat(l.debit || 0), 0);
 
@@ -2403,11 +2638,11 @@ router.post('/recurring-vouchers/:id/generate', requirePermission('finance', 'ad
       );
       for (const l of lines) {
         await client.query(
-          `INSERT INTO journal_lines (entry_id, account_id, account_code, account_name, debit, credit, narration, cost_centre, project_id, company_id)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+          `INSERT INTO journal_lines (entry_id, account_id, account_code, account_name, debit, credit, narration, cost_centre, project_id, company_id, cost_center_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
           [entry.id, l.account_id, l.account_code, l.account_name,
            parseFloat(l.debit || 0), parseFloat(l.credit || 0),
-           l.narration || null, l.cost_centre || null, l.project_id || null, companyId]
+           l.narration || null, l.cost_centre || null, l.project_id || null, companyId, l._cost_center_id ?? null]
         );
       }
       const nextRun = advanceDate(toDateStr(tpl.next_run_date) || entryDate, tpl.frequency);

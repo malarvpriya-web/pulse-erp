@@ -5,6 +5,9 @@ import { requirePermission } from '../../middlewares/auth.middleware.js';
 import { companyOf } from '../../shared/scope.js';
 import { captureBefore } from '../../middlewares/captureBefore.js';
 import { salaryDetailsForYear } from '../payroll/payrollCompliance.service.js';
+import { computeTds, fyOfDate, quarterOfDate, TDS_SECTIONS, PAN_FORMAT } from './services/tdsCompute.service.js';
+import { taxSettings, dueDateFor } from './services/taxCalendar.service.js';
+import { consumeApproval } from './services/dailyPaymentRequest.service.js';
 
 const router = express.Router();
 
@@ -22,27 +25,9 @@ const normalisedPath = (p) => (String(p || '').replace(/\/+$/, '') || '/').toLow
 router.use((req, res, next) =>
   (SALARY_TDS_EXTRACT_PATHS.has(normalisedPath(req.path)) ? salaryTdsExtract : financeView)(req, res, next));
 
-// ── Dev-only: seed sample TDS deductees — NEVER runs in production ────────────
-// Fake PAN numbers (DEFGH5678J, TRNSP1234T, etc.) must not appear in a real
-// company's TDS returns. Guard is intentional.
-if (process.env.NODE_ENV !== 'production') {
-  (async () => {
-    try {
-      const { rows } = await pool.query('SELECT COUNT(*) FROM tds_deductees');
-      if (parseInt(rows[0].count) === 0) {
-        await pool.query(`
-          INSERT INTO tds_deductees (party_name, pan, deductee_type, section, threshold_limit, rate_with_pan, rate_without_pan)
-          VALUES
-            ('Tata Consultancy Services', 'AADCT2345K', 'company',    '194C', 30000,  2,  20),
-            ('Infosys Ltd',              'AAACI1234C', 'company',     '194J', 30000,  10, 20),
-            ('Rajesh Kumar',             'ABCPK1234D', 'individual',  '194J', 30000,  10, 20),
-            ('Office Rent Landlord',     'DEFGH5678J', 'individual',  '194I', 240000, 10, 20),
-            ('Transport Co',             'TRNSP1234T', 'company',     '194C', 30000,  1,  20)
-        `);
-      }
-    } catch (e) { console.error('[tds.routes] Seed error:', e.message); }
-  })();
-}
+// The dev-only boot seed that lived here (1 Dec 26: removed) inserted five
+// deductees with NO company_id whenever the table was empty, so they were
+// invisible to every tenant and re-appeared after any cleanup.
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 function currentFY() {
@@ -51,56 +36,138 @@ function currentFY() {
   const mo = now.getMonth() + 1;
   return mo >= 4 ? `${yr}-${yr + 1}` : `${yr - 1}-${yr}`;
 }
+const cidOf = (req) => companyOf(req) ?? req.scope?.company_id ?? null;
+const fail = (res, http, error, code) => res.status(http).json({ error, ...(code ? { code } : {}) });
+const BSR_RE = /^[0-9]{7}$/;
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
-function quarterOf(dateStr) {
-  const mo = new Date(dateStr).getMonth() + 1;
-  if (mo >= 4 && mo <= 6)  return 'Q1';
-  if (mo >= 7 && mo <= 9)  return 'Q2';
-  if (mo >= 10 && mo <= 12) return 'Q3';
-  return 'Q4';
-}
-
-// ── GET /deductees ────────────────────────────────────────────────────────────
-// Mask PAN: show first 2 + last 1 chars, rest as asterisks (e.g. AB*****1234K → AB*******K)
+// Mask PAN: show first 2 + last 1 chars (AB*******K). Full PAN only on GET /deductees/:id.
 function maskPAN(pan) {
   if (!pan || pan.length < 5) return pan;
   return pan[0] + pan[1] + '*'.repeat(pan.length - 3) + pan[pan.length - 1];
 }
 
+/** Validated deductee body. `existing` = the stored row when editing. */
+async function deducteeBody(req, existing = null) {
+  const b = req.body || {};
+  const party_name = String(b.party_name ?? existing?.party_name ?? '').trim();
+  const section = String(b.section ?? existing?.section ?? '').trim().toUpperCase();
+  if (!party_name) return { error: 'Deductee name is required.' };
+  if (!section) return { error: 'TDS section is required.' };
+  if (section === '192') return { error: 'Salary TDS (section 192 / 392) comes from payroll — it is not entered here.' };
+  // A masked PAN coming back from the list (AB*****K) means "unchanged".
+  let pan = b.pan === undefined ? existing?.pan : String(b.pan || '').trim().toUpperCase();
+  if (pan && pan.includes('*')) pan = existing?.pan ?? null;
+  if (pan && !PAN_FORMAT.test(pan)) return { error: `PAN "${pan}" is not valid (format AAAAA9999A).` };
+  const num = (v, d) => (v === undefined || v === '' || v === null ? d : Number(v));
+  const master = TDS_SECTIONS[section] || {};
+  const threshold = num(b.threshold_limit, existing?.threshold_limit ?? master.threshold ?? 30000);
+  const rWith = num(b.rate_with_pan, existing?.rate_with_pan ?? master.rate_with_pan ?? 10);
+  const rWithout = num(b.rate_without_pan, existing?.rate_without_pan ?? master.rate_without_pan ?? 20);
+  for (const [k, v] of [['Threshold', threshold], ['Rate with PAN', rWith], ['Rate without PAN', rWithout]]) {
+    if (!Number.isFinite(Number(v)) || Number(v) < 0) return { error: `${k} must be a number of 0 or more.` };
+  }
+  if (Number(rWith) > 100 || Number(rWithout) > 100) return { error: 'Rates are percentages — 100 at most.' };
+  const type = b.deductee_type ?? existing?.deductee_type ?? 'company';
+  if (!['individual', 'company', 'huf', 'firm'].includes(type)) return { error: 'Deductee type must be individual, company, HUF or firm.' };
+
+  let vendor_id = b.vendor_id === undefined ? existing?.vendor_id ?? null : (b.vendor_id ? Number(b.vendor_id) : null);
+  if (vendor_id) {
+    const { rows: [v] } = await pool.query('SELECT id FROM vendors WHERE id = $1 AND company_id = $2', [vendor_id, cidOf(req)]);
+    if (!v) return { error: 'That supplier is not in this company’s vendor master.' };
+  }
+
+  // Lower / nil deduction certificate (section 197).
+  const ldc = {
+    lower_deduction_cert_number: b.lower_deduction_cert_number === undefined ? existing?.lower_deduction_cert_number ?? null : (String(b.lower_deduction_cert_number || '').trim() || null),
+    lower_deduction_rate:        b.lower_deduction_rate === undefined ? existing?.lower_deduction_rate ?? null : (b.lower_deduction_rate === '' || b.lower_deduction_rate === null ? null : Number(b.lower_deduction_rate)),
+    lower_deduction_valid_from:  b.lower_deduction_valid_from === undefined ? existing?.lower_deduction_valid_from ?? null : (b.lower_deduction_valid_from || null),
+    lower_deduction_valid_to:    b.lower_deduction_valid_to === undefined ? existing?.lower_deduction_valid_to ?? null : (b.lower_deduction_valid_to || null),
+  };
+  if (ldc.lower_deduction_cert_number) {
+    if (ldc.lower_deduction_rate === null || !Number.isFinite(ldc.lower_deduction_rate) || ldc.lower_deduction_rate < 0 || ldc.lower_deduction_rate > 100) {
+      return { error: 'Enter the rate on the lower-deduction certificate (0–100%).' };
+    }
+    if (!ldc.lower_deduction_valid_from || !ldc.lower_deduction_valid_to) return { error: 'Enter the certificate’s valid-from and valid-to dates.' };
+    if (String(ldc.lower_deduction_valid_to).slice(0, 10) < String(ldc.lower_deduction_valid_from).slice(0, 10)) return { error: 'Certificate valid-to is before valid-from.' };
+  } else {
+    ldc.lower_deduction_rate = null; ldc.lower_deduction_valid_from = null; ldc.lower_deduction_valid_to = null;
+  }
+  return {
+    value: {
+      party_name, pan: pan || null, deductee_type: type, section, vendor_id,
+      threshold_limit: Number(threshold), rate_with_pan: Number(rWith), rate_without_pan: Number(rWithout), ...ldc,
+    },
+  };
+}
+
+async function ownDeductee(id, companyId) {
+  const { rows: [d] } = await pool.query('SELECT * FROM tds_deductees WHERE id = $1 AND company_id = $2', [id, companyId]);
+  return d || null;
+}
+
+// ── GET /sections — the TDS section master (non-salary) ───────────────────────
+router.get('/sections', (req, res) => {
+  const out = {};
+  for (const [k, v] of Object.entries(TDS_SECTIONS)) if (k !== '192') out[k] = v;
+  res.json(out);
+});
+
+// ── GET /deductees ────────────────────────────────────────────────────────────
+// ?include_inactive=1 also lists deactivated deductees (Deductees tab filter).
 router.get('/deductees', async (req, res) => {
-  const companyId = companyOf(req) ?? req.scope?.company_id ?? null;
+  const companyId = cidOf(req);
+  const fy = req.query.financial_year || currentFY();
   try {
     const { rows } = await pool.query(`
-      SELECT d.*,
+      SELECT d.*, v.vendor_name, v.vendor_code,
         COALESCE(SUM(t.total_tds), 0)      AS tds_this_fy,
         COALESCE(SUM(t.payment_amount), 0) AS payments_this_fy,
-        COUNT(t.id)                         AS transaction_count
+        COUNT(t.id)::int                    AS transaction_count
       FROM tds_deductees d
+      LEFT JOIN vendors v ON v.id = d.vendor_id
       LEFT JOIN tds_transactions t
-        ON t.deductee_id = d.id AND t.financial_year = $1
-      WHERE d.is_active = true AND d.company_id = $2
-      GROUP BY d.id
-      ORDER BY d.party_name
-    `, [currentFY(), companyId]);
-
-    if (rows.length === 0) return res.json([]);
-    // Mask PAN in list endpoint — full PAN only accessible via individual GET or Form 16A
+        ON t.deductee_id = d.id AND t.financial_year = $1 AND t.company_id = d.company_id
+      WHERE d.company_id = $2 AND d.deleted_at IS NULL
+        AND ($3::boolean OR d.is_active = true)
+      GROUP BY d.id, v.vendor_name, v.vendor_code
+      ORDER BY d.is_active DESC, d.party_name
+    `, [fy, companyId, req.query.include_inactive === '1']);
     return res.json(rows.map(r => ({ ...r, pan: maskPAN(r.pan) })));
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
 });
 
-// ── POST /deductees ───────────────────────────────────────────────────────────
-router.post('/deductees', async (req, res) => {
-  const { party_id, party_name, pan, deductee_type, section, threshold_limit, rate_with_pan, rate_without_pan } = req.body;
-  const companyId = companyOf(req) ?? req.scope?.company_id ?? null;
+// ── GET /deductees/:id — full record (edit dialog), PAN unmasked ──────────────
+router.get('/deductees/:id', async (req, res) => {
   try {
+    const d = await ownDeductee(req.params.id, cidOf(req));
+    if (!d) return fail(res, 404, 'Deductee not found');
+    return res.json(d);
+  } catch (err) { return res.status(500).json({ error: err.message }); }
+});
+
+// ── POST /deductees ───────────────────────────────────────────────────────────
+router.post('/deductees', requirePermission('finance', 'add'), async (req, res) => {
+  const companyId = cidOf(req);
+  try {
+    const r = await deducteeBody(req);
+    if (r.error) return fail(res, 422, r.error);
+    const v = r.value;
+    const { rows: [dup] } = await pool.query(`
+      SELECT id FROM tds_deductees
+       WHERE company_id = $1 AND deleted_at IS NULL AND is_active AND section = $2
+         AND ((pan IS NOT NULL AND pan = $3) OR LOWER(party_name) = LOWER($4))`,
+      [companyId, v.section, v.pan, v.party_name]);
+    if (dup) return fail(res, 409, `${v.party_name} is already a deductee under ${v.section}.`, 'DUPLICATE_DEDUCTEE');
     const { rows: [row] } = await pool.query(`
-      INSERT INTO tds_deductees (party_id, party_name, pan, deductee_type, section, threshold_limit, rate_with_pan, rate_without_pan, company_id)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *
-    `, [party_id || null, party_name, pan || null, deductee_type || 'company', section,
-        parseFloat(threshold_limit) || 30000, parseFloat(rate_with_pan) || 10, parseFloat(rate_without_pan) || 20, companyId]);
+      INSERT INTO tds_deductees (party_name, pan, deductee_type, section, threshold_limit, rate_with_pan, rate_without_pan,
+                                 vendor_id, lower_deduction_cert_number, lower_deduction_rate,
+                                 lower_deduction_valid_from, lower_deduction_valid_to, company_id)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *
+    `, [v.party_name, v.pan, v.deductee_type, v.section, v.threshold_limit, v.rate_with_pan, v.rate_without_pan,
+        v.vendor_id, v.lower_deduction_cert_number, v.lower_deduction_rate, v.lower_deduction_valid_from, v.lower_deduction_valid_to, companyId]);
     return res.status(201).json(row);
   } catch (err) {
     return res.status(500).json({ error: err.message });
@@ -108,257 +175,258 @@ router.post('/deductees', async (req, res) => {
 });
 
 // ── PUT /deductees/:id ────────────────────────────────────────────────────────
-router.put('/deductees/:id', captureBefore('tds_deductees'), async (req, res) => {
-  const { party_name, pan, deductee_type, section, threshold_limit, rate_with_pan, rate_without_pan, is_active } = req.body;
-  const companyId = companyOf(req) ?? req.scope?.company_id ?? null;
+router.put('/deductees/:id', requirePermission('finance', 'edit'), captureBefore('tds_deductees'), async (req, res) => {
+  const companyId = cidOf(req);
   try {
+    const existing = await ownDeductee(req.params.id, companyId);
+    if (!existing) return fail(res, 404, 'Deductee not found');
+    const r = await deducteeBody(req, existing);
+    if (r.error) return fail(res, 422, r.error);
+    const v = r.value;
+    const isActive = req.body.is_active === undefined ? existing.is_active : !!req.body.is_active;
     const { rows: [row] } = await pool.query(`
       UPDATE tds_deductees
-      SET party_name=$1, pan=$2, deductee_type=$3, section=$4,
-          threshold_limit=$5, rate_with_pan=$6, rate_without_pan=$7, is_active=$8
-      WHERE id=$9 AND company_id=$10 RETURNING *
-    `, [party_name, pan, deductee_type, section,
-        parseFloat(threshold_limit), parseFloat(rate_with_pan), parseFloat(rate_without_pan),
-        is_active !== undefined ? is_active : true, req.params.id, companyId]);
-    if (!row) return res.status(404).json({ error: 'Deductee not found' });
+         SET party_name=$1, pan=$2, deductee_type=$3, section=$4, threshold_limit=$5, rate_with_pan=$6, rate_without_pan=$7,
+             vendor_id=$8, lower_deduction_cert_number=$9, lower_deduction_rate=$10,
+             lower_deduction_valid_from=$11, lower_deduction_valid_to=$12, is_active=$13
+       WHERE id=$14 AND company_id=$15 RETURNING *
+    `, [v.party_name, v.pan, v.deductee_type, v.section, v.threshold_limit, v.rate_with_pan, v.rate_without_pan,
+        v.vendor_id, v.lower_deduction_cert_number, v.lower_deduction_rate, v.lower_deduction_valid_from, v.lower_deduction_valid_to,
+        isActive, req.params.id, companyId]);
     return res.json(row);
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
 });
 
+// ── DELETE /deductees/:id — remove, or deactivate when it has history ─────────
+router.delete('/deductees/:id', requirePermission('finance', 'delete'), captureBefore('tds_deductees'), async (req, res) => {
+  const companyId = cidOf(req);
+  try {
+    const d = await ownDeductee(req.params.id, companyId);
+    if (!d) return fail(res, 404, 'Deductee not found');
+    const { rows: [{ n }] } = await pool.query(
+      `SELECT (SELECT COUNT(*) FROM tds_transactions WHERE deductee_id = $1)
+            + (SELECT COUNT(*) FROM form16a_records WHERE deductee_id = $1) AS n`, [d.id]);
+    if (Number(n) > 0) {
+      await pool.query('UPDATE tds_deductees SET is_active = false WHERE id = $1', [d.id]);
+      return res.json({ deactivated: true, message: `${d.party_name} has TDS history, so it was deactivated instead of deleted.` });
+    }
+    await pool.query('DELETE FROM tds_deductees WHERE id = $1', [d.id]);
+    return res.json({ deleted: true });
+  } catch (err) { return res.status(500).json({ error: err.message }); }
+});
+
 // ── GET /transactions ─────────────────────────────────────────────────────────
+// Filters: deductee_id, quarter, financial_year, section, deposited, source
+// (manual | bill | salary), q (name / PAN / challan).
 router.get('/transactions', async (req, res) => {
-  const { deductee_id, quarter, financial_year, deposited } = req.query;
-  const companyId = companyOf(req) ?? req.scope?.company_id ?? null;
+  const { deductee_id, quarter, financial_year, deposited, section, source, q } = req.query;
+  const companyId = cidOf(req);
   try {
     let query = `
-      SELECT t.*, d.party_name, d.pan
+      SELECT t.*,
+             COALESCE(d.party_name, NULLIF(TRIM(CONCAT(e.first_name, ' ', e.last_name)), ''), 'Unlinked') AS party_name,
+             COALESCE(d.pan, e.pan_number) AS pan,
+             b.bill_number,
+             CASE WHEN t.section = '192' THEN 'salary' WHEN t.bill_id IS NOT NULL THEN 'bill' ELSE 'manual' END AS source
       FROM tds_transactions t
       LEFT JOIN tds_deductees d ON d.id = t.deductee_id
+      LEFT JOIN employees e ON e.id = t.employee_id
+      LEFT JOIN bills b ON b.id = t.bill_id
       WHERE t.company_id = $1
     `;
     const params = [companyId];
-    if (deductee_id)    { params.push(deductee_id);    query += ` AND t.deductee_id = $${params.length}`; }
-    if (quarter)        { params.push(quarter);        query += ` AND t.quarter = $${params.length}`; }
-    if (financial_year) { params.push(financial_year); query += ` AND t.financial_year = $${params.length}`; }
-    if (deposited !== undefined && deposited !== '') {
-      params.push(deposited === 'true');
-      query += ` AND t.deposited = $${params.length}`;
+    const add = (sql, v) => { params.push(v); query += sql.replace('$?', `$${params.length}`); };
+    if (deductee_id)    add(' AND t.deductee_id = $?', deductee_id);
+    if (quarter)        add(' AND t.quarter = $?', quarter);
+    if (financial_year) add(' AND t.financial_year = $?', financial_year);
+    if (section)        add(' AND t.section = $?', section);
+    if (deposited !== undefined && deposited !== '') add(' AND COALESCE(t.deposited, false) = $?', deposited === 'true');
+    if (source === 'salary') query += ` AND t.section = '192'`;
+    if (source === 'bill')   query += ` AND t.bill_id IS NOT NULL AND t.section <> '192'`;
+    if (source === 'manual') query += ` AND t.bill_id IS NULL AND t.section <> '192'`;
+    if (q) {
+      params.push(`%${q}%`);
+      const p = `$${params.length}`;
+      query += ` AND (d.party_name ILIKE ${p} OR CONCAT(e.first_name, ' ', e.last_name) ILIKE ${p} OR t.challan_number ILIKE ${p} OR d.pan ILIKE ${p} OR b.bill_number ILIKE ${p})`;
     }
-    query += ' ORDER BY t.payment_date DESC';
-
+    query += ' ORDER BY t.payment_date DESC, t.id DESC';
     const { rows } = await pool.query(query, params);
-    if (rows.length === 0) {
-      return res.json([]);
-    }
     return res.json(rows);
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
 });
 
-// ── POST /transactions ────────────────────────────────────────────────────────
-router.post('/transactions', async (req, res) => {
-  const {
-    deductee_id, party_id, section, payment_date, payment_amount,
-    tds_rate, tds_amount, surcharge = 0, education_cess = 0,
-    challan_number, challan_date, bsr_code, deposited = false,
-    financial_year, bill_id,
-  } = req.body;
-
+// ── POST /compute — preview only, writes nothing ──────────────────────────────
+router.post('/compute', async (req, res) => {
   try {
-    const fy = financial_year || currentFY();
-    const qtr = quarterOf(payment_date);
-    const totalTds = parseFloat(tds_amount) + parseFloat(surcharge) + parseFloat(education_cess);
-
-    const companyId = companyOf(req) ?? req.scope?.company_id ?? null;
-    const { rows: [row] } = await pool.query(`
-      INSERT INTO tds_transactions
-        (deductee_id, party_id, section, payment_date, payment_amount, tds_rate, tds_amount,
-         surcharge, education_cess, total_tds, challan_number, challan_date, bsr_code,
-         deposited, quarter, financial_year, bill_id, company_id)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
-      RETURNING *
-    `, [deductee_id, party_id || null, section, payment_date,
-        parseFloat(payment_amount), parseFloat(tds_rate), parseFloat(tds_amount),
-        parseFloat(surcharge), parseFloat(education_cess), totalTds,
-        challan_number || null, challan_date || null, bsr_code || null,
-        deposited, qtr, fy, bill_id || null, companyId]);
-    return res.status(201).json(row);
+    const r = await computeTds(pool, { companyId: cidOf(req), deductee_id: req.body.deductee_id, payment_amount: req.body.payment_amount, payment_date: req.body.payment_date });
+    if (r.error) return fail(res, r.http || 400, r.error);
+    return res.json(r.value);
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
 });
 
-// ── POST /compute ─────────────────────────────────────────────────────────────
-router.post('/compute', async (req, res) => {
-  const { deductee_id, payment_amount, payment_date } = req.body;
-  const companyId = companyOf(req) ?? req.scope?.company_id ?? null;
+// ── POST /transactions ────────────────────────────────────────────────────────
+// The amounts are computed HERE. The page used to send its own tds_amount /
+// rate — recording without pressing Compute first stored ₹0 TDS, and any
+// client could post whatever figures it liked.
+router.post('/transactions', requirePermission('finance', 'add'), async (req, res) => {
+  const companyId = cidOf(req);
+  const { deductee_id, payment_date, payment_amount, notes } = req.body || {};
   try {
-    const amount = parseFloat(payment_amount);
-    if (!Number.isFinite(amount) || amount < 0) {
-      return res.status(400).json({ error: 'Invalid payment_amount. It must be a non-negative number.' });
-    }
-
-    const effectiveDate = payment_date || new Date().toISOString().split('T')[0];
-    const parts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(effectiveDate));
-    if (!parts) {
-      return res.status(400).json({ error: 'Invalid payment_date. Expected format YYYY-MM-DD.' });
-    }
-    const y = parseInt(parts[1], 10);
-    const m = parseInt(parts[2], 10);
-    const d = parseInt(parts[3], 10);
-    const dateCheck = new Date(Date.UTC(y, m - 1, d));
-    if (dateCheck.getUTCFullYear() !== y || (dateCheck.getUTCMonth() + 1) !== m || dateCheck.getUTCDate() !== d) {
-      return res.status(400).json({ error: 'Invalid payment_date. Expected a valid calendar date in YYYY-MM-DD format.' });
-    }
-
-    const { rows: [deductee] } = await pool.query(
-      'SELECT * FROM tds_deductees WHERE id = $1 AND company_id = $2', [deductee_id, companyId]
-    );
-    if (!deductee) return res.status(404).json({ error: 'Deductee not found' });
-
-    const fyStartYear = m >= 4 ? y : y - 1;
-    const fy = `${fyStartYear}-${fyStartYear + 1}`;
-    const { rows: [cumRow] } = await pool.query(`
-      SELECT COALESCE(SUM(payment_amount), 0) AS cumulative
-      FROM tds_transactions
-      WHERE deductee_id = $1 AND financial_year = $2 AND payment_date <= $3 AND company_id = $4
-    `, [deductee_id, fy, effectiveDate, companyId]);
-
-    const cumulativeThisFy = parseFloat(cumRow.cumulative);
-    const threshold = parseFloat(deductee.threshold_limit);
-    const hasPan = !!(deductee.pan && deductee.pan.trim());
-    const rateWithPan = parseFloat(deductee.rate_with_pan);
-    const rateWithoutPan = parseFloat(deductee.rate_without_pan);
-    if (!Number.isFinite(rateWithPan) || rateWithPan < 0 || !Number.isFinite(rateWithoutPan) || rateWithoutPan < 0) {
-      return res.status(400).json({ error: 'Invalid deductee TDS rate master data. rate_with_pan and rate_without_pan must be finite non-negative numbers.' });
-    }
-
-    let tdsRate = hasPan ? rateWithPan : Math.max(20, rateWithoutPan);
-
-    let taxableBase = amount;
-    let breakdownNote = '';
-
-    if (cumulativeThisFy < threshold) {
-      const remainingBeforeThreshold = threshold - cumulativeThisFy;
-      if (amount <= remainingBeforeThreshold) {
-        taxableBase = 0;
-        breakdownNote = `Entire payment is within threshold limit. Cumulative (₹${cumulativeThisFy}) + this payment (₹${amount}) = ₹${cumulativeThisFy + amount} which is below threshold of ₹${threshold}. No TDS applicable.`;
-      } else {
-        taxableBase = amount - remainingBeforeThreshold;
-        breakdownNote = `Only ₹${taxableBase} (amount exceeding threshold) is subject to TDS. First ₹${remainingBeforeThreshold} is within remaining threshold.`;
-      }
-    } else {
-      breakdownNote = `Threshold already crossed (cumulative: ₹${cumulativeThisFy}). Entire payment subject to TDS.`;
-    }
-
-    const tdsAmount = taxableBase * tdsRate / 100;
-    // Surcharge applies when payment exceeds statutory thresholds
-    const deducteeType = deductee.deductee_type || 'company';
-    let surcharge = 0;
-    if (deducteeType === 'individual' || deducteeType === 'huf') {
-      if (amount > 10000000) surcharge = Math.round(tdsAmount * 0.15 * 100) / 100;
-      else if (amount > 5000000) surcharge = Math.round(tdsAmount * 0.10 * 100) / 100;
-    } else {
-      if (amount > 100000000) surcharge = Math.round(tdsAmount * 0.12 * 100) / 100;
-      else if (amount > 10000000) surcharge = Math.round(tdsAmount * 0.07 * 100) / 100;
-    }
-    // Education cess is 4% of (TDS + surcharge)
-    const educationCess = Math.round((tdsAmount + surcharge) * 0.04 * 100) / 100;
-    const totalTds = tdsAmount + surcharge + educationCess;
-    const netPayment = amount - totalTds;
-
-    return res.json({
-      deductee,
-      payment_amount: amount,
-      cumulative_this_fy: cumulativeThisFy,
-      threshold_limit: threshold,
-      taxable_base: taxableBase,
-      tds_rate: tdsRate,
-      tds_amount: Math.round(tdsAmount * 100) / 100,
-      surcharge,
-      education_cess: Math.round(educationCess * 100) / 100,
-      total_tds: Math.round(totalTds * 100) / 100,
-      net_payment: Math.round(netPayment * 100) / 100,
-      pan_status: hasPan ? 'available' : 'not_available',
-      section: deductee.section,
-      breakdown_note: breakdownNote,
-    });
+    const r = await computeTds(pool, { companyId, deductee_id, payment_amount, payment_date });
+    if (r.error) return fail(res, r.http || 400, r.error);
+    const c = r.value;
+    const { rows: [row] } = await pool.query(`
+      INSERT INTO tds_transactions
+        (deductee_id, section, payment_date, payment_amount, tds_rate, tds_amount,
+         surcharge, education_cess, total_tds, deposited, quarter, financial_year, company_id)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,false,$10,$11,$12)
+      RETURNING *
+    `, [c.deductee.id, c.section, c.payment_date, c.payment_amount, c.tds_rate, c.tds_amount,
+        c.surcharge, c.education_cess, c.total_tds, quarterOfDate(c.payment_date), fyOfDate(c.payment_date), companyId]);
+    void notes;
+    return res.status(201).json({ ...row, computation: c });
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
+});
+
+async function ownEditableTxn(id, companyId) {
+  const { rows: [t] } = await pool.query('SELECT * FROM tds_transactions WHERE id = $1 AND company_id = $2', [id, companyId]);
+  if (!t) return { http: 404, error: 'Transaction not found' };
+  if (t.deposited) return { http: 409, error: 'This TDS is already deposited — it cannot be changed.' };
+  if (t.section === '192') return { http: 409, error: 'Salary TDS comes from payroll — change it there.' };
+  if (t.bill_id) return { http: 409, error: 'This TDS was deducted on a supplier bill — change the bill instead.' };
+  return { t };
+}
+
+// ── PUT /transactions/:id — change date / amount of an undeposited entry ──────
+router.put('/transactions/:id', requirePermission('finance', 'edit'), captureBefore('tds_transactions'), async (req, res) => {
+  const companyId = cidOf(req);
+  try {
+    const own = await ownEditableTxn(req.params.id, companyId);
+    if (own.error) return fail(res, own.http, own.error);
+    const t = own.t;
+    const r = await computeTds(pool, {
+      companyId, deductee_id: req.body.deductee_id ?? t.deductee_id,
+      payment_amount: req.body.payment_amount ?? t.payment_amount,
+      payment_date: req.body.payment_date ?? String(t.payment_date instanceof Date ? t.payment_date.toLocaleDateString('en-CA') : t.payment_date).slice(0, 10),
+      excludeTxnId: t.id,
+    });
+    if (r.error) return fail(res, r.http || 400, r.error);
+    const c = r.value;
+    const { rows: [row] } = await pool.query(`
+      UPDATE tds_transactions
+         SET deductee_id=$1, section=$2, payment_date=$3, payment_amount=$4, tds_rate=$5, tds_amount=$6,
+             surcharge=$7, education_cess=$8, total_tds=$9, quarter=$10, financial_year=$11
+       WHERE id=$12 AND company_id=$13 RETURNING *`,
+    [c.deductee.id, c.section, c.payment_date, c.payment_amount, c.tds_rate, c.tds_amount, c.surcharge, c.education_cess, c.total_tds,
+      quarterOfDate(c.payment_date), fyOfDate(c.payment_date), t.id, companyId]);
+    return res.json({ ...row, computation: c });
+  } catch (err) { return res.status(500).json({ error: err.message }); }
+});
+
+// ── DELETE /transactions/:id — undeposited manual entries only ────────────────
+router.delete('/transactions/:id', requirePermission('finance', 'delete'), captureBefore('tds_transactions'), async (req, res) => {
+  const companyId = cidOf(req);
+  try {
+    const own = await ownEditableTxn(req.params.id, companyId);
+    if (own.error) return fail(res, own.http, own.error);
+    await pool.query('DELETE FROM tds_transactions WHERE id = $1 AND company_id = $2', [own.t.id, companyId]);
+    return res.json({ deleted: true });
+  } catch (err) { return res.status(500).json({ error: err.message }); }
 });
 
 // ── POST /transactions/:id/mark-deposited ─────────────────────────────────────
-router.post('/transactions/:id/mark-deposited', async (req, res) => {
-  const { challan_number, challan_date, bsr_code } = req.body;
+// Was unscoped (any tenant's row by id) and accepted an empty challan.
+router.post('/transactions/:id/mark-deposited', requirePermission('finance', 'approve'), async (req, res) => {
+  const companyId = cidOf(req);
+  const challan_number = String(req.body?.challan_number || '').trim();
+  const bsr_code = String(req.body?.bsr_code || '').trim();
+  const challan_date = String(req.body?.challan_date || '').slice(0, 10);
+  if (!challan_number) return fail(res, 422, 'Enter the challan serial number.');
+  if (!BSR_RE.test(bsr_code)) return fail(res, 422, 'BSR code is the 7-digit bank branch code on the challan.');
+  if (!DATE_RE.test(challan_date)) return fail(res, 422, 'Enter the challan date.');
   try {
-    const { rows: [row] } = await pool.query(`
-      UPDATE tds_transactions
-      SET deposited=true, challan_number=$1, challan_date=$2, bsr_code=$3
-      WHERE id=$4 RETURNING *
-    `, [challan_number, challan_date, bsr_code, req.params.id]);
-    if (!row) return res.status(404).json({ error: 'Transaction not found' });
-    return res.json(row);
+    const { rows: [t] } = await pool.query('SELECT id, deposited, payment_date FROM tds_transactions WHERE id = $1 AND company_id = $2', [req.params.id, companyId]);
+    if (!t) return fail(res, 404, 'Transaction not found');
+    if (t.deposited) return fail(res, 409, 'Already marked deposited.');
+    const paid = t.payment_date instanceof Date ? t.payment_date.toLocaleDateString('en-CA') : String(t.payment_date).slice(0, 10);
+    if (challan_date < paid) return fail(res, 422, 'The challan date is before the payment the TDS was deducted on.');
+    // Daily Payment Request: the super admin must have approved this deposit.
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows: [locked] } = await client.query(
+        `SELECT id, deposited, COALESCE(NULLIF(total_tds, 0), tds_amount) AS due FROM tds_transactions WHERE id = $1 AND company_id = $2 FOR UPDATE`, [t.id, companyId]);
+      if (locked.deposited) { await client.query('ROLLBACK'); return fail(res, 409, 'Already marked deposited.'); }
+      await consumeApproval(client, { companyId, type: 'tds', sourceId: t.id, amount: Number(locked.due) || null,
+        reference: challan_number, userId: req.user?.userId ?? req.user?.id ?? null, label: `This TDS deposit` });
+      const { rows: [row] } = await client.query(`
+        UPDATE tds_transactions
+        SET deposited=true, challan_number=$1, challan_date=$2, bsr_code=$3
+        WHERE id=$4 AND company_id=$5 RETURNING *
+      `, [challan_number, challan_date, bsr_code, t.id, companyId]);
+      await client.query('COMMIT');
+      return res.json(row);
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => {});
+      if (String(e.code || '').startsWith('PAYMENT_')) return res.status(e.status).json({ code: e.code, error: e.message });
+      throw e;
+    } finally { client.release(); }
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
 });
 
 // ── GET /quarterly-summary ────────────────────────────────────────────────────
+// by_quarter and by_section carry the SAME field names (total_payment,
+// total_tds_deducted, total_deposited, pending_amount). The page read
+// total_payments / pending_amount from rows that had total_payment /
+// pending_deposit, so every section row showed ₹0. ?quarter= narrows by_section.
 router.get('/quarterly-summary', async (req, res) => {
   const fy = req.query.financial_year || currentFY();
-  const companyId = companyOf(req) ?? req.scope?.company_id ?? null;
+  const quarter = req.query.quarter || null;
+  const source = ['salary', 'non_salary'].includes(req.query.source) ? req.query.source : 'all';
+  const companyId = cidOf(req);
+  const srcSql = source === 'salary' ? `AND section = '192'` : source === 'non_salary' ? `AND section <> '192'` : '';
   try {
+    const sums = `
+        COALESCE(SUM(payment_amount), 0)::float                                       AS total_payment,
+        COALESCE(SUM(total_tds), 0)::float                                            AS total_tds_deducted,
+        COALESCE(SUM(CASE WHEN deposited THEN total_tds ELSE 0 END), 0)::float        AS total_deposited,
+        COALESCE(SUM(CASE WHEN NOT COALESCE(deposited,false) THEN total_tds ELSE 0 END), 0)::float AS pending_amount,
+        COALESCE(SUM(CASE WHEN NOT COALESCE(deposited,false) THEN total_tds ELSE 0 END), 0)::float AS pending_deposit,
+        COUNT(*)::int                                                                 AS entries`;
     const { rows: byQuarter } = await pool.query(`
-      SELECT
-        quarter,
-        COALESCE(SUM(payment_amount), 0)                        AS total_payment,
-        COALESCE(SUM(total_tds), 0)                             AS total_tds_deducted,
-        COALESCE(SUM(CASE WHEN deposited=true THEN total_tds ELSE 0 END), 0) AS total_deposited,
-        COALESCE(SUM(CASE WHEN deposited=false THEN total_tds ELSE 0 END), 0) AS pending_deposit
+      SELECT quarter, ${sums}
       FROM tds_transactions
-      WHERE financial_year = $1 AND company_id = $2
-      GROUP BY quarter
-      ORDER BY quarter
+      WHERE financial_year = $1 AND company_id = $2 ${srcSql}
+      GROUP BY quarter ORDER BY quarter
     `, [fy, companyId]);
-
     const { rows: bySection } = await pool.query(`
-      SELECT
-        section,
-        quarter,
-        COALESCE(SUM(payment_amount), 0) AS total_payment,
-        COALESCE(SUM(total_tds), 0)      AS total_tds
+      SELECT section, ${sums}
       FROM tds_transactions
-      WHERE financial_year = $1 AND company_id = $2
-      GROUP BY section, quarter
-      ORDER BY section, quarter
-    `, [fy, companyId]);
-
-    const totalTdsDeducted = byQuarter.reduce((s, r) => s + parseFloat(r.total_tds_deducted), 0);
-    const totalDeposited   = byQuarter.reduce((s, r) => s + parseFloat(r.total_deposited), 0);
-    const pendingAmount    = byQuarter.reduce((s, r) => s + parseFloat(r.pending_deposit), 0);
-
-    if (byQuarter.length === 0) {
-      return res.json({
-        financial_year: fy,
-        by_quarter: [],
-        by_section: [],
-        total_tds_deducted: 0,
-        total_deposited: 0,
-        pending_amount: 0,
-      });
-    }
-
+      WHERE financial_year = $1 AND company_id = $2 AND ($3::varchar IS NULL OR quarter = $3) ${srcSql}
+      GROUP BY section ORDER BY section
+    `, [fy, companyId, quarter]);
+    const scope = quarter ? byQuarter.filter(r => r.quarter === quarter) : byQuarter;
+    const total = (k) => scope.reduce((s, r) => s + Number(r[k] || 0), 0);
     return res.json({
       financial_year: fy,
-      by_quarter: byQuarter,
+      quarter,
+      source,
+      by_quarter: ['Q1', 'Q2', 'Q3', 'Q4'].map(qq => byQuarter.find(r => r.quarter === qq) || { quarter: qq, total_payment: 0, total_tds_deducted: 0, total_deposited: 0, pending_amount: 0, pending_deposit: 0, entries: 0 }),
       by_section: bySection,
-      total_tds_deducted: totalTdsDeducted,
-      total_deposited: totalDeposited,
-      pending_amount: pendingAmount,
+      total_payment: total('total_payment'),
+      total_tds_deducted: total('total_tds_deducted'),
+      total_deposited: total('total_deposited'),
+      pending_amount: total('pending_amount'),
     });
   } catch (err) {
     return res.status(500).json({ error: err.message });
@@ -366,107 +434,94 @@ router.get('/quarterly-summary', async (req, res) => {
 });
 
 // ── POST /form16a/generate ────────────────────────────────────────────────────
-router.post('/form16a/generate', async (req, res) => {
-  const { deductee_id, financial_year, quarter } = req.body;
+// Company-scoped; refuses a quarter with no deducted TDS or with TDS still to
+// deposit (Form 16A certifies DEPOSITED tax — it quotes the challans).
+// Re-generating the same deductee/FY/quarter replaces the earlier certificate
+// instead of piling up copies.
+router.post('/form16a/generate', requirePermission('finance', 'add'), async (req, res) => {
+  const { deductee_id, financial_year, quarter } = req.body || {};
+  const companyId = cidOf(req);
+  if (!['Q1', 'Q2', 'Q3', 'Q4'].includes(quarter)) return fail(res, 422, 'Choose the quarter.');
   try {
     const fy = financial_year || currentFY();
-    const companyId = companyOf(req) ?? req.scope?.company_id ?? null;
+    const deductee = await ownDeductee(deductee_id, companyId);
+    if (!deductee) return fail(res, 404, 'Deductee not found');
 
-    const { rows: [deductee] } = await pool.query(
-      'SELECT * FROM tds_deductees WHERE id = $1', [deductee_id]
-    );
-    if (!deductee) return res.status(404).json({ error: 'Deductee not found' });
-
-    // Fetch real company details from companies table
     const { rows: [company] } = await pool.query(`
-      SELECT
-        COALESCE(name, 'Company Name Not Configured') AS name,
-        COALESCE(address, '')                          AS address,
-        COALESCE(tan, '')                              AS tan,
-        COALESCE(pan, '')                              AS pan,
-        COALESCE(city, '')                             AS city,
-        COALESCE(state, '')                            AS state,
-        COALESCE(pincode, '')                          AS pincode
-      FROM companies
-      WHERE ($1::int IS NULL OR id = $1)
-      ORDER BY id LIMIT 1
-    `, [companyId]);
-
-    const deductorDetails = {
-      name:    company?.name    || 'Company Name Not Configured',
-      address: [company?.address, company?.city, company?.state, company?.pincode].filter(Boolean).join(', '),
-      tan:     company?.tan     || process.env.EMPLOYER_TAN || 'TAN_NOT_CONFIGURED',
-      pan:     company?.pan     || 'PAN_NOT_CONFIGURED',
-    };
+      SELECT name, COALESCE(address, '') AS address, COALESCE(tan, '') AS tan, COALESCE(pan, '') AS pan,
+             COALESCE(city, '') AS city, COALESCE(state, '') AS state, COALESCE(pincode, '') AS pincode
+        FROM companies WHERE id = $1`, [companyId]);
+    if (!company?.tan) return fail(res, 422, 'The company TAN is not set — add it in Settings → Company Profile first.', 'TAN_MISSING');
 
     const { rows: txns } = await pool.query(`
       SELECT * FROM tds_transactions
-      WHERE deductee_id=$1 AND financial_year=$2 AND quarter=$3
+      WHERE deductee_id=$1 AND financial_year=$2 AND quarter=$3 AND company_id=$4
       ORDER BY payment_date
-    `, [deductee_id, fy, quarter]);
+    `, [deductee.id, fy, quarter, companyId]);
+    if (!txns.length) return fail(res, 422, `No TDS was deducted from ${deductee.party_name} in ${quarter} ${fy}.`);
+    const pending = txns.filter(t => !t.deposited);
+    if (pending.length) return fail(res, 422, `${pending.length} deduction(s) in ${quarter} are not deposited yet — mark them deposited with the challan first.`, 'TDS_NOT_DEPOSITED');
 
     const totalPayment = txns.reduce((s, t) => s + parseFloat(t.payment_amount || 0), 0);
     const totalTds     = txns.reduce((s, t) => s + parseFloat(t.total_tds || 0), 0);
-    const certNumber   = `16A/${fy}/${quarter}/${deductee_id}`;
-
+    const certNumber   = `16A/${fy}/${quarter}/${deductee.id}`;
     const certificateData = {
       certificate_number: certNumber,
       financial_year: fy,
       quarter,
-      deductor_details: deductorDetails,
-      deductee: {
-        name: deductee.party_name,
-        pan: deductee.pan,
-        address: 'As per records',
+      deductor_details: {
+        name: company.name,
+        address: [company.address, company.city, company.state, company.pincode].filter(Boolean).join(', '),
+        tan: company.tan,
+        pan: company.pan || null,
       },
+      deductee: { name: deductee.party_name, pan: deductee.pan || 'PANNOTAVBL' },
       section: deductee.section,
       payment_wise_table: txns.map((t, i) => ({
         sno: i + 1,
         payment_date: t.payment_date,
         amount_paid: parseFloat(t.payment_amount),
-        tds_deducted: parseFloat(t.tds_amount),
+        tds_deducted: parseFloat(t.total_tds),
         tds_deposited: parseFloat(t.total_tds),
         date_of_deposit: t.challan_date,
         challan_number: t.challan_number,
         bsr_code: t.bsr_code,
       })),
-      challan_summary: txns.filter(t => t.deposited).map(t => ({
-        challan_number: t.challan_number,
-        bsr_code: t.bsr_code,
-        deposit_date: t.challan_date,
-        amount: parseFloat(t.total_tds),
-      })),
       total_payment: totalPayment,
-      total_tds: totalTds,   // shorthand `total_tds` referenced no such identifier
+      total_tds: totalTds,
       generated_at: new Date().toISOString(),
     };
 
+    await pool.query(`DELETE FROM form16a_records WHERE company_id = $1 AND deductee_id = $2 AND financial_year = $3 AND quarter = $4`,
+      [companyId, deductee.id, fy, quarter]);
     const { rows: [cert] } = await pool.query(`
       INSERT INTO form16a_records
-        (deductee_id, financial_year, quarter, certificate_number, issued_date, total_payment, total_tds, status, certificate_data)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,'issued',$8)
-      ON CONFLICT DO NOTHING
+        (deductee_id, financial_year, quarter, certificate_number, issued_date, total_payment, total_tds, status, certificate_data, company_id)
+      VALUES ($1,$2,$3,$4,CURRENT_DATE,$5,$6,'issued',$7,$8)
       RETURNING *
-    `, [deductee_id, fy, quarter, certNumber, new Date(), totalPayment, totalTds, JSON.stringify(certificateData)]);
+    `, [deductee.id, fy, quarter, certNumber, totalPayment, totalTds, JSON.stringify(certificateData), companyId]);
 
-    return res.status(201).json({ ...(cert || {}), certificate_data: certificateData });
+    return res.status(201).json({ ...cert, party_name: deductee.party_name, certificate_data: certificateData });
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
 });
 
 // ── GET /form16a ──────────────────────────────────────────────────────────────
+// Was unscoped: every tenant's certificates. Filters: financial_year, quarter, deductee_id.
 router.get('/form16a', async (req, res) => {
+  const { financial_year, quarter, deductee_id } = req.query;
   try {
     const { rows } = await pool.query(`
-      SELECT f.*, d.party_name, d.pan
+      SELECT f.*, d.party_name, d.section
       FROM form16a_records f
       LEFT JOIN tds_deductees d ON d.id = f.deductee_id
+      WHERE f.company_id = $1
+        AND ($2::varchar IS NULL OR f.financial_year = $2)
+        AND ($3::varchar IS NULL OR f.quarter = $3)
+        AND ($4::int IS NULL OR f.deductee_id = $4)
       ORDER BY f.created_at DESC
-    `);
-    if (rows.length === 0) {
-      return res.json([]);
-    }
+    `, [cidOf(req), financial_year || null, quarter || null, deductee_id ? Number(deductee_id) : null]);
     return res.json(rows);
   } catch (err) {
     return res.status(500).json({ error: err.message });
@@ -476,15 +531,15 @@ router.get('/form16a', async (req, res) => {
 // ── GET /26as-summary/:deducteeId ─────────────────────────────────────────────
 router.get('/26as-summary/:deducteeId', async (req, res) => {
   const fy = req.query.financial_year || currentFY();
+  const companyId = cidOf(req);
   try {
-    const { rows: [deductee] } = await pool.query(
-      'SELECT * FROM tds_deductees WHERE id=$1', [req.params.deducteeId]
-    );
+    const deductee = await ownDeductee(req.params.deducteeId, companyId);
+    if (!deductee) return fail(res, 404, 'Deductee not found');
     const { rows: txns } = await pool.query(`
       SELECT * FROM tds_transactions
-      WHERE deductee_id=$1 AND financial_year=$2
+      WHERE deductee_id=$1 AND financial_year=$2 AND company_id=$3
       ORDER BY quarter, payment_date
-    `, [req.params.deducteeId, fy]);
+    `, [deductee.id, fy, companyId]);
 
     const quarterMap = {};
     for (const t of txns) {
@@ -497,111 +552,40 @@ router.get('/26as-summary/:deducteeId', async (req, res) => {
       if (t.deposited) quarterMap[t.quarter].deposited_amount += parseFloat(t.total_tds || 0);
     }
 
-    return res.json({
-      deductee: deductee || { id: req.params.deducteeId, party_name: 'Unknown' },
-      financial_year: fy,
-      quarters: Object.values(quarterMap),
-    });
+    return res.json({ deductee: { ...deductee, pan: maskPAN(deductee.pan) }, financial_year: fy, quarters: Object.values(quarterMap) });
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
 });
 
 // ── GET /compliance-calendar ──────────────────────────────────────────────────
+// TDS deposit dues (company-scoped; the due day comes from Tax & Compliance →
+// Settings, March = 30 April) + the quarterly return due dates. The old version
+// summed every tenant's undeposited TDS.
 router.get('/compliance-calendar', async (req, res) => {
+  const companyId = cidOf(req);
   try {
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
+    const settings = await taxSettings(pool, companyId);
+    const today = new Date().toLocaleDateString('en-CA');
     const { rows: pending } = await pool.query(`
-      SELECT
-        EXTRACT(MONTH FROM payment_date)::INT AS payment_month,
-        EXTRACT(YEAR  FROM payment_date)::INT AS payment_year,
-        section,
-        COALESCE(SUM(total_tds), 0) AS amount_due
-      FROM tds_transactions
-      WHERE deposited = false
-      GROUP BY payment_month, payment_year, section
-    `);
-
-    const calendar = [];
-    const seenMonths = new Set();
-
-    for (const p of pending) {
-      const paymentMonth = parseInt(p.payment_month, 10);
-      const paymentYear = parseInt(p.payment_year, 10);
-      const key = `${paymentYear}-${paymentMonth}-${p.section}`;
-      if (seenMonths.has(key)) continue;
-      seenMonths.add(key);
-
-      let dueDate;
-      if (paymentMonth === 3) {
-        dueDate = new Date(paymentYear + 1, 3, 30);
-      } else {
-        const nextMonth = paymentMonth === 12 ? 1 : paymentMonth + 1;
-        const nextYear = paymentMonth === 12 ? paymentYear + 1 : paymentYear;
-        dueDate = new Date(nextYear, nextMonth - 1, 7);
-      }
-
-      dueDate.setHours(0, 0, 0, 0);
-      const diffMs = dueDate.getTime() - today.getTime();
-      const daysRemaining = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
-      let status = 'upcoming';
-      if (daysRemaining < 0) status = 'overdue';
-      if (daysRemaining === 0) status = 'due_today';
-
-      const monthNames = ['', 'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-      calendar.push({
-        due_date: dueDate.toISOString().split('T')[0],
-        description: `TDS Deposit - Section ${p.section} for ${monthNames[paymentMonth]} ${paymentYear}`,
-        amount_due: parseFloat(p.amount_due),
-        section: p.section,
-        status,
-        days_remaining: daysRemaining,
-      });
+      SELECT EXTRACT(MONTH FROM payment_date)::int AS m, EXTRACT(YEAR FROM payment_date)::int AS y,
+             section, COALESCE(SUM(total_tds), 0)::float AS amount_due
+        FROM tds_transactions
+       WHERE company_id = $1 AND NOT COALESCE(deposited, false)
+       GROUP BY 1, 2, 3 ORDER BY 2, 1, 3`, [companyId]);
+    const status = (due) => (due < today ? 'overdue' : due === today ? 'due_today' : 'upcoming');
+    const days = (due) => Math.round((new Date(`${due}T00:00:00`) - new Date(`${today}T00:00:00`)) / 86400000);
+    const calendar = pending.map(p => {
+      const due = dueDateFor('tds_deposit', p.y, p.m, settings);
+      return { due_date: due, kind: 'tds_deposit', description: `TDS deposit — section ${p.section} for ${new Date(p.y, p.m - 1, 1).toLocaleString('en-IN', { month: 'short', year: 'numeric' })}`,
+        amount_due: p.amount_due, section: p.section, status: status(due), days_remaining: days(due) };
+    });
+    const now = new Date();
+    const fyStart = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
+    for (const [q, due] of [['Q1', `${fyStart}-07-31`], ['Q2', `${fyStart}-10-31`], ['Q3', `${fyStart + 1}-01-31`], ['Q4', `${fyStart + 1}-05-31`]]) {
+      calendar.push({ due_date: due, kind: 'tds_return', description: `Form 26Q / Form 138 — ${q} ${fyStart}-${String(fyStart + 1).slice(2)} return`, amount_due: 0, status: status(due), days_remaining: days(due) });
     }
-
-    const fyStartYears = new Set();
-    for (const p of pending) {
-      const paymentMonth = parseInt(p.payment_month, 10);
-      const paymentYear = parseInt(p.payment_year, 10);
-      if (!Number.isFinite(paymentMonth) || !Number.isFinite(paymentYear)) continue;
-      fyStartYears.add(paymentMonth >= 4 ? paymentYear : paymentYear - 1);
-    }
-    if (fyStartYears.size === 0) {
-      const year = today.getFullYear();
-      const month = today.getMonth() + 1;
-      fyStartYears.add(month >= 4 ? year : year - 1);
-    }
-
-    const quarterlyDueDates = [];
-    const sortedFyStartYears = Array.from(fyStartYears).sort((a, b) => a - b);
-    for (const fyStartYear of sortedFyStartYears) {
-      const fyEndYear = fyStartYear + 1;
-      quarterlyDueDates.push(
-        { due_date: `${fyStartYear}-07-31`, description: `Form 26Q / 24Q - Q1 (Apr-Jun ${fyStartYear}) Filing Due`, amount_due: 0 },
-        { due_date: `${fyStartYear}-10-31`, description: `Form 26Q / 24Q - Q2 (Jul-Sep ${fyStartYear}) Filing Due`, amount_due: 0 },
-        { due_date: `${fyEndYear}-01-31`, description: `Form 26Q / 24Q - Q3 (Oct-Dec ${fyStartYear}) Filing Due`, amount_due: 0 },
-        { due_date: `${fyEndYear}-05-31`, description: `Form 26Q / 24Q - Q4 (Jan-Mar ${fyEndYear}) Filing Due`, amount_due: 0 }
-      );
-    }
-
-    for (const qd of quarterlyDueDates) {
-      const d = new Date(qd.due_date);
-      d.setHours(0, 0, 0, 0);
-      const diffMs = d.getTime() - today.getTime();
-      const daysRemaining = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
-      let status = 'upcoming';
-      if (daysRemaining < 0) status = 'overdue';
-      if (daysRemaining === 0) status = 'due_today';
-      calendar.push({ ...qd, status, days_remaining: daysRemaining });
-    }
-
-    if (calendar.length === 0) {
-      return res.json([]);
-    }
-
-    return res.json(calendar.sort((a, b) => new Date(a.due_date) - new Date(b.due_date)));
+    return res.json(calendar.sort((a, b) => a.due_date.localeCompare(b.due_date)));
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
@@ -638,16 +622,19 @@ router.get('/194q-tracker', async (req, res) => {
            JOIN bills tb ON tb.id = t.bill_id
            WHERE tb.supplier_id = b.supplier_id
              AND t.section  = '194Q'
+             AND t.company_id = $5
              AND t.financial_year = $2), 0
         )                                                  AS tds_already_deducted
       FROM bills b
       LEFT JOIN parties p ON p.id = b.supplier_id
       WHERE b.bill_date BETWEEN $3 AND $4
-        AND COALESCE(b.deleted_at::text, '') = ''
+        AND b.deleted_at IS NULL
+        AND b.company_id = $5
+        AND LOWER(COALESCE(b.status, '')) NOT IN ('draft', 'cancelled', 'rejected')
         AND b.supplier_id IS NOT NULL
       GROUP BY b.supplier_id, p.name, b.party_name, p.pan, p.gstin
       ORDER BY total_purchases DESC
-    `, [threshold, fy, startDate, endDate]);
+    `, [threshold, fy, startDate, endDate, cidOf(req)]);
 
     return res.json({
       financial_year: fy,
@@ -961,7 +948,7 @@ router.get('/form24q-download', async (req, res) => {
 });
 
 // ── POST /lower-deduction-cert — store 197 certificate for a deductee ─────────
-router.post('/lower-deduction-cert', async (req, res) => {
+router.post('/lower-deduction-cert', requirePermission('finance', 'add'), async (req, res) => {
   const {
     deductee_id,
     cert_number,
@@ -981,9 +968,9 @@ router.post('/lower-deduction-cert', async (req, res) => {
           lower_deduction_rate        = $2,
           lower_deduction_valid_from  = $3,
           lower_deduction_valid_to    = $4
-      WHERE id = $5
+      WHERE id = $5 AND company_id = $6
       RETURNING *
-    `, [cert_number, parseFloat(applicable_rate), valid_from || null, valid_to || null, deductee_id]);
+    `, [cert_number, parseFloat(applicable_rate), valid_from || null, valid_to || null, deductee_id, cidOf(req)]);
 
     if (!row) return res.status(404).json({ error: 'Deductee not found' });
     return res.json(row);

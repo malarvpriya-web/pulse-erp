@@ -9,12 +9,18 @@ import { PageHero, PageShell } from '@/components/pulse-ui';
 
 const fmt = v => `₹${parseFloat(v || 0).toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 0 })}`;
 
-export default function CostCenters({ setPage }) {
+export default function CostCenters({ embedded = false }) {
   const [centers, setCenters] = useState([]);
   const [plSummary, setPlSummary] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [form, setForm] = useState({ open: false, editing: null, code: '', name: '', description: '', parent_id: '' });
+  const [form, setForm] = useState({ open: false, editing: null, code: '', name: '', description: '', parent_id: '', category: '', department: '' });
   const [error, setError] = useState('');
+  const [departments, setDepartments] = useState([]);
+  useEffect(() => {
+    api.get('/admin/config/departments')
+      .then(r => setDepartments(Array.isArray(r.data) ? r.data.map(d => d.name || d) : []))
+      .catch(() => setDepartments([]));
+  }, []);
   const [tab, setTab] = useState('list'); // list | pl
   const [pendingDel, setPendingDel] = useState(null);
 
@@ -34,20 +40,34 @@ export default function CostCenters({ setPage }) {
   }
 
   function openCreate() {
-    setForm({ open: true, editing: null, code: '', name: '', description: '', parent_id: '' });
+    setForm({ open: true, editing: null, code: '', name: '', description: '', parent_id: '', category: '', department: '' });
+  }
+
+  // Deactivate / reactivate. The delete guard tells people to deactivate a
+  // centre that is in use, but the page had no way to (1 Dec 26).
+  async function toggleActive(cc) {
+    setError('');
+    try {
+      await api.put(`/finance/cost-centers/${cc.id}`, {
+        name: cc.name, description: cc.description, parent_id: cc.parent_id || null,
+        category: cc.category, department: cc.department, is_active: !cc.is_active,
+      });
+      loadAll();
+    } catch (e) { setError(e.response?.data?.error || e.message); }
   }
 
   function openEdit(cc) {
-    setForm({ open: true, editing: cc.id, code: cc.code, name: cc.name, description: cc.description || '', parent_id: cc.parent_id || '' });
+    setForm({ open: true, editing: cc.id, is_active: cc.is_active !== false, code: cc.code, name: cc.name, description: cc.description || '', parent_id: cc.parent_id || '', category: cc.category || '', department: cc.department || '' });
   }
 
   async function save() {
     setError('');
     try {
       if (form.editing) {
-        await api.put(`/finance/cost-centers/${form.editing}`, { name: form.name, description: form.description, parent_id: form.parent_id || null });
+        // is_active is sent so an edit no longer silently reactivates a centre.
+        await api.put(`/finance/cost-centers/${form.editing}`, { name: form.name, description: form.description, parent_id: form.parent_id || null, category: form.category, department: form.department, is_active: form.is_active !== false });
       } else {
-        await api.post('/finance/cost-centers', { code: form.code, name: form.name, description: form.description, parent_id: form.parent_id || null });
+        await api.post('/finance/cost-centers', { code: form.code, name: form.name, description: form.description, parent_id: form.parent_id || null, category: form.category, department: form.department });
       }
       setForm({ open: false });
       loadAll();
@@ -69,7 +89,7 @@ export default function CostCenters({ setPage }) {
   }
 
   return (
-    <PageShell dock={
+    <PageShell embedded={embedded} dock={
       <PageHero
         icon={IndianRupee}
         eyebrow="Finance"
@@ -97,7 +117,7 @@ export default function CostCenters({ setPage }) {
         {['list', 'pl'].map(t => (
           <button key={t} onClick={() => setTab(t)}
             style={{ padding: '6px 16px', borderRadius: 6, border: '1px solid #e5e7eb', cursor: 'pointer', fontSize: 13,
-              background: tab === t ? '#6366f1' : '#fff', color: tab === t ? '#fff' : '#374151', fontWeight: tab === t ? 600 : 400 }}>
+              background: tab === t ? '#6B3FDB' : '#fff', color: tab === t ? '#fff' : '#374151', fontWeight: tab === t ? 600 : 400 }}>
             {t === 'list' ? 'Cost Centers' : 'P&L Summary'}
           </button>
         ))}
@@ -111,25 +131,37 @@ export default function CostCenters({ setPage }) {
             <tr style={{ background: '#f9fafb' }}>
               <th style={{ padding: '10px 12px', textAlign: 'left', borderBottom: '1px solid #e5e7eb' }}>Code</th>
               <th style={{ padding: '10px 12px', textAlign: 'left', borderBottom: '1px solid #e5e7eb' }}>Name</th>
+              <th style={{ padding: '10px 12px', textAlign: 'left', borderBottom: '1px solid #e5e7eb' }}>Category</th>
+              <th style={{ padding: '10px 12px', textAlign: 'left', borderBottom: '1px solid #e5e7eb' }}>Department</th>
               <th style={{ padding: '10px 12px', textAlign: 'left', borderBottom: '1px solid #e5e7eb' }}>Description</th>
-              <th style={{ padding: '10px 12px', textAlign: 'right', borderBottom: '1px solid #e5e7eb' }}>MTD Net</th>
+              <th style={{ padding: '10px 12px', textAlign: 'right', borderBottom: '1px solid #e5e7eb' }} title="Income minus expense posted to this centre this month">MTD Net P&amp;L</th>
+              <th style={{ padding: '10px 12px', textAlign: 'left', borderBottom: '1px solid #e5e7eb' }}>Status</th>
               <th style={{ padding: '10px 12px', textAlign: 'center', borderBottom: '1px solid #e5e7eb' }}>Actions</th>
             </tr>
           </thead>
           <tbody>
             {centers.length === 0 ? (
-              <tr><td colSpan={5} style={{ padding: 32, textAlign: 'center', color: '#9ca3af' }}>No cost centers configured</td></tr>
+              <tr><td colSpan={8} style={{ padding: 32, textAlign: 'center', color: '#9ca3af' }}>No cost centres yet. Add one, then pick it on journal lines, budgets and purchase orders.</td></tr>
             ) : centers.map(cc => (
-              <tr key={cc.id} style={{ borderBottom: '1px solid #f3f4f6' }}>
-                <td style={{ padding: '10px 12px', fontFamily: 'monospace', fontWeight: 600, color: '#6366f1' }}>{cc.code}</td>
+              <tr key={cc.id} style={{ borderBottom: '1px solid #f3f4f6', opacity: cc.is_active === false ? 0.55 : 1 }}>
+                <td style={{ padding: '10px 12px', fontFamily: 'monospace', fontWeight: 600, color: '#6B3FDB' }}>{cc.code}</td>
                 <td style={{ padding: '10px 12px', fontWeight: 500 }}>{cc.name}</td>
+                <td style={{ padding: '10px 12px', color: '#6b7280' }}>{cc.category || '—'}</td>
+                <td style={{ padding: '10px 12px', color: '#6b7280' }}>{cc.department || '—'}</td>
                 <td style={{ padding: '10px 12px', color: '#6b7280' }}>{cc.description || '—'}</td>
                 <td style={{ padding: '10px 12px', textAlign: 'right', color: parseFloat(cc.mtd_net || 0) >= 0 ? '#059669' : '#dc2626', fontWeight: 500 }}>
                   {fmt(cc.mtd_net)}
                 </td>
+                <td style={{ padding: '10px 12px' }}>
+                  <button onClick={() => toggleActive(cc)} title={cc.is_active === false ? 'Reactivate' : 'Deactivate'}
+                    style={{ padding: '2px 10px', borderRadius: 12, border: 'none', cursor: 'pointer', fontSize: 12, fontWeight: 600,
+                      background: cc.is_active === false ? '#f3f4f6' : '#dcfce7', color: cc.is_active === false ? '#6b7280' : '#16a34a' }}>
+                    {cc.is_active === false ? 'Inactive' : 'Active'}
+                  </button>
+                </td>
                 <td style={{ padding: '10px 12px', textAlign: 'center' }}>
                   <button onClick={() => openEdit(cc)}
-                    style={{ padding: '4px 8px', marginRight: 6, background: '#eff6ff', color: '#3b82f6', border: 'none', borderRadius: 4, cursor: 'pointer' }}>
+                    style={{ padding: '4px 8px', marginRight: 6, background: '#f5f3ff', color: '#6B3FDB', border: 'none', borderRadius: 4, cursor: 'pointer' }}>
                     <Edit2 size={13}/>
                   </button>
                   <button onClick={() => setPendingDel(cc.id)}
@@ -155,7 +187,7 @@ export default function CostCenters({ setPage }) {
             </thead>
             <tbody>
               {plSummary.length === 0 ? (
-                <tr><td colSpan={4} style={{ padding: 32, textAlign: 'center', color: '#9ca3af' }}>No data — post journal entries with cost center codes to see P&L</td></tr>
+                <tr><td colSpan={4} style={{ padding: 32, textAlign: 'center', color: '#9ca3af' }}>No figures yet — pick a cost centre on journal entry lines (Accounting Engine → New Entry) and post them</td></tr>
               ) : plSummary.map(r => (
                 <tr key={r.id} style={{ borderBottom: '1px solid #f3f4f6' }}>
                   <td style={{ padding: '10px 12px', fontWeight: 500 }}>{r.code} — {r.name}</td>
@@ -196,6 +228,24 @@ export default function CostCenters({ setPage }) {
               <input value={form.description} onChange={e => setForm(p => ({ ...p, description: e.target.value }))}
                 placeholder="Optional description" style={{ width: '100%', padding: '8px 10px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 13, boxSizing: 'border-box' }}/>
             </div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 14 }}>
+              <div>
+                <label style={{ fontSize: 12, color: '#6b7280', display: 'block', marginBottom: 4 }}>Cost category</label>
+                <select value={form.category || ''} onChange={e => setForm(p => ({ ...p, category: e.target.value }))}
+                  style={{ width: '100%', padding: '8px 10px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 13, boxSizing: 'border-box', background: '#fff' }}>
+                  <option value="">— None —</option>
+                  {[...new Set(['Departments', 'Projects', 'Branches', 'Products', ...centers.map(c => c.category).filter(Boolean)])].map(c => <option key={c} value={c}>{c}</option>)}
+                </select>
+              </div>
+              <div>
+                <label style={{ fontSize: 12, color: '#6b7280', display: 'block', marginBottom: 4 }}>Department (for cost by department)</label>
+                <select value={form.department || ''} onChange={e => setForm(p => ({ ...p, department: e.target.value }))}
+                  style={{ width: '100%', padding: '8px 10px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 13, boxSizing: 'border-box', background: '#fff' }}>
+                  <option value="">— None —</option>
+                  {departments.map(d => <option key={d} value={d}>{d}</option>)}
+                </select>
+              </div>
+            </div>
             <div style={{ marginBottom: 20 }}>
               <label style={{ fontSize: 12, color: '#6b7280', display: 'block', marginBottom: 4 }}>Parent Cost Center</label>
               <select value={form.parent_id} onChange={e => setForm(p => ({ ...p, parent_id: e.target.value }))}
@@ -212,7 +262,7 @@ export default function CostCenters({ setPage }) {
                 Cancel
               </button>
               <button onClick={save}
-                style={{ padding: '8px 16px', background: '#6366f1', color: '#fff', border: 'none', borderRadius: 6, cursor: 'pointer', fontSize: 13, fontWeight: 600 }}>
+                style={{ padding: '8px 16px', background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 6, cursor: 'pointer', fontSize: 13, fontWeight: 600 }}>
                 {form.editing ? 'Save Changes' : 'Create'}
               </button>
             </div>

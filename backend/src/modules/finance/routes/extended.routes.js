@@ -13,7 +13,18 @@ import { requirePermission } from '../../../middlewares/auth.middleware.js';
 
 import bankAccountRepo, { hasChartAccountLink } from '../repositories/bankAccount.repository.js';
 import paymentBatchRepo from '../repositories/paymentBatch.repository.js';
-import paymentBatchService from '../services/paymentBatch.service.js';
+import paymentBatchService, { listPayees, listPayeeBills } from '../services/paymentBatch.service.js';
+import { FY_START_SQL } from '../../../shared/dashboardFilters.js';
+import {
+  resolveCashLedger, resolvePayable, accountByCode, postTwoLine, recordBankLine,
+  AR_CODE, BANK_CHARGES_CODE, OPENING_EQUITY_CODE,
+} from '../services/cashLedger.service.js';
+import receiptService from '../services/receipt.service.js';
+import billRepo from '../repositories/bill.repository.js';
+
+// The business-time-zone calendar date (process TZ is pinned, timezone.js).
+const localDateStr = (d = new Date()) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 import ticketRepo from '../repositories/ticket.repository.js';
 import financialRatiosService from '../services/financialRatios.service.js';
 import { companyOf } from '../../../shared/scope.js';
@@ -25,8 +36,11 @@ import {
   reopenPeriod,
   getCFODashboard,
   getPeriodSummary,
+  createMonthlyPeriodsHandler,
+  saveChecklistItemHandler,
 } from '../finance.controller.js';
 import { captureBefore } from '../../../middlewares/captureBefore.js';
+import { consumeApproval, consumeLineById, releasePayment, getSettings as dprSettings } from '../services/dailyPaymentRequest.service.js';
 
 const router = express.Router();
 
@@ -81,65 +95,33 @@ router.post('/bank-accounts', requirePermission('finance', 'add'), async (req, r
       ...req.body,
       company_id:          cid,
       account_number_last4: last4,
-    });
+    }, client);
 
-    // Create opening balance journal entry if opening_balance > 0
+    // Opening balance (01 Dec 26): posted through the posting guards (balanced,
+    // open period, lock date) to the bank's ledger — the approved payment
+    // mapping's, else 1001 — against 3005 Opening Balance Equity. It was
+    // inserted straight into journal_entries as 'posted' against 3001, which in
+    // this chart is SHARE CAPITAL. When Finance later maps this bank to its own
+    // ledger, setPaymentGlMapping moves the opening there. A negative
+    // (overdraft) opening is posted the other way round.
     const openingBalance = parseFloat(req.body.opening_balance || 0);
-    if (openingBalance > 0) {
-      // Look up CoA accounts: Bank (1002) and Opening Balance Equity (3001)
-      const { rows: coaRows } = await client.query(
-        `SELECT id, code FROM chart_of_accounts WHERE code IN ('1002','3001') AND is_active = true`
-      );
-      const coaMap = Object.fromEntries(coaRows.map(r => [r.code, r.id]));
-      const bankCoaId   = coaMap['1002'] ?? null;
-      const equityCoaId = coaMap['3001'] ?? null;
-
-      if (bankCoaId && equityCoaId) {
-        const year = new Date().getFullYear();
-        // Derive the next JE number from MAX(id)+1 (same pattern as credit/debit
-        // note posting). The previous code referenced a non-existent sequence
-        // (seq_accounting_je) with a .catch() fallback that never worked — inside
-        // an open transaction the failed statement poisons it, so the fallback
-        // query errored too and the whole save rolled back with a 500.
-        const { rows: [{ nextval }] } = await client.query(
-          `SELECT COALESCE(MAX(id),0)+1 AS nextval FROM journal_entries`
-        );
-        const entryNumber = `JE-${year}-${String(nextval).padStart(5, '0')}`;
-        const entryDate   = req.body.opening_date || new Date().toISOString().split('T')[0];
-
-        const { rows: [je] } = await client.query(
-          `INSERT INTO journal_entries
-             (entry_number, entry_date, entry_type, description, reference_type, reference_id,
-              status, total_debit, total_credit, company_id, created_by)
-           VALUES ($1, $2, 'OpeningBalance', $3, 'bank_account', $4, 'posted', $5, $5, $6, $7)
-           RETURNING id`,
-          [
-            entryNumber,
-            entryDate,
-            `Opening balance — ${account.account_name}`,
-            account.id,
-            openingBalance,
-            cid,
-            uid,
-          ]
-        );
-
-        await client.query(
-          `INSERT INTO journal_lines
-             (entry_id, account_id, account_code, account_name, debit, credit, narration, company_id)
-           VALUES
-             ($1, $2, '1002', 'Bank Accounts',          $3,  0, $4, $5),
-             ($1, $6, '3001', 'Opening Balance Equity', 0,  $3, $4, $5)`,
-          [
-            je.id,
-            bankCoaId,
-            openingBalance,
-            `Opening balance — ${account.account_name}`,
-            cid,
-            equityCoaId,
-          ]
-        );
-      }
+    if (openingBalance) {
+      const bankLedger = await resolveCashLedger(client, cid, account.id);
+      const equity = await accountByCode(client, OPENING_EQUITY_CODE, cid);
+      if (!equity) throw Object.assign(new Error('Account 3005 (Opening Balance Equity) is missing — run the database migrations'), { status: 422 });
+      const positive = openingBalance > 0;
+      await postTwoLine(client, {
+        companyId: cid,
+        date: req.body.opening_date || localDateStr(),
+        entryType: 'OpeningBalance',
+        referenceType: 'bank_account',
+        referenceId: account.id,
+        description: `Opening balance — ${account.account_name}`,
+        debit: positive ? bankLedger : equity,
+        credit: positive ? equity : bankLedger,
+        amount: Math.abs(openingBalance),
+        userId: uid,
+      });
     }
 
     await client.query('COMMIT');
@@ -354,6 +336,12 @@ router.post('/bank-accounts/:id/reconcile', requirePermission('finance', 'approv
 // view/add/edit/delete/approve/export and rejects anything else with a 400
 // before it ever consults the matrix, so this route was unreachable for every
 // caller regardless of role. Creating a batch is 'add'.
+const batchError = (res, error) => res.status(error.status || 500).json({
+  error: error.message,
+  ...(error.code ? { code: error.code } : {}),
+  ...(error.problems ? { problems: error.problems } : {}),
+});
+
 router.post('/payment-batches', requirePermission('finance', 'add'), async (req, res) => {
   try {
     const cid = getCompanyId(req);
@@ -361,7 +349,27 @@ router.post('/payment-batches', requirePermission('finance', 'add'), async (req,
     const batch = await paymentBatchService.createBatch({ ...req.body, company_id: cid }, uid);
     res.status(201).json(batch);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    batchError(res, error);
+  }
+});
+
+// Edit a draft / rejected batch (header + lines replaced). ?submit=1 also sends
+// it for approval in the same step.
+router.put('/payment-batches/:id', requirePermission('finance', 'edit'), async (req, res) => {
+  try {
+    const submit = ['1', 'true'].includes(String(req.query.submit || req.body?.submit || ''));
+    const batch = await paymentBatchService.updateBatch(req.params.id, req.body || {}, getCompanyId(req), { submit });
+    res.json(batch);
+  } catch (error) {
+    batchError(res, error);
+  }
+});
+
+router.delete('/payment-batches/:id', requirePermission('finance', 'delete'), async (req, res) => {
+  try {
+    res.json(await paymentBatchService.deleteBatch(req.params.id, getCompanyId(req)));
+  } catch (error) {
+    batchError(res, error);
   }
 });
 
@@ -377,18 +385,42 @@ router.get('/payment-batches', requirePermission('finance', 'view'), async (req,
   }
 });
 
+// Payees for a batch line: this company's vendors (vendors.id — what the release
+// and processing key on), with a verified-bank flag and open-bill outstanding.
+router.get('/payment-batches/payees', requirePermission('finance', 'view'), async (req, res) => {
+  try {
+    res.json(await listPayees(getCompanyId(req)));
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// One payee's open bills with what is still free to batch (balance less other
+// open batches). ?except_batch=<id> when editing that batch.
+router.get('/payment-batches/payees/:vendorId/bills', requirePermission('finance', 'view'), async (req, res) => {
+  try {
+    const except = /^\d+$/.test(String(req.query.except_batch || '')) ? Number(req.query.except_batch) : null;
+    res.json(await listPayeeBills(getCompanyId(req), req.params.vendorId, except));
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
 router.get('/payment-batches/summary', requirePermission('finance', 'view'), async (req, res) => {
   try {
     const cid = getCompanyId(req);
     const cidFilter = cid != null ? `AND pb.company_id = ${parseInt(cid, 10)}` : '';
+    // "YTD" is the Indian financial year (from 1 April), not the calendar year:
+    // on 1 Jan the card used to drop to zero mid-year.
     const result = await pool.query(`
       SELECT
         COALESCE(SUM(CASE WHEN pb.status = 'processed'
-          AND EXTRACT(YEAR FROM pb.processed_at) = EXTRACT(YEAR FROM CURRENT_DATE)
+          AND pb.processed_at >= ${FY_START_SQL}
           THEN pb.total_amount END), 0)  AS processed_ytd,
         COUNT(CASE WHEN pb.status = 'processed'
-          AND EXTRACT(YEAR FROM pb.processed_at) = EXTRACT(YEAR FROM CURRENT_DATE)
+          AND pb.processed_at >= ${FY_START_SQL}
           THEN 1 END)                    AS processed_ytd_count,
+        COUNT(CASE WHEN pb.status = 'rejected'  THEN 1 END) AS rejected_count,
         COALESCE(SUM(CASE WHEN pb.status = 'pending_approval'
           THEN pb.total_amount END), 0)  AS pending_approval,
         COUNT(CASE WHEN pb.status = 'pending_approval' THEN 1 END) AS pending_count,
@@ -408,9 +440,11 @@ router.get('/payment-batches/summary', requirePermission('finance', 'view'), asy
       approved_ready:      parseFloat(row.approved_ready       || 0),
       approved_count:      parseInt(row.approved_count         || 0),
       draft_count:         parseInt(row.draft_count            || 0),
+      rejected_count:      parseInt(row.rejected_count         || 0),
     });
   } catch (error) {
-    res.json({ processed_ytd: 0, processed_ytd_count: 0, pending_approval: 0, pending_count: 0, approved_ready: 0, approved_count: 0, draft_count: 0 });
+    // Was a 200 with zeros, so a broken query showed as "nothing to pay".
+    res.status(500).json({ error: error.message });
   }
 });
 
@@ -452,7 +486,11 @@ router.post('/payment-batches/:id/approve', requirePermission('finance', 'approv
 router.post('/payment-batches/:id/reject', requirePermission('finance', 'approve'), async (req, res) => {
   try {
     const uid = req.user?.userId ?? req.user?.id;
-    const batch = await paymentBatchService.rejectBatch(req.params.id, uid, req.body.reason || '', getCompanyId(req));
+    // A reason is required, as the Approval Center already asks for one: the
+    // maker has to know what to fix before resubmitting.
+    const reason = String(req.body?.reason || '').trim();
+    if (!reason) return res.status(400).json({ code: 'REASON_REQUIRED', error: 'Give a reason for rejecting this batch' });
+    const batch = await paymentBatchService.rejectBatch(req.params.id, uid, reason, getCompanyId(req));
     res.json(batch);
   } catch (error) {
     res.status(error.status || 500).json({ error: error.message });
@@ -574,23 +612,82 @@ router.get('/pdc/summary', requirePermission('finance', 'view'), async (req, res
   }
 });
 
+// Shared PDC field checks (01 Dec 26). The insert took any cheque_type (the
+// register filters only know receivable/payable, so anything else vanished from
+// every list), a zero or negative amount, a blank cheque number, and another
+// company's bank account. Returns an error string or null.
+async function pdcFieldError(cid, b, { requireFuture = true } = {}) {
+  if (!['receivable', 'payable'].includes(b.cheque_type)) return 'Type must be Received (receivable) or Issued (payable)';
+  if (!String(b.cheque_number || '').trim()) return 'Cheque number is required';
+  if (!(parseFloat(b.amount) > 0)) return 'Amount must be greater than zero';
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(b.cheque_date || ''))) return 'Cheque date is required (YYYY-MM-DD)';
+  // Compared as calendar dates in the business time zone — `new Date('Y-M-D')`
+  // is UTC midnight, which let a cheque dated today through before 05:30 IST.
+  if (requireFuture) {
+    const { rows: [{ future }] } = await pool.query(`SELECT $1::date > CURRENT_DATE AS future`, [b.cheque_date]);
+    if (!future) return 'Cheque date must be a future date for a post-dated cheque';
+  }
+  if (b.bank_account_id) {
+    const { rows } = await pool.query(
+      `SELECT 1 FROM bank_accounts WHERE id = $1 AND ($2::int IS NULL OR company_id = $2) AND deleted_at IS NULL`,
+      [/^\d+$/.test(String(b.bank_account_id)) ? b.bank_account_id : null, cid]);
+    if (!rows.length) return 'The bank account is not a bank account of this company';
+  }
+  // Optional link to what the cheque settles: an invoice of the customer (received)
+  // or a bill of the supplier (issued). Clearing then settles that document.
+  if (b.reference_type || b.reference_id) {
+    const want = b.cheque_type === 'receivable' ? 'invoice' : 'bill';
+    if (b.reference_type !== want || !/^\d+$/.test(String(b.reference_id ?? ''))) {
+      return `A ${b.cheque_type === 'receivable' ? 'received' : 'issued'} cheque can be linked only to ${want === 'invoice' ? 'an invoice' : 'a bill'}`;
+    }
+    const table = want === 'invoice' ? 'invoices' : 'bills';
+    const partyCol = want === 'invoice' ? 'customer_id' : 'supplier_id';
+    const { rows: [doc] } = await pool.query(
+      `SELECT ${partyCol}::text AS party, lower(COALESCE(status, '')) AS status FROM ${table}
+        WHERE id = $1 AND ($2::int IS NULL OR company_id = $2) AND deleted_at IS NULL`, [b.reference_id, cid]);
+    if (!doc) return `The linked ${want} is not ${want === 'invoice' ? 'an invoice' : 'a bill'} of this company`;
+    if (b.party_id && doc.party && doc.party !== String(b.party_id)) return `The linked ${want} belongs to another party`;
+    if (['paid', 'cancelled', 'void'].includes(doc.status)) return `The linked ${want} is already ${doc.status}`;
+  }
+  return null;
+}
+
 router.post('/pdc', requirePermission('finance', 'edit'), async (req, res) => {
   try {
     const cid = getCompanyId(req);
     const { cheque_type, cheque_number, cheque_date, amount, party_id, bank_account_id, bank_name, reference_type, reference_id, notes } = req.body;
 
-    if (!cheque_date || new Date(cheque_date) <= new Date()) {
-      return res.status(400).json({ error: 'Cheque date must be a future date for PDC' });
-    }
+    const bad = await pdcFieldError(cid, req.body || {});
+    if (bad) return res.status(400).json({ error: bad });
 
-    const result = await pool.query(
-      `INSERT INTO pdc_register (company_id, cheque_type, cheque_number, cheque_date, amount, party_id, bank_account_id, bank_name, reference_type, reference_id, notes, status)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'pending') RETURNING *`,
-      [cid, cheque_type, cheque_number, cheque_date, amount, party_id || null, bank_account_id || null, bank_name, reference_type, reference_id, notes]
-    );
-    res.status(201).json(result.rows[0]);
+    // Daily Payment Request: issuing a cheque commits the money, so an issued
+    // cheque uses its approval now — the linked bill's line, or an approved
+    // GST / other line (payment_request_line_id). Bounce / cancel gives it back.
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows: [row] } = await client.query(
+        `INSERT INTO pdc_register (company_id, cheque_type, cheque_number, cheque_date, amount, party_id, bank_account_id, bank_name, reference_type, reference_id, notes, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'pending') RETURNING *`,
+        [cid, cheque_type, String(cheque_number).trim(), cheque_date, amount, party_id || null, bank_account_id || null, bank_name || null,
+         reference_type || null, reference_id || null, notes || null]);
+      let out = row;
+      if (cheque_type === 'payable' && cid != null && (await dprSettings(cid, client)).required) {
+        const uid = req.user?.userId ?? req.user?.id ?? null;
+        const ref = `CHQ ${String(cheque_number).trim()}`;
+        const line = reference_type === 'bill' && reference_id
+          ? await consumeApproval(client, { companyId: cid, type: 'supplier_bill', sourceId: reference_id, amount: parseFloat(amount), reference: ref, userId: uid, label: 'The bill this cheque pays' })
+          : await consumeLineById(client, { companyId: cid, lineId: req.body?.payment_request_line_id, amount: parseFloat(amount), reference: ref, userId: uid, what: 'This cheque' });
+        if (line) ({ rows: [out] } = await client.query(`UPDATE pdc_register SET payment_request_line_id = $1 WHERE id = $2 RETURNING *`, [line.id, row.id]));
+      }
+      await client.query('COMMIT');
+      res.status(201).json(out);
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw e;
+    } finally { client.release(); }
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    res.status(error.status && error.status < 500 ? error.status : 500).json({ error: error.message, ...(error.code ? { code: error.code } : {}) });
   }
 });
 
@@ -643,10 +740,74 @@ router.get('/pdc', requirePermission('finance', 'view'), async (req, res) => {
   }
 });
 
+// Edit a cheque that is still pending (01 Dec 26 — a typo in the cheque number,
+// date or amount could only be fixed by cancelling and re-entering it). Once it
+// is deposited, cleared or bounced the record is history and stays as it is.
+router.put('/pdc/:id', requirePermission('finance', 'edit'), captureBefore('pdc_register'), async (req, res) => {
+  try {
+    const cid = getCompanyId(req);
+    if (!/^\d+$/.test(req.params.id)) return res.status(404).json({ error: 'PDC not found' });
+    const { rows: [cur] } = await pool.query(
+      `SELECT *, to_char(cheque_date, 'YYYY-MM-DD') AS cheque_date_str FROM pdc_register WHERE id = $1 AND ($2::int IS NULL OR company_id = $2) AND deleted_at IS NULL`,
+      [req.params.id, cid]);
+    if (!cur) return res.status(404).json({ error: 'PDC not found' });
+    if (cur.status !== 'pending') return res.status(409).json({ error: `This cheque is ${cur.status}; only a pending cheque can be edited` });
+    if (cur.payment_request_line_id && ['cheque_type', 'amount', 'reference_type', 'reference_id'].some(k => req.body[k] !== undefined && String(req.body[k] ?? '') !== String(cur[k] ?? ''))) {
+      return res.status(409).json({ code: 'PDC_APPROVAL_LOCKED', error: 'This cheque uses an approved payment request line, so its amount and what it pays cannot change. Cancel it and issue a new cheque.' });
+    }
+
+    const next = {
+      cheque_type: req.body.cheque_type ?? cur.cheque_type,
+      cheque_number: req.body.cheque_number ?? cur.cheque_number,
+      cheque_date: req.body.cheque_date ?? cur.cheque_date_str,
+      amount: req.body.amount ?? cur.amount,
+      bank_account_id: req.body.bank_account_id === undefined ? cur.bank_account_id : (req.body.bank_account_id || null),
+      party_id: req.body.party_id === undefined ? cur.party_id : (req.body.party_id || null),
+      reference_type: req.body.reference_type === undefined ? cur.reference_type : (req.body.reference_type || null),
+      reference_id: req.body.reference_id === undefined ? cur.reference_id : (req.body.reference_id || null),
+    };
+    if (!next.reference_type || !next.reference_id) { next.reference_type = null; next.reference_id = null; }
+    const bad = await pdcFieldError(cid, next, { requireFuture: req.body.cheque_date !== undefined });
+    if (bad) return res.status(400).json({ error: bad });
+
+    const { rows: [row] } = await pool.query(
+      `UPDATE pdc_register
+          SET cheque_type = $1, cheque_number = $2, cheque_date = $3, amount = $4,
+              party_id = $5, bank_account_id = $6, bank_name = $7, notes = $8,
+              reference_type = $10, reference_id = $11, updated_at = CURRENT_TIMESTAMP
+        WHERE id = $9 AND status = 'pending' RETURNING *`,
+      [next.cheque_type, String(next.cheque_number).trim(), next.cheque_date, parseFloat(next.amount),
+       next.party_id,
+       next.bank_account_id,
+       req.body.bank_name === undefined ? cur.bank_name : (req.body.bank_name || null),
+       req.body.notes === undefined ? cur.notes : (req.body.notes || null),
+       cur.id, next.reference_type, next.reference_id]);
+    if (!row) return res.status(409).json({ error: 'The cheque changed status meanwhile; reload and try again' });
+    res.json(row);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
 router.put('/pdc/:id/status', requirePermission('finance', 'approve'), captureBefore('pdc_register'), async (req, res) => {
   try {
     const cid = getCompanyId(req);
     const { status, cleared_date, bounce_reason, bounce_charges } = req.body;
+    // Clearing and bouncing post to the ledger, so they go only through their
+    // own routes; this generic setter could mark a cheque cleared with nothing
+    // posted (01 Dec 26).
+    if (['cleared', 'bounced', 'deposited', 'cancelled'].includes(status)) {
+      return res.status(409).json({ code: 'USE_TRANSITION_ROUTE', error: `Use POST /pdc/:id/${status === 'cleared' ? 'clear' : status === 'bounced' ? 'bounce' : status === 'cancelled' ? 'cancel' : 'deposit'}` });
+    }
+    // An issued cheque moves only through its own routes while payments need
+    // approval: reviving a bounced / cancelled one would pay without one.
+    {
+      const { rows: [cur] } = await pool.query(`SELECT cheque_type, payment_request_line_id FROM pdc_register WHERE id = $1 AND ($2::int IS NULL OR company_id = $2)`,
+        [/^\d+$/.test(req.params.id) ? req.params.id : null, cid]);
+      if (cur?.cheque_type === 'payable' && (cur.payment_request_line_id || (cid != null && (await dprSettings(cid)).required))) {
+        return res.status(409).json({ code: 'USE_TRANSITION_ROUTE', error: 'An issued cheque moves through Deposit, Clear, Bounce or Cancel — not this status setter.' });
+      }
+    }
     const cidFilter = cid != null ? ` AND company_id = ${parseInt(cid, 10)}` : '';
     const result = await pool.query(
       `UPDATE pdc_register
@@ -681,40 +842,144 @@ router.post('/pdc/:id/deposit', requirePermission('finance', 'approve'), async (
 });
 
 // Mark PDC as cleared (after bank confirms)
+const pdcError = (res, error) => res.status(error.status && error.status < 500 ? error.status : 500)
+  .json({ error: error.message, ...(error.code ? { code: error.code } : {}) });
+
+// Lock one of the company's cheques for a transition.
+async function lockPdc(client, id, cid) {
+  if (!/^\d+$/.test(String(id))) return null;
+  const { rows: [p] } = await client.query(
+    `SELECT *, to_char(cheque_date, 'YYYY-MM-DD') AS cheque_date_str FROM pdc_register
+      WHERE id = $1 AND ($2::int IS NULL OR company_id = $2) AND deleted_at IS NULL FOR UPDATE`, [id, cid]);
+  return p || null;
+}
+
+/**
+ * Mark a deposited cheque cleared — and account for the money (01 Dec 26; it
+ * only flipped the status, so a cleared cheque never reached the books).
+ *   received (receivable): a customer receipt for the party — Dr the bank's
+ *     ledger / Cr Accounts Receivable, allocated to the linked invoice when the
+ *     cheque references one — with a bank book line;
+ *   issued (payable): Dr Accounts Payable / Cr the bank's ledger, the linked
+ *     bill's balance reduced, with a bank book line.
+ * The bank account is the cheque's, or one chosen now. All in one transaction.
+ */
 router.post('/pdc/:id/clear', requirePermission('finance', 'approve'), async (req, res) => {
+  const cid = getCompanyId(req);
+  const uid = req.user?.userId ?? req.user?.id ?? null;
+  const client = await pool.connect();
   try {
-    const cid = getCompanyId(req);
-    const cidFilter = cid != null ? ` AND company_id = ${parseInt(cid, 10)}` : '';
-    const { cleared_date } = req.body;
-    const result = await pool.query(
-      `UPDATE pdc_register
-       SET status = 'cleared', cleared_date = $1, updated_at = CURRENT_TIMESTAMP
-       WHERE id = $2 AND status = 'deposited'${cidFilter} RETURNING *`,
-      [cleared_date || new Date().toISOString().split('T')[0], req.params.id]
-    );
-    if (!result.rows[0]) return res.status(404).json({ error: 'PDC not found or not in deposited state' });
-    res.json(result.rows[0]);
+    await client.query('BEGIN');
+    const pdc = await lockPdc(client, req.params.id, cid);
+    if (!pdc) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'PDC not found' }); }
+    if (pdc.status !== 'deposited') { await client.query('ROLLBACK'); return res.status(409).json({ error: `This cheque is ${pdc.status}; only a deposited cheque can be cleared` }); }
+
+    const clearedDate = /^\d{4}-\d{2}-\d{2}$/.test(String(req.body?.cleared_date || '')) ? req.body.cleared_date : localDateStr();
+    const bankId = req.body?.bank_account_id || pdc.bank_account_id;
+    if (!bankId) throw Object.assign(new Error('Choose the bank account the cheque cleared through'), { status: 422, code: 'BANK_ACCOUNT_REQUIRED' });
+    const bankLedger = await resolveCashLedger(client, pdc.company_id ?? cid, bankId);
+    const amount = parseFloat(pdc.amount);
+    let posted;
+
+    if (pdc.cheque_type === 'receivable') {
+      if (!pdc.party_id) throw Object.assign(new Error('Set the customer on this cheque (Edit) before clearing it — the receipt needs one'), { status: 422, code: 'PARTY_REQUIRED' });
+      const allocations = pdc.reference_type === 'invoice' && pdc.reference_id
+        ? [{ invoice_id: pdc.reference_id, allocated_amount: amount }] : [];
+      const receipt = await receiptService.createReceipt({
+        company_id: pdc.company_id ?? cid,
+        customer_id: pdc.party_id,
+        receipt_date: clearedDate,
+        amount,
+        payment_method: 'cheque',
+        reference_number: `PDC ${pdc.cheque_number}`,
+        notes: `Post-dated cheque #${pdc.cheque_number} cleared`,
+        bank_account_id: bankId,
+        allocations,
+      }, uid, client);
+      posted = { journal_entry_id: receipt.journal_entry_id, receipt_id: receipt.id, receipt_number: receipt.receipt_number };
+    } else {
+      if (pdc.reference_type === 'bill' && pdc.reference_id) {
+        const { rows: [b] } = await client.query(
+          `SELECT id, bill_number, COALESCE(balance, total_amount - COALESCE(paid_amount, 0)) AS due FROM bills
+            WHERE id = $1 AND ($2::int IS NULL OR company_id = $2) AND deleted_at IS NULL FOR UPDATE`, [pdc.reference_id, pdc.company_id ?? cid]);
+        if (!b) throw Object.assign(new Error('The bill this cheque references is not a bill of this company'), { status: 422 });
+        if (amount > parseFloat(b.due) + 0.005) throw Object.assign(new Error(`${b.bill_number} has only ₹${parseFloat(b.due).toFixed(2)} due`), { status: 422 });
+        await billRepo.updatePayment(client, b.id, amount);
+      }
+      const payable = await resolvePayable(client, pdc.company_id ?? cid);
+      posted = await postTwoLine(client, {
+        companyId: pdc.company_id ?? cid, date: clearedDate, entryType: 'Payment',
+        referenceType: 'pdc', referenceId: pdc.id,
+        description: `Issued cheque #${pdc.cheque_number} cleared`,
+        debit: payable, credit: bankLedger, amount, userId: uid,
+      });
+      await recordBankLine(client, {
+        bankAccountId: bankId, date: clearedDate, direction: 'Debit', amount,
+        reference: `CHQ ${pdc.cheque_number}`, description: `Issued cheque #${pdc.cheque_number}`,
+        journalEntryId: posted.journal_entry_id,
+      });
+    }
+
+    const { rows: [row] } = await client.query(
+      `UPDATE pdc_register SET status = 'cleared', cleared_date = $1, bank_account_id = $2, updated_at = CURRENT_TIMESTAMP
+        WHERE id = $3 RETURNING *`, [clearedDate, bankId, pdc.id]);
+    await client.query('COMMIT');
+    res.json({ ...row, ...posted });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    await client.query('ROLLBACK').catch(() => {});
+    pdcError(res, error);
+  } finally {
+    client.release();
   }
 });
 
-// Mark PDC as bounced
+// Mark PDC as bounced. Nothing was posted for it yet (posting happens at
+// clearing), so there is nothing to reverse; bank charges levied for the
+// bounce are posted Dr 5030 Bank Charges / Cr the bank's ledger (01 Dec 26 —
+// they were stored and never accounted for).
 router.post('/pdc/:id/bounce', requirePermission('finance', 'approve'), async (req, res) => {
+  const cid = getCompanyId(req);
+  const uid = req.user?.userId ?? req.user?.id ?? null;
+  const client = await pool.connect();
   try {
-    const cid = getCompanyId(req);
-    const cidFilter = cid != null ? ` AND company_id = ${parseInt(cid, 10)}` : '';
-    const { bounce_reason, bounce_charges } = req.body;
-    const result = await pool.query(
-      `UPDATE pdc_register
-       SET status = 'bounced', bounce_reason = $1, bounce_charges = $2, updated_at = CURRENT_TIMESTAMP
-       WHERE id = $3 AND status IN ('deposited','pending')${cidFilter} RETURNING *`,
-      [bounce_reason || '', bounce_charges || 0, req.params.id]
-    );
-    if (!result.rows[0]) return res.status(404).json({ error: 'PDC not found' });
-    res.json(result.rows[0]);
+    await client.query('BEGIN');
+    const pdc = await lockPdc(client, req.params.id, cid);
+    if (!pdc) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'PDC not found' }); }
+    if (!['deposited', 'pending'].includes(pdc.status)) { await client.query('ROLLBACK'); return res.status(409).json({ error: `This cheque is ${pdc.status}; it cannot bounce now` }); }
+    const reason = String(req.body?.bounce_reason || '').trim();
+    if (!reason) throw Object.assign(new Error('A bounce reason is required'), { status: 422 });
+    const charges = Math.max(0, Math.round((parseFloat(req.body?.bounce_charges) || 0) * 100) / 100);
+    const bankId = req.body?.bank_account_id || pdc.bank_account_id;
+    if (charges > 0) {
+      if (!bankId) throw Object.assign(new Error('Choose the bank account that levied the charges'), { status: 422, code: 'BANK_ACCOUNT_REQUIRED' });
+      const date = localDateStr();
+      const bankLedger = await resolveCashLedger(client, pdc.company_id ?? cid, bankId);
+      const posted = await postTwoLine(client, {
+        companyId: pdc.company_id ?? cid, date, entryType: 'Payment',
+        referenceType: 'pdc_bounce', referenceId: pdc.id,
+        description: `Bank charges — cheque #${pdc.cheque_number} bounced`,
+        debit: BANK_CHARGES_CODE, credit: bankLedger, amount: charges, userId: uid,
+      });
+      await recordBankLine(client, {
+        bankAccountId: bankId, date, direction: 'Debit', amount: charges,
+        reference: `BOUNCE ${pdc.cheque_number}`, description: `Cheque return charges #${pdc.cheque_number}`,
+        journalEntryId: posted.journal_entry_id,
+      });
+    }
+    if (pdc.cheque_type === 'payable' && pdc.payment_request_line_id) {
+      await releasePayment(client, { companyId: pdc.company_id ?? cid, lineId: pdc.payment_request_line_id, amount: parseFloat(pdc.amount) });
+    }
+    const { rows: [row] } = await client.query(
+      `UPDATE pdc_register SET status = 'bounced', bounce_reason = $1, bounce_charges = $2,
+              bank_account_id = COALESCE($3, bank_account_id), updated_at = CURRENT_TIMESTAMP
+        WHERE id = $4 RETURNING *`, [reason, charges, bankId || null, pdc.id]);
+    await client.query('COMMIT');
+    res.json(row);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    await client.query('ROLLBACK').catch(() => {});
+    pdcError(res, error);
+  } finally {
+    client.release();
   }
 });
 
@@ -723,14 +988,26 @@ router.post('/pdc/:id/cancel', requirePermission('finance', 'approve'), async (r
   try {
     const cid = getCompanyId(req);
     const cidFilter = cid != null ? ` AND company_id = ${parseInt(cid, 10)}` : '';
-    const result = await pool.query(
-      `UPDATE pdc_register
-       SET status = 'cancelled', notes = COALESCE(notes,'') || ' [Cancelled: ' || $1 || ']', updated_at = CURRENT_TIMESTAMP
-       WHERE id = $2 AND status = 'pending'${cidFilter} RETURNING *`,
-      [req.body.reason || '', req.params.id]
-    );
-    if (!result.rows[0]) return res.status(404).json({ error: 'PDC not found or already processed' });
-    res.json(result.rows[0]);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await client.query(
+        `UPDATE pdc_register
+         SET status = 'cancelled', notes = COALESCE(notes,'') || ' [Cancelled: ' || $1 || ']', updated_at = CURRENT_TIMESTAMP
+         WHERE id = $2 AND status = 'pending'${cidFilter} RETURNING *`,
+        [req.body.reason || '', req.params.id]
+      );
+      const row = result.rows[0];
+      if (!row) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'PDC not found or already processed' }); }
+      if (row.cheque_type === 'payable' && row.payment_request_line_id) {
+        await releasePayment(client, { companyId: row.company_id ?? cid, lineId: row.payment_request_line_id, amount: parseFloat(row.amount) });
+      }
+      await client.query('COMMIT');
+      res.json(row);
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw e;
+    } finally { client.release(); }
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -1105,6 +1382,9 @@ router.post('/journal-entries', requirePermission('finance', 'approve'), createJ
 router.get('/periods', requirePermission('finance', 'view'), getPeriods);
 router.post('/periods/:id/close',   requirePermission('finance', 'approve'), closePeriod);
 router.post('/periods/:id/reopen',  requirePermission('finance', 'approve'), reopenPeriod);
+// Monthly periods for a financial year, and the saved close checklist (1 Dec 26).
+router.post('/periods/create-monthly', requirePermission('finance', 'approve'), createMonthlyPeriodsHandler);
+router.put('/periods/:id/checklist',   requirePermission('finance', 'edit'), saveChecklistItemHandler);
 // Real figures for the close decision, replacing PeriodClosing.jsx's hardcoded
 // CURRENT_SUMMARY. Read-only, so it takes finance:view like the listing above.
 router.get('/periods/:id/summary',  requirePermission('finance', 'view'), getPeriodSummary);
@@ -1199,9 +1479,13 @@ router.get('/report-pdc', requirePermission('finance', 'view'), async (req, res)
 router.get('/report-purchase', requirePermission('finance', 'view'), async (req, res) => {
   try {
     const cid = getCompanyId(req);
-    const { date_from, date_to, supplier_id, status } = req.query;
+    const { date_from, date_to, supplier_id, status, q } = req.query;
     const params = [];
-    let where = '1=1';
+    // 2 Dec 26: soft-deleted bills were included (no deleted_at filter), and
+    // with no status chosen the "purchase value" counted drafts and REJECTED
+    // bills — purchases that never happened. Default = booked purchases
+    // (approved / paid); a status filter shows exactly that status.
+    let where = 'b.deleted_at IS NULL';
 
     if (cid != null) {
       params.push(parseInt(cid, 10));
@@ -1209,69 +1493,77 @@ router.get('/report-purchase', requirePermission('finance', 'view'), async (req,
     }
     if (date_from) { params.push(date_from); where += ` AND b.bill_date>=$${params.length}`; }
     if (date_to)   { params.push(date_to);   where += ` AND b.bill_date<=$${params.length}`; }
-    if (supplier_id) { params.push(supplier_id); where += ` AND b.supplier_id=$${params.length}`; }
+    if (supplier_id && /^[0-9a-f-]{36}$/i.test(String(supplier_id))) { params.push(supplier_id); where += ` AND b.supplier_id=$${params.length}`; }
+    if (q) { params.push(`%${String(q).trim()}%`); where += ` AND (b.bill_number ILIKE $${params.length} OR COALESCE(p.name, b.party_name) ILIKE $${params.length})`; }
     if (status === 'overdue') {
-      where += ` AND b.due_date < CURRENT_DATE AND LOWER(b.status) NOT IN ('paid','cancelled')`;
+      where += ` AND b.due_date < CURRENT_DATE AND b.balance > 0 AND LOWER(b.status) NOT IN ('draft','pending','rejected','paid','cancelled','void')`;
+    } else if (status === 'part_paid') {
+      where += ` AND COALESCE(b.paid_amount,0) > 0 AND b.balance > 0 AND LOWER(b.status) NOT IN ('draft','pending','rejected','paid','cancelled','void')`;
+    } else if (status === 'all') {
+      where += ` AND LOWER(b.status) NOT IN ('cancelled','void')`;
     } else if (status) {
-      params.push(status);
+      params.push(String(status).toLowerCase());
       where += ` AND LOWER(b.status)=$${params.length}`;
+    } else {
+      where += ` AND LOWER(b.status) NOT IN ('draft','pending','rejected','cancelled','void')`;
     }
 
+    const OPEN = `LOWER(b.status) NOT IN ('draft','pending','rejected','paid','cancelled','void') AND b.balance > 0`;
     const [rowsRes, summaryRes] = await Promise.all([
       pool.query(
         `SELECT
-           b.id,
-           b.bill_number,
-           b.bill_date,
-           b.due_date,
-           p.name                                                         AS supplier_name,
+           b.id, b.bill_number, b.bill_date, b.due_date, b.supplier_id, b.po_id, po.po_number,
+           COALESCE(p.name, b.party_name)                                 AS supplier_name,
            p.gstin                                                        AS supplier_gstin,
-           COALESCE(b.subtotal, b.total_amount, b.amount, 0)             AS taxable_amount,
+           COALESCE(b.subtotal, 0)                                        AS taxable_amount,
            COALESCE(b.tax_amount, 0)                                      AS gst_amount,
+           COALESCE(b.cgst, 0) AS cgst, COALESCE(b.sgst, 0) AS sgst, COALESCE(b.igst, 0) AS igst,
+           COALESCE(b.tds_amount, 0)                                      AS tds_amount,
            COALESCE(b.total_amount, b.amount, 0)                          AS total_amount,
+           COALESCE(b.paid_amount, 0)                                     AS paid_amount,
            COALESCE(b.balance, 0)                                         AS balance,
            b.status,
            CASE
-             WHEN LOWER(b.status) = 'paid'                                         THEN 'paid'
-             WHEN b.due_date IS NOT NULL
-               AND b.due_date < CURRENT_DATE
-               AND LOWER(b.status) NOT IN ('paid','cancelled')            THEN 'overdue'
+             WHEN LOWER(b.status) = 'paid' THEN 'paid'
+             WHEN ${OPEN} AND b.due_date < CURRENT_DATE THEN 'overdue'
+             WHEN ${OPEN} AND COALESCE(b.paid_amount, 0) > 0 THEN 'part_paid'
              ELSE LOWER(b.status)
            END                                                            AS display_status
          FROM bills b
          LEFT JOIN parties p ON b.supplier_id = p.id
+         LEFT JOIN purchase_orders po ON po.id = b.po_id
          WHERE ${where}
-         ORDER BY b.bill_date DESC NULLS LAST
-         LIMIT 1000`,
+         ORDER BY b.bill_date DESC NULLS LAST, b.id DESC
+         LIMIT 2000`,
         params
-      ).catch(() => ({ rows: [] })),
+      ),
 
       pool.query(
         `SELECT
-           COUNT(*)                                                                                    AS total_bills,
-           COUNT(DISTINCT b.supplier_id)                                                                AS unique_suppliers,
-           COALESCE(SUM(COALESCE(b.total_amount, b.amount, 0)), 0)                                     AS total_purchase_value,
-           COALESCE(SUM(COALESCE(b.tax_amount, 0)), 0)                                                 AS total_gst_paid,
-           COALESCE(AVG(COALESCE(b.total_amount, b.amount, 0)), 0)                                     AS avg_bill_value,
-           COALESCE(SUM(
-             CASE
-               WHEN b.due_date < CURRENT_DATE
-                 AND LOWER(b.status) NOT IN ('paid','cancelled')
-               THEN COALESCE(b.balance, b.total_amount, b.amount, 0)
-               ELSE 0
-             END
-           ), 0)                                                                                       AS overdue_amount
+           COUNT(*)                                                       AS total_bills,
+           COUNT(DISTINCT b.supplier_id)                                  AS unique_suppliers,
+           COALESCE(SUM(COALESCE(b.total_amount, b.amount, 0)), 0)        AS total_purchase_value,
+           COALESCE(SUM(COALESCE(b.subtotal, 0)), 0)                      AS total_taxable,
+           COALESCE(SUM(COALESCE(b.tax_amount, 0)), 0)                    AS total_gst_paid,
+           COALESCE(AVG(COALESCE(b.total_amount, b.amount, 0)), 0)        AS avg_bill_value,
+           COALESCE(SUM(CASE WHEN b.po_id IS NULL THEN b.total_amount ELSE 0 END), 0) AS non_po_value,
+           COALESCE(SUM(CASE WHEN ${OPEN} THEN b.balance ELSE 0 END), 0) AS outstanding_amount,
+           COALESCE(SUM(CASE WHEN ${OPEN} AND b.due_date < CURRENT_DATE THEN b.balance ELSE 0 END), 0) AS overdue_amount
          FROM bills b
+         LEFT JOIN parties p ON b.supplier_id = p.id
          WHERE ${where}`,
         params
-      ).catch(() => ({ rows: [{}] })),
+      ),
     ]);
 
     res.json({
       rows:    rowsRes.rows,
       summary: summaryRes.rows[0] || null,
     });
-  } catch { res.json({ rows: [], summary: null }); }
+  } catch (e) {
+    // An error used to come back as an empty report ("no purchases").
+    res.status(500).json({ error: e.message });
+  }
 });
 
 export default router;

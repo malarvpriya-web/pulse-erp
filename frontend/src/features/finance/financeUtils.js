@@ -22,10 +22,32 @@ export const fmtN = (n) =>
 
 // ── Date helpers ──────────────────────────────────────────────────────────────
 
-export const today = () => new Date().toISOString().split('T')[0];
+// The LOCAL calendar date as YYYY-MM-DD. toISOString() is UTC, which in IST is
+// still yesterday until 05:30 — every Finance form opened after midnight
+// defaulted its date to the previous day.
+export const localDate = (d = new Date()) => {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+};
 
-export const addDays = (d, n) =>
-  new Date(new Date(d).getTime() + n * 86400000).toISOString().split('T')[0];
+export const today = () => localDate();
+
+// Adds n calendar days to a YYYY-MM-DD string (or Date), in local time.
+export const addDays = (d, n) => {
+  const base = typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d)
+    ? new Date(Number(d.slice(0, 4)), Number(d.slice(5, 7)) - 1, Number(d.slice(8, 10)))
+    : new Date(d);
+  base.setDate(base.getDate() + n);
+  return localDate(base);
+};
+
+// Escape text placed into generated HTML (print windows, advice slips).
+export const escapeHtml = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => (
+  { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+// One CSV cell: quoted, inner quotes doubled — a name with a comma no longer
+// shifts every later column.
+export const csvCell = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
 
 // ── Invoice / Bill line-item helpers ─────────────────────────────────────────
 

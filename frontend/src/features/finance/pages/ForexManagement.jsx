@@ -79,6 +79,7 @@ export default function ForexManagement({ embedded = false }) {
   const [revalPreview, setRevalPreview] = useState(null);
   const [revalDate, setRevalDate] = useState(localToday);
   const [convertForm, setConvertForm] = useState({ amount: '', from: 'USD', to: 'INR', result: null });
+  const [revalMsg, setRevalMsg] = useState(null);         // { ok, text } — run / post outcome
 
   // true if lastUpdated is more than 24 hours ago
   const isStale = lastUpdated && (Date.now() - new Date(lastUpdated).getTime()) > 24 * 60 * 60 * 1000;
@@ -168,20 +169,43 @@ export default function ForexManagement({ embedded = false }) {
 
   const runRevaluation = async () => {
     setRevalRunning(true);
+    setRevalMsg(null);
     try {
       const res = await api.post('/forex/revalue', { revaluation_date: revalDate });
       setRevalPreview(res.data);
-    } catch (_) {
+      loadRates();
+    } catch (err) {
+      // Was `catch (_) {}`: a refused run (no rates, no permission) just did nothing.
       setRevalPreview(null);
+      setRevalMsg({ ok: false, text: err.response?.data?.error || 'The revaluation could not be run.' });
     } finally { setRevalRunning(false); }
   };
 
   const postRevaluation = async (id) => {
+    if (!id) return;
+    if (!window.confirm('Post the forex gain/loss journal entries for this revaluation? Posted entries go to the ledger.')) return;
+    setRevalMsg(null);
     try {
       await api.put(`/forex/revaluations/${id}/post`);
       setRevalPreview(null);
+      setRevalMsg({ ok: true, text: 'Revaluation posted to the ledger.' });
       loadRates();
-    } catch (_) {}
+    } catch (err) {
+      setRevalMsg({ ok: false, text: err.response?.data?.error || 'The revaluation could not be posted.' });
+    }
+  };
+
+  // Discard deletes the stored draft too; it used to only hide the preview.
+  const discardRevaluation = async (id) => {
+    setRevalPreview(null);
+    if (!id) return;
+    try {
+      await api.delete('/forex/revaluations/' + id);
+      setRevalMsg({ ok: true, text: 'Draft revaluation discarded.' });
+      loadRates();
+    } catch (err) {
+      setRevalMsg({ ok: false, text: err.response?.data?.error || 'The draft could not be discarded.' });
+    }
   };
 
   const doConvert = async () => {
@@ -357,7 +381,7 @@ export default function ForexManagement({ embedded = false }) {
                           </span>
                         )}
                       </td>
-                      <td style={tdStyle}>{r.rate_date}</td>
+                      <td style={tdStyle}>{fmtDate(r.rate_date)}</td>
                       <td style={tdStyle}>
                         <span style={{ padding: '2px 8px', borderRadius: 4, fontSize: 11, background: r.source === 'api' ? '#d1fae5' : '#f0ebff', color: r.source === 'api' ? '#065f46' : '#6B3FDB' }}>
                           {r.source}
@@ -541,6 +565,13 @@ export default function ForexManagement({ embedded = false }) {
             )}
           </div>
 
+          {revalMsg && (
+            <div role="status" style={{ marginBottom: 16, padding: '10px 14px', borderRadius: 8, fontSize: 13,
+              background: revalMsg.ok ? '#f0fdf4' : '#fef2f2', color: revalMsg.ok ? '#166534' : '#991b1b' }}>
+              {revalMsg.text}
+            </div>
+          )}
+
           {revalPreview && (
             <div style={cardStyle}>
               <div style={{ padding: '16px 20px', borderBottom: '1px solid #f0f0f4', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -600,7 +631,7 @@ export default function ForexManagement({ embedded = false }) {
                   style={{ padding: '8px 20px', background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8, cursor: 'pointer', fontWeight: 600, fontSize: 13 }}>
                   Post Journal Entries
                 </button>
-                <button onClick={() => setRevalPreview(null)}
+                <button onClick={() => discardRevaluation(revalPreview.revaluation?.id)}
                   style={{ padding: '8px 16px', background: '#f5f3ff', color: '#6b7280', border: 'none', borderRadius: 8, cursor: 'pointer', fontSize: 13 }}>
                   Discard
                 </button>
@@ -615,13 +646,13 @@ export default function ForexManagement({ embedded = false }) {
             <table style={{ width: '100%', borderCollapse: 'collapse' }}>
               <thead>
                 <tr>
-                  {['Date', 'Period', 'Status', 'Total Gain', 'Total Loss', 'Net P&L'].map(h => <th key={h} style={thStyle}>{h}</th>)}
+                  {['Date', 'Period', 'Status', 'Total Gain', 'Total Loss', 'Net P&L', ''].map(h => <th key={h || 'act'} style={thStyle}>{h}</th>)}
                 </tr>
               </thead>
               <tbody>
                 {revaluations.length === 0 ? (
                   <tr>
-                    <td colSpan={6} style={{ padding: '32px 16px', textAlign: 'center', color: '#9ca3af', fontSize: 13 }}>
+                    <td colSpan={7} style={{ padding: '32px 16px', textAlign: 'center', color: '#9ca3af', fontSize: 13 }}>
                       No revaluations run yet. Run a revaluation above to create journal entries for forex gain/loss.
                     </td>
                   </tr>
@@ -638,6 +669,14 @@ export default function ForexManagement({ embedded = false }) {
                     <td style={{ ...tdStyle, color: '#dc2626', fontWeight: 500 }}>{fmt(r.total_loss)}</td>
                     <td style={{ ...tdStyle, fontWeight: 700, color: parseFloat(r.net_pgl) >= 0 ? '#059669' : '#dc2626' }}>
                       {parseFloat(r.net_pgl) >= 0 ? '+' : ''}{fmt(r.net_pgl)}
+                    </td>
+                    <td style={tdStyle}>
+                      {r.status === 'draft' && (
+                        <button onClick={() => { if (window.confirm('Discard this unposted revaluation?')) discardRevaluation(r.id); }}
+                          style={{ padding: '3px 10px', background: '#fff', color: '#991b1b', border: '1px solid #fecaca', borderRadius: 6, cursor: 'pointer', fontSize: 12 }}>
+                          Discard
+                        </button>
+                      )}
                     </td>
                   </tr>
                 ))}

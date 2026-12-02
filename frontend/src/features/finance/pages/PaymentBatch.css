@@ -34,6 +34,8 @@
 .pb-stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:14px;}
 @media(max-width:900px){.pb-stats{grid-template-columns:repeat(2,1fr);}}
 .pb-stat{background:#fff;border-radius:12px;padding:14px 16px;border:1px solid #f0f0f4;display:flex;align-items:flex-start;gap:12px;}
+button.pb-stat{font:inherit;color:inherit;width:100%;transition:border-color .15s;}
+button.pb-stat:hover{border-color:#c4b5fd;}
 .pb-stat-amber{border-left:3px solid #7c5cf0;}
 .pb-stat-blue{border-left:3px solid #3b82f6;}
 .pb-stat-icon{width:38px;height:38px;border-radius:10px;display:flex;align-items:center;justify-content:center;flex-shrink:0;}

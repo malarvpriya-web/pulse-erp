@@ -131,6 +131,63 @@ async function writeVoucher(client, { companyId, userId, date, type, refType = '
   return entry;
 }
 
+/* ── Supplier bill for a credit purchase (owner decision 2 Dec 26) ──────────
+   "Bought on credit" used to post Cr AP 2001 with no bill, so Payables could
+   neither show nor pay what the ledger said was owed. Now it raises an
+   APPROVED supplier bill whose journal IS the purchase voucher — one posting,
+   and the bill is payable from Payables like any other. It is approved by the
+   asset entry itself (the asset is on the books from that moment). */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+async function loadSupplier(db, supplierId, companyId) {
+  if (!UUID_RE.test(String(supplierId || ''))) return null;
+  const { rows: [p] } = await db.query(
+    `SELECT id, name, payment_terms FROM parties
+      WHERE id = $1::uuid AND deleted_at IS NULL AND COALESCE(is_active, true)
+        AND ($2::int IS NULL OR company_id = $2::int OR company_id IS NULL)`, [supplierId, companyId]);
+  return p || null;
+}
+
+async function billNumberTaken(db, number, companyId, exceptId = null) {
+  const { rows } = await db.query(
+    `SELECT 1 FROM bills WHERE LOWER(bill_number) = LOWER($1) AND deleted_at IS NULL
+        AND company_id IS NOT DISTINCT FROM $2::int AND ($3::int IS NULL OR id <> $3::int) LIMIT 1`,
+    [String(number).trim(), companyId, exceptId]);
+  return rows.length > 0;
+}
+
+const addDays = (ymd, n) => {
+  const [y, m, d] = String(ymd).slice(0, 10).split('-').map(Number);
+  const t = new Date(Date.UTC(y, m - 1, d + n));
+  return t.toISOString().slice(0, 10);
+};
+const ymdOf = (v) => (v instanceof Date
+  ? `${v.getFullYear()}-${String(v.getMonth() + 1).padStart(2, '0')}-${String(v.getDate()).padStart(2, '0')}`
+  : String(v).slice(0, 10));
+
+async function raiseAssetBill(client, asset, { companyId, userId, supplier, voucherId }) {
+  const cost = r2(asset.purchase_cost);
+  const date = ymdOf(asset.purchase_date);
+  const terms = Number.isInteger(supplier.payment_terms) && supplier.payment_terms >= 0 ? supplier.payment_terms : 30;
+  const label = `${asset.name} (${asset.asset_code})`;
+  const { rows: [bill] } = await client.query(
+    `INSERT INTO bills
+       (bill_number, party_name, supplier_id, bill_date, due_date, amount, subtotal, tax_amount, total_amount,
+        paid_amount, balance, net_payable, status, approval_status, approved_by, approved_at, journal_entry_id,
+        created_by, company_id, payment_terms, reference, notes)
+     VALUES ($1,$2,$3::uuid,$4,$5,$6,$6,0,$6,0,$6,$6,'approved','Approved',$7,NOW(),$8::uuid,$7,$9,$10,$11,$12)
+     RETURNING id, bill_number`,
+    [String(asset.invoice_number).trim(), supplier.name, supplier.id, date, addDays(date, terms), cost,
+     userId, voucherId, companyId, terms, asset.asset_code,
+     `Raised from Fixed Assets — ${label}. Approved with the asset entry; its journal is the asset purchase voucher.`]);
+  await client.query(
+    `INSERT INTO bill_items (bill_id, description, quantity, unit_price, tax_rate, amount) VALUES ($1,$2,1,$3,0,$3)`,
+    [bill.id, `Fixed asset — ${label}`, cost]);
+  await client.query(`UPDATE fixed_assets SET supplier_id = $2::uuid, bill_id = $3, vendor = $4 WHERE id = $1`,
+    [asset.id, supplier.id, bill.id, supplier.name]);
+  return bill;
+}
+
 /** Opening voucher: cost onto the books against Opening Balance Equity. */
 async function postOpening(client, asset, { companyId, userId, date }) {
   const cost = r2(asset.purchase_cost);
@@ -467,9 +524,13 @@ router.get('/', requirePermission('finance', 'view'), async (req, res) => {
     let q = `SELECT fa.*,
                     (SELECT COALESCE(e.name, TRIM(CONCAT(e.first_name, ' ', e.last_name))) FROM employees e WHERE e.id = fa.custodian_employee_id) AS custodian_name,
                     (SELECT CONCAT_WS(' · ', cc.code, cc.name) FROM cost_centers cc WHERE cc.id = fa.cost_center_id) AS cost_center_name,
+                    bl.bill_number, bl.status AS bill_status, bl.balance AS bill_balance, bl.paid_amount AS bill_paid,
+                    bl.total_amount AS bill_total, bl.due_date AS bill_due_date,
                     EXISTS (SELECT 1 FROM journal_entries je WHERE je.reference_type = 'fixed_asset' AND je.reference_id = fa.id::text
                              AND je.entry_type IN ${COST_VOUCHER_TYPES} AND je.status = 'posted' AND je.deleted_at IS NULL) AS in_ledger
-               FROM fixed_assets fa WHERE ($1::int IS NULL OR fa.company_id = $1::int)`;
+               FROM fixed_assets fa
+               LEFT JOIN bills bl ON bl.id = fa.bill_id AND bl.deleted_at IS NULL
+              WHERE ($1::int IS NULL OR fa.company_id = $1::int)`;
     if (status)     { params.push(status);     q += ` AND LOWER(fa.status)=LOWER($${params.length})`; }
     if (category)   { params.push(category);   q += ` AND fa.category=$${params.length}`; }
     if (department) { params.push(department); q += ` AND fa.department=$${params.length}`; }
@@ -498,6 +559,16 @@ router.post('/', requirePermission('finance', 'add'), async (req, res) => {
   const client = await pool.connect();
   try {
     if (await codeTaken(client, b.asset_code, companyId)) return fail(res, 409, `Asset code ${b.asset_code} is already used.`);
+    let supplier = null;
+    if (mode === 'payable') {
+      supplier = await loadSupplier(client, b.supplier_id, companyId);
+      if (!supplier) return fail(res, 422, 'Pick the supplier — a credit purchase raises a supplier bill in Payables.');
+      if (!String(b.invoice_number || '').trim()) return fail(res, 422, "Enter the supplier's invoice number — it becomes the bill number.");
+      if (await billNumberTaken(client, b.invoice_number, companyId)) {
+        return fail(res, 409, `A supplier bill numbered ${String(b.invoice_number).trim()} already exists. If that bill is this asset, choose "Vendor bill already booked".`);
+      }
+      b.vendor = supplier.name;
+    }
     await client.query('BEGIN');
     const { rows: [asset] } = await client.query(
       `INSERT INTO fixed_assets
@@ -531,8 +602,16 @@ router.post('/', requirePermission('finance', 'add'), async (req, res) => {
     } else if (mode === 'opening') {
       voucher = await postOpening(client, asset, { companyId, userId: uid(req), date: asset.purchase_date < fyOf().start ? fyOf().start : asset.purchase_date });
     }
+    let bill = null;
+    if (mode === 'payable') {
+      bill = await raiseAssetBill(client, asset, { companyId, userId: uid(req), supplier, voucherId: voucher.id });
+    }
     await client.query('COMMIT');
-    res.status(201).json({ ...asset, voucher: voucher ? { id: voucher.id, entry_number: voucher.entry_number } : null });
+    res.status(201).json({
+      ...asset, supplier_id: supplier?.id ?? null, bill_id: bill?.id ?? null,
+      voucher: voucher ? { id: voucher.id, entry_number: voucher.entry_number } : null,
+      bill: bill ? { id: bill.id, bill_number: bill.bill_number } : null,
+    });
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
     res.status(e.status || (e.code === '23505' ? 409 : 500)).json({ error: pgMsg(e) });
@@ -546,7 +625,7 @@ router.post('/', requirePermission('finance', 'add'), async (req, res) => {
    ledger account posts a transfer voucher. */
 const UPDATABLE = ['asset_code', 'name', 'category', 'location', 'department', 'purchase_date', 'purchase_cost',
   'salvage_value', 'useful_life_years', 'depreciation_method', 'wdv_rate', 'vendor', 'invoice_number',
-  'serial_number', 'warranty_expiry', 'insurance_expiry', 'barcode', 'notes', 'status'];
+  'serial_number', 'warranty_expiry', 'insurance_expiry', 'barcode', 'notes', 'status', 'supplier_id'];
 router.put('/:id', requirePermission('finance', 'edit'), captureBefore('fixed_assets'), async (req, res) => {
   const companyId = cid(req);
   const b = req.body || {};
@@ -576,6 +655,36 @@ router.put('/:id', requirePermission('finance', 'edit'), captureBefore('fixed_as
     }
     const newSalvage = 'salvage_value' in b ? r2(b.salvage_value || 0) : r2(a.salvage_value);
     if (newSalvage >= newCost) { await client.query('ROLLBACK'); return fail(res, 422, 'Salvage value must be less than the cost.'); }
+
+    // The supplier bill this asset raised follows cost, supplier and invoice
+    // number — but only while nothing has touched it. Once it is part-paid or
+    // a debit note has reduced it, Payables owns it.
+    let bill = null, newSupplier = null;
+    if (a.bill_id) {
+      ({ rows: [bill] } = await client.query(
+        `SELECT id, bill_number, supplier_id, paid_amount, balance, total_amount FROM bills WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`, [a.bill_id]));
+    }
+    const supplierChanged = 'supplier_id' in b && String(b.supplier_id || '') !== String(a.supplier_id || '');
+    const invoiceChanged = 'invoice_number' in b && String(b.invoice_number || '').trim() !== String(a.invoice_number || '').trim();
+    if (bill && (costChanged || supplierChanged || invoiceChanged)) {
+      const touched = r2(bill.paid_amount) > 0 || r2(bill.balance) !== r2(bill.total_amount);
+      if (touched) {
+        await client.query('ROLLBACK');
+        return fail(res, 409, `Supplier bill ${bill.bill_number} has been paid or adjusted, so this asset's cost, supplier and invoice number are fixed. Raise a debit note in Payables for a correction.`);
+      }
+      if (supplierChanged) {
+        newSupplier = await loadSupplier(client, b.supplier_id, a.company_id);
+        if (!newSupplier) { await client.query('ROLLBACK'); return fail(res, 422, 'Pick the supplier for the bill.'); }
+        b.vendor = newSupplier.name;
+      }
+      if (invoiceChanged) {
+        if (!String(b.invoice_number || '').trim()) { await client.query('ROLLBACK'); return fail(res, 422, 'The invoice number is the bill number and cannot be blank.'); }
+        if (await billNumberTaken(client, b.invoice_number, a.company_id, bill.id)) {
+          await client.query('ROLLBACK'); return fail(res, 409, `A supplier bill numbered ${String(b.invoice_number).trim()} already exists.`);
+        }
+      }
+    }
+    if (!bill) delete b.supplier_id;
 
     const sets = [], vals = [];
     for (const k of UPDATABLE) {
@@ -628,6 +737,17 @@ router.put('/:id', requirePermission('finance', 'edit'), captureBefore('fixed_as
         ],
       });
       vouchers.push(je.entry_number);
+    }
+    if (bill && (costChanged || supplierChanged || invoiceChanged)) {
+      await client.query(
+        `UPDATE bills SET amount = $2, subtotal = $2, total_amount = $2, balance = $2, net_payable = $2,
+                bill_number = $3, supplier_id = $4::uuid, party_name = COALESCE($5, party_name), updated_at = NOW()
+          WHERE id = $1`,
+        [bill.id, newCost, invoiceChanged ? String(b.invoice_number).trim() : bill.bill_number,
+         newSupplier ? newSupplier.id : bill.supplier_id, newSupplier ? newSupplier.name : null]);
+      if (costChanged) {
+        await client.query(`UPDATE bill_items SET unit_price = $2, amount = $2 WHERE bill_id = $1`, [bill.id, newCost]);
+      }
     }
     await client.query('COMMIT');
     const fresh = await loadAsset(pool, a.id, companyId);

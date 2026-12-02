@@ -1,48 +1,43 @@
-import { useState } from 'react';
-import GSTModule         from './GSTModule';
-import TDSManagement     from './TDSManagement';
-import TCSManagement     from './TCSManagement';
-import ComplianceSettings from './ComplianceSettings';
+import { lazy } from 'react';
+import { FileCheck2, FileText, Percent, IndianRupee, CalendarClock, SlidersHorizontal } from 'lucide-react';
+import { TabHub } from '@/components/pulse-ui';
 
-const TABS = [
-  { id: 'gst',        label: 'GST & Tax' },
-  { id: 'tds',        label: 'TDS Management' },
-  { id: 'tcs',        label: 'TCS Management' },
-  { id: 'compliance', label: 'Compliance Settings' },
+/**
+ * Tax & Compliance — hub page for the Finance menu (rebuilt 1 Dec 26).
+ *
+ * It used to be a hand-rolled tab strip over four pages that each drew their
+ * OWN gradient hero and their own indigo tab row, so the page stacked a strip,
+ * a hero and a second strip, in colours that were not the brand's. It is now
+ * the shared TabHub (as Accounting and Payments): one hero, the tabs in it,
+ * ?tab= deep links, per-tab permission checks. The children render plain
+ * content (`.tax-root`), no shell of their own.
+ *
+ * Old standalone paths (/GSTModule, /TDSManagement, /TCSManagement,
+ * /ComplianceSettings) redirect here with ?tab= (App.jsx).
+ */
+const GSTModule = lazy(() => import('./GSTModule'));
+const TDSManagement = lazy(() => import('./TDSManagement'));
+const TCSManagement = lazy(() => import('./TCSManagement'));
+const ComplianceSettings = lazy(() => import('./ComplianceSettings'));
+const TaxCalendar = lazy(() => import('../components/tax/TaxCalendar'));
+
+export const TABS = [
+  { id: 'gst',      label: 'GST',      icon: FileText,          page: 'GSTModule',          Component: GSTModule },
+  { id: 'tds',      label: 'TDS',      icon: Percent,           page: 'TDSManagement',      Component: TDSManagement },
+  { id: 'tcs',      label: 'TCS',      icon: IndianRupee,       page: 'TCSManagement',      Component: TCSManagement },
+  { id: 'calendar', label: 'Calendar', icon: CalendarClock,     page: 'TaxManagement',      Component: TaxCalendar },
+  { id: 'settings', label: 'Settings', icon: SlidersHorizontal, page: 'ComplianceSettings', Component: ComplianceSettings },
 ];
 
-export default function TaxPage() {
-  const [tab, setTab] = useState('gst');
-
-  /* Deliberately NO <PageHero> here.
-   *
-   * TaxPage is a tab container: every one of the four children it renders
-   * (GSTModule, TDSManagement, TCSManagement, ComplianceSettings) already
-   * carries its own hero. Adding one at this level would stack two gradient
-   * bands on top of each other. The tab strip is the only chrome this page
-   * owns, so it is all this page styles. */
+export default function TaxPage({ setPage }) {
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', minHeight: '100vh', background: 'var(--color-bg-page, #f8f9fc)' }}>
-      <div style={{ padding: '12px 20px 0', flexShrink: 0 }}>
-        <div className="tax-tabs" role="tablist">
-          {TABS.map(t => (
-            <button
-              key={t.id}
-              role="tab"
-              aria-selected={tab === t.id}
-              onClick={() => setTab(t.id)}
-              className={`tax-tab${tab === t.id ? ' is-on' : ''}`}
-            >{t.label}</button>
-          ))}
-        </div>
-      </div>
-
-      <div style={{ flex: 1 }}>
-        {tab === 'gst'        && <GSTModule/>}
-        {tab === 'tds'        && <TDSManagement/>}
-        {tab === 'tcs'        && <TCSManagement/>}
-        {tab === 'compliance' && <ComplianceSettings/>}
-      </div>
-    </div>
+    <TabHub
+      icon={FileCheck2}
+      eyebrow="Finance"
+      title="Tax & Compliance"
+      subtitle="GST returns, TDS and TCS registers, statutory due dates and tax settings"
+      tabs={TABS}
+      setPage={setPage}
+    />
   );
 }

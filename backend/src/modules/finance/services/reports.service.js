@@ -1,4 +1,5 @@
 import pool from '../db.js';
+import { monthlyPnl, sumRows, dimsSql } from './ledgerFigures.service.js';
 import journalRepo from '../repositories/journal.repository.js';
 import invoiceRepo from '../repositories/invoice.repository.js';
 import billRepo from '../repositories/bill.repository.js';
@@ -58,11 +59,16 @@ class ReportsService {
     };
   }
 
-  async getCashFlow(startDate, endDate, companyId = null) {
+  async getCashFlow(startDate, endDate, companyId = null, dims = null) {
     // Cash & bank accounts are classified under Asset type with sub_type 'bank' or 'cash',
-    // or explicitly account_code starting with '1001' (Cash & Bank in seeded CoA).
+    // or explicitly account_code starting with '1001' (Cash & Bank in seeded CoA),
+    // or any ledger a bank account is linked to (1 Dec 26 — a bank ledger with
+    // another code/sub_type was invisible here).
+    // `dims` (cost centre / project) narrows the lines, as on the dashboard.
+    const d = dimsSql(dims, 4);
     const result = await pool.query(
       `SELECT
+        coa.id      AS account_id,
         coa.code    AS account_code,
         coa.name    AS account_name,
         COALESCE(SUM(jel.debit),  0) AS cash_in,
@@ -72,14 +78,16 @@ class ReportsService {
        JOIN journal_entries je  ON jel.entry_id = je.id
        JOIN chart_of_accounts coa ON jel.account_id = coa.id
        WHERE coa.account_type = 'Asset'
-         AND (coa.sub_type IN ('bank', 'cash') OR coa.code LIKE '1001%')
+         AND (coa.sub_type IN ('bank', 'cash') OR coa.code LIKE '1001%'
+              OR coa.id IN (SELECT chart_account_id FROM bank_accounts
+                             WHERE chart_account_id IS NOT NULL AND deleted_at IS NULL))
          AND je.entry_date BETWEEN $1 AND $2
          AND (je.is_posted = true OR je.status = 'posted')
          AND je.deleted_at IS NULL
-         AND ($3::int IS NULL OR je.company_id = $3::int)
-       GROUP BY coa.code, coa.name
+         AND ($3::int IS NULL OR je.company_id = $3::int)${d.sql.replace(/jl\./g, 'jel.')}
+       GROUP BY coa.id, coa.code, coa.name
        ORDER BY coa.code`,
-      [startDate, endDate, companyId]
+      [startDate, endDate, companyId, ...d.params]
     );
 
     const cash_in  = result.rows.reduce((s, r) => s + parseFloat(r.cash_in  || 0), 0);
@@ -103,7 +111,7 @@ class ReportsService {
          COALESCE(inv.paid_amount, 0)::numeric AS paid_amount,
          inv.balance::numeric,
          p.id   AS customer_id,
-         p.name AS customer_name,
+         COALESCE(p.name, NULLIF(TRIM(inv.party_name), ''), 'Customer not set') AS customer_name,
          ($1::date - inv.due_date)  AS ageing_days,
          CASE
            WHEN inv.due_date >= $1::date                         THEN 'current'
@@ -113,7 +121,8 @@ class ReportsService {
            ELSE '90+'
          END AS ageing_bucket
        FROM invoices inv
-       JOIN parties p ON p.id = inv.customer_id
+       -- LEFT JOIN (30 Nov 26): an invoice without a linked party still owes money.
+       LEFT JOIN parties p ON p.id = inv.customer_id
        WHERE inv.status NOT IN ('Paid','Cancelled','paid','cancelled')
          AND inv.deleted_at IS NULL
          AND inv.invoice_date <= $1::date
@@ -143,38 +152,52 @@ class ReportsService {
   }
 
   async getSupplierOutstanding(companyId, asOfDate) {
-    const d = asOfDate || new Date().toISOString().split('T')[0];
-    const cidClause = companyId != null ? 'AND b.company_id = $2' : '';
-    const params    = companyId != null ? [d, companyId] : [d];
+    const d = asOfDate || new Date().toLocaleDateString('en-CA');
+    // 2 Dec 26 (Payables): a payable is an APPROVED bill — the one the ledger
+    // holds. Draft, pending and REJECTED bills were all counted here, so AP
+    // ageing (and the dashboard's AP, which reads this) was more than the
+    // ledger's 2001. An issued debit note not taken off a bill (no bill, or
+    // more than the bill's balance) is a credit against the supplier and
+    // reduces what they are owed — the ledger already debited AP for it.
+    const params = [d, companyId ?? null];
 
     const result = await pool.query(
-      `SELECT
-         p.id            AS supplier_id,
-         p.name          AS supplier_name,
-         p.gstin,
-         COALESCE(SUM(b.total_amount), 0)::numeric  AS total,
-         COALESCE(SUM(b.paid_amount),  0)::numeric  AS paid,
-         COALESCE(SUM(b.balance),      0)::numeric  AS balance,
-         COALESCE(SUM(CASE WHEN b.due_date >= $1::date
-                           THEN b.balance ELSE 0 END), 0)::numeric  AS not_yet_due,
-         COALESCE(SUM(CASE WHEN ($1::date - b.due_date) BETWEEN 1  AND 30
-                           THEN b.balance ELSE 0 END), 0)::numeric  AS due_1_30,
-         COALESCE(SUM(CASE WHEN ($1::date - b.due_date) BETWEEN 31 AND 60
-                           THEN b.balance ELSE 0 END), 0)::numeric  AS due_31_60,
-         COALESCE(SUM(CASE WHEN ($1::date - b.due_date) BETWEEN 61 AND 90
-                           THEN b.balance ELSE 0 END), 0)::numeric  AS due_61_90,
-         COALESCE(SUM(CASE WHEN ($1::date - b.due_date) > 90
-                           THEN b.balance ELSE 0 END), 0)::numeric  AS due_90plus
-       FROM bills b
-       JOIN parties p ON p.id = b.supplier_id
-       WHERE b.status NOT IN ('Paid','Cancelled','paid','cancelled')
-         AND b.deleted_at IS NULL
-         AND b.bill_date <= $1::date
-         AND b.balance > 0
-         ${cidClause}
-       GROUP BY p.id, p.name, p.gstin
-       HAVING COALESCE(SUM(b.balance), 0) > 0
-       ORDER BY SUM(b.balance) DESC`,
+      `WITH bl AS (
+         SELECT b.supplier_id,
+                COALESCE(p.name, NULLIF(TRIM(b.party_name), ''), 'Supplier not set') AS supplier_name,
+                p.gstin,
+                COALESCE(b.net_payable, b.total_amount) AS total, COALESCE(b.paid_amount, 0) AS paid, b.balance, b.due_date
+           FROM bills b
+           -- LEFT JOIN (30 Nov 26): a bill with no supplier party used to vanish.
+           LEFT JOIN parties p ON p.id = b.supplier_id
+          WHERE LOWER(b.status) NOT IN ('draft','pending','rejected','paid','cancelled','void')
+            AND b.deleted_at IS NULL AND b.bill_date <= $1::date AND b.balance > 0
+            AND ($2::int IS NULL OR b.company_id = $2)
+       ), cr AS (
+         SELECT dn.party_id AS supplier_id, SUM(dn.total_amount - COALESCE(dn.bill_adjusted, 0)) AS credit
+           FROM debit_notes dn
+          WHERE dn.status = 'issued' AND dn.deleted_at IS NULL AND dn.debit_note_date <= $1::date
+            AND ($2::int IS NULL OR dn.company_id = $2) AND dn.party_id IS NOT NULL
+          GROUP BY dn.party_id HAVING SUM(dn.total_amount - COALESCE(dn.bill_adjusted, 0)) > 0
+       ), g AS (
+         SELECT supplier_id, supplier_name, gstin,
+                SUM(total) AS total, SUM(paid) AS paid, SUM(balance) AS bill_balance,
+                SUM(CASE WHEN due_date IS NULL OR due_date >= $1::date THEN balance ELSE 0 END) AS not_yet_due,
+                SUM(CASE WHEN ($1::date - due_date) BETWEEN 1  AND 30 THEN balance ELSE 0 END) AS due_1_30,
+                SUM(CASE WHEN ($1::date - due_date) BETWEEN 31 AND 60 THEN balance ELSE 0 END) AS due_31_60,
+                SUM(CASE WHEN ($1::date - due_date) BETWEEN 61 AND 90 THEN balance ELSE 0 END) AS due_61_90,
+                SUM(CASE WHEN ($1::date - due_date) > 90 THEN balance ELSE 0 END) AS due_90plus,
+                COUNT(*)::int AS bill_count,
+                MAX($1::date - due_date) AS max_days_overdue
+           FROM bl GROUP BY supplier_id, supplier_name, gstin
+       )
+       SELECT g.supplier_id, g.supplier_name, g.gstin, g.bill_count, GREATEST(g.max_days_overdue, 0) AS max_days_overdue,
+              g.total::numeric, g.paid::numeric,
+              g.not_yet_due::numeric, g.due_1_30::numeric, g.due_31_60::numeric, g.due_61_90::numeric, g.due_90plus::numeric,
+              COALESCE(cr.credit, 0)::numeric AS unapplied_credit,
+              (g.bill_balance - COALESCE(cr.credit, 0))::numeric AS balance
+         FROM g LEFT JOIN cr ON cr.supplier_id = g.supplier_id
+        ORDER BY (g.bill_balance - COALESCE(cr.credit, 0)) DESC`,
       params
     );
 
@@ -189,10 +212,46 @@ class ReportsService {
         due_31_60:   acc.due_31_60   + parseFloat(r.due_31_60  || 0),
         due_61_90:   acc.due_61_90   + parseFloat(r.due_61_90  || 0),
         due_90plus:  acc.due_90plus  + parseFloat(r.due_90plus || 0),
+        unapplied_credit: acc.unapplied_credit + parseFloat(r.unapplied_credit || 0),
       }),
-      { total: 0, paid: 0, balance: 0, not_yet_due: 0, due_1_30: 0, due_31_60: 0, due_61_90: 0, due_90plus: 0 }
+      { total: 0, paid: 0, balance: 0, not_yet_due: 0, due_1_30: 0, due_31_60: 0, due_61_90: 0, due_90plus: 0, unapplied_credit: 0 }
     );
-    return { rows, summary, as_of_date: d };
+
+    // Ledger check: Accounts Payable (2001, or the approved mapping's payable)
+    // as of the date, and what reached it without a supplier bill — e.g. a
+    // fixed-asset purchase posted straight to AP. Such a liability can be
+    // neither aged nor paid from Payables, so the screen says so instead of
+    // claiming the two agree.
+    let ledger = null;
+    try {
+      const { rows: [acc] } = await pool.query(
+        `SELECT id FROM chart_of_accounts WHERE code = '2001' AND is_active = true AND (company_id = $1 OR company_id IS NULL)
+          ORDER BY (company_id IS NULL) LIMIT 1`, [companyId ?? null]);
+      if (acc) {
+        const { rows: parts } = await pool.query(
+          // A journal a bill points at (an asset bought on credit: the bill's
+          // journal is the asset purchase voucher) and a cost correction on
+          // such an asset are on bills too.
+          `SELECT CASE WHEN je.reference_type IN ('bill','payment','debit_note','debit_note_cancel','pdc')
+                         OR EXISTS (SELECT 1 FROM bills b WHERE b.journal_entry_id = je.id AND b.deleted_at IS NULL)
+                         OR (je.reference_type = 'fixed_asset' AND je.entry_type = 'AssetAdjustment'
+                             AND EXISTS (SELECT 1 FROM fixed_assets fa WHERE fa.id::text = je.reference_id AND fa.bill_id IS NOT NULL))
+                       THEN 'bills' ELSE COALESCE(je.entry_type, je.reference_type, 'Manual') END AS source,
+                  COALESCE(SUM(jl.credit - jl.debit), 0)::numeric AS amount
+             FROM journal_lines jl JOIN journal_entries je ON je.id = jl.entry_id
+            WHERE jl.account_id = $1 AND je.status = 'posted' AND je.deleted_at IS NULL
+              AND je.entry_date <= $2::date AND ($3::int IS NULL OR je.company_id = $3)
+            GROUP BY 1`, [acc.id, d, companyId ?? null]);
+        const total = parts.reduce((s, p) => s + parseFloat(p.amount), 0);
+        ledger = {
+          ap_balance: Math.round(total * 100) / 100,
+          difference: Math.round((total - summary.balance) * 100) / 100,
+          not_on_bills: parts.filter(p => p.source !== 'bills' && Math.abs(parseFloat(p.amount)) > 0.005)
+            .map(p => ({ source: p.source, amount: parseFloat(p.amount) })),
+        };
+      }
+    } catch { ledger = null; }
+    return { rows, summary, ledger, as_of_date: d };
   }
 
   async getFinanceDashboard(opts = {}) {
@@ -208,45 +267,55 @@ class ReportsService {
     const periodStart = fyScoped ? opts.fyStart : firstDayOfMonth;
     const periodEnd   = fyScoped ? opts.fyEnd   : today;
 
-    const overdueInvoices = await invoiceRepo.getOverdue();
-    const dueSoonInvoices = await invoiceRepo.getDueSoon(7);
-    const dueSoonBills = await billRepo.getDueSoon(7);
+    // 27 Nov 26: every figure here is the caller's company (it summed every
+    // company), and revenue / expenses are the LEDGER's — the same numbers as
+    // the P&L, the Growth tab and the CFO view. Invoice and bill totals include
+    // GST, which is neither revenue nor expense.
+    const companyId = opts.companyId ?? null;
+    const overdueInvoices = await invoiceRepo.getOverdue(companyId);
+    const dueSoonInvoices = await invoiceRepo.getDueSoon(7, companyId);
+    const dueSoonBills = await billRepo.getDueSoon(7, companyId);
 
-    const monthlyRevenue = await pool.query(
-      `SELECT COALESCE(SUM(total_amount), 0) as revenue
-       FROM invoices
-       WHERE invoice_date >= $1 AND invoice_date <= $2 AND status != 'Cancelled' AND deleted_at IS NULL`,
-      [periodStart, periodEnd]
-    );
+    // opts.dims (cost centre / department / project) narrows the LEDGER figures
+    // only - invoices, bills, cash and approvals carry no such tag.
+    const pnl = sumRows(await monthlyPnl({ companyId, fromMonth: `${periodStart.slice(0, 7)}-01`, toMonth: `${periodEnd.slice(0, 7)}-01`, dims: opts.dims || null }));
+    const monthlyRevenue  = { rows: [{ revenue: pnl.revenue }] };
+    const monthlyExpenses = { rows: [{ expenses: Math.round((pnl.cost_of_goods + pnl.operating_expense + pnl.depreciation + pnl.finance_cost) * 100) / 100 }] };
 
-    const monthlyExpenses = await pool.query(
-      `SELECT COALESCE(SUM(total_amount), 0) as expenses
-       FROM bills
-       WHERE bill_date >= $1 AND bill_date <= $2 AND status != 'Cancelled' AND deleted_at IS NULL`,
-      [periodStart, periodEnd]
-    );
-
-    const pendingBills = await billRepo.findAll({ approval_status: 'Pending' });
+    const pendingBills = await billRepo.findAll({ approval_status: 'Pending', company_id: companyId });
+    // Journals waiting for a checker (maker-checker, 27 Nov 26): a draft is
+    // posted by someone other than its creator, so it is approval work too.
+    const pendingJournals = await pool.query(
+      `SELECT COUNT(*)::int AS n FROM journal_entries
+        WHERE status = 'draft' AND deleted_at IS NULL AND ($1::int IS NULL OR company_id = $1::int)`,
+      [companyId]
+    ).then(r => r.rows[0].n).catch(() => 0);
 
     // ── Enrichment: AR/AP snapshots + ageing (live) and cash movement (FY) ──
     // Wrapped defensively so the core dashboard still returns if any of these fail.
     let accountsReceivable = 0, accountsPayable = 0;
     let arAging = [], apAging = [];
     let cashBalance = 0, cashInflow = 0, cashOutflow = 0;
+    // Where the cash figure came from, so the card can say "not linked"
+    // instead of showing a confident ₹0: 'ledger' | 'bank_record' | 'none'.
+    let cashSource = 'none', activeBankAccounts = 0, unlinkedBankAccounts = 0;
     try {
       const [arData, apData, cashRow, inflowRow, outflowRow] = await Promise.all([
-        this.getCustomerOutstanding(null, today),
-        this.getSupplierOutstanding(null, today),
+        this.getCustomerOutstanding(companyId, today),
+        this.getSupplierOutstanding(companyId, today),
         // B-03 D4: company-scoped (null = a global caller, every company).
-        pool.query(`SELECT COALESCE(SUM(current_balance), 0) AS total FROM bank_accounts
+        pool.query(`SELECT COALESCE(SUM(current_balance), 0) AS total,
+                            COUNT(*)::int AS active,
+                            COUNT(*) FILTER (WHERE chart_account_id IS NULL)::int AS unlinked
+                       FROM bank_accounts
                      WHERE is_active = true AND deleted_at IS NULL AND ($1::int IS NULL OR company_id = $1::int)`, [opts.companyId ?? null]),
         pool.query(
-          `SELECT COALESCE(SUM(amount), 0) AS total FROM receipts WHERE receipt_date >= $1 AND receipt_date <= $2`,
-          [periodStart, periodEnd]
+          `SELECT COALESCE(SUM(amount), 0) AS total FROM receipts WHERE receipt_date >= $1 AND receipt_date <= $2 AND ($3::int IS NULL OR company_id = $3::int)`,
+          [periodStart, periodEnd, companyId]
         ),
         pool.query(
-          `SELECT COALESCE(SUM(amount), 0) AS total FROM payments WHERE payment_date >= $1 AND payment_date <= $2`,
-          [periodStart, periodEnd]
+          `SELECT COALESCE(SUM(amount), 0) AS total FROM payments WHERE payment_date >= $1 AND payment_date <= $2 AND ($3::int IS NULL OR company_id = $3::int)`,
+          [periodStart, periodEnd, companyId]
         ),
       ]);
 
@@ -302,12 +371,16 @@ class ReportsService {
                AND ($1::int IS NULL OR company_id = $1::int)
            )`, [opts.companyId ?? null]
         );
-        cashBalance = parseInt(cashGL.rows[0].mapped, 10) > 0
-          ? parseFloat(cashGL.rows[0].total)
-          : parseFloat(cashRow.rows[0].total);
+        const mapped = parseInt(cashGL.rows[0].mapped, 10) > 0;
+        cashBalance = mapped ? parseFloat(cashGL.rows[0].total) : parseFloat(cashRow.rows[0].total);
+        cashSource  = mapped ? 'ledger' : 'bank_record';
       } else {
         cashBalance = parseFloat(cashRow.rows[0].total);
+        cashSource  = 'bank_record';
       }
+      activeBankAccounts   = cashRow.rows[0].active || 0;
+      unlinkedBankAccounts = cashRow.rows[0].unlinked || 0;
+      if (activeBankAccounts === 0 && cashSource === 'bank_record') cashSource = 'none';
       cashInflow  = parseFloat(inflowRow.rows[0].total);
       cashOutflow = parseFloat(outflowRow.rows[0].total);
     } catch (err) {
@@ -331,7 +404,13 @@ class ReportsService {
       cash_balance: cashBalance,
       cash_inflow: cashInflow,
       cash_outflow: cashOutflow,
-      pending_approvals: pendingBills.length,
+      dims_applied: !!(opts.dims && (opts.dims.costCenterIds?.length || opts.dims.projectId)),
+      pending_approvals: pendingBills.length + pendingJournals,
+      pending_bill_approvals: pendingBills.length,
+      pending_journal_posts: pendingJournals,
+      cash_source: cashSource,
+      active_bank_accounts: activeBankAccounts,
+      unlinked_bank_accounts: unlinkedBankAccounts,
       alerts: [
         ...overdueInvoices.map(inv => ({
           type: 'overdue_invoice',

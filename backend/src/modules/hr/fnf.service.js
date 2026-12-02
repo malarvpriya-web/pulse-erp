@@ -9,6 +9,7 @@ import { loadRuleRows, resolveRules } from '../payroll/statutoryRules.js';
 import { computeSettlement } from './settlementEngine.js';
 import { resolveSettlementRules, unconfirmedRules } from './settlementRules.js';
 import { incentiveAtExit } from '../sales/services/salesIncentive.service.js';
+import { consumeApproval } from '../finance/services/dailyPaymentRequest.service.js';
 
 const iso = (col) => `to_char(${col}, 'YYYY-MM-DD')`;
 const num = (v) => Number(v) || 0;
@@ -331,6 +332,14 @@ export async function paySettlement(client, { exitId, employeeId, companyId, use
   }
   const net = Number(s.net_payable);
   if (net < 0) throw new SettlementError(422, 'EMPLOYEE_OWES', 'The employee owes money on this settlement. Collect it or write it off outside this step.');
+  // Daily Payment Request: the super admin must have approved paying this settlement.
+  try {
+    await consumeApproval(client, { companyId, type: 'fnf', sourceId: exitId, amount: net, reference: rawUtr, userId,
+      label: `F&F settlement (exit #${exitId})` });
+  } catch (e) {
+    if (String(e.code || '').startsWith('PAYMENT_')) throw new SettlementError(e.status, e.code, e.message);
+    throw e;
+  }
 
   let utr = null, bankChart = null;
   if (net > 0) {

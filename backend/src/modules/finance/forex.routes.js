@@ -33,7 +33,7 @@ async function fetchFromFrankfurter() {
 }
 
 // ── GET /forex/rates ──────────────────────────────────────────────────────────
-router.get('/rates', async (req, res) => {
+router.get('/rates', requirePermission('finance', 'view'), async (req, res) => {
   const companyId = companyOf(req);
   try {
     const { rows } = await pool.query(
@@ -188,7 +188,7 @@ router.post('/rates', requirePermission('finance', 'edit'), async (req, res) => 
 // workflow) can be approved by any approver; the approver is recorded.
 
 // GET /forex/rate-history?status=draft|approved|rejected&currency=USD
-router.get('/rate-history', async (req, res) => {
+router.get('/rate-history', requirePermission('finance', 'view'), async (req, res) => {
   const companyId = companyOf(req);
   const status = req.query.status ? String(req.query.status) : null;
   if (status && !['draft', 'approved', 'rejected'].includes(status)) {
@@ -260,7 +260,7 @@ router.post('/rate-history/:id/approve', requirePermission('finance', 'approve')
 router.post('/rate-history/:id/reject',  requirePermission('finance', 'approve'), (req, res) => review(req, res, 'rejected'));
 
 // ── GET /forex/rate-history/:currency ─ 30-day sparkline data ─────────────────
-router.get('/rate-history/:currency', async (req, res) => {
+router.get('/rate-history/:currency', requirePermission('finance', 'view'), async (req, res) => {
   const companyId = companyOf(req);
   const currency = req.params.currency.toUpperCase();
   try {
@@ -278,7 +278,7 @@ router.get('/rate-history/:currency', async (req, res) => {
 });
 
 // ── GET /forex/exposure ─ open foreign-currency invoices & bills ───────────────
-router.get('/exposure', async (req, res) => {
+router.get('/exposure', requirePermission('finance', 'view'), async (req, res) => {
   const companyId = companyOf(req);
   try {
     // Fetch current rates for INR-value calculations
@@ -343,7 +343,7 @@ router.get('/exposure', async (req, res) => {
 });
 
 // ── GET /forex/revaluations ─ revaluation history ─────────────────────────────
-router.get('/revaluations', async (req, res) => {
+router.get('/revaluations', requirePermission('finance', 'view'), async (req, res) => {
   const companyId = companyOf(req);
   try {
     const { rows } = await pool.query(
@@ -487,6 +487,27 @@ const FX_LOSS = '5055';
 const FX_AR   = '1010';
 const FX_AP   = '2001';
 
+// Discard a revaluation that was run but never posted (01 Dec 26). Every "Run
+// Revaluation" stores a draft; "Discard" only hid the preview, so unposted
+// drafts piled up in the history. A posted one is history and stays.
+router.delete('/revaluations/:id', requirePermission('finance', 'add'), captureBefore('forex_revaluations'), async (req, res) => {
+  try {
+    if (!/^\d+$/.test(String(req.params.id))) return res.status(404).json({ error: 'Revaluation not found' });
+    const { rows } = await pool.query(
+      `DELETE FROM forex_revaluations
+        WHERE id = $1 AND company_id = $2 AND status = 'draft' AND journal_entry_id IS NULL
+        RETURNING id`, [req.params.id, companyOf(req)]);
+    if (!rows.length) {
+      const { rows: [r] } = await pool.query(`SELECT status FROM forex_revaluations WHERE id = $1 AND company_id = $2`, [req.params.id, companyOf(req)]);
+      return r ? res.status(409).json({ error: `This revaluation is ${r.status}; only an unposted draft can be discarded` })
+               : res.status(404).json({ error: 'Revaluation not found' });
+    }
+    res.json({ deleted: true, id: rows[0].id });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 router.put('/revaluations/:id/post', requirePermission('finance', 'approve'), captureBefore('forex_revaluations'), async (req, res) => {
   const companyId = companyOf(req);
   const userId = req.user?.userId ?? req.user?.id ?? null;
@@ -593,7 +614,7 @@ router.put('/revaluations/:id/post', requirePermission('finance', 'approve'), ca
 });
 
 // ── GET /forex/transactions ─ all foreign-currency transactions ───────────────
-router.get('/transactions', async (req, res) => {
+router.get('/transactions', requirePermission('finance', 'view'), async (req, res) => {
   const companyId = companyOf(req);
   try {
     const rows = [];
@@ -636,7 +657,7 @@ router.get('/transactions', async (req, res) => {
 });
 
 // ── GET /forex/convert ─ currency conversion ──────────────────────────────────
-router.get('/convert', async (req, res) => {
+router.get('/convert', requirePermission('finance', 'view'), async (req, res) => {
   const companyId = companyOf(req);
   const { amount, from, to } = req.query;
   if (!amount || !from || !to) return res.status(400).json({ error: 'amount, from, and to are required' });

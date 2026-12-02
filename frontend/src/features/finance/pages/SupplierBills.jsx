@@ -1,968 +1,678 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
-  Plus, Search, X, CheckCircle, AlertTriangle, Eye, Download, Printer,
-  Clock, FileText, Calendar, RefreshCw, ThumbsUp, ThumbsDown,
-  CreditCard, AlertCircle, RotateCcw, Building2,
+  Plus, Search, X, CheckCircle, AlertTriangle, Download, Printer, Clock, FileText, Calendar,
+  RefreshCw, ThumbsUp, ThumbsDown, CreditCard, AlertCircle, RotateCcw, Pencil, Trash2, Send, FileMinus,
 } from 'lucide-react';
 import api from '@/services/api/client';
-import { fmt, fmtFull, today, addDays, GST_RATES, emptyItem, calcItem, statusColor } from '../financeUtils';
+import { fmt, fmtFull, today, addDays, GST_RATES } from '../financeUtils';
 import { useFY } from '@/context/FYContext';
-import FYSelector from '@/components/core/FYSelector';
+import { rowOpen } from '@/components/pulse-ui';
+import {
+  fmtDate, dayOf, billStatus, statusStyle, statusLabel, errText, downloadCsv, isOpenBill,
+} from '../components/payables/payablesUtils';
 import './SupplierBills.css';
-import { PageHero, PageShell } from '@/components/pulse-ui';
 
-const PAYMENT_METHODS = ['Bank Transfer', 'NEFT', 'RTGS', 'Cheque', 'UPI', 'Cash'];
+/**
+ * Payables › Supplier Bills (rebuilt 2 Dec 26).
+ *
+ * Fixed: the supplier picker compared a UUID with parseInt (name and terms
+ * never filled); Save Draft saved a pending bill; drafts had no action at all
+ * (no edit, submit or delete); nothing could be edited; reject needed no
+ * reason; "Overdue" was a status nothing writes, so the tab was always empty;
+ * part-paid bills looked unpaid; payment had no bank account and no cap; the
+ * view showed no payment history; KPIs were calendar-year and counted
+ * unapproved bills as payable. The server now computes totals, GST split and
+ * TDS — the figures here are a preview.
+ */
 
-const TDS_SECTIONS = [
-  { code: '194C',  label: '194C — Contractor',             ri: 1,   rc: 2   },
-  { code: '194J',  label: '194J — Professional Fees',      ri: 10,  rc: 10  },
-  { code: '194H',  label: '194H — Commission / Brokerage', ri: 5,   rc: 5   },
-  { code: '194I',  label: '194I — Rent',                   ri: 10,  rc: 10  },
-  { code: '194Q',  label: '194Q — Purchase of Goods',      ri: 0.1, rc: 0.1 },
-  { code: '194R',  label: '194R — Benefit / Perquisite',   ri: 10,  rc: 10  },
-  { code: '194M',  label: '194M — Contractor (Indiv)',      ri: 5,   rc: 5   },
-  { code: '194IA', label: '194IA — Immovable Property',    ri: 1,   rc: 1   },
+const PAYMENT_METHODS = ['NEFT', 'RTGS', 'IMPS', 'Bank Transfer', 'UPI', 'Cheque', 'Cash'];
+const STATUS_TABS = [
+  { value: '',          label: 'All' },
+  { value: 'draft',     label: 'Draft' },
+  { value: 'pending',   label: 'Awaiting approval' },
+  { value: 'approved',  label: 'Approved · unpaid' },
+  { value: 'part_paid', label: 'Part-paid' },
+  { value: 'overdue',   label: 'Overdue' },
+  { value: 'paid',      label: 'Paid' },
+  { value: 'rejected',  label: 'Rejected' },
 ];
+const PRE_LEDGER = ['draft', 'pending', 'rejected'];
 
-const fyDates = () => {
-  const now = new Date();
-  const y = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
-  return { from: `${y}-04-01`, to: `${y + 1}-03-31` };
-};
-
-const daysUntilDue = (due) => {
-  if (!due) return null;
-  return Math.ceil((new Date(due) - new Date()) / 86400000);
-};
-
-const normalizeStatus = (s) => (s || '').toLowerCase();
-
-const fmtCell = (v) => `₹${Number(v ?? 0).toLocaleString('en-IN', { maximumFractionDigits: 0 })}`;
-
+const blankItem = () => ({ description: '', quantity: 1, unit_price: '', gst_rate: 18 });
 const EMPTY_FORM = () => ({
-  supplier_id: '', supplier_name: '',
-  bill_number: '', bill_date: today(),
-  due_date: addDays(today(), 30),
-  payment_terms: 30, reference: '', notes: '',
-  items: [emptyItem()],
-  tds_applicable: false,
-  tds_section: '', tds_payee_type: 'company',
-  tds_rate: 0, pan_available: true,
-  currency: 'INR', exchange_rate: 1,
+  id: null, supplier_id: '', po_id: '', bill_number: '', reference: '',
+  bill_date: today(), payment_terms: 30, due_date: addDays(today(), 30),
+  currency: 'INR', exchange_rate: 1, gst_type: 'intra',
+  items: [blankItem()],
+  tds_applicable: false, tds_section: '', tds_payee: 'company', pan_available: true, tds_rate: '',
+  notes: '',
 });
 
-export default function SupplierBills() {
+const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+const toDay = (d) => dayOf(d) || today();
+const fmtCell = (v) => `₹${Number(v ?? 0).toLocaleString('en-IN', { maximumFractionDigits: 0 })}`;
+
+export default function SupplierBills({ setPage }) {
   const { fyParams } = useFY();
-  const fy = fyDates();
-  const [bills,          setBills]          = useState([]);
-  const [suppliers,      setSuppliers]      = useState([]);
-  const [apiStats,       setApiStats]       = useState(null);
-  const [loading,        setLoading]        = useState(false);
-  const [drawer,         setDrawer]         = useState(null);
-  const [viewBill,       setViewBill]       = useState(null);
-  const [payModal,       setPayModal]       = useState(null);
-  const [approveModal,   setApproveModal]   = useState(null); // { bill, comment }
-  const [rejectModal,    setRejectModal]    = useState(null); // { bill, reason }
-  const [search,         setSearch]         = useState('');
-  const [statusFilter,   setStatusFilter]   = useState('');
+  const [sp, setSp] = useSearchParams();
+  const [bills, setBills] = useState([]);
+  const [suppliers, setSuppliers] = useState([]);
+  const [banks, setBanks] = useState([]);
+  const [tdsMaster, setTdsMaster] = useState({});
+  const [forexRates, setForexRates] = useState([]);
+  const [pos, setPos] = useState([]);
+  const [stats, setStats] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState(null);
+
+  const [search, setSearch] = useState(() => sp.get('q') || '');
+  const [statusFilter, setStatusFilter] = useState('');
   const [supplierFilter, setSupplierFilter] = useState('');
-  const [dateFrom,       setDateFrom]       = useState(fy.from);
-  const [dateTo,         setDateTo]         = useState(fy.to);
-  const [toast,          setToast]          = useState(null);
-  const [submitting,     setSubmitting]     = useState(false);
+  const [dateFrom, setDateFrom] = useState(fyParams.fyStart);
+  const [dateTo, setDateTo] = useState(fyParams.fyEnd);
 
-  const [form, setForm] = useState(EMPTY_FORM());
-  const [forexRates, setForexRates] = useState([]); // [{from_currency, rate}], INR excluded — see /forex/rates
+  const [form, setForm] = useState(null);           // create / edit dialog
+  const [view, setView] = useState(null);           // full bill (GET /bills/:id)
+  const [payFor, setPayFor] = useState(null);
+  const [payForm, setPayForm] = useState(null);
+  const [approveFor, setApproveFor] = useState(null);
+  const [rejectFor, setRejectFor] = useState(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [toast, setToast] = useState(null);
 
-  const onCurrencyChange = (code) => {
-    if (code === 'INR') { setForm(f => ({ ...f, currency: code, exchange_rate: 1 })); return; }
-    const match = forexRates.find(r => r.from_currency === code);
-    setForm(f => ({ ...f, currency: code, exchange_rate: match ? match.rate : f.exchange_rate || 1 }));
-  };
+  const showToast = (msg, type = 'success') => { setToast({ msg, type }); setTimeout(() => setToast(null), 4000); };
 
-  const [payForm, setPayForm] = useState({
-    amount: '', payment_date: today(),
-    payment_method: 'Bank Transfer',
-    reference_number: '', notes: '',
-  });
-
-  const showToast = (msg, type = 'success') => {
-    setToast({ msg, type });
-    setTimeout(() => setToast(null), 3500);
-  };
+  // Follow the global Financial Year.
+  useEffect(() => { setDateFrom(fyParams.fyStart); setDateTo(fyParams.fyEnd); }, [fyParams.fyStart, fyParams.fyEnd]);
 
   const load = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
-      const [billsRes, suppRes, statsRes, forexRes] = await Promise.allSettled([
-        api.get('/finance/bills', { params: { date_from: dateFrom, date_to: dateTo } }),
-        api.get('/finance/parties', { params: { party_type: 'Supplier' } }),
-        api.get('/finance/bills/stats'),
-        api.get('/forex/rates'),
+      const [billsRes, statsRes] = await Promise.all([
+        api.get('/finance/bills', { params: { date_from: dateFrom || undefined, date_to: dateTo || undefined } }),
+        api.get('/finance/bills/stats', { params: { fy_start: fyParams.fyStart, fy_end: fyParams.fyEnd } }),
       ]);
-      const raw = billsRes.status === 'fulfilled'
-        ? (billsRes.value.data?.rows || billsRes.value.data?.bills || billsRes.value.data || [])
-        : [];
-      setBills(Array.isArray(raw) ? raw.map(b => ({ ...b, status: normalizeStatus(b.status) })) : []);
-      setSuppliers(suppRes.status === 'fulfilled' ? (suppRes.value.data || []) : []);
-      if (statsRes.status === 'fulfilled') setApiStats(statsRes.value.data);
-      setForexRates(forexRes.status === 'fulfilled' ? (forexRes.value.data?.rates || []) : []);
-    } catch (err) {
+      setBills(Array.isArray(billsRes.data) ? billsRes.data : []);
+      setStats(statsRes.data);
+    } catch (e) {
       setBills([]);
-      showToast('Failed to load bills. Please refresh.', 'error');
-      console.error('load bills failed:', err?.message);
+      setLoadError(errText(e, 'Could not load bills.'));
     } finally { setLoading(false); }
-  }, [dateFrom, dateTo]);
+  }, [dateFrom, dateTo, fyParams.fyStart, fyParams.fyEnd]);
 
   useEffect(() => { load(); }, [load]);
 
-  // Sync the date range whenever the global Financial Year changes
+  // Masters — once.
   useEffect(() => {
-    setDateFrom(fyParams.fyStart);
-    setDateTo(fyParams.fyEnd);
-  }, [fyParams.fyStart, fyParams.fyEnd]);
+    api.get('/finance/parties', { params: { party_type: 'Supplier' } }).then(r => setSuppliers(Array.isArray(r.data) ? r.data : [])).catch(() => {});
+    api.get('/finance/bank-accounts').then(r => setBanks((Array.isArray(r.data) ? r.data : r.data?.data || []).filter(b => b.is_active !== false))).catch(() => {});
+    api.get('/tds/sections').then(r => setTdsMaster(r.data || {})).catch(() => {});
+    api.get('/forex/rates').then(r => setForexRates(r.data?.rates || [])).catch(() => {});
+  }, []);
 
-  // ── item helpers ─────────────────────────────────────────────────────────
-  const updateItem = (idx, field, val) =>
-    setForm(f => ({ ...f, items: f.items.map((it, i) => i === idx ? calcItem({ ...it, [field]: val }) : it) }));
-  const addItem    = () => setForm(f => ({ ...f, items: [...f.items, emptyItem()] }));
-  const removeItem = (idx) => {
-    if (form.items.length <= 1) return;
-    setForm(f => ({ ...f, items: f.items.filter((_, i) => i !== idx) }));
-  };
-
-  const totals = {
-    subtotal: form.items.reduce((s, i) => s + (parseFloat(i.taxable_amount) || 0), 0),
-    gst:      form.items.reduce((s, i) => s + (parseFloat(i.gst_amount) || 0), 0),
-    total:    form.items.reduce((s, i) => s + (parseFloat(i.amount) || 0), 0),
-  };
-
-  // Auto-calculate TDS from form
-  const tdsCalc = form.tds_applicable
-    ? Math.round(totals.subtotal * (parseFloat(form.tds_rate) || 0) / 100 * 100) / 100
-    : 0;
-  const netPayable = totals.total - tdsCalc;
-
-  // When TDS section changes, auto-fill rate
-  const handleTdsSection = (code) => {
-    const sec = TDS_SECTIONS.find(s => s.code === code);
-    if (!sec) { setForm(f => ({ ...f, tds_section: code, tds_rate: 0 })); return; }
-    let rate = form.tds_payee_type === 'individual' ? sec.ri : sec.rc;
-    if (!form.pan_available) rate = Math.max((rate || 0) * 2, 20);
-    setForm(f => ({ ...f, tds_section: code, tds_rate: rate }));
-  };
-
-  const handleTdsPayeeType = (ptype) => {
-    const sec = TDS_SECTIONS.find(s => s.code === form.tds_section);
-    if (!sec) { setForm(f => ({ ...f, tds_payee_type: ptype })); return; }
-    let rate = ptype === 'individual' ? sec.ri : sec.rc;
-    if (!form.pan_available) rate = Math.max((rate || 0) * 2, 20);
-    setForm(f => ({ ...f, tds_payee_type: ptype, tds_rate: rate }));
-  };
-
-  const handleSubmit = async (status = 'pending') => {
-    if (!form.supplier_name && !form.supplier_id) {
-      showToast('Select a supplier', 'error'); return;
+  // ?bill=<id> opens that bill (deep link from AP Ageing / Debit Notes).
+  useEffect(() => {
+    const id = sp.get('bill');
+    if (id) {
+      openView(id);
+      const next = new URLSearchParams(sp); next.delete('bill');
+      setSp(next, { replace: true });
     }
-    setSubmitting(true);
-    try {
-      await api.post('/finance/bills', {
-        ...form, status,
-        subtotal: totals.subtotal,
-        tax_amount: totals.gst,
-        total_amount: totals.total,
-        tds_section:  form.tds_applicable ? form.tds_section || null : null,
-        tds_rate:     form.tds_applicable ? parseFloat(form.tds_rate) || 0 : 0,
-        tds_amount:   form.tds_applicable ? tdsCalc : 0,
-        net_payable:  form.tds_applicable ? netPayable : totals.total,
-      });
-      showToast('Bill recorded successfully');
-      setDrawer(null);
-      setForm(EMPTY_FORM());
-      load();
-    } catch (e) {
-      showToast(e?.response?.data?.error || 'Failed to save bill', 'error');
-    } finally { setSubmitting(false); }
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const openView = async (id) => {
+    try { const r = await api.get(`/finance/bills/${id}`); setView(r.data); }
+    catch (e) { showToast(errText(e, 'Could not open the bill'), 'error'); }
+  };
+  const refreshView = async (id) => { if (view?.id === id || id) await openView(id ?? view.id); };
+
+  // ── form ─────────────────────────────────────────────────────────────────
+  const loadPos = (supplierId) => {
+    setPos([]);
+    if (!supplierId) return;
+    api.get('/finance/bills/purchase-orders', { params: { supplier_id: supplierId } }).then(r => setPos(Array.isArray(r.data) ? r.data : [])).catch(() => {});
   };
 
-  const handleApprove = async () => {
-    const { bill, comment } = approveModal;
-    try {
-      await api.post(`/finance/bills/${bill.id}/approve`, { comment });
-      setBills(p => p.map(b => b.id === bill.id ? { ...b, status: 'approved' } : b));
-      if (viewBill?.id === bill.id) setViewBill(v => ({ ...v, status: 'approved' }));
-      setApproveModal(null);
-      showToast(`Bill ${bill.bill_number} approved`);
-    } catch (e) {
-      showToast(e?.response?.data?.error || 'Failed to approve bill', 'error');
-    }
-  };
-
-  const handleReject = async () => {
-    const { bill, reason } = rejectModal;
-    try {
-      await api.post(`/finance/bills/${bill.id}/reject`, { reason });
-      setBills(p => p.map(b => b.id === bill.id ? { ...b, status: 'rejected' } : b));
-      if (viewBill?.id === bill.id) setViewBill(v => ({ ...v, status: 'rejected' }));
-      setRejectModal(null);
-      showToast(`Bill ${bill.bill_number} rejected`, 'error');
-    } catch (e) {
-      showToast(e?.response?.data?.error || 'Failed to reject bill', 'error');
-    }
-  };
-
-  const handleResubmit = async (bill) => {
-    try {
-      await api.post(`/finance/bills/${bill.id}/resubmit`, {});
-      setBills(p => p.map(b => b.id === bill.id ? { ...b, status: 'pending' } : b));
-      if (viewBill?.id === bill.id) setViewBill(v => ({ ...v, status: 'pending' }));
-      showToast(`Bill ${bill.bill_number} re-submitted for approval`);
-    } catch (e) {
-      showToast(e?.response?.data?.error || 'Failed to re-submit bill', 'error');
-    }
-  };
-
-  const openPayModal = (bill) => {
-    setPayForm({
-      amount: parseFloat(bill.balance || bill.net_payable || bill.total_amount || 0).toFixed(2),
-      payment_date: today(),
-      payment_method: 'Bank Transfer',
-      reference_number: '', notes: '',
+  const openCreate = () => { setForm(EMPTY_FORM()); setPos([]); };
+  const openEdit = (b) => {
+    setForm({
+      id: b.id, supplier_id: b.supplier_id || '', po_id: b.po_id || '', bill_number: b.bill_number || '', reference: b.reference || '',
+      bill_date: b.bill_date ? toDay(b.bill_date) : today(), payment_terms: b.payment_terms ?? 30,
+      due_date: b.due_date ? toDay(b.due_date) : '', currency: b.currency || 'INR', exchange_rate: b.exchange_rate || 1,
+      gst_type: Number(b.igst) > 0 ? 'inter' : 'intra',
+      items: (b.items || []).length ? b.items.map(i => ({ description: i.description || '', quantity: Number(i.quantity) || 1, unit_price: Number(i.unit_price) || 0, gst_rate: Number(i.tax_rate ?? 0) }))
+        : [{ description: 'Bill amount', quantity: 1, unit_price: Number(b.subtotal || b.total_amount) || 0, gst_rate: 0 }],
+      tds_applicable: Number(b.tds_amount) > 0, tds_section: b.tds_section || '', tds_payee: 'company', pan_available: true,
+      tds_rate: Number(b.tds_amount) > 0 ? Number(b.tds_rate) : '', notes: b.notes || '',
     });
-    setPayModal(bill);
+    loadPos(b.supplier_id);
   };
 
-  const handlePaySubmit = async () => {
-    const bill = payModal;
-    const amt = parseFloat(payForm.amount);
-    if (!amt || amt <= 0) { showToast('Enter a valid amount', 'error'); return; }
+  const setF = (patch) => setForm(f => ({ ...f, ...patch }));
+  const setItem = (idx, patch) => setForm(f => ({ ...f, items: f.items.map((it, i) => (i === idx ? { ...it, ...patch } : it)) }));
+
+  const preview = useMemo(() => {
+    if (!form) return null;
+    const lines = form.items.map(i => { const t = r2((Number(i.quantity) || 0) * (Number(i.unit_price) || 0)); return { t, g: r2(t * (Number(i.gst_rate) || 0) / 100) }; });
+    const subtotal = r2(lines.reduce((s, l) => s + l.t, 0));
+    const gst = r2(lines.reduce((s, l) => s + l.g, 0));
+    const total = r2(subtotal + gst);
+    const tds = form.tds_applicable ? r2(subtotal * (Number(form.tds_rate) || 0) / 100) : 0;
+    return { subtotal, gst, total, tds, net: r2(total - tds), half: r2(gst / 2) };
+  }, [form]);
+
+  // The default rate for a section / payee / PAN — from the one TDS master.
+  const tdsDefault = (section, payee, pan) => {
+    const m = tdsMaster[section];
+    if (!m) return '';
+    let rate = Number(m.rate_with_pan);
+    if (section === '194C' && payee === 'individual') rate = 1;
+    if (!pan) rate = Math.max(rate * 2, Number(m.rate_without_pan) || 0, section === '194Q' ? 5 : 20);
+    return rate;
+  };
+
+  const save = async (status) => {
+    if (!form.supplier_id) { showToast('Select the supplier', 'error'); return; }
     setSubmitting(true);
+    const body = {
+      supplier_id: form.supplier_id, po_id: form.po_id || null, bill_number: form.bill_number.trim() || null,
+      reference: form.reference, bill_date: form.bill_date, payment_terms: form.payment_terms, due_date: form.due_date,
+      currency: form.currency, exchange_rate: form.exchange_rate, gst_type: form.gst_type,
+      items: form.items.map(i => ({ description: i.description, quantity: i.quantity, unit_price: i.unit_price, gst_rate: i.gst_rate })),
+      tds_applicable: form.tds_applicable, tds_section: form.tds_section, tds_rate: form.tds_rate,
+      notes: form.notes, status,
+    };
     try {
-      await api.post('/finance/payments', {
-        payment_date:     payForm.payment_date,
-        payment_type:     'outward',
-        party_id:         bill.supplier_id,
-        amount:           amt,
-        payment_method:   payForm.payment_method,
-        reference_number: payForm.reference_number,
-        notes:            payForm.notes,
-        allocations:      [{ bill_id: bill.id, amount: amt }],
-      });
-      showToast(`Payment of ${fmt(amt)} recorded for ${bill.bill_number}`);
-      setPayModal(null);
-      setViewBill(null);
+      const r = form.id ? await api.put(`/finance/bills/${form.id}`, body) : await api.post('/finance/bills', body);
+      showToast(status === 'draft' ? `Draft ${r.data.bill_number} saved` : `Bill ${r.data.bill_number} sent for approval`);
+      setForm(null);
+      if (view?.id === r.data.id) setView(r.data);
       load();
     } catch (e) {
-      showToast(e?.response?.data?.error || 'Failed to record payment', 'error');
+      showToast(errText(e, 'Could not save the bill'), 'error');
     } finally { setSubmitting(false); }
   };
 
-  const handleExport = () => {
-    const headers = ['Bill #', 'Supplier', 'Bill Date', 'Due Date', 'Taxable', 'GST', 'TDS', 'Net Payable', 'Status'];
-    const rows = filtered.map(b => [
-      b.bill_number,
-      b.supplier_name || '',
-      b.bill_date ? new Date(b.bill_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '',
-      b.due_date  ? new Date(b.due_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' })  : '',
-      parseFloat(b.subtotal    || 0).toFixed(2),
-      parseFloat(b.tax_amount  || 0).toFixed(2),
-      parseFloat(b.tds_amount  || 0).toFixed(2),
-      parseFloat(b.net_payable ?? b.total_amount ?? 0).toFixed(2),
-      b.status,
-    ]);
-    const csv = [headers, ...rows]
-      .map(r => r.map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(','))
-      .join('\n');
-    const blob = new Blob([csv], { type: 'text/csv' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url; a.download = `bills_${today()}.csv`; a.click();
-    URL.revokeObjectURL(url);
+  // ── actions ──────────────────────────────────────────────────────────────
+  const act = async (fn, okMsg, billId) => {
+    setSubmitting(true);
+    try {
+      await fn();
+      showToast(okMsg);
+      load();
+      if (billId && view?.id === billId) refreshView(billId);
+    } catch (e) {
+      showToast(errText(e, 'That did not work'), 'error');
+      return false;
+    } finally { setSubmitting(false); }
+    return true;
+  };
+  const submitBill = (b) => act(() => api.post(`/finance/bills/${b.id}/submit`), `${b.bill_number} sent for approval`, b.id);
+  const deleteBill = (b) => {
+    if (!window.confirm(`Delete bill ${b.bill_number}? It is not in the ledger yet, so nothing else changes.`)) return;
+    act(() => api.delete(`/finance/bills/${b.id}`), `${b.bill_number} deleted`).then(okd => { if (okd && view?.id === b.id) setView(null); });
+  };
+  const approve = async () => {
+    const okd = await act(() => api.post(`/finance/bills/${approveFor.bill.id}/approve`, { comment: approveFor.comment }), `${approveFor.bill.bill_number} approved and posted to Accounts Payable`, approveFor.bill.id);
+    if (okd) setApproveFor(null);
+  };
+  const reject = async () => {
+    if (!rejectFor.reason.trim()) return;
+    const okd = await act(() => api.post(`/finance/bills/${rejectFor.bill.id}/reject`, { reason: rejectFor.reason }), `${rejectFor.bill.bill_number} rejected`, rejectFor.bill.id);
+    if (okd) setRejectFor(null);
   };
 
-  const filtered = bills.filter(b => {
-    const q = search.toLowerCase();
-    const matchSearch = !q ||
-      (b.bill_number || '').toLowerCase().includes(q) ||
-      (b.supplier_name || '').toLowerCase().includes(q);
-    const matchStatus   = !statusFilter   || normalizeStatus(b.status) === statusFilter;
-    const matchSupplier = !supplierFilter || String(b.supplier_id) === String(supplierFilter);
-    return matchSearch && matchStatus && matchSupplier;
-  });
-
-  const stats = apiStats ? {
-    total:           apiStats.totalAmountYtd,
-    totalCount:      apiStats.totalBills,
-    pending:         apiStats.pendingAmount,
-    overdue:         apiStats.overdueAmount,
-    paid:            apiStats.paidMonthAmount,
-    overdueCount:    apiStats.overdueCount,
-    pendingApproval: apiStats.awaitingApproval,
-    paidMonthCount:  apiStats.paidMonthCount,
-  } : {
-    total:           bills.reduce((s, b) => s + parseFloat(b.total_amount || 0), 0),
-    totalCount:      bills.length,
-    pending:         bills.filter(b => ['pending', 'approved'].includes(normalizeStatus(b.status))).reduce((s, b) => s + parseFloat(b.balance || 0), 0),
-    overdue:         bills.filter(b => normalizeStatus(b.status) === 'overdue').reduce((s, b) => s + parseFloat(b.balance || 0), 0),
-    paid:            bills.filter(b => normalizeStatus(b.status) === 'paid').reduce((s, b) => s + parseFloat(b.total_amount || 0), 0),
-    overdueCount:    bills.filter(b => normalizeStatus(b.status) === 'overdue').length,
-    pendingApproval: bills.filter(b => normalizeStatus(b.status) === 'pending').length,
-    paidMonthCount:  bills.filter(b => normalizeStatus(b.status) === 'paid').length,
+  const openPay = (b) => {
+    setPayFor(b);
+    setPayForm({ amount: Number(b.balance || 0).toFixed(2), payment_date: today(), payment_method: 'NEFT', bank_account_id: banks.length === 1 ? String(banks[0].id) : '', reference_number: '', notes: '' });
+  };
+  const pay = async () => {
+    const amt = Number(payForm.amount);
+    if (!(amt > 0)) { showToast('Enter the amount paid', 'error'); return; }
+    if (amt > Number(payFor.balance) + 0.005) { showToast(`Only ${fmtFull(payFor.balance)} is left to pay on this bill`, 'error'); return; }
+    if (payForm.payment_method !== 'Cash' && !payForm.bank_account_id) { showToast('Choose the bank account it was paid from', 'error'); return; }
+    const okd = await act(() => api.post('/finance/payments', {
+      payment_date: payForm.payment_date, amount: amt, payment_method: payForm.payment_method,
+      bank_account_id: payForm.payment_method === 'Cash' ? null : payForm.bank_account_id,
+      reference_number: payForm.reference_number, notes: payForm.notes,
+      allocations: [{ bill_id: payFor.id, amount: amt }],
+    }), `Payment of ${fmtFull(amt)} recorded against ${payFor.bill_number}`, payFor.id);
+    if (okd) { setPayFor(null); setPayForm(null); }
   };
 
-  const fmtDate = (d) => d ? new Date(d).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—';
+  const raiseDebitNote = (b) => {
+    const next = new URLSearchParams();
+    next.set('tab', 'debit-notes'); next.set('bill', String(b.id));
+    setSp(next, { replace: false });
+  };
+
+  // ── list ─────────────────────────────────────────────────────────────────
+  const withStatus = useMemo(() => bills.map(b => ({ ...b, _st: billStatus(b) })), [bills]);
+  const base = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return withStatus.filter(b => (!q
+        || (b.bill_number || '').toLowerCase().includes(q)
+        || (b.supplier_name || '').toLowerCase().includes(q)
+        || (b.reference || '').toLowerCase().includes(q)
+        || (b.po_number || '').toLowerCase().includes(q))
+      && (!supplierFilter || String(b.supplier_id) === String(supplierFilter)));
+  }, [withStatus, search, supplierFilter]);
+  const counts = useMemo(() => base.reduce((m, b) => { m[b._st] = (m[b._st] || 0) + 1; return m; }, {}), [base]);
+  const filtered = statusFilter ? base.filter(b => b._st === statusFilter) : base;
+  const totals = filtered.reduce((t, b) => ({ total: t.total + Number(b.total_amount || 0), balance: t.balance + (isOpenBill(b) ? Number(b.balance || 0) : 0) }), { total: 0, balance: 0 });
+
+  const exportCsv = () => downloadCsv(`supplier_bills_${today()}.csv`, [
+    ['Bill #', 'Supplier', 'PO', 'Reference', 'Bill Date', 'Due Date', 'Taxable', 'CGST', 'SGST', 'IGST', 'TDS', 'Total', 'Net Payable', 'Paid', 'Balance', 'Status'],
+    ...filtered.map(b => [b.bill_number, b.supplier_name, b.po_number, b.reference, fmtDate(b.bill_date), fmtDate(b.due_date),
+      Number(b.subtotal || 0).toFixed(2), Number(b.cgst || 0).toFixed(2), Number(b.sgst || 0).toFixed(2), Number(b.igst || 0).toFixed(2),
+      Number(b.tds_amount || 0).toFixed(2), Number(b.total_amount || 0).toFixed(2), Number(b.net_payable ?? b.total_amount ?? 0).toFixed(2),
+      Number(b.paid_amount || 0).toFixed(2), Number(b.balance || 0).toFixed(2), statusLabel(b._st)]),
+  ]);
+
+  const resetFilters = () => { setSearch(''); setSupplierFilter(''); setStatusFilter(''); setDateFrom(fyParams.fyStart); setDateTo(fyParams.fyEnd); };
+  const filtersOn = search || supplierFilter || statusFilter || dateFrom !== fyParams.fyStart || dateTo !== fyParams.fyEnd;
+
+  const RowActions = ({ b }) => {
+    const st = b._st || billStatus(b);
+    return (
+      <div className="sb-row-actions">
+        {st === 'draft' && <button className="sb-action-btn" title="Submit for approval" onClick={() => submitBill(b)}><Send size={13} /></button>}
+        {st === 'pending' && <>
+          <button className="sb-action-btn sb-approve-btn" title="Approve" onClick={() => setApproveFor({ bill: b, comment: '' })}><ThumbsUp size={13} /></button>
+          <button className="sb-action-btn sb-reject-btn" title="Reject" onClick={() => setRejectFor({ bill: b, reason: '' })}><ThumbsDown size={13} /></button>
+        </>}
+        {st === 'rejected' && <button className="sb-action-btn sb-resubmit-btn" title="Re-submit for approval" onClick={() => submitBill(b)}><RotateCcw size={13} /></button>}
+        {isOpenBill(b) && <button className="sb-action-btn sb-pay-btn" title="Record payment" onClick={() => openPay(b)}><CreditCard size={13} /></button>}
+        {PRE_LEDGER.includes(st) && <button className="sb-action-btn" title="Edit" onClick={async () => { const r = await api.get(`/finance/bills/${b.id}`).catch(() => null); if (r) openEdit(r.data); }}><Pencil size={13} /></button>}
+        {PRE_LEDGER.includes(st) && <button className="sb-action-btn sb-reject-btn" title="Delete" onClick={() => deleteBill(b)}><Trash2 size={13} /></button>}
+      </div>
+    );
+  };
+
+  const vst = view ? billStatus(view) : null;
 
   return (
-    <PageShell dock={
-      <PageHero
-        icon={Building2}
-        eyebrow="Finance"
-        title="Bills & Payables"
-        actions={<>
-          <button className="plh-cta plh-cta--ghost" onClick={load} title="Refresh"><RefreshCw size={13}/></button>
-          <button className="plh-cta plh-cta--ghost" onClick={handleExport}><Download size={14}/> Export</button>
-          <button className="plh-cta" onClick={() => setDrawer('create')}>
-            <Plus size={15}/> Record Bill
-          </button>
-        </>}
-      />
-    }>
-
-      {/* Toast */}
+    <div className="sb-root">
       {toast && (
-        <div className={`sb-toast sb-toast-${toast.type}`}>
-          {toast.type === 'success' ? <CheckCircle size={14}/> : <AlertTriangle size={14}/>}
-          {toast.msg}
+        <div className={`sb-toast sb-toast-${toast.type}`} role="status">
+          {toast.type === 'success' ? <CheckCircle size={14} /> : <AlertTriangle size={14} />}{toast.msg}
         </div>
       )}
 
-
-      {/* KPI Cards */}
-      <div className="sb-stats">
-        <div className="sb-stat">
-          <div className="sb-stat-icon" style={{ background: '#ede9fe', color: '#6B3FDB' }}>
-            <FileText size={16}/>
-          </div>
-          <div>
-            <span className="sb-stat-label">Total Bills</span>
-            <span className="sb-stat-val">{fmt(stats.total)}</span>
-            <span className="sb-stat-sub">{stats.totalCount} bills this year</span>
-          </div>
-        </div>
-        <div className="sb-stat sb-stat-amber">
-          <div className="sb-stat-icon" style={{ background: '#ede9fe', color: '#6d28d9' }}>
-            <Clock size={16}/>
-          </div>
-          <div>
-            <span className="sb-stat-label">Pending Payment</span>
-            <span className="sb-stat-val">{fmt(stats.pending)}</span>
-            <span className="sb-stat-sub">{stats.pendingApproval} awaiting approval</span>
-          </div>
-        </div>
-        <div className="sb-stat sb-stat-red">
-          <div className="sb-stat-icon" style={{ background: '#fee2e2', color: '#dc2626' }}>
-            <AlertCircle size={16}/>
-          </div>
-          <div>
-            <span className="sb-stat-label">Overdue</span>
-            <span className="sb-stat-val">{fmt(stats.overdue)}</span>
-            <span className="sb-stat-sub">{stats.overdueCount} bills overdue</span>
-          </div>
-        </div>
-        <div className="sb-stat sb-stat-green">
-          <div className="sb-stat-icon" style={{ background: '#dcfce7', color: '#16a34a' }}>
-            <CheckCircle size={16}/>
-          </div>
-          <div>
-            <span className="sb-stat-label">Paid This Month</span>
-            <span className="sb-stat-val">{fmt(stats.paid)}</span>
-            <span className="sb-stat-sub">{stats.paidMonthCount} bills settled</span>
-          </div>
+      {/* Toolbar */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 14 }}>
+        <p style={{ margin: 0, color: '#6b7280', fontSize: 13 }}>
+          Record supplier invoices, approve them into Accounts Payable, and pay them. Financial year {fyParams.fy}.
+        </p>
+        <div style={{ display: 'flex', gap: 8 }}>
+          <button className="sb-btn-outline" onClick={load} title="Refresh"><RefreshCw size={13} /></button>
+          <button className="sb-btn-outline" onClick={exportCsv} disabled={!filtered.length}><Download size={13} /> Export</button>
+          <button className="sb-btn-primary" onClick={openCreate}><Plus size={14} /> Record Bill</button>
         </div>
       </div>
 
-      {/* Overdue alert */}
-      {stats.overdueCount > 0 && (
+      {/* KPIs */}
+      <div className="sb-stats">
+        <Kpi icon={FileText} tone="#6B3FDB" label="Bills this FY" value={fmt(stats?.totalAmountYtd)} sub={`${stats?.totalBills ?? 0} bills · ${stats?.draftCount ?? 0} drafts`} onClick={() => setStatusFilter('')} />
+        <Kpi icon={Clock} tone="#5b21b6" label="Awaiting approval" value={stats?.awaitingApproval ?? 0} sub="not in the ledger yet" onClick={() => setStatusFilter('pending')} />
+        <Kpi icon={CreditCard} tone="#3730a3" label="Open payables" value={fmt(stats?.pendingAmount)} sub={`${stats?.dueWeekCount ?? 0} due in 7 days · ${fmt(stats?.dueWeekAmount)}`} onClick={() => setStatusFilter('approved')} />
+        <Kpi icon={AlertCircle} tone="#dc2626" label="Overdue" value={fmt(stats?.overdueAmount)} sub={`${stats?.overdueCount ?? 0} bills past due`} onClick={() => setStatusFilter('overdue')} />
+        <Kpi icon={CheckCircle} tone="#16a34a" label="Paid this month" value={fmt(stats?.paidMonthAmount)} sub={`${stats?.paidMonthCount ?? 0} bills`} onClick={() => setStatusFilter('paid')} />
+      </div>
+
+      {(stats?.overdueCount ?? 0) > 0 && (
         <div className="sb-overdue-alert">
-          <AlertTriangle size={15}/>
-          <span>
-            <strong>{stats.overdueCount} bill{stats.overdueCount > 1 ? 's are' : ' is'} overdue</strong>
-            {' — '}{fmt(stats.overdue)} pending. Pay immediately to avoid supplier issues.
-          </span>
-          <button className="sb-alert-action" onClick={() => setStatusFilter('overdue')}>
-            View Overdue
-          </button>
+          <AlertTriangle size={15} />
+          <span><strong>{stats.overdueCount} bill{stats.overdueCount > 1 ? 's are' : ' is'} overdue</strong> — {fmtFull(stats.overdueAmount)} past due.</span>
+          <button className="sb-alert-action" onClick={() => setStatusFilter('overdue')}>View overdue</button>
         </div>
       )}
 
-      {/* Filter bar */}
+      {/* Filters */}
       <div className="sb-filter-bar">
         <div className="sb-search">
-          <Search size={14}/>
-          <input placeholder="Search bill # or supplier…"
-            value={search} onChange={e => setSearch(e.target.value)}/>
-          {search && <button className="sb-clear" onClick={() => setSearch('')}><X size={12}/></button>}
+          <Search size={14} />
+          <input placeholder="Search bill #, supplier, PO or reference…" value={search} onChange={e => setSearch(e.target.value)} />
+          {search && <button className="sb-clear" onClick={() => setSearch('')}><X size={12} /></button>}
         </div>
-
-        <select className="sb-select-filter" value={supplierFilter}
-          onChange={e => setSupplierFilter(e.target.value)}>
-          <option value="">All Suppliers</option>
+        <select className="sb-select-filter" value={supplierFilter} onChange={e => setSupplierFilter(e.target.value)} aria-label="Supplier">
+          <option value="">All suppliers</option>
           {suppliers.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
         </select>
-
-        <div className="sb-date-range">
-          <Calendar size={12}/>
-          <input type="date" value={dateFrom} onChange={e => setDateFrom(e.target.value)}/>
+        <div className="sb-date-range" title="Bill date">
+          <Calendar size={12} />
+          <input type="date" value={dateFrom} onChange={e => setDateFrom(e.target.value)} aria-label="Bill date from" />
           <span className="sb-date-sep">–</span>
-          <input type="date" value={dateTo} onChange={e => setDateTo(e.target.value)}/>
+          <input type="date" value={dateTo} onChange={e => setDateTo(e.target.value)} aria-label="Bill date to" />
         </div>
+        {filtersOn && <button className="sb-btn-outline" onClick={resetFilters}><X size={12} /> Reset</button>}
       </div>
 
-      {/* Status tabs */}
       <div className="sb-filter-tabs-row">
-        {[
-          { value: '',         label: 'All' },
-          { value: 'pending',  label: 'Pending' },
-          { value: 'approved', label: 'Approved' },
-          { value: 'overdue',  label: 'Overdue' },
-          { value: 'paid',     label: 'Paid' },
-          { value: 'rejected', label: 'Rejected' },
-        ].map(s => (
-          <button key={s.value}
-            className={`sb-filter-tab${statusFilter === s.value ? ' active' : ''}${s.value === 'overdue' && stats.overdueCount > 0 ? ' sb-tab-alert' : ''}`}
-            onClick={() => setStatusFilter(s.value)}>
-            {s.label}
-            {s.value === 'overdue' && stats.overdueCount > 0 && <span className="sb-alert-dot"/>}
-          </button>
-        ))}
+        {STATUS_TABS.map(s => {
+          const n = s.value ? (counts[s.value] || 0) : base.length;
+          return (
+            <button key={s.value} className={`sb-filter-tab${statusFilter === s.value ? ' active' : ''}${s.value === 'overdue' && n > 0 ? ' sb-tab-alert' : ''}`} onClick={() => setStatusFilter(s.value)}>
+              {s.label} <span style={{ opacity: 0.7 }}>({n})</span>
+            </button>
+          );
+        })}
       </div>
 
       {/* Table */}
       <div className="sb-table-wrap">
         {loading ? (
-          <div className="sb-loading"><div className="sb-spinner"/><p>Loading bills…</p></div>
+          <div className="sb-loading"><div className="sb-spinner" /><p>Loading bills…</p></div>
+        ) : loadError ? (
+          <div className="sb-empty"><AlertTriangle size={30} color="#dc2626" /><p>{loadError}</p><button className="sb-btn-primary" onClick={load}>Retry</button></div>
         ) : filtered.length === 0 ? (
           <div className="sb-empty">
-            <FileText size={36} color="#d1d5db"/>
-            <p>No bills found</p>
-            <button className="sb-btn-primary" onClick={() => setDrawer('create')}>
-              <Plus size={14}/> Record First Bill
-            </button>
+            <FileText size={36} color="#d1d5db" />
+            <p>{filtersOn ? 'No bills match these filters.' : 'No bills in this financial year.'}</p>
+            {filtersOn ? <button className="sb-btn-outline" onClick={resetFilters}>Clear filters</button>
+              : <button className="sb-btn-primary" onClick={openCreate}><Plus size={14} /> Record a bill</button>}
           </div>
         ) : (
           <table className="sb-table">
             <thead>
               <tr>
-                <th>Bill #</th>
-                <th>Supplier</th>
-                <th>Bill Date</th>
-                <th>Due Date</th>
-                <th className="sb-th-r">Taxable</th>
-                <th className="sb-th-r">GST</th>
-                <th className="sb-th-r">TDS</th>
-                <th className="sb-th-r">Net Payable</th>
-                <th>Status</th>
-                <th>Actions</th>
+                <th>Bill #</th><th>Supplier</th><th>Bill Date</th><th>Due Date</th>
+                <th className="sb-th-r">Taxable</th><th className="sb-th-r">GST</th><th className="sb-th-r">TDS</th>
+                <th className="sb-th-r">Total</th><th className="sb-th-r">Balance</th><th>Status</th><th>Actions</th>
               </tr>
             </thead>
             <tbody>
-              {filtered.map((bill, i) => {
-                const sc       = statusColor(normalizeStatus(bill.status));
-                const days     = daysUntilDue(bill.due_date);
-                const isOverdue = normalizeStatus(bill.status) === 'overdue';
-                const dueSoon  = days !== null && days <= 7 && days >= 0 && normalizeStatus(bill.status) !== 'paid';
-                const hasTDS   = parseFloat(bill.tds_amount ?? 0) > 0;
-                const netPay   = parseFloat(bill.net_payable ?? bill.total_amount ?? 0);
-                return (
-                  <tr key={bill.id || i}
-                    className={`sb-tr${isOverdue ? ' sb-tr-overdue' : ''}${dueSoon ? ' sb-tr-due-soon' : ''}`}>
-                    <td>
-                      <button className="sb-link" onClick={() => setViewBill(bill)}>
-                        {bill.bill_number}
-                      </button>
-                    </td>
-                    <td>
-                      <div className="sb-supplier-cell">
-                        <div className="sb-supplier-avatar">{(bill.supplier_name || 'S').charAt(0)}</div>
-                        <span>{bill.supplier_name ?? '—'}</span>
-                      </div>
-                    </td>
-                    <td className="sb-td-date">{fmtDate(bill.bill_date)}</td>
-                    <td>
-                      <div className="sb-due-cell">
-                        <span className={`sb-due-date${isOverdue ? ' sb-due-overdue' : dueSoon ? ' sb-due-soon' : ''}`}>
-                          {fmtDate(bill.due_date)}
-                        </span>
-                        {isOverdue && <span className="sb-due-badge overdue">Overdue</span>}
-                        {dueSoon    && <span className="sb-due-badge soon">Due in {days}d</span>}
-                      </div>
-                    </td>
-                    <td className="sb-td-r sb-td-sm">{fmtCell(bill.subtotal)}</td>
-                    <td className="sb-td-r sb-td-sm">{fmtCell(bill.tax_amount)}</td>
-                    <td className="sb-td-r sb-td-sm">
-                      {hasTDS ? <span className="sb-tds-val">{fmtCell(bill.tds_amount)}</span> : <span className="sb-td-nil">—</span>}
-                    </td>
-                    <td className="sb-td-r sb-td-bold">
-                      <span className={parseFloat(bill.balance ?? 0) > 0 ? 'sb-bal-pending' : 'sb-bal-clear'}>
-                        {fmtCell(netPay)}
-                      </span>
-                    </td>
-                    <td>
-                      <span className="sb-status" style={sc}>{normalizeStatus(bill.status)}</span>
-                    </td>
-                    <td>
-                      <div className="sb-row-actions">
-                        <button className="sb-action-btn" title="View" onClick={() => setViewBill(bill)}>
-                          <Eye size={13}/>
-                        </button>
-                        {normalizeStatus(bill.status) === 'pending' && (
-                          <>
-                            <button className="sb-action-btn sb-approve-btn" title="Approve"
-                              onClick={() => setApproveModal({ bill, comment: '' })}>
-                              <ThumbsUp size={13}/>
-                            </button>
-                            <button className="sb-action-btn sb-reject-btn" title="Reject"
-                              onClick={() => setRejectModal({ bill, reason: '' })}>
-                              <ThumbsDown size={13}/>
-                            </button>
-                          </>
-                        )}
-                        {normalizeStatus(bill.status) === 'approved' && (
-                          <button className="sb-action-btn sb-pay-btn" title="Record Payment"
-                            onClick={() => openPayModal(bill)}>
-                            <CreditCard size={13}/>
-                          </button>
-                        )}
-                        {normalizeStatus(bill.status) === 'rejected' && (
-                          <button className="sb-action-btn sb-resubmit-btn" title="Re-submit"
-                            onClick={() => handleResubmit(bill)}>
-                            <RotateCcw size={13}/>
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
+              {filtered.map(b => (
+                <tr key={b.id} className={`sb-tr${b._st === 'overdue' ? ' sb-tr-overdue' : ''}`} {...rowOpen(() => openView(b.id))}>
+                  <td><span className="sb-link">{b.bill_number}</span>{b.po_number && <div style={{ fontSize: 11, color: '#6b7280' }}>PO {b.po_number}</div>}</td>
+                  <td><div className="sb-supplier-cell"><div className="sb-supplier-avatar">{(b.supplier_name || 'S').charAt(0)}</div><span>{b.supplier_name || '—'}</span></div></td>
+                  <td className="sb-td-date">{fmtDate(b.bill_date)}</td>
+                  <td className={b._st === 'overdue' ? 'sb-due-overdue' : ''}>{fmtDate(b.due_date)}</td>
+                  <td className="sb-td-r sb-td-sm">{fmtCell(b.subtotal)}</td>
+                  <td className="sb-td-r sb-td-sm">{fmtCell(b.tax_amount)}</td>
+                  <td className="sb-td-r sb-td-sm">{Number(b.tds_amount) > 0 ? fmtCell(b.tds_amount) : <span className="sb-td-nil">—</span>}</td>
+                  <td className="sb-td-r">{fmtCell(b.total_amount)}</td>
+                  <td className="sb-td-r sb-td-bold">{isOpenBill(b) ? fmtCell(b.balance) : <span className="sb-td-nil">—</span>}</td>
+                  <td><span style={statusStyle(b._st)}>{statusLabel(b._st)}</span></td>
+                  <td><RowActions b={b} /></td>
+                </tr>
+              ))}
             </tbody>
+            <tfoot>
+              <tr>
+                <td colSpan={7} style={{ padding: '10px 14px', fontWeight: 700 }}>{filtered.length} bill{filtered.length !== 1 ? 's' : ''}</td>
+                <td className="sb-td-r sb-td-bold">{fmtCell(totals.total)}</td>
+                <td className="sb-td-r sb-td-bold">{fmtCell(totals.balance)}</td>
+                <td colSpan={2} />
+              </tr>
+            </tfoot>
           </table>
         )}
       </div>
 
-      {/* ── View Bill Drawer ──────────────────────────────────── */}
-      {viewBill && !drawer && !payModal && !approveModal && !rejectModal && (
-        <div className="sb-overlay" onClick={() => setViewBill(null)}>
-          <div className="sb-drawer sb-drawer-wide" onClick={e => e.stopPropagation()}>
+      {/* ── View bill ───────────────────────────────────────────────── */}
+      {view && !form && !payFor && !approveFor && !rejectFor && (
+        <div className="sb-overlay" onClick={() => setView(null)}>
+          <div className="sb-drawer sb-drawer-wide" role="dialog" aria-label={`Bill ${view.bill_number}`} onClick={e => e.stopPropagation()}>
             <div className="sb-drawer-hd">
               <div>
-                <h3 className="sb-bill-num">{viewBill.bill_number}</h3>
+                <h3 className="sb-bill-num">{view.bill_number}</h3>
                 <div className="sb-bill-meta">
-                  <span className="sb-status" style={statusColor(normalizeStatus(viewBill.status))}>
-                    {normalizeStatus(viewBill.status)}
-                  </span>
-                  <span className="sb-bill-supplier">{viewBill.supplier_name}</span>
+                  <span style={statusStyle(vst)}>{statusLabel(vst)}</span>
+                  <span className="sb-bill-supplier">{view.supplier_name}{view.supplier_gstin ? ` · GSTIN ${view.supplier_gstin}` : ''}</span>
                 </div>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <button className="sb-btn-outline" onClick={() => window.print()}><Printer size={13}/> Print</button>
-                <button className="sb-icon-btn" onClick={() => setViewBill(null)}><X size={18}/></button>
+                <button className="sb-btn-outline" onClick={() => window.print()}><Printer size={13} /> Print</button>
+                <button className="sb-icon-btn" onClick={() => setView(null)} aria-label="Close"><X size={18} /></button>
               </div>
             </div>
-
             <div className="sb-view-body">
-              {/* Amounts strip */}
+              {vst === 'rejected' && view.rejection_reason && (
+                <div className="sb-overdue-alert"><AlertTriangle size={15} /><span><strong>Rejected:</strong> {view.rejection_reason}</span></div>
+              )}
               <div className="sb-view-amounts">
-                <div className="sb-vamt-item">
-                  <span>Taxable</span>
-                  <strong>{fmtFull(viewBill.subtotal || viewBill.total_amount)}</strong>
-                </div>
-                <div className="sb-vamt-item">
-                  <span>GST</span>
-                  <strong>{fmtFull(viewBill.tax_amount || 0)}</strong>
-                </div>
-                <div className="sb-vamt-item">
-                  <span>TDS Deducted</span>
-                  <strong className={parseFloat(viewBill.tds_amount ?? 0) > 0 ? 'amber' : ''}>
-                    {parseFloat(viewBill.tds_amount ?? 0) > 0 ? fmtFull(viewBill.tds_amount) : '—'}
-                  </strong>
-                </div>
-                <div className="sb-vamt-item">
-                  <span>Net Payable</span>
-                  <strong className={normalizeStatus(viewBill.status) === 'overdue' ? 'red' : ''}>
-                    {fmtFull(viewBill.net_payable ?? viewBill.total_amount)}
-                  </strong>
-                </div>
+                <div className="sb-vamt-item"><span>Total</span><strong>{fmtFull(view.total_amount)}</strong></div>
+                <div className="sb-vamt-item"><span>TDS</span><strong className={Number(view.tds_amount) > 0 ? 'amber' : ''}>{Number(view.tds_amount) > 0 ? fmtFull(view.tds_amount) : '—'}</strong></div>
+                <div className="sb-vamt-item"><span>Paid</span><strong className="green">{fmtFull(view.paid_amount)}</strong></div>
+                <div className="sb-vamt-item"><span>Balance</span><strong className={vst === 'overdue' ? 'red' : ''}>{fmtFull(['draft', 'pending', 'rejected'].includes(vst) ? view.net_payable : view.balance)}</strong></div>
               </div>
-
-              {/* Details grid */}
               <div className="sb-view-grid">
                 <div className="sb-view-section">
-                  <h4>Bill Details</h4>
-                  <div className="sb-view-row"><span>Bill #</span><strong>{viewBill.bill_number}</strong></div>
-                  <div className="sb-view-row"><span>Supplier</span><strong>{viewBill.supplier_name}</strong></div>
-                  <div className="sb-view-row"><span>Bill Date</span><strong>{fmtDate(viewBill.bill_date)}</strong></div>
-                  <div className="sb-view-row"><span>Due Date</span>
-                    <strong className={normalizeStatus(viewBill.status) === 'overdue' ? 'red' : ''}>
-                      {fmtDate(viewBill.due_date)}
-                    </strong>
-                  </div>
-                  <div className="sb-view-row"><span>Payment Terms</span><strong>Net {viewBill.payment_terms || 30}</strong></div>
+                  <h4>Bill</h4>
+                  <Row k="Supplier invoice #" v={view.bill_number} />
+                  <Row k="Bill date" v={fmtDate(view.bill_date)} />
+                  <Row k="Due date" v={fmtDate(view.due_date)} />
+                  <Row k="Payment terms" v={view.payment_terms != null ? (Number(view.payment_terms) === 0 ? 'Due on receipt' : `Net ${view.payment_terms}`) : '—'} />
+                  <Row k="Purchase order" v={view.po_number || '—'} />
+                  <Row k="Reference" v={view.reference || '—'} />
+                  {view.currency && view.currency !== 'INR' && <Row k="Currency" v={`${view.currency} @ ₹${view.exchange_rate}`} />}
+                  <Row k="Ledger" v={view.journal_entry_id ? `Posted${view.approved_by_name ? ` · approved by ${view.approved_by_name}` : ''}` : 'Not posted (posts on approval)'} />
                 </div>
                 <div className="sb-view-section">
-                  <h4>Financial Summary</h4>
-                  <div className="sb-view-row"><span>Subtotal (Taxable)</span><strong>{fmtFull(viewBill.subtotal || viewBill.total_amount)}</strong></div>
-                  <div className="sb-view-row"><span>GST</span><strong>{fmtFull(viewBill.tax_amount || 0)}</strong></div>
-                  <div className="sb-view-row sb-row-total"><span>Gross Total</span><strong>{fmtFull(viewBill.total_amount)}</strong></div>
-                  {parseFloat(viewBill.tds_amount ?? 0) > 0 && (
-                    <div className="sb-view-row">
-                      <span>TDS ({viewBill.tds_section} @ {viewBill.tds_rate}%)</span>
-                      <strong className="amber">– {fmtFull(viewBill.tds_amount)}</strong>
-                    </div>
-                  )}
-                  <div className="sb-view-row"><span>Net Payable</span><strong>{fmtFull(viewBill.net_payable ?? viewBill.total_amount)}</strong></div>
-                  <div className="sb-view-row"><span>Paid</span><strong className="green">{fmtFull(parseFloat(viewBill.paid_amount || 0))}</strong></div>
+                  <h4>Amounts</h4>
+                  <Row k="Taxable value" v={fmtFull(view.subtotal)} />
+                  {Number(view.cgst) > 0 && <Row k="CGST" v={fmtFull(view.cgst)} />}
+                  {Number(view.sgst) > 0 && <Row k="SGST" v={fmtFull(view.sgst)} />}
+                  {Number(view.igst) > 0 && <Row k="IGST" v={fmtFull(view.igst)} />}
+                  {!(Number(view.cgst) || Number(view.sgst) || Number(view.igst)) && <Row k="GST" v={fmtFull(view.tax_amount)} />}
+                  <Row k="Gross total" v={fmtFull(view.total_amount)} strong />
+                  {Number(view.tds_amount) > 0 && <Row k={`TDS ${view.tds_section || ''} @ ${Number(view.tds_rate)}%`} v={`– ${fmtFull(view.tds_amount)}`} />}
+                  <Row k="Net payable to supplier" v={fmtFull(view.net_payable ?? view.total_amount)} strong />
                 </div>
               </div>
 
-              {/* Line items */}
-              {(viewBill.items || []).length > 0 && (
+              {(view.items || []).length > 0 && (
                 <div className="sb-view-items">
-                  <h4>Line Items</h4>
+                  <h4>Line items</h4>
                   <table className="sb-items-view-table">
-                    <thead>
-                      <tr>
-                        <th>Description</th>
-                        <th className="sb-th-r">Qty</th>
-                        <th className="sb-th-r">Unit Price</th>
-                        <th className="sb-th-r">GST %</th>
-                        <th className="sb-th-r">Taxable</th>
-                        <th className="sb-th-r">Total</th>
-                      </tr>
-                    </thead>
+                    <thead><tr><th>Description</th><th className="sb-th-r">Qty</th><th className="sb-th-r">Unit price</th><th className="sb-th-r">GST %</th><th className="sb-th-r">Total</th></tr></thead>
                     <tbody>
-                      {(viewBill.items || []).map((item, i) => (
-                        <tr key={i}>
-                          <td>{item.description}</td>
-                          <td className="sb-th-r">{item.quantity}</td>
-                          <td className="sb-th-r">{fmtFull(item.unit_price)}</td>
-                          <td className="sb-th-r">{item.gst_rate ?? item.tax_rate}%</td>
-                          <td className="sb-th-r">{fmtFull(item.taxable_amount ?? item.unit_price)}</td>
-                          <td className="sb-th-r sb-item-total">{fmtFull(item.amount)}</td>
-                        </tr>
+                      {view.items.map((it, i) => (
+                        <tr key={it.id || i}><td>{it.description}</td><td className="sb-th-r">{Number(it.quantity)}</td><td className="sb-th-r">{fmtFull(it.unit_price)}</td><td className="sb-th-r">{it.tax_rate != null ? `${Number(it.tax_rate)}%` : '—'}</td><td className="sb-th-r sb-item-total">{fmtFull(it.amount)}</td></tr>
                       ))}
                     </tbody>
                   </table>
                 </div>
               )}
 
-              {/* Actions */}
+              {((view.payments || []).length > 0 || (view.debit_notes || []).length > 0) && (
+                <div className="sb-view-items">
+                  <h4>Payments & adjustments</h4>
+                  <table className="sb-items-view-table">
+                    <thead><tr><th>Date</th><th>Document</th><th>Detail</th><th className="sb-th-r">Amount</th></tr></thead>
+                    <tbody>
+                      {(view.payments || []).map(p => (
+                        <tr key={`p${p.id}`}><td>{fmtDate(p.payment_date)}</td><td>{p.payment_number}</td><td>{p.payment_method}{p.reference_number ? ` · ${p.reference_number}` : ''}</td><td className="sb-th-r">{fmtFull(p.allocated_amount)}</td></tr>
+                      ))}
+                      {(view.debit_notes || []).map(d => (
+                        <tr key={`d${d.id}`}><td>{fmtDate(d.debit_note_date)}</td><td>{d.debit_note_number}</td><td>Debit note · {d.status}</td><td className="sb-th-r">{d.status === 'issued' ? fmtFull(d.bill_adjusted) : '—'}</td></tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {view.notes && <div style={{ fontSize: 13, color: '#4b5563' }}><strong>Notes:</strong> {view.notes}</div>}
+
               <div className="sb-view-actions">
-                {normalizeStatus(viewBill.status) === 'pending' && (
-                  <>
-                    <button className="sb-approve-full-btn"
-                      onClick={() => setApproveModal({ bill: viewBill, comment: '' })}>
-                      <ThumbsUp size={14}/> Approve Bill
-                    </button>
-                    <button className="sb-reject-full-btn"
-                      onClick={() => setRejectModal({ bill: viewBill, reason: '' })}>
-                      <ThumbsDown size={14}/> Reject
-                    </button>
-                  </>
-                )}
-                {normalizeStatus(viewBill.status) === 'approved' && parseFloat(viewBill.balance ?? 0) > 0 && (
-                  <button className="sb-pay-full-btn" onClick={() => openPayModal(viewBill)}>
-                    <CreditCard size={14}/> Record Payment
-                  </button>
-                )}
-                {normalizeStatus(viewBill.status) === 'rejected' && (
-                  <button className="sb-resubmit-full-btn" onClick={() => handleResubmit(viewBill)}>
-                    <RotateCcw size={14}/> Re-submit for Approval
-                  </button>
-                )}
-                {normalizeStatus(viewBill.status) === 'paid' && (
-                  <div className="sb-paid-badge">
-                    <CheckCircle size={16} color="#10b981"/> Bill fully paid
-                  </div>
-                )}
+                {PRE_LEDGER.includes(vst) && <button className="sb-btn-outline" onClick={() => openEdit(view)}><Pencil size={14} /> Edit</button>}
+                {vst === 'draft' && <button className="sb-btn-primary" onClick={() => submitBill(view)} disabled={submitting}><Send size={14} /> Submit for approval</button>}
+                {vst === 'pending' && <>
+                  <button className="sb-approve-full-btn" onClick={() => setApproveFor({ bill: view, comment: '' })}><ThumbsUp size={14} /> Approve</button>
+                  <button className="sb-reject-full-btn" onClick={() => setRejectFor({ bill: view, reason: '' })}><ThumbsDown size={14} /> Reject</button>
+                </>}
+                {vst === 'rejected' && <button className="sb-resubmit-full-btn" onClick={() => submitBill(view)}><RotateCcw size={14} /> Re-submit</button>}
+                {isOpenBill(view) && <button className="sb-pay-full-btn" onClick={() => openPay(view)}><CreditCard size={14} /> Record payment</button>}
+                {!PRE_LEDGER.includes(vst) && <button className="sb-btn-outline" onClick={() => { setView(null); raiseDebitNote(view); }}><FileMinus size={14} /> Raise debit note</button>}
+                {PRE_LEDGER.includes(vst) && <button className="sb-btn-outline" style={{ color: '#b91c1c' }} onClick={() => deleteBill(view)}><Trash2 size={14} /> Delete</button>}
+                {vst === 'paid' && <div className="sb-paid-badge"><CheckCircle size={16} color="#10b981" /> Fully settled</div>}
               </div>
             </div>
           </div>
         </div>
       )}
 
-      {/* ── Approve Confirmation Modal ─────────────────────────── */}
-      {approveModal && (
-        <div className="sb-overlay sb-modal-center" onClick={() => setApproveModal(null)}>
-          <div className="sb-confirm-modal" onClick={e => e.stopPropagation()}>
-            <div className="sb-confirm-hd sb-confirm-approve">
-              <ThumbsUp size={18}/>
-              <h3>Approve Bill</h3>
-            </div>
+      {/* ── Approve ─────────────────────────────────────────────────── */}
+      {approveFor && (
+        <div className="sb-overlay sb-modal-center" onClick={() => setApproveFor(null)}>
+          <div className="sb-confirm-modal" role="dialog" aria-label="Approve bill" onClick={e => e.stopPropagation()}>
+            <div className="sb-confirm-hd sb-confirm-approve"><ThumbsUp size={18} /><h3>Approve bill</h3></div>
             <div className="sb-confirm-body">
-              <p>
-                <strong>{approveModal.bill.bill_number}</strong> · {approveModal.bill.supplier_name}<br/>
-                <span className="sb-sub">Net Payable: {fmtFull(approveModal.bill.net_payable ?? approveModal.bill.total_amount)}</span>
-              </p>
-              <div className="sb-field">
-                <label>Approval Comment (optional)</label>
-                <textarea rows={2} placeholder="Add a comment…"
-                  value={approveModal.comment}
-                  onChange={e => setApproveModal(m => ({ ...m, comment: e.target.value }))}/>
-              </div>
+              <p><strong>{approveFor.bill.bill_number}</strong> · {approveFor.bill.supplier_name}<br />
+                <span className="sb-sub">Approving posts it to the ledger: expense / input GST, TDS payable, Accounts Payable {fmtFull(approveFor.bill.net_payable ?? approveFor.bill.total_amount)}.</span></p>
+              <div className="sb-field"><label>Comment (optional)</label>
+                <textarea rows={2} value={approveFor.comment} onChange={e => setApproveFor(m => ({ ...m, comment: e.target.value }))} /></div>
             </div>
             <div className="sb-confirm-footer">
-              <button className="sb-btn-outline" onClick={() => setApproveModal(null)}>Cancel</button>
-              <button className="sb-approve-full-btn" onClick={handleApprove}>
-                <ThumbsUp size={13}/> Confirm Approve
-              </button>
+              <button className="sb-btn-outline" onClick={() => setApproveFor(null)}>Cancel</button>
+              <button className="sb-approve-full-btn" onClick={approve} disabled={submitting}><ThumbsUp size={13} /> {submitting ? 'Approving…' : 'Approve & post'}</button>
             </div>
           </div>
         </div>
       )}
 
-      {/* ── Reject Confirmation Modal ──────────────────────────── */}
-      {rejectModal && (
-        <div className="sb-overlay sb-modal-center" onClick={() => setRejectModal(null)}>
-          <div className="sb-confirm-modal" onClick={e => e.stopPropagation()}>
-            <div className="sb-confirm-hd sb-confirm-reject">
-              <ThumbsDown size={18}/>
-              <h3>Reject Bill</h3>
-            </div>
+      {/* ── Reject ──────────────────────────────────────────────────── */}
+      {rejectFor && (
+        <div className="sb-overlay sb-modal-center" onClick={() => setRejectFor(null)}>
+          <div className="sb-confirm-modal" role="dialog" aria-label="Reject bill" onClick={e => e.stopPropagation()}>
+            <div className="sb-confirm-hd sb-confirm-reject"><ThumbsDown size={18} /><h3>Reject bill</h3></div>
             <div className="sb-confirm-body">
-              <p>
-                <strong>{rejectModal.bill.bill_number}</strong> · {rejectModal.bill.supplier_name}
-              </p>
-              <div className="sb-field">
-                <label>Rejection Reason *</label>
-                <textarea rows={3} placeholder="Provide a reason for rejection…"
-                  value={rejectModal.reason}
-                  onChange={e => setRejectModal(m => ({ ...m, reason: e.target.value }))}/>
-              </div>
+              <p><strong>{rejectFor.bill.bill_number}</strong> · {rejectFor.bill.supplier_name}</p>
+              <div className="sb-field"><label>Reason *</label>
+                <textarea rows={3} placeholder="What has to be fixed before this can be approved?" value={rejectFor.reason} onChange={e => setRejectFor(m => ({ ...m, reason: e.target.value }))} /></div>
             </div>
             <div className="sb-confirm-footer">
-              <button className="sb-btn-outline" onClick={() => setRejectModal(null)}>Cancel</button>
-              <button className="sb-reject-full-btn" onClick={handleReject}>
-                <ThumbsDown size={13}/> Confirm Reject
-              </button>
+              <button className="sb-btn-outline" onClick={() => setRejectFor(null)}>Cancel</button>
+              <button className="sb-reject-full-btn" onClick={reject} disabled={submitting || !rejectFor.reason.trim()}><ThumbsDown size={13} /> Reject</button>
             </div>
           </div>
         </div>
       )}
 
-      {/* ── Pay Bill Modal ────────────────────────────────────── */}
-      {payModal && (
-        <div className="sb-overlay" onClick={() => setPayModal(null)}>
-          <div className="sb-drawer" onClick={e => e.stopPropagation()}>
+      {/* ── Pay ─────────────────────────────────────────────────────── */}
+      {payFor && payForm && (
+        <div className="sb-overlay" onClick={() => setPayFor(null)}>
+          <div className="sb-drawer" role="dialog" aria-label="Record payment" onClick={e => e.stopPropagation()}>
             <div className="sb-drawer-hd">
-              <div>
-                <h3>Record Payment</h3>
-                <p className="sb-drawer-sub">
-                  {payModal.bill_number} · {payModal.supplier_name} · Net Payable {fmtFull(payModal.net_payable ?? payModal.balance ?? payModal.total_amount)}
-                </p>
-              </div>
-              <button className="sb-icon-btn" onClick={() => setPayModal(null)}><X size={18}/></button>
+              <div><h3>Record payment</h3>
+                <p className="sb-drawer-sub">{payFor.bill_number} · {payFor.supplier_name} · balance {fmtFull(payFor.balance)}</p></div>
+              <button className="sb-icon-btn" onClick={() => setPayFor(null)} aria-label="Close"><X size={18} /></button>
             </div>
             <div className="sb-form-body">
               <div className="sb-form-row">
-                <div className="sb-field">
-                  <label>Amount *</label>
-                  <input type="number" step="0.01" min="0.01"
-                    value={payForm.amount}
-                    onChange={e => setPayForm(f => ({ ...f, amount: e.target.value }))}/>
-                </div>
-                <div className="sb-field">
-                  <label>Payment Date *</label>
-                  <input type="date" value={payForm.payment_date}
-                    onChange={e => setPayForm(f => ({ ...f, payment_date: e.target.value }))}/>
-                </div>
+                <div className="sb-field"><label>Amount *</label>
+                  <input type="number" step="0.01" min="0.01" max={payFor.balance} value={payForm.amount} onChange={e => setPayForm(f => ({ ...f, amount: e.target.value }))} /></div>
+                <div className="sb-field"><label>Payment date *</label>
+                  <input type="date" max={today()} value={payForm.payment_date} onChange={e => setPayForm(f => ({ ...f, payment_date: e.target.value }))} /></div>
               </div>
               <div className="sb-form-row">
-                <div className="sb-field">
-                  <label>Payment Method</label>
-                  <select value={payForm.payment_method}
-                    onChange={e => setPayForm(f => ({ ...f, payment_method: e.target.value }))}>
+                <div className="sb-field"><label>Method *</label>
+                  <select value={payForm.payment_method} onChange={e => setPayForm(f => ({ ...f, payment_method: e.target.value }))}>
                     {PAYMENT_METHODS.map(m => <option key={m} value={m}>{m}</option>)}
-                  </select>
-                </div>
-                <div className="sb-field">
-                  <label>Reference / UTR #</label>
-                  <input value={payForm.reference_number}
-                    onChange={e => setPayForm(f => ({ ...f, reference_number: e.target.value }))}
-                    placeholder="UTR / Cheque # / Ref…"/>
-                </div>
+                  </select></div>
+                <div className="sb-field"><label>Paid from {payForm.payment_method === 'Cash' ? '' : '*'}</label>
+                  <select value={payForm.bank_account_id} disabled={payForm.payment_method === 'Cash'} onChange={e => setPayForm(f => ({ ...f, bank_account_id: e.target.value }))}>
+                    <option value="">{payForm.payment_method === 'Cash' ? 'Cash in hand' : '— Select bank account —'}</option>
+                    {banks.map(b => <option key={b.id} value={b.id}>{b.account_name}{b.bank_name ? ` · ${b.bank_name}` : ''}</option>)}
+                  </select></div>
               </div>
-              <div className="sb-field">
-                <label>Notes</label>
-                <textarea rows={2} value={payForm.notes}
-                  onChange={e => setPayForm(f => ({ ...f, notes: e.target.value }))}
-                  placeholder="Payment notes…"/>
-              </div>
+              <div className="sb-field"><label>UTR / cheque / reference</label>
+                <input value={payForm.reference_number} onChange={e => setPayForm(f => ({ ...f, reference_number: e.target.value }))} placeholder="UTR or cheque number" /></div>
+              <div className="sb-field"><label>Notes</label>
+                <textarea rows={2} value={payForm.notes} onChange={e => setPayForm(f => ({ ...f, notes: e.target.value }))} /></div>
+              <p className="sb-drawer-sub">Posts Dr Accounts Payable / Cr the bank account's ledger, and adds the bank book line used for reconciliation. For many bills at once use Payments → AP Payment Batches.</p>
               <div className="sb-form-footer">
-                <button className="sb-btn-outline" onClick={() => setPayModal(null)}>Cancel</button>
-                <button className="sb-btn-primary" onClick={handlePaySubmit} disabled={submitting}>
-                  {submitting ? 'Recording…' : 'Record Payment'}
-                </button>
+                <button className="sb-btn-outline" onClick={() => setPayFor(null)}>Cancel</button>
+                <button className="sb-btn-primary" onClick={pay} disabled={submitting}>{submitting ? 'Recording…' : 'Record payment'}</button>
               </div>
             </div>
           </div>
         </div>
       )}
 
-      {/* ── Create Bill Drawer ─────────────────────────────────── */}
-      {drawer === 'create' && (
-        <div className="sb-overlay" onClick={() => setDrawer(null)}>
-          <div className="sb-drawer" onClick={e => e.stopPropagation()}>
+      {/* ── Create / edit ───────────────────────────────────────────── */}
+      {form && (
+        <div className="sb-overlay" onClick={() => setForm(null)}>
+          <div className="sb-drawer sb-drawer-wide" role="dialog" aria-label={form.id ? 'Edit bill' : 'Record bill'} onClick={e => e.stopPropagation()}>
             <div className="sb-drawer-hd">
-              <div>
-                <h3>Record New Bill</h3>
-                <p className="sb-drawer-sub">Enter supplier invoice details</p>
-              </div>
-              <button className="sb-icon-btn" onClick={() => setDrawer(null)}><X size={18}/></button>
+              <div><h3>{form.id ? `Edit bill ${form.bill_number}` : 'Record supplier bill'}</h3>
+                <p className="sb-drawer-sub">Totals, GST and TDS are worked out from the lines; the bill posts to the ledger only when approved.</p></div>
+              <button className="sb-icon-btn" onClick={() => setForm(null)} aria-label="Close"><X size={18} /></button>
             </div>
-
             <div className="sb-form-body">
-
-              {/* Row 1 — Supplier / Bill# / Ref */}
               <div className="sb-form-row">
-                <div className="sb-field">
-                  <label>Supplier *</label>
-                  {suppliers.length > 0 ? (
-                    <select value={form.supplier_id}
-                      onChange={e => {
-                        const s = suppliers.find(x => x.id === parseInt(e.target.value));
-                        setForm(f => ({
-                          ...f,
-                          supplier_id: e.target.value,
-                          supplier_name: s?.name || '',
-                          payment_terms: s?.payment_terms || 30,
-                          due_date: addDays(f.bill_date, s?.payment_terms || 30),
-                        }));
-                      }}>
-                      <option value="">— Select Supplier —</option>
-                      {suppliers.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
-                    </select>
-                  ) : (
-                    <input value={form.supplier_name}
-                      onChange={e => setForm(f => ({ ...f, supplier_name: e.target.value }))}
-                      placeholder="Supplier name…"/>
-                  )}
-                </div>
-                <div className="sb-field">
-                  <label>Bill Number</label>
-                  <input value={form.bill_number}
-                    onChange={e => setForm(f => ({ ...f, bill_number: e.target.value }))}
-                    placeholder="Supplier's invoice #"/>
-                </div>
-                <div className="sb-field">
-                  <label>Your Reference</label>
-                  <input value={form.reference}
-                    onChange={e => setForm(f => ({ ...f, reference: e.target.value }))}
-                    placeholder="PO # or reference…"/>
-                </div>
+                <div className="sb-field"><label>Supplier *</label>
+                  <select value={form.supplier_id} onChange={e => {
+                    const s = suppliers.find(x => String(x.id) === e.target.value);
+                    const terms = s?.payment_terms != null && s.payment_terms !== '' ? parseInt(s.payment_terms, 10) || form.payment_terms : form.payment_terms;
+                    setF({ supplier_id: e.target.value, po_id: '', payment_terms: terms, due_date: addDays(form.bill_date, terms) });
+                    loadPos(e.target.value);
+                  }}>
+                    <option value="">— Select supplier —</option>
+                    {suppliers.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+                  </select></div>
+                <div className="sb-field"><label>Supplier invoice #</label>
+                  <input value={form.bill_number} onChange={e => setF({ bill_number: e.target.value })} placeholder="As printed on their invoice" /></div>
+                <div className="sb-field"><label>Against purchase order</label>
+                  <select value={form.po_id} onChange={e => setF({ po_id: e.target.value })} disabled={!form.supplier_id}>
+                    <option value="">{form.supplier_id ? (pos.length ? '— No PO (non-PO spend) —' : 'No approved POs for this supplier') : 'Select the supplier first'}</option>
+                    {pos.map(p => <option key={p.id} value={p.id}>{p.po_number} · {fmtDate(p.po_date)} · {fmt(p.total_amount)}</option>)}
+                  </select></div>
               </div>
-
-              {/* Row 2 — Dates */}
               <div className="sb-form-row">
-                <div className="sb-field">
-                  <label>Bill Date *</label>
-                  <input type="date" value={form.bill_date}
-                    onChange={e => {
-                      const d = e.target.value;
-                      setForm(f => ({ ...f, bill_date: d, due_date: addDays(d, f.payment_terms) }));
-                    }}/>
-                </div>
-                <div className="sb-field">
-                  <label>Payment Terms</label>
-                  <select value={form.payment_terms}
-                    onChange={e => {
-                      const n = parseInt(e.target.value);
-                      setForm(f => ({ ...f, payment_terms: n, due_date: addDays(f.bill_date, n) }));
-                    }}>
-                    {[0, 7, 15, 30, 45, 60, 90].map(n => (
-                      <option key={n} value={n}>{n === 0 ? 'Due on Receipt' : `Net ${n}`}</option>
-                    ))}
-                  </select>
-                </div>
-                <div className="sb-field">
-                  <label>Due Date</label>
-                  <input type="date" value={form.due_date}
-                    onChange={e => setForm(f => ({ ...f, due_date: e.target.value }))}/>
-                </div>
-                <div className="sb-field">
-                  <label>Currency</label>
-                  <select value={form.currency} onChange={e => onCurrencyChange(e.target.value)}>
+                <div className="sb-field"><label>Bill date *</label>
+                  <input type="date" value={form.bill_date} onChange={e => setF({ bill_date: e.target.value, due_date: addDays(e.target.value, Number(form.payment_terms) || 0) })} /></div>
+                <div className="sb-field"><label>Payment terms</label>
+                  <select value={form.payment_terms} onChange={e => { const n = parseInt(e.target.value, 10); setF({ payment_terms: n, due_date: addDays(form.bill_date, n) }); }}>
+                    {[...new Set([0, 7, 15, 30, 45, 60, 90, Number(form.payment_terms) || 0])].sort((a, b) => a - b).map(n => <option key={n} value={n}>{n === 0 ? 'Due on receipt' : `Net ${n}`}</option>)}
+                  </select></div>
+                <div className="sb-field"><label>Due date *</label>
+                  <input type="date" min={form.bill_date} value={form.due_date} onChange={e => setF({ due_date: e.target.value })} /></div>
+                <div className="sb-field"><label>Your reference</label>
+                  <input value={form.reference} onChange={e => setF({ reference: e.target.value })} placeholder="GRN, contract, cost centre…" /></div>
+              </div>
+              <div className="sb-form-row">
+                <div className="sb-field"><label>GST type</label>
+                  <select value={form.gst_type} onChange={e => setF({ gst_type: e.target.value })}>
+                    <option value="intra">Intra-state — CGST + SGST</option>
+                    <option value="inter">Inter-state — IGST</option>
+                  </select></div>
+                <div className="sb-field"><label>Currency</label>
+                  <select value={form.currency} onChange={e => {
+                    const code = e.target.value;
+                    const m = forexRates.find(r => r.from_currency === code);
+                    setF({ currency: code, exchange_rate: code === 'INR' ? 1 : (m ? m.rate : form.exchange_rate) });
+                  }}>
                     <option value="INR">INR — Indian Rupee</option>
-                    {forexRates.map(r => (
-                      <option key={r.from_currency} value={r.from_currency}>{r.from_currency} — {r.currency_name}</option>
-                    ))}
-                  </select>
-                </div>
+                    {forexRates.map(r => <option key={r.from_currency} value={r.from_currency}>{r.from_currency} — {r.currency_name}</option>)}
+                  </select></div>
                 {form.currency !== 'INR' && (
-                  <div className="sb-field">
-                    <label>Exchange Rate (1 {form.currency} = ₹)</label>
-                    <input type="number" step="0.0001" min="0" value={form.exchange_rate}
-                      onChange={e => setForm(f => ({ ...f, exchange_rate: e.target.value }))}/>
-                  </div>
+                  <div className="sb-field"><label>Rate (1 {form.currency} = ₹)</label>
+                    <input type="number" step="0.0001" min="0" value={form.exchange_rate} onChange={e => setF({ exchange_rate: e.target.value })} /></div>
                 )}
               </div>
 
-              {/* Line items */}
               <div className="sb-items-section">
-                <div className="sb-items-hd">
-                  <span>Line Items</span>
-                  <button type="button" className="sb-add-item" onClick={addItem}>
-                    <Plus size={12}/> Add Item
-                  </button>
-                </div>
+                <div className="sb-items-hd"><span>Line items</span>
+                  <button type="button" className="sb-add-item" onClick={() => setF({ items: [...form.items, blankItem()] })}><Plus size={12} /> Add line</button></div>
                 <table className="sb-items-table">
-                  <thead>
-                    <tr>
-                      <th style={{ width: '35%' }}>Description</th>
-                      <th style={{ width: '8%' }}>Qty</th>
-                      <th style={{ width: '14%' }}>Unit Price (₹)</th>
-                      <th style={{ width: '10%' }}>GST %</th>
-                      <th style={{ width: '13%' }}>Taxable</th>
-                      <th style={{ width: '12%' }}>Total</th>
-                      <th style={{ width: '8%' }}></th>
-                    </tr>
-                  </thead>
+                  <thead><tr><th style={{ width: '40%' }}>Description</th><th style={{ width: '10%' }}>Qty</th><th style={{ width: '16%' }}>Unit price</th><th style={{ width: '12%' }}>GST %</th><th style={{ width: '16%' }}>Total</th><th style={{ width: '6%' }} /></tr></thead>
                   <tbody>
-                    {form.items.map((item, idx) => {
-                      const c = calcItem(item);
+                    {form.items.map((it, idx) => {
+                      const t = (Number(it.quantity) || 0) * (Number(it.unit_price) || 0);
                       return (
                         <tr key={idx}>
-                          <td>
-                            <input type="text" value={item.description}
-                              onChange={e => updateItem(idx, 'description', e.target.value)}
-                              placeholder="Item description…"/>
-                          </td>
-                          <td>
-                            <input type="number" min="1" value={item.quantity}
-                              onChange={e => updateItem(idx, 'quantity', e.target.value)}/>
-                          </td>
-                          <td>
-                            <input type="number" min="0" step="0.01" value={item.unit_price}
-                              onChange={e => updateItem(idx, 'unit_price', e.target.value)}/>
-                          </td>
-                          <td>
-                            <select value={item.gst_rate}
-                              onChange={e => updateItem(idx, 'gst_rate', e.target.value)}>
-                              {GST_RATES.map(r => <option key={r} value={r}>{r}%</option>)}
-                            </select>
-                          </td>
-                          <td className="sb-td-r sb-td-sm">
-                            ₹{c.taxable_amount.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
-                          </td>
-                          <td className="sb-td-r sb-td-bold">
-                            ₹{c.amount.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
-                          </td>
-                          <td>
-                            {form.items.length > 1 && (
-                              <button type="button" className="sb-remove-item" onClick={() => removeItem(idx)}>
-                                <X size={12}/>
-                              </button>
-                            )}
-                          </td>
+                          <td><input value={it.description} onChange={e => setItem(idx, { description: e.target.value })} placeholder="What was bought" /></td>
+                          <td><input type="number" min="0" step="any" value={it.quantity} onChange={e => setItem(idx, { quantity: e.target.value })} /></td>
+                          <td><input type="number" min="0" step="0.01" value={it.unit_price} onChange={e => setItem(idx, { unit_price: e.target.value })} /></td>
+                          <td><select value={it.gst_rate} onChange={e => setItem(idx, { gst_rate: e.target.value })}>
+                            {[...new Set([...GST_RATES, Number(it.gst_rate) || 0])].map(r => <option key={r} value={r}>{r}%</option>)}
+                          </select></td>
+                          <td className="sb-td-r sb-td-bold">{fmtFull(t * (1 + (Number(it.gst_rate) || 0) / 100))}</td>
+                          <td>{form.items.length > 1 && <button type="button" className="sb-remove-item" aria-label="Remove line" onClick={() => setF({ items: form.items.filter((_, i) => i !== idx) })}><X size={12} /></button>}</td>
                         </tr>
                       );
                     })}
@@ -970,122 +680,75 @@ export default function SupplierBills() {
                 </table>
               </div>
 
-              {/* Totals */}
-              <div className="sb-totals">
-                <div className="sb-totals-box">
-                  <div className="sb-total-row">
-                    <span>Subtotal (Taxable)</span>
-                    <span>₹{totals.subtotal.toLocaleString('en-IN', { maximumFractionDigits: 0 })}</span>
-                  </div>
-                  <div className="sb-total-row">
-                    <span>GST</span>
-                    <span>₹{totals.gst.toLocaleString('en-IN', { maximumFractionDigits: 0 })}</span>
-                  </div>
-                  <div className="sb-total-row sb-total-final">
-                    <span>Gross Total</span>
-                    <span>{fmtFull(totals.total)}</span>
-                  </div>
-                  {form.tds_applicable && (
-                    <>
-                      <div className="sb-total-row sb-tds-deduct">
-                        <span>TDS Deduction</span>
-                        <span>– {fmtFull(tdsCalc)}</span>
-                      </div>
-                      <div className="sb-total-row sb-total-net">
-                        <span>Net Payable</span>
-                        <span>{fmtFull(netPayable)}</span>
-                      </div>
-                    </>
-                  )}
-                </div>
-              </div>
-
-              {/* TDS Section */}
               <div className="sb-tds-section">
-                <div className="sb-tds-hd">
-                  <span>TDS Deduction</span>
+                <div className="sb-tds-hd"><span>TDS deduction</span>
                   <label className="sb-toggle">
-                    <input type="checkbox" checked={form.tds_applicable}
-                      onChange={e => setForm(f => ({ ...f, tds_applicable: e.target.checked, tds_section: '', tds_rate: 0 }))}/>
-                    <span className="sb-toggle-slider"/>
-                    <span className="sb-toggle-label">{form.tds_applicable ? 'Applicable' : 'Not Applicable'}</span>
-                  </label>
-                </div>
-
+                    <input type="checkbox" checked={form.tds_applicable} onChange={e => setF({ tds_applicable: e.target.checked, tds_section: '', tds_rate: '' })} />
+                    <span className="sb-toggle-slider" /><span className="sb-toggle-label">{form.tds_applicable ? 'Deduct TDS' : 'No TDS'}</span>
+                  </label></div>
                 {form.tds_applicable && (
                   <div className="sb-tds-fields">
-                    <div className="sb-form-row sb-form-row-2">
-                      <div className="sb-field">
-                        <label>TDS Section</label>
-                        <select value={form.tds_section} onChange={e => handleTdsSection(e.target.value)}>
-                          <option value="">— Select Section —</option>
-                          {TDS_SECTIONS.map(s => <option key={s.code} value={s.code}>{s.label}</option>)}
-                        </select>
-                      </div>
-                      <div className="sb-field">
-                        <label>Payee Type</label>
-                        <select value={form.tds_payee_type} onChange={e => handleTdsPayeeType(e.target.value)}>
-                          <option value="company">Company / LLP / Firm</option>
-                          <option value="individual">Individual / HUF</option>
-                        </select>
-                      </div>
+                    <div className="sb-form-row">
+                      <div className="sb-field"><label>Section *</label>
+                        <select value={form.tds_section} onChange={e => setF({ tds_section: e.target.value, tds_rate: tdsDefault(e.target.value, form.tds_payee, form.pan_available) })}>
+                          <option value="">— Select section —</option>
+                          {Object.entries(tdsMaster).map(([k, v]) => <option key={k} value={k}>{k} — {v.description}</option>)}
+                        </select></div>
+                      <div className="sb-field"><label>Payee type</label>
+                        <select value={form.tds_payee} onChange={e => setF({ tds_payee: e.target.value, tds_rate: tdsDefault(form.tds_section, e.target.value, form.pan_available) })}>
+                          <option value="company">Company / firm / LLP</option><option value="individual">Individual / HUF</option>
+                        </select></div>
+                      <div className="sb-field"><label>PAN on record?</label>
+                        <select value={form.pan_available ? 'yes' : 'no'} onChange={e => { const pan = e.target.value === 'yes'; setF({ pan_available: pan, tds_rate: tdsDefault(form.tds_section, form.tds_payee, pan) }); }}>
+                          <option value="yes">Yes — normal rate</option><option value="no">No — sec 206AA higher rate</option>
+                        </select></div>
+                      <div className="sb-field"><label>Rate %</label>
+                        <input type="number" step="0.01" min="0" max="100" value={form.tds_rate} onChange={e => setF({ tds_rate: e.target.value })} /></div>
                     </div>
-                    <div className="sb-form-row sb-form-row-3">
-                      <div className="sb-field">
-                        <label>PAN Available?</label>
-                        <select value={form.pan_available ? 'yes' : 'no'}
-                          onChange={e => {
-                            const hasPan = e.target.value === 'yes';
-                            const sec = TDS_SECTIONS.find(s => s.code === form.tds_section);
-                            let rate = sec ? (form.tds_payee_type === 'individual' ? sec.ri : sec.rc) : parseFloat(form.tds_rate) || 0;
-                            if (!hasPan) rate = Math.max(rate * 2, 20);
-                            setForm(f => ({ ...f, pan_available: hasPan, tds_rate: rate }));
-                          }}>
-                          <option value="yes">Yes — Normal rate</option>
-                          <option value="no">No — Sec 206AA (2× rate, min 20%)</option>
-                        </select>
-                      </div>
-                      <div className="sb-field">
-                        <label>TDS Rate (%)</label>
-                        <input type="number" step="0.01" min="0" value={form.tds_rate}
-                          onChange={e => setForm(f => ({ ...f, tds_rate: e.target.value }))}/>
-                      </div>
-                      <div className="sb-field">
-                        <label>TDS Amount</label>
-                        <div className="sb-tds-computed">{fmtFull(tdsCalc)}</div>
-                      </div>
-                    </div>
-                    <div className="sb-tds-info">
-                      Gross: {fmtFull(totals.subtotal)} × {form.tds_rate}% = TDS {fmtFull(tdsCalc)} · Net Payable = {fmtFull(netPayable)}
-                    </div>
+                    {tdsMaster[form.tds_section]?.note && <div className="sb-tds-info">{tdsMaster[form.tds_section].note}</div>}
                   </div>
                 )}
               </div>
 
-              {/* Notes */}
-              <div className="sb-field">
-                <label>Notes</label>
-                <textarea rows={2} value={form.notes}
-                  onChange={e => setForm(f => ({ ...f, notes: e.target.value }))}
-                  placeholder="Internal notes about this bill…"/>
-              </div>
+              <div className="sb-totals"><div className="sb-totals-box">
+                <div className="sb-total-row"><span>Taxable value</span><span>{fmtFull(preview.subtotal)}</span></div>
+                {form.gst_type === 'intra'
+                  ? <><div className="sb-total-row"><span>CGST</span><span>{fmtFull(preview.half)}</span></div><div className="sb-total-row"><span>SGST</span><span>{fmtFull(preview.gst - preview.half)}</span></div></>
+                  : <div className="sb-total-row"><span>IGST</span><span>{fmtFull(preview.gst)}</span></div>}
+                <div className="sb-total-row sb-total-final"><span>Gross total</span><span>{fmtFull(preview.total)}</span></div>
+                {form.tds_applicable && <div className="sb-total-row sb-tds-deduct"><span>TDS {form.tds_section} @ {Number(form.tds_rate) || 0}%</span><span>– {fmtFull(preview.tds)}</span></div>}
+                <div className="sb-total-row sb-total-net"><span>Net payable to supplier</span><span>{fmtFull(preview.net)}</span></div>
+              </div></div>
 
-              {/* Footer */}
+              <div className="sb-field"><label>Notes</label>
+                <textarea rows={2} value={form.notes} onChange={e => setF({ notes: e.target.value })} placeholder="Internal notes" /></div>
+
               <div className="sb-form-footer">
-                <button className="sb-btn-outline" onClick={() => setDrawer(null)}>Cancel</button>
-                <button className="sb-btn-outline"
-                  onClick={() => handleSubmit('draft')} disabled={submitting}>
-                  Save Draft
-                </button>
-                <button className="sb-btn-primary"
-                  onClick={() => handleSubmit('pending')} disabled={submitting}>
-                  {submitting ? 'Saving…' : 'Submit for Approval'}
-                </button>
+                <button className="sb-btn-outline" onClick={() => setForm(null)}>Cancel</button>
+                <button className="sb-btn-outline" onClick={() => save('draft')} disabled={submitting}>Save draft</button>
+                <button className="sb-btn-primary" onClick={() => save('pending')} disabled={submitting}>{submitting ? 'Saving…' : 'Submit for approval'}</button>
               </div>
             </div>
           </div>
         </div>
       )}
-    </PageShell>
+    </div>
   );
+}
+
+function Kpi({ icon: Icon, tone, label, value, sub, onClick }) {
+  return (
+    <button type="button" className="sb-stat" onClick={onClick} style={{ textAlign: 'left', cursor: 'pointer', border: 'none', font: 'inherit' }}>
+      <div className="sb-stat-icon" style={{ background: `${tone}1a`, color: tone }}><Icon size={16} /></div>
+      <div>
+        <span className="sb-stat-label">{label}</span>
+        <span className="sb-stat-val">{value}</span>
+        <span className="sb-stat-sub">{sub}</span>
+      </div>
+    </button>
+  );
+}
+
+function Row({ k, v, strong }) {
+  return <div className={`sb-view-row${strong ? ' sb-row-total' : ''}`}><span>{k}</span><strong>{v}</strong></div>;
 }
