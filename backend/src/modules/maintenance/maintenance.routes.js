@@ -73,11 +73,19 @@ router.get('/assets', requirePermission('maintenance', 'view'), async (req, res)
 
 router.post('/assets', requirePermission('maintenance', 'add'), async (req, res) => {
   try {
-    const { asset_code, name, category, location, department, purchase_date,
+    let { asset_code } = req.body;
+    const { name, category, location, department, purchase_date,
             purchase_cost, current_value, manufacturer, model, serial_number,
             warranty_expiry, notes } = req.body;
     if (!name) return res.status(422).json({ error: 'Asset name is required' });
     const companyId = cid(req);
+    // assets_register is a view over fixed_assets (the one register, 27 Nov 26),
+    // where a code is required: give one when the form leaves it blank.
+    if (!asset_code) {
+      const { rows: [n] } = await pool.query(
+        `SELECT 'AST-' || LPAD((COALESCE(MAX(id), 0) + 1)::text, 5, '0') AS code FROM fixed_assets`);
+      asset_code = n.code;
+    }
     const { rows } = await pool.query(
       `INSERT INTO assets_register
          (asset_code, name, category, location, department, purchase_date, purchase_cost,

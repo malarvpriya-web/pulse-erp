@@ -6,11 +6,12 @@
  *   assets_register           — Maintenance's serviceable assets
  *   employee_asset_allocations— HR's laptops/SIMs issued to staff
  *
- * This is a READ-ONLY consolidation layer, not a merge: it normalises all three
- * into one register and, where the same physical unit appears in more than one
- * source (matched on serial_number), presents it as a single asset with multiple
- * facets (financial / maintenance / allocation). Nothing is migrated or written,
- * so Finance depreciation and Maintenance logging keep working untouched.
+ * 27 Nov 26: the first two ARE now one register — assets_register is a view
+ * over fixed_assets (migration 20261127000005). So the union below reads
+ * fixed_assets once (every asset carries its finance AND maintenance facets)
+ * plus HR's allocations; reading the view as well would list each asset twice.
+ * Where an allocation shares a serial number with an asset it is shown as a
+ * facet of that asset.
  *
  *   GET /assets/unified                  the merged register (source-tagged, deduped by serial)
  *   GET /assets/unified/:source/:id       lifecycle detail: acquisition→financial→maintenance→allocation→disposal
@@ -20,9 +21,10 @@
 import { Router } from 'express';
 import pool from '../../config/db.js';
 import { requirePermission } from '../../middlewares/auth.middleware.js';
+import { companyOf } from '../../shared/scope.js';
 
 const router = Router();
-const cid = (req) => req.scope?.company_id ?? null;
+const cid = (req) => companyOf(req);
 const perm = (a) => requirePermission('assets', a);
 
 // Normalised UNION across the three silos. $1 = company scope (NULL = all).
@@ -31,12 +33,6 @@ const UNIFIED_SQL = `
          serial_number, status, location, department, purchase_date,
          current_book_value AS value, warranty_expiry, NULL::text AS assigned_to, company_id
     FROM fixed_assets
-   WHERE ($1::int IS NULL OR company_id = $1)
-  UNION ALL
-  SELECT 'maintenance', id, asset_code, name, category,
-         serial_number, status, location, department, purchase_date,
-         current_value, warranty_expiry, NULL, company_id
-    FROM assets_register
    WHERE ($1::int IS NULL OR company_id = $1)
   UNION ALL
   SELECT 'hr', a.id, a.asset_tag, a.asset_name, a.asset_type,
@@ -175,7 +171,7 @@ router.get('/summary', perm('view'), async (req, res) => {
                          COUNT(*) FILTER (WHERE LOWER(status) IN ('disposed','retired','scrapped'))::int disposed
                     FROM fixed_assets WHERE ${scope}`, p),
       pool.query(`SELECT COUNT(*)::int n,
-                         COUNT(*) FILTER (WHERE LOWER(status) IN ('under_maintenance','maintenance','breakdown'))::int under_maintenance
+                         COUNT(*) FILTER (WHERE LOWER(status) IN ('under_maintenance','under-maintenance','maintenance','breakdown'))::int under_maintenance
                     FROM assets_register WHERE ${scope}`, p),
       pool.query(`SELECT COUNT(*) FILTER (WHERE return_date IS NULL)::int allocated FROM employee_asset_allocations WHERE ${scope}`, p),
     ]);
