@@ -26,6 +26,8 @@ import { Router } from 'express';
 import multer from 'multer';
 import pool from '../../shared/db.js';
 import * as drive from '../../../services/googleDrive.service.js';
+import * as esign from '../../../services/esign.service.js';
+import { LINK_TYPES, describeLink, createSigning, audit as signAudit } from '../esignCore.js';
 import { requirePermission, permissionFor } from '../../../middlewares/auth.middleware.js';
 import { companyOf } from '../../../shared/scope.js';
 
@@ -124,9 +126,14 @@ router.get('/drive-status', requirePermission('documents', 'view'), safe(async (
    LIST documents
    ══════════════════════════════════════════════════════════════════════════ */
 router.get('/', requirePermission('documents', 'view'), safe(async (req, res) => {
-  const { module_type, linked_entity_type, linked_entity_id, approval_status, limit = 100 } = req.query;
+  const { module_type, linked_entity_type, linked_entity_id, approval_status, signed_status, q: search, from, to, limit = 500 } = req.query;
   const v = await visibleTo(req, 'dm', 1);
-  let q = `SELECT dm.* FROM document_master dm WHERE dm.deleted_at IS NULL AND ${v.sql}`;
+  let q = `SELECT dm.*, ua.name AS approved_by_name, ds.status AS signing_status,
+                  (dm.local_file_path IS NOT NULL OR dm.drive_file_id IS NOT NULL OR dm.drive_link IS NOT NULL) AS has_file
+             FROM document_master dm
+             LEFT JOIN users ua ON ua.id = dm.approved_by
+             LEFT JOIN document_signings ds ON ds.id = dm.signing_id
+            WHERE dm.deleted_at IS NULL AND ${v.sql}`;
   const params = [...v.params];
   let i = params.length + 1;
 
@@ -134,9 +141,16 @@ router.get('/', requirePermission('documents', 'view'), safe(async (req, res) =>
   if (linked_entity_type)   { q += ` AND dm.linked_entity_type = $${i++}`;   params.push(linked_entity_type); }
   if (linked_entity_id)     { q += ` AND dm.linked_entity_id = $${i++}`;     params.push(parseInt(linked_entity_id)); }
   if (approval_status)      { q += ` AND dm.approval_status = $${i++}`;      params.push(approval_status); }
+  if (signed_status)        { q += ` AND dm.signed_status = $${i++}`;        params.push(signed_status); }
+  if (from)                 { q += ` AND dm.uploaded_at::date >= $${i++}::date`; params.push(from); }
+  if (to)                   { q += ` AND dm.uploaded_at::date <= $${i++}::date`; params.push(to); }
+  if (search) {
+    q += ` AND (dm.file_name ILIKE $${i} OR dm.original_file_name ILIKE $${i} OR dm.title ILIKE $${i} OR dm.uploaded_by_name ILIKE $${i})`;
+    params.push(`%${String(search).slice(0, 80)}%`); i++;
+  }
 
   q += ` ORDER BY dm.uploaded_at DESC LIMIT $${i}`;
-  params.push(parseInt(limit) || 100);
+  params.push(Math.min(parseInt(limit) || 500, 1000));
 
   const { rows } = await pool.query(q, params);
   res.json({ success: true, data: rows });
@@ -179,6 +193,18 @@ router.post('/upload', upload.single('file'), requireUploadPermission, safe(asyn
     }
   }
 
+  // A record picked from the Vault's list must exist in this company (it used
+  // to be a typed number). Other modules attach their own record types here
+  // (leave_application from Apply Leave, grn, sales_order …) — those pass as before.
+  if (linked_entity_type && LINK_TYPES[linked_entity_type]) {
+    if (!/^\d+$/.test(String(linked_entity_id || ''))) {
+      return res.status(400).json({ success: false, error: 'Choose the record to link from the list.' });
+    }
+    if (!(await describeLink(req, linked_entity_type, linked_entity_id))) {
+      return res.status(400).json({ success: false, error: 'The linked record was not found in your company.' });
+    }
+  }
+
   // Determine Drive entity label for folder organisation
   const entityLabel = linked_entity_type && linked_entity_id
     ? `${linked_entity_type}_${linked_entity_id}`
@@ -202,6 +228,12 @@ router.post('/upload', upload.single('file'), requireUploadPermission, safe(asyn
     }
   }
 
+  // Keep the file itself on the server whenever Drive did not take it.
+  // Before 26 Nov 26 the bytes were simply discarded when Drive was not
+  // configured, and every Download then answered 404.
+  const ext = (req.file.originalname.split('.').pop() || 'bin');
+  const localPath = driveResult ? null : esign.saveBuffer(req.file.buffer, ext, 'vault').relPath;
+
   // Get next revision number for this entity (within this company)
   let revision = 1;
   if (linked_entity_type && linked_entity_id) {
@@ -224,8 +256,8 @@ router.post('/upload', upload.single('file'), requireUploadPermission, safe(asyn
         revision, revision_label, supersedes_id,
         checksum_sha256, approval_status, signed_status,
         is_confidential, access_level,
-        uploaded_by, uploaded_by_name, company_id, expiry_date)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'draft','unsigned',$15,$16,$17,$18,$19,$20)
+        uploaded_by, uploaded_by_name, company_id, expiry_date, local_file_path, title)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'draft','unsigned',$15,$16,$17,$18,$19,$20,$21,$22)
      RETURNING *`,
     [
       driveResult?.file_name    || req.file.originalname,
@@ -241,13 +273,15 @@ router.post('/upload', upload.single('file'), requireUploadPermission, safe(asyn
       revision,
       revision_label || `Rev ${String.fromCharCode(64 + revision)}`,
       supersedes_id ? parseInt(supersedes_id) : null,
-      driveResult?.checksum_sha256 ?? null,
+      driveResult?.checksum_sha256 ?? esign.sha256(req.file.buffer),
       is_confidential,
-      access_level,
+      ['internal', 'restricted', 'public', 'confidential'].includes(access_level) ? access_level : 'internal',
       userId(req),
       userName(req),
       cid,
       expiry_date || null,
+      localPath,
+      (req.body.title || '').trim() || null,
     ]
   );
 
@@ -255,6 +289,7 @@ router.post('/upload', upload.single('file'), requireUploadPermission, safe(asyn
     success: true,
     data: rows[0],
     drive_stored: !!driveResult,
+    stored_on_server: !!localPath,
     drive_error:  driveError,
   });
 }));
@@ -283,6 +318,15 @@ router.get('/:id/download', requirePermission('documents', 'view'), safe(async (
     [doc.id, userId(req), userName(req), req.ip || null]
   );
 
+  if (doc.local_file_path) {
+    const buf = esign.readFile(doc.local_file_path);
+    if (buf) {
+      res.setHeader('Content-Type', doc.mime_type || 'application/octet-stream');
+      res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(doc.original_file_name || doc.file_name)}"`);
+      return res.send(buf);
+    }
+  }
+
   if (doc.drive_file_id && drive.isDriveConfigured()) {
     // Stream from Drive
     try {
@@ -301,7 +345,7 @@ router.get('/:id/download', requirePermission('documents', 'view'), safe(async (
     return res.redirect(doc.drive_link);
   }
 
-  res.status(404).json({ success: false, error: 'File not available for download — Drive not configured and no fallback URL.' });
+  res.status(404).json({ success: false, error: 'The file was not kept when this document was uploaded (Google Drive was not connected). Upload it again as a new revision.' });
 }));
 
 /* ══════════════════════════════════════════════════════════════════════════
@@ -314,9 +358,12 @@ router.post('/:id/approve', requirePermission('documents', 'approve'), safe(asyn
   if (me == null || Number(doc.uploaded_by) === Number(me)) {
     return res.status(403).json({ success: false, error: 'You cannot approve a document you uploaded.', code: 'SELF_APPROVAL' });
   }
+  if (!['draft', 'pending_approval'].includes(doc.approval_status)) {
+    return res.status(409).json({ success: false, error: `A ${doc.approval_status} document cannot be approved.` });
+  }
   const { rows } = await pool.query(
     `UPDATE document_master
-     SET approval_status='approved', approved_by=$2, approved_at=NOW(), updated_at=NOW()
+     SET approval_status='approved', approved_by=$2, approved_at=NOW(), reject_reason=NULL, updated_at=NOW()
      WHERE id=$1 AND deleted_at IS NULL AND company_id IS NOT DISTINCT FROM $3::int RETURNING *`,
     [doc.id, me, doc.company_id]
   );
@@ -330,11 +377,13 @@ router.post('/:id/approve', requirePermission('documents', 'approve'), safe(asyn
 router.post('/:id/reject', requirePermission('documents', 'approve'), safe(async (req, res) => {
   const doc = await findVisible(req, req.params.id);
   if (!doc) return notFound(res);
+  const reason = String(req.body?.reason || '').trim();
+  if (!reason) return res.status(400).json({ success: false, error: 'Give a reason for rejecting.' });
   const { rows } = await pool.query(
     `UPDATE document_master
-     SET approval_status='rejected', updated_at=NOW()
+     SET approval_status='rejected', reject_reason=$3, approved_by=NULL, approved_at=NULL, updated_at=NOW()
      WHERE id=$1 AND deleted_at IS NULL AND company_id IS NOT DISTINCT FROM $2::int RETURNING *`,
-    [doc.id, doc.company_id]
+    [doc.id, doc.company_id, reason.slice(0, 1000)]
   );
   if (!rows[0]) return notFound(res);
   res.json({ success: true, data: rows[0] });
@@ -356,6 +405,84 @@ router.patch('/:id/expiry', requirePermission('documents', 'edit'), safe(async (
   );
   if (!rows[0]) return notFound(res);
   res.json({ success: true, data: rows[0] });
+}));
+
+/* ══════════════════════════════════════════════════════════════════════════
+   EDIT details — every input on the upload form stays editable
+   ══════════════════════════════════════════════════════════════════════════ */
+router.put('/:id', requirePermission('documents', 'edit'), safe(async (req, res) => {
+  const doc = await findVisible(req, req.params.id);
+  if (!doc) return notFound(res);
+  const b = req.body || {};
+  let linkType = doc.linked_entity_type, linkId = doc.linked_entity_id;
+  if (b.linked_entity_type !== undefined) {
+    linkType = b.linked_entity_type || null;
+    linkId = linkType ? b.linked_entity_id : null;
+    if (linkType && !LINK_TYPES[linkType] && linkType !== doc.linked_entity_type) {
+      return res.status(400).json({ success: false, error: 'Choose the record type from the list.' });
+    }
+    if (linkType && LINK_TYPES[linkType]) {
+      if (!/^\d+$/.test(String(linkId || ''))) return res.status(400).json({ success: false, error: 'Choose the record to link from the list.' });
+      if (!(await describeLink(req, linkType, linkId))) return res.status(400).json({ success: false, error: 'The linked record was not found in your company.' });
+    }
+  }
+  const access = b.access_level !== undefined
+    ? (['internal', 'restricted', 'public', 'confidential'].includes(b.access_level) ? b.access_level : 'internal') : doc.access_level;
+  const { rows: [u] } = await pool.query(
+    `UPDATE document_master SET title = $2, module_type = $3, linked_entity_type = $4, linked_entity_id = $5,
+       revision_label = $6, access_level = $7, is_confidential = $8, expiry_date = $9, updated_at = NOW()
+     WHERE id = $1 AND company_id IS NOT DISTINCT FROM $10::int RETURNING *`,
+    [doc.id, b.title !== undefined ? (String(b.title).trim() || null) : doc.title,
+     b.module_type || doc.module_type, linkType, linkId != null && linkId !== '' ? parseInt(linkId, 10) : null,
+     b.revision_label !== undefined ? (String(b.revision_label).trim() || doc.revision_label) : doc.revision_label,
+     access, typeof b.is_confidential === 'boolean' ? b.is_confidential : doc.is_confidential,
+     b.expiry_date !== undefined ? (b.expiry_date || null) : doc.expiry_date, doc.company_id]);
+  res.json({ success: true, data: u });
+}));
+
+/* Uploader (or a document manager) sends a draft / rejected document for approval. */
+router.post('/:id/submit', requirePermission('documents', 'view'), safe(async (req, res) => {
+  const doc = await findVisible(req, req.params.id);
+  if (!doc) return notFound(res);
+  const mine = Number(doc.uploaded_by) === Number(userId(req));
+  if (!mine && !(await canSeeConfidential(req))) return res.status(403).json({ success: false, error: 'Only the uploader or a document manager can submit this document.' });
+  if (!['draft', 'rejected'].includes(doc.approval_status)) return res.status(409).json({ success: false, error: `A ${doc.approval_status} document cannot be submitted.` });
+  const { rows: [u] } = await pool.query(
+    `UPDATE document_master SET approval_status = 'pending_approval', reject_reason = NULL, updated_at = NOW()
+      WHERE id = $1 AND company_id IS NOT DISTINCT FROM $2::int RETURNING *`, [doc.id, doc.company_id]);
+  res.json({ success: true, data: u });
+}));
+
+/* Start an e-signature request from a Vault PDF (opens in Sign & Send to prepare). */
+router.post('/:id/send-for-signature', requirePermission('documents', 'add'), safe(async (req, res) => {
+  const doc = await findVisible(req, req.params.id);
+  if (!doc) return notFound(res);
+  if (!/pdf/i.test(doc.mime_type || '') && !/\.pdf$/i.test(doc.original_file_name || '')) {
+    return res.status(415).json({ success: false, error: 'Only a PDF can be sent for e-signature.' });
+  }
+  if (doc.signing_id) {
+    const { rows: [open] } = await pool.query(`SELECT id, status FROM document_signings WHERE id = $1`, [doc.signing_id]);
+    if (open && ['pending', 'sent'].includes(open.status)) {
+      return res.status(409).json({ success: false, error: `This document is already out for signature (request #${open.id}).`, signing_id: open.id });
+    }
+  }
+  let pdf = doc.local_file_path ? esign.readFile(doc.local_file_path) : null;
+  if (!pdf && doc.drive_file_id && drive.isDriveConfigured()) pdf = await drive.downloadFile(doc.drive_file_id).catch(() => null);
+  if (!pdf) return res.status(404).json({ success: false, error: 'The file is not available on the server.' });
+  const b = req.body || {};
+  if (!b.recipient_name?.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(b.recipient_email || ''))) {
+    return res.status(400).json({ success: false, error: 'Recipient name and a valid e-mail are required.' });
+  }
+  const signing = await createSigning(pool, req, {
+    title: b.title?.trim() || doc.title || doc.original_file_name || doc.file_name,
+    doc_type: b.doc_type || 'Other', recipient_name: b.recipient_name, recipient_email: b.recipient_email,
+    message: b.message, expiry_date: b.expiry_date,
+    linked_entity_type: doc.linked_entity_type || null, linked_entity_id: doc.linked_entity_id ?? null,
+    pdf, pdf_name: doc.original_file_name || doc.file_name,
+  });
+  await pool.query(`UPDATE document_master SET signing_id = $2, signed_status = 'pending', updated_at = NOW() WHERE id = $1`, [doc.id, signing.id]);
+  await signAudit(signing.id, 'created_from_vault', req, { document_id: doc.id });
+  res.status(201).json({ success: true, data: { id: signing.id, title: signing.title } });
 }));
 
 /* ══════════════════════════════════════════════════════════════════════════

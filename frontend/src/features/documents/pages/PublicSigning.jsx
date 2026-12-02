@@ -82,6 +82,23 @@ function AdoptModal({ signerName, onClose, onAdopt }) {
   );
 }
 
+/* Small in-page dialog (replaces browser prompt / alert — 26 Nov 26). */
+function AskDialog({ title, children, onClose, onOk, okLabel = 'OK', danger }) {
+  return (
+    <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.5)', zIndex: 10001, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+      <div style={{ background: '#fff', borderRadius: 12, padding: 22, width: 440, maxWidth: '95vw' }}>
+        <h3 style={{ margin: '0 0 12px', fontSize: 16, fontWeight: 700 }}>{title}</h3>
+        <div style={{ display: 'grid', gap: 10 }}>{children}</div>
+        <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 18 }}>
+          <button onClick={onClose} style={{ padding: '8px 16px', border: `1px solid ${BORDER}`, borderRadius: 8, background: '#fff', cursor: 'pointer', fontSize: 13 }}>Cancel</button>
+          <button onClick={onOk} style={{ padding: '8px 18px', border: 'none', borderRadius: 8, background: danger ? '#dc2626' : PURPLE, color: '#fff', fontWeight: 700, cursor: 'pointer', fontSize: 13 }}>{okLabel}</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+const askInput = { width: '100%', padding: '9px 12px', border: `1px solid ${BORDER}`, borderRadius: 8, fontSize: 13, boxSizing: 'border-box' };
+
 export default function PublicSigning() {
   const { token } = useParams();
   const [state, setState] = useState('loading'); // loading | ready | error | done | declined
@@ -96,12 +113,18 @@ export default function PublicSigning() {
   const [otpChannel, setOtpChannel] = useState('email');
   const [busy, setBusy] = useState(false);
   const [attachments, setAttachments] = useState([]);
+  const [note, setNote] = useState(null);           // { ok, text }
+  const [ask, setAsk] = useState(null);             // 'decline' | 'delegate'
+  const [askForm, setAskForm] = useState({ reason: '', name: '', email: '' });
+  const [allSigned, setAllSigned] = useState(false);
   const fileInputRef = useRef(null);
+  const say = (text, ok = false) => { setNote({ ok, text }); window.scrollTo({ top: 0, behavior: 'smooth' }); };
 
   const load = useCallback(async () => {
     try {
       const meta = await jget(`/sign/${token}`);
       setDoc(meta.data);
+      setAllSigned(!!meta.data.all_signed);
       if (meta.data.already_signed) { setState('done'); return; }
       if (meta.data.has_source) {
         const r = await fetch(`${API}/sign/${token}/source`);
@@ -138,8 +161,8 @@ export default function PublicSigning() {
 
   const sendOtp = async () => {
     setBusy(true);
-    try { const r = await jpost(`/sign/${token}/otp`, { channel: otpChannel }); setOtpSent(true); alert(r.message || 'Code sent'); }
-    catch (e) { alert(e.message); }
+    try { const r = await jpost(`/sign/${token}/otp`, { channel: otpChannel }); setOtpSent(true); say(r.message || 'Code sent', !!r.sent); }
+    catch (e) { say(e.message); }
     finally { setBusy(false); }
   };
 
@@ -162,7 +185,7 @@ export default function PublicSigning() {
       return true;
     }
     const ok = await loadRazorpay();
-    if (!ok || !window.Razorpay) { alert('Unable to load payment gateway.'); return false; }
+    if (!ok || !window.Razorpay) { say('Unable to load the payment gateway.'); return false; }
     return new Promise((resolve) => {
       const rzp = new window.Razorpay({
         key: ord.key_id, amount: ord.amount, currency: ord.currency,
@@ -178,7 +201,7 @@ export default function PublicSigning() {
             });
             setDoc(d => ({ ...d, payment_status: 'paid' }));
             resolve(true);
-          } catch (e) { alert(e.message); resolve(false); }
+          } catch (e) { say(e.message); resolve(false); }
         },
         modal: { ondismiss: () => resolve(false) },
       });
@@ -196,20 +219,21 @@ export default function PublicSigning() {
       const b = await r.json();
       if (!r.ok) throw new Error(b.error || 'Upload failed');
       setAttachments(a => [...a, b.data]);
-    } catch (err) { alert(err.message); }
+      say(`Attached ${b.data?.file_name || f.name}`, true);
+    } catch (err) { say(err.message); }
     finally { if (fileInputRef.current) fileInputRef.current.value = ''; }
   };
 
   const delegate = async () => {
-    const name = prompt('Delegate to — full name:'); if (!name) return;
-    const email = prompt('Delegate email:'); if (!email) return;
-    const reason = prompt('Reason (optional):') ?? '';
+    const { name, email, reason } = askForm;
+    if (!name.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) { say('Enter the delegate’s name and a valid e-mail.'); return; }
     setBusy(true);
     try {
-      await jpost(`/sign/${token}/delegate`, { name, email, reason });
-      alert(`Signing responsibility delegated to ${email}.`);
-      setState('declined'); // this signer's slot is now the delegate's; close this session
-    } catch (e) { alert(e.message); }
+      await jpost(`/sign/${token}/delegate`, { name: name.trim(), email: email.trim(), reason });
+      setAsk(null);
+      setErrMsg(`Signing has been handed to ${email.trim()}. They will receive their own link.`);
+      setState('delegated');
+    } catch (e) { say(e.message); }
     finally { setBusy(false); }
   };
 
@@ -223,14 +247,14 @@ export default function PublicSigning() {
     if (!signature && (doc.fields || []).some(f => f.field_type === 'signature' || f.field_type === 'initials')) {
       setShowAdopt(true); return;
     }
-    if (missingRequired()) { alert('Please complete all required fields.'); return; }
-    if (doc.require_otp && !otp) { alert('Enter the verification code sent to you.'); return; }
+    if (missingRequired()) { say('Please complete all required fields (marked on the document).'); return; }
+    if (doc.require_otp && !otp) { say(otpSent ? 'Enter the verification code sent to you.' : 'Click “Send code” and enter the verification code first.'); return; }
 
     // Payment gate — collect payment before submitting the signature
     if (doc.payment_required && doc.payment_status !== 'paid') {
       setBusy(true);
       let paid = false;
-      try { paid = await runPayment(); } catch (e) { alert(e.message); }
+      try { paid = await runPayment(); } catch (e) { say(e.message); }
       finally { setBusy(false); }
       if (!paid) return;
     }
@@ -238,36 +262,39 @@ export default function PublicSigning() {
     setBusy(true);
     try {
       const fields = (doc.fields || []).map(f => ({ id: f.id, field_type: f.field_type, value: values[f.id] ?? (f.field_type === 'checkbox' ? 'false' : '') }));
-      await jpost(`/sign/${token}/sign`, {
+      const out = await jpost(`/sign/${token}/sign`, {
         otp: otp || undefined,
         fields,
         signature_type: signature?.type || 'typed',
         signature_data: signature && signature.type !== 'typed' ? signature.value : undefined,
         typed_name: signature?.type === 'typed' ? signature.name : undefined,
       });
+      setAllSigned(!!out?.all_signed);
       setState('done');
-    } catch (e) { alert(e.message); }
+    } catch (e) { say(e.message); }
     finally { setBusy(false); }
   };
 
   const decline = async () => {
-    const reason = prompt('Reason for declining (optional):') ?? '';
     setBusy(true);
-    try { await jpost(`/sign/${token}/decline`, { reason }); setState('declined'); }
-    catch (e) { alert(e.message); }
+    try { await jpost(`/sign/${token}/decline`, { reason: askForm.reason }); setAsk(null); setState('declined'); }
+    catch (e) { say(e.message); }
     finally { setBusy(false); }
   };
 
   // ── Screens ──────────────────────────────────────────────────────────────
   if (state === 'loading') return <Centered>Loading document…</Centered>;
   if (state === 'error') return <Centered><b style={{ color: '#dc2626' }}>Unable to open</b><p style={{ color: '#6b7280' }}>{errMsg}</p></Centered>;
-  if (state === 'declined') return <Centered><b>Declined</b><p style={{ color: '#6b7280' }}>You have declined to sign this document.</p></Centered>;
+  if (state === 'declined') return <Centered><b>Declined</b><p style={{ color: '#6b7280' }}>You have declined to sign this document. The sender has been told.</p></Centered>;
+  if (state === 'delegated') return <Centered><b>Handed over</b><p style={{ color: '#6b7280' }}>{errMsg}</p></Centered>;
   if (state === 'done') return (
     <Centered>
       <div style={{ fontSize: 48 }}>✓</div>
       <b style={{ fontSize: 20 }}>Signed successfully</b>
-      <p style={{ color: '#6b7280' }}>Thank you. A copy is available below.</p>
-      <a href={`${API}/sign/${token}/signed-pdf`} style={{ marginTop: 12, background: PURPLE, color: '#fff', padding: '10px 22px', borderRadius: 8, textDecoration: 'none', fontWeight: 700 }}>Download signed PDF</a>
+      {allSigned ? (<>
+        <p style={{ color: '#6b7280' }}>Everyone has signed. Your copy is ready.</p>
+        <a href={`${API}/sign/${token}/signed-pdf`} style={{ marginTop: 12, background: PURPLE, color: '#fff', padding: '10px 22px', borderRadius: 8, textDecoration: 'none', fontWeight: 700 }}>Download signed PDF</a>
+      </>) : <p style={{ color: '#6b7280' }}>Thank you. The document is complete once the other signers have signed; open this link again then to download your copy.</p>}
     </Centered>
   );
 
@@ -308,15 +335,22 @@ export default function PublicSigning() {
             📎 Attach{attachments.length ? ` (${attachments.length})` : ''}
           </button>
           {doc.allow_delegate && (
-            <button onClick={delegate} disabled={busy} style={{ padding: '8px 12px', border: `1px solid ${BORDER}`, background: '#fff', color: '#374151', borderRadius: 8, fontWeight: 600, cursor: 'pointer', fontSize: 13 }}>Delegate</button>
+            <button onClick={() => { setAskForm({ reason: '', name: '', email: '' }); setAsk('delegate'); }} disabled={busy} style={{ padding: '8px 12px', border: `1px solid ${BORDER}`, background: '#fff', color: '#374151', borderRadius: 8, fontWeight: 600, cursor: 'pointer', fontSize: 13 }}>Delegate</button>
           )}
-          <button onClick={decline} disabled={busy} style={{ padding: '8px 14px', border: '1px solid #fecaca', background: '#fff', color: '#dc2626', borderRadius: 8, fontWeight: 600, cursor: 'pointer', fontSize: 13 }}>Decline</button>
+          <button onClick={() => { setAskForm({ reason: '', name: '', email: '' }); setAsk('decline'); }} disabled={busy} style={{ padding: '8px 14px', border: '1px solid #fecaca', background: '#fff', color: '#dc2626', borderRadius: 8, fontWeight: 600, cursor: 'pointer', fontSize: 13 }}>Decline</button>
           <button onClick={submit} disabled={busy} style={{ padding: '8px 20px', border: 'none', background: busy ? '#c4b5fd' : PURPLE, color: '#fff', borderRadius: 8, fontWeight: 700, cursor: 'pointer', fontSize: 13 }}>
             {busy ? 'Working…' : (doc.payment_required && doc.payment_status !== 'paid' ? 'Pay & Sign' : 'Finish & Sign')}
           </button>
         </div>
       </div>
 
+      {note && (
+        <div role="status" style={{ maxWidth: 800, margin: '14px auto 0', borderRadius: 10, padding: '10px 16px', fontSize: 13, display: 'flex', gap: 10,
+          background: note.ok ? '#dcfce7' : '#fee2e2', color: note.ok ? '#15803d' : '#b91c1c' }}>
+          <span style={{ flex: 1 }}>{note.text}</span>
+          <button onClick={() => setNote(null)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'inherit' }}>✕</button>
+        </div>
+      )}
       {doc.message && <div style={{ maxWidth: 800, margin: '14px auto 0', background: '#fff', border: `1px solid ${BORDER}`, borderRadius: 10, padding: '10px 16px', fontSize: 13, color: '#4c1d95' }}>{doc.message}</div>}
 
       <div style={{ padding: '20px 0' }}>
@@ -367,6 +401,19 @@ export default function PublicSigning() {
         )}
       </div>
 
+      {ask === 'decline' && (
+        <AskDialog title="Decline to sign" okLabel={busy ? 'Declining…' : 'Decline'} danger onClose={() => setAsk(null)} onOk={decline}>
+          <p style={{ margin: 0, fontSize: 13, color: '#6b7280' }}>The sender will be told you declined. This cannot be undone.</p>
+          <textarea rows={3} value={askForm.reason} onChange={e => setAskForm(f => ({ ...f, reason: e.target.value }))} placeholder="Reason (optional)" style={askInput} />
+        </AskDialog>
+      )}
+      {ask === 'delegate' && (
+        <AskDialog title="Hand signing to someone else" okLabel={busy ? 'Sending…' : 'Delegate'} onClose={() => setAsk(null)} onOk={delegate}>
+          <input value={askForm.name} onChange={e => setAskForm(f => ({ ...f, name: e.target.value }))} placeholder="Their full name" style={askInput} />
+          <input type="email" value={askForm.email} onChange={e => setAskForm(f => ({ ...f, email: e.target.value }))} placeholder="Their e-mail" style={askInput} />
+          <input value={askForm.reason} onChange={e => setAskForm(f => ({ ...f, reason: e.target.value }))} placeholder="Reason (optional)" style={askInput} />
+        </AskDialog>
+      )}
       {showAdopt && <AdoptModal signerName={doc.signer?.name} onClose={() => setShowAdopt(false)} onAdopt={adopt} />}
     </div>
   );
