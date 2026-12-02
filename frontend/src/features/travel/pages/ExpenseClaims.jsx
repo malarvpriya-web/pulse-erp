@@ -1,13 +1,14 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
-import { Plus, Search, Receipt, Link as LinkIcon, ChevronRight, AlertCircle, CheckCircle, IndianRupee } from 'lucide-react';
+import { Plus, Search, Receipt, Link as LinkIcon, ChevronRight, AlertCircle, CheckCircle, IndianRupee, Paperclip, X as XIcon } from 'lucide-react';
 import api from '@/services/api/client';
-import { PageHero, PageShell } from '@/components/pulse-ui';
+import { PageHero, PageShell, rowOpen } from '@/components/pulse-ui';
 import VocabSelect from '@/components/core/VocabSelect';
 import { useAuth } from '@/context/AuthContext';
 import { useToast } from '@/context/ToastContext';
 import { fmtDate, localDay } from '@/utils/dateFormatter';
 import { fmt } from './travelUtils';
-import { Dialog, Field, Facts, StatusBadge, ReasonDialog, DelegateDialog, LookupSelect, ErrorBox, inputStyle, sectionStyle, grid2, th, td, btn, apiError } from '../components/travelUi';
+import { Dialog, Field, Facts, StatusBadge, ReasonDialog, DelegateDialog, LookupSelect, ErrorBox, inputStyle, sectionStyle, grid2, th, td, btn, apiError,
+  PurposeBadge, TRIP_FOR_LABEL, TripFilterBar, EMPTY_FILTERS, filterParams, openStoredFile } from '../components/travelUi';
 
 /**
  * Expense Claims — THE claim record (§202), rebuilt 26 Nov 26.
@@ -37,9 +38,16 @@ const inTab = (c, t) => t === 'All' || (t === 'Draft' && c.status === 'Draft')
 const EMPTY = {
   travel_request_id: '', customer_id: '', project_id: '', site_name: '', po_number: '',
   expense_date: '', expense_type: 'Travel', expense_category: '', vendor_name: '',
-  amount: '', gst_amount: '', borne_by: 'company', bill_number: '', google_drive_link: '', remarks: '', over_policy_reason: '',
+  amount: '', gst_amount: '', borne_by: 'company', bill_number: '', bill_attachment: '', google_drive_link: '', remarks: '', over_policy_reason: '',
 };
 const toForm = (c) => Object.fromEntries(Object.keys(EMPTY).map(k => [k, c?.[k] == null ? EMPTY[k] : (k === 'expense_date' ? String(c[k]).slice(0, 10) : c[k])]));
+
+// The shared trip filter bar, mapped onto the claim list's own params
+// (expense date window; a claim on a trip is filtered by its trip's links).
+const claimParams = (f) => {
+  const { from, to, travel_type, ...rest } = filterParams(f);
+  return { ...rest, from_date: from, to_date: to };
+};
 
 function Stepper({ status }) {
   const rejected = REJECTED.includes(status);
@@ -80,16 +88,32 @@ export default function ExpenseClaims() {
   const [reject, setReject] = useState(null);    // { claim, step }
   const [verify, setVerify] = useState(null);    // accounts checklist
   const [delegateFor, setDelegateFor] = useState(null);
+  const [filters, setFilters] = useState({ ...EMPTY_FILTERS });
+  const [uploading, setUploading] = useState(false);
+
+  // Bill upload (27 Nov 26) — stored server-side, readable only by the
+  // claimant, their approvers and the travel / finance desks.
+  const uploadBill = async (file) => {
+    if (!file) return;
+    if (file.size > 5 * 1024 * 1024) { setFormErr('The bill must be under 5 MB.'); return; }
+    setUploading(true); setFormErr('');
+    try {
+      const fd = new FormData(); fd.append('file', file);
+      const { data } = await api.post('/reimbursement/claims/bill', fd, { headers: { 'Content-Type': 'multipart/form-data' } });
+      setForm(f => ({ ...f, bill_attachment: data.bill_attachment, bill_file_name: data.file_name }));
+    } catch (e) { setFormErr(apiError(e, 'Could not upload the bill')); }
+    finally { setUploading(false); }
+  };
 
   const load = useCallback(() => {
     setLoading(true); setErr('');
     Promise.all([
-      api.get('/reimbursement/claims', { params: { limit: 500 } }).then(r => r.data),
+      api.get('/reimbursement/claims', { params: { limit: 500, ...claimParams(filters) } }).then(r => r.data),
       api.get('/reimbursement/pending-for-approval').then(r => r.data).catch(() => []),
     ]).then(([c, p]) => { setClaims(Array.isArray(c) ? c : []); setMine(new Set((Array.isArray(p) ? p : []).map(x => x.id))); })
       .catch(e => { setClaims([]); setErr(apiError(e, 'Could not load claims')); })
       .finally(() => setLoading(false));
-  }, []);
+  }, [filters]);
   useEffect(() => { load(); }, [load]);
 
   // Policy preview — the same rule the server applies on save.
@@ -136,7 +160,7 @@ export default function ExpenseClaims() {
   const isOwn = (c) => user?.employee_id != null && String(c.employee_id) === String(user.employee_id);
 
   const q = search.trim().toLowerCase();
-  const filtered = useMemo(() => claims.filter(c => inTab(c, tab) && (!q || [c.claim_number, c.employee_full_name, c.employee_name, c.customer_name, c.project_number, c.expense_type, c.expense_category, c.trip_number, c.vendor_name]
+  const filtered = useMemo(() => claims.filter(c => inTab(c, tab) && (!q || [c.claim_number, c.employee_full_name, c.employee_name, c.customer_name, c.project_number, c.expense_type, c.expense_category, c.trip_number, c.vendor_name, c.trip_vendor_name, c.travel_type]
     .some(v => String(v || '').toLowerCase().includes(q)))), [claims, tab, q]);
   const pendingAmt = claims.filter(c => ['Submitted', 'Manager Approved', 'Accounts Verified', 'Mgmt Approved'].includes(c.status) && c.borne_by === 'company').reduce((s, c) => s + Number(c.total_amount || 0), 0);
   const paidAmt = claims.filter(c => c.status === 'Paid').reduce((s, c) => s + Number(c.total_amount || 0), 0);
@@ -166,22 +190,27 @@ export default function ExpenseClaims() {
         </div>
         {TABS.map(t => <button key={t} onClick={() => setTab(t)} style={{ ...btn(), padding: '6px 12px', fontSize: 12, ...(tab === t ? { background: '#6B3FDB', color: '#fff', borderColor: '#6B3FDB' } : {}) }}>{t}</button>)}
       </div>
+      <TripFilterBar value={filters} onChange={setFilters} fields={['trip_for', 'project_id', 'customer_id', 'vendor_id', 'dates']} dateLabel="Expense date" />
       <ErrorBox>{err}</ErrorBox>
       <div style={{ background: '#fff', borderRadius: 12, border: '1px solid #f0f0f4', overflowX: 'auto' }}>
         {loading ? <div style={{ padding: 40, textAlign: 'center', color: '#9ca3af' }}>Loading…</div>
           : filtered.length === 0 ? <div style={{ padding: 48, textAlign: 'center', color: '#9ca3af' }}><Receipt size={34} color="#d1d5db" /><p>No expense claims here.</p></div>
           : (
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
-              <thead><tr style={{ background: '#f9fafb' }}>{['Claim #', 'Employee', 'Expense', 'Trip / Project', 'Date', 'Total', 'Bill', 'Status', ''].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
+              <thead><tr style={{ background: '#f9fafb' }}>{['Claim #', 'Employee', 'Expense', 'Trip / Linked to', 'Date', 'Total', 'Bill', 'Status', ''].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
               <tbody>{filtered.map(c => (
-                <tr key={c.id} style={{ borderBottom: '1px solid #f3f4f6', background: mine.has(c.id) ? '#faf8ff' : undefined }}>
+                <tr key={c.id} {...rowOpen(() => openDetail(c), { borderBottom: '1px solid #f3f4f6', background: mine.has(c.id) ? '#faf8ff' : undefined })}>
                   <td style={{ ...td, fontWeight: 600, color: '#6B3FDB', whiteSpace: 'nowrap', cursor: 'pointer' }} onClick={() => openDetail(c)}>{c.claim_number}</td>
                   <td style={td}><div style={{ fontWeight: 500 }}>{c.employee_full_name || c.employee_name}</div><div style={{ fontSize: 11, color: '#9ca3af' }}>{c.department}</div></td>
                   <td style={td}><div>{c.expense_type}</div><div style={{ fontSize: 11, color: '#9ca3af' }}>{c.expense_category}{c.borne_by === 'personal' ? ' · personal' : ''}</div></td>
-                  <td style={td}>{c.trip_number && <div>{c.trip_number}</div>}{c.project_number && <div style={{ fontSize: 11, color: '#6b7280' }}>{c.project_number}</div>}{!c.trip_number && !c.project_number && '—'}</td>
+                  <td style={td}>{c.trip_number && <div>{c.trip_number} <PurposeBadge tripFor={c.trip_for} /></div>}
+                    {(c.trip_vendor_name || c.project_number || c.customer_name) && <div style={{ fontSize: 11, color: '#6b7280' }}>{[c.trip_for === 'supplier' ? c.trip_vendor_name : c.customer_name, c.project_number].filter(Boolean).join(' · ')}</div>}
+                    {!c.trip_number && !c.project_number && !c.customer_name && '—'}</td>
                   <td style={{ ...td, whiteSpace: 'nowrap' }}>{fmtDate(c.expense_date)}</td>
                   <td style={{ ...td, fontWeight: 600 }}>{fmt(c.total_amount)}{Number(c.gst_amount) > 0 && <div style={{ fontSize: 11, color: '#9ca3af', fontWeight: 400 }}>incl. GST {fmt(c.gst_amount)}</div>}</td>
-                  <td style={td}>{c.google_drive_link ? <a href={c.google_drive_link} target="_blank" rel="noopener noreferrer" style={{ color: '#6B3FDB', fontSize: 12 }}><LinkIcon size={12} /> View</a> : (c.bill_number || '—')}</td>
+                  <td style={td} onClick={e => e.stopPropagation()}>{c.bill_attachment
+                    ? <button type="button" onClick={() => openStoredFile(c.bill_attachment, m => toast.error(m))} style={{ background: 'none', border: 0, padding: 0, color: '#6B3FDB', fontSize: 12, cursor: 'pointer' }}><Paperclip size={12} /> Bill</button>
+                    : c.google_drive_link ? <a href={c.google_drive_link} target="_blank" rel="noopener noreferrer" style={{ color: '#6B3FDB', fontSize: 12 }}><LinkIcon size={12} /> View</a> : (c.bill_number || '—')}</td>
                   <td style={td}><StatusBadge status={c.status} />{c.over_policy && <div style={{ fontSize: 10, color: '#ef4444', marginTop: 3 }}><AlertCircle size={10} /> Over policy</div>}</td>
                   <td style={{ ...td, whiteSpace: 'nowrap' }}><div style={{ display: 'flex', gap: 6 }}>
                     {mine.has(c.id) && <button style={btn('small')} onClick={() => openDetail(c)}>Review</button>}
@@ -214,6 +243,7 @@ export default function ExpenseClaims() {
             ['Base', fmt(detail.amount)], ['GST', fmt(detail.gst_amount)], ['Total', fmt(detail.total_amount)],
             ['Borne by', detail.borne_by === 'personal' ? 'Personal — not reimbursed' : 'Company'],
             ['Vendor', detail.vendor_name], ['Bill #', detail.bill_number],
+            ['Trip for', TRIP_FOR_LABEL[detail.trip_for]], ['Supplier visited', detail.trip_vendor_name],
             ['Customer', detail.customer_name], ['Project', detail.project_number], ['Site', detail.site_name], ['PO', detail.po_number],
             ['Cost type', detail.cost_type], ['Policy limit', detail.policy_limit ? fmt(detail.policy_limit) : null],
             ['Over policy because', detail.over_policy ? (detail.over_policy_reason || '—') : null],
@@ -221,6 +251,7 @@ export default function ExpenseClaims() {
             ['Paid', detail.payment_date ? `${fmtDate(detail.payment_date)} · ${detail.payment_mode || ''} ${detail.payment_ref || ''} · net ${fmt(detail.net_payable)}` : null],
           ]} />
           {detail.remarks && <div style={{ marginTop: 14, padding: 12, background: '#f9fafb', borderRadius: 8, fontSize: 13 }}>{detail.remarks}</div>}
+          {detail.bill_attachment && <button type="button" onClick={() => openStoredFile(detail.bill_attachment, m => toast.error(m))} style={{ display: 'inline-flex', gap: 6, marginTop: 12, marginRight: 16, color: '#6B3FDB', fontSize: 13, fontWeight: 600, background: 'none', border: 0, padding: 0, cursor: 'pointer' }}><Paperclip size={14} /> Open the uploaded bill</button>}
           {detail.google_drive_link && <a href={detail.google_drive_link} target="_blank" rel="noopener noreferrer" style={{ display: 'inline-flex', gap: 6, marginTop: 12, color: '#6B3FDB', fontSize: 13, fontWeight: 600 }}><LinkIcon size={14} /> Open the bill</a>}
           {detail.approvals?.length > 0 && (<>
             <div style={{ ...sectionStyle, marginTop: 18 }}>Approval trail</div>
@@ -293,7 +324,16 @@ export default function ExpenseClaims() {
           {policy && !policy.rule && policy.no_rule_reason && <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 14 }}>{policy.no_rule_reason}.</div>}
           <div style={grid2}>
             <Field label="Bill / receipt number"><input value={form.bill_number || ''} onChange={e => fld('bill_number', e.target.value)} style={inputStyle} aria-label="Bill number" /></Field>
-            <Field label="Bill link (Google Drive)"><input value={form.google_drive_link || ''} onChange={e => fld('google_drive_link', e.target.value)} placeholder="https://drive.google.com/…" style={inputStyle} aria-label="Bill link" /></Field>
+            <Field label="Upload the bill" hint="PDF, JPG or PNG, under 5 MB">
+              {form.bill_attachment
+                ? <div style={{ ...inputStyle, display: 'flex', alignItems: 'center', gap: 8, background: '#f9fafb' }}>
+                    <button type="button" onClick={() => openStoredFile(form.bill_attachment, m => toast.error(m))} style={{ background: 'none', border: 0, padding: 0, color: '#6B3FDB', cursor: 'pointer', fontSize: 13, flex: 1, textAlign: 'left', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}><Paperclip size={13} /> {form.bill_file_name || 'Bill attached'}</button>
+                    <button type="button" aria-label="Remove the bill" onClick={() => setForm(f => ({ ...f, bill_attachment: '', bill_file_name: '' }))} style={{ background: 'none', border: 0, cursor: 'pointer', color: '#6b7280' }}><XIcon size={14} /></button>
+                  </div>
+                : <input type="file" accept=".pdf,.jpg,.jpeg,.png" disabled={uploading} onChange={e => uploadBill(e.target.files?.[0])} style={inputStyle} aria-label="Upload the bill" />}
+              {uploading && <div style={{ fontSize: 11, color: '#6b7280', marginTop: 4 }}>Uploading…</div>}
+            </Field>
+            <Field label="Or a bill link (Google Drive)"><input value={form.google_drive_link || ''} onChange={e => fld('google_drive_link', e.target.value)} placeholder="https://drive.google.com/…" style={inputStyle} aria-label="Bill link" /></Field>
             <Field label="Remarks" full><textarea rows={2} value={form.remarks || ''} onChange={e => fld('remarks', e.target.value)} style={{ ...inputStyle, resize: 'vertical' }} aria-label="Remarks" /></Field>
           </div>
           {form.id && REJECTED.includes(claims.find(c => c.id === form.id)?.status) && <div style={{ fontSize: 12, color: '#92400e' }}>Saving returns this claim to Draft; submit it again for a fresh approval.</div>}

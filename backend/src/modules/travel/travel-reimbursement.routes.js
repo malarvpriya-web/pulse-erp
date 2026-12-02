@@ -27,7 +27,9 @@
  * expense_claims:view, or being their reporting manager / the claim's delegate.
  */
 import express from 'express';
+import multer from 'multer';
 import pool from '../shared/db.js';
+import { uploadFile } from '../../services/StorageService.js';
 import { can, rolesOf } from '../../middlewares/auth.middleware.js';
 import { logAudit } from '../../services/AuditService.js';
 import { notifyWorkflowEvent } from '../../services/WorkflowNotificationService.js';
@@ -39,6 +41,9 @@ import { validateStatutoryProfile } from '../payroll/payrollEligibility.js';
 import { policyRuleFor, policyLimitFor, MANDATORY_REPORT_TYPES, todayLocal } from './travelAccess.js';
 import { postClaimPayment, TravelGlError } from './travelGl.service.js';
 import { resolveLinks, travelClosureBlockers } from './travel.routes.js';
+import { recalculateProjectCost } from '../projects/services/projectCostRollup.service.js';
+import { checkBudgetAlerts } from './travelBudget.service.js';
+import { consumeApproval } from '../finance/services/dailyPaymentRequest.service.js';
 
 const router = express.Router();
 const uid = req => req.user?.userId ?? req.user?.id ?? null;
@@ -206,8 +211,12 @@ router.get('/claims', async (req, res) => {
       }
     }
     if (status) { conditions.push(`ec.status=$${idx++}`); params.push(String(status)); }
-    if (project_id) { conditions.push(`ec.project_id=$${idx++}`); params.push(project_id); }
-    if (customer_id) { conditions.push(`ec.customer_id=$${idx++}`); params.push(customer_id); }
+    // A claim on a trip carries the trip's links; one without a trip carries its own.
+    if (isId(project_id)) { conditions.push(`COALESCE(ec.project_id, tr.project_id)=$${idx++}`); params.push(Number(project_id)); }
+    if (isId(customer_id)) { conditions.push(`COALESCE(ec.customer_id, tr.customer_id)=$${idx++}`); params.push(Number(customer_id)); }
+    if (isId(req.query.vendor_id)) { conditions.push(`tr.vendor_id=$${idx++}`); params.push(Number(req.query.vendor_id)); }
+    if (req.query.trip_for === 'none') conditions.push(`ec.travel_request_id IS NULL`);
+    else if (/^[a-z]+$/.test(String(req.query.trip_for || ''))) { conditions.push(`tr.trip_for=$${idx++}`); params.push(String(req.query.trip_for)); }
     if (from_date) { conditions.push(`ec.expense_date>=$${idx++}`); params.push(from_date); }
     if (to_date) { conditions.push(`ec.expense_date<=$${idx++}`); params.push(to_date); }
     const lim = Math.min(Math.max(parseInt(limit, 10) || 200, 1), 1000);
@@ -217,7 +226,7 @@ router.get('/claims', async (req, res) => {
              CONCAT(e.first_name,' ',e.last_name) AS employee_full_name,
              e.designation, e.department AS emp_department,
              COALESCE(tr.request_number, CASE WHEN tr.id IS NOT NULL THEN 'TR-' || LPAD(tr.id::text,3,'0') END) AS trip_number,
-             tr.destination AS trip_destination, tr.travel_type,
+             tr.destination AS trip_destination, tr.travel_type, tr.trip_for, tr.vendor_name AS trip_vendor_name,
              -- manager_approved_by / accounts_verified_by hold the deciding
              -- LOGIN (users.id); joining them straight to employees.id named
              -- whoever's employee number happened to match.
@@ -254,7 +263,9 @@ router.get('/claims/:id', async (req, res) => {
       LEFT JOIN users u ON u.id = eca.approver_id
       LEFT JOIN employees e ON e.id = u.employee_id
       WHERE eca.claim_id=$1 ORDER BY level`, [claim.id]);
-    res.json({ ...claim, ...(emp || {}), approvals });
+    const { rows: [trip] } = claim.travel_request_id ? await pool.query(
+      `SELECT trip_for, vendor_name AS trip_vendor_name, travel_type FROM travel_requests WHERE id = $1`, [claim.travel_request_id]) : { rows: [] };
+    res.json({ ...claim, ...(emp || {}), ...(trip || {}), approvals });
   } catch { res.status(500).json({ error: 'Could not load the claim' }); }
 });
 
@@ -274,6 +285,10 @@ async function prepareClaim(client, req, b, emp, actorId, companyId) {
   if (!b.expense_type || !String(b.expense_type).trim()) bad(400, 'expense_type is required');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(String(b.expense_date || ''))) bad(400, 'expense_date (YYYY-MM-DD) is required');
   if (String(b.expense_date) > todayLocal()) bad(400, 'The expense date cannot be in the future');
+  // An uploaded bill is the URL POST /claims/bill returned — a stored upload
+  // name, never a path into another record's files.
+  if (b.bill_attachment && !/^(\/uploads\/|https:\/\/)[^\s]+$/.test(String(b.bill_attachment))) bad(400, 'Upload the bill again');
+  if (b.bill_attachment && String(b.bill_attachment).includes('..')) bad(400, 'Upload the bill again');
 
   let tr = null;
   if (b.travel_request_id) {
@@ -439,6 +454,34 @@ router.put('/claims/:id', captureBefore('expense_claims'), async (req, res) => {
     if (err?.status) return res.status(err.status).json({ error: err.message });
     res.status(500).json({ error: 'Could not update the claim' });
   } finally { client.release(); }
+});
+
+// ── POST /reimbursement/claims/bill — upload a bill / receipt (27 Nov 26) ───
+// Bills used to be Google Drive links only. The file is stored by
+// StorageService (local disk / S3) and served only through GET /files/:name,
+// whose claim-bill rule lets the claimant, their reporting manager or the
+// claim's delegate, and the travel / finance desks of the company read it.
+// The returned URL goes into the claim's bill_attachment on create / edit.
+const billUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => cb(null, /\.(pdf|jpe?g|png)$/i.test(file.originalname || '')),
+});
+router.post('/claims/bill', (req, res) => {
+  billUpload.single('file')(req, res, async (err) => {
+    try {
+      if (err) return res.status(400).json({ error: err.code === 'LIMIT_FILE_SIZE' ? 'The bill must be under 5 MB.' : err.message });
+      if (!req.file) return res.status(400).json({ error: 'Attach the bill as a PDF, JPG or PNG (under 5 MB).' });
+      if ((await ownEmployeeId(req)) == null) return res.status(403).json({ error: NOT_LINKED });
+      const url = await uploadFile(req.file.buffer, req.file.originalname, req.file.mimetype);
+      logAudit({ userId: uid(req), module: 'reimbursement', recordId: null, recordType: 'claim_bill', action: 'upload',
+        newData: { url, name: req.file.originalname, size: req.file.size }, req });
+      res.status(201).json({ bill_attachment: url, file_name: req.file.originalname });
+    } catch (e) {
+      console.error('[reimbursement] bill upload:', e?.message);
+      res.status(500).json({ error: 'Could not upload the bill — please try again' });
+    }
+  });
 });
 
 // ── DELETE /reimbursement/claims/:id ──────────────────────────────────────────
@@ -682,6 +725,9 @@ router.put('/claims/:id/pay', async (req, res) => {
       }
     }
     const netPayable = claimTotal - advanceAdjusted;
+    // Daily Payment Request: the super admin must have approved this claim's payment.
+    await consumeApproval(client, { companyId: claim.company_id, type: 'expense_claim', sourceId: claim.id, amount: netPayable,
+      reference: String(payment_ref).trim(), userId: actorId, label: `Claim ${claim.claim_number || '#' + claim.id}` });
 
     const paid = await transition(client, claim.id, 'Mgmt Approved', {
       status: 'Paid', payment_ref: String(payment_ref).trim(), payment_date, payment_mode: String(payment_mode).trim(),
@@ -713,6 +759,22 @@ router.put('/claims/:id/pay', async (req, res) => {
     await client.query('COMMIT');
 
     notifyWorkflowEvent('paid', { module: 'ExpenseClaim', recordId: claim.id, recipientIds: [claim.employee_id] });
+    // Keep the project's cost summary current (Project 360 reads travel live;
+    // the profitability lists read the summary).
+    {
+      const { rows: [l] } = await pool.query(
+        `SELECT COALESCE($1::int, tr.project_id) AS pid FROM (SELECT 1) x LEFT JOIN travel_requests tr ON tr.id = $2::int`,
+        [claim.project_id ?? null, claim.travel_request_id ?? null]).catch(() => ({ rows: [{}] }));
+      if (l?.pid) recalculateProjectCost(l.pid).catch((e) => console.warn('[reimbursement] project cost refresh', e.message));
+    }
+    // Travel budgets: a paid claim can push a budget over its alert line.
+    {
+      const { rows: [tr] } = claim.travel_request_id
+        ? await pool.query('SELECT * FROM travel_requests WHERE id = $1', [claim.travel_request_id]).catch(() => ({ rows: [] }))
+        : { rows: [] };
+      checkBudgetAlerts(tr || { company_id: claim.company_id, from_date: String(claim.expense_date || '').slice(0, 10),
+        project_id: claim.project_id, customer_id: claim.customer_id, department: claim.department, employee_id: claim.employee_id });
+    }
     logAudit({ userId: actorId, module: 'reimbursement', recordId: claim.id,
       recordType: 'expense_claim', action: 'pay',
       newData: { payment_ref, payment_date, payment_mode, advance_adjusted: advanceAdjusted, net_payable: netPayable }, req });

@@ -1,11 +1,12 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import { Plus, Search, FileText, MapPin, Navigation, Trash2 } from 'lucide-react';
 import api from '@/services/api/client';
-import { PageHero, PageShell } from '@/components/pulse-ui';
+import { PageHero, PageShell, rowOpen } from '@/components/pulse-ui';
 import VocabSelect from '@/components/core/VocabSelect';
 import { useToast } from '@/context/ToastContext';
 import { fmtDate, localDay } from '@/utils/dateFormatter';
-import { Dialog, Field, Facts, StatusBadge, ReasonDialog, LookupSelect, ErrorBox, inputStyle, sectionStyle, grid2, th, td, btn, apiError } from '../components/travelUi';
+import { Dialog, Field, Facts, StatusBadge, ReasonDialog, LookupSelect, ErrorBox, inputStyle, sectionStyle, grid2, th, td, btn, apiError,
+  TYPE_FOR, TripFilterBar, EMPTY_FILTERS, filterParams } from '../components/travelUi';
 
 /**
  * Visit Reports — one report per customer / site visit (26 Nov 26 rebuild;
@@ -27,7 +28,7 @@ const OUTCOMES = ['Positive', 'Neutral', 'Negative', 'Order Expected', 'Issue Re
 const TABS = ['All', 'Draft', 'Submitted', 'Returned', 'Completed'];
 const EMPTY = {
   travel_request_id: '', visit_type: 'Sales Visit', visit_date: '', customer_id: '', project_id: '', opportunity_id: '',
-  service_ticket_id: '', site_name: '', location: '', gps_lat: '', gps_lng: '', purpose: '', discussion_summary: '',
+  service_ticket_id: '', vendor_id: '', site_name: '', location: '', gps_lat: '', gps_lng: '', purpose: '', discussion_summary: '',
   outcome: '', next_followup: '', next_followup_notes: '', action_items: [],
 };
 const toForm = (r) => ({ ...Object.fromEntries(Object.keys(EMPTY).map(k => [k, r?.[k] == null ? EMPTY[k] : (['visit_date', 'next_followup'].includes(k) ? String(r[k]).slice(0, 10) : r[k])])),
@@ -45,16 +46,18 @@ export default function VisitReports() {
   const [formErr, setFormErr] = useState('');
   const [saving, setSaving] = useState(false);
   const [trips, setTrips] = useState([]);
+  const [filters, setFilters] = useState({ ...EMPTY_FILTERS });
   const [detail, setDetail] = useState(null);
   const [returning, setReturning] = useState(null);
 
   const load = useCallback(() => {
     setLoading(true); setErr('');
-    Promise.all([api.get('/visit-reports').then(r => r.data), api.get('/visit-reports/summary/stats').then(r => r.data).catch(() => ({}))])
+    const { from, to, trip_for, travel_type, ...rest } = filterParams(filters);
+    Promise.all([api.get('/visit-reports', { params: { ...rest, visit_type: travel_type, from_date: from, to_date: to } }).then(r => r.data), api.get('/visit-reports/summary/stats').then(r => r.data).catch(() => ({}))])
       .then(([r, s]) => { setRows(Array.isArray(r) ? r : []); setStats(s || {}); })
       .catch(e => { setRows([]); setErr(apiError(e, 'Could not load visit reports')); })
       .finally(() => setLoading(false));
-  }, []);
+  }, [filters]);
   useEffect(() => { load(); }, [load]);
 
   const open = async (id) => {
@@ -65,6 +68,7 @@ export default function VisitReports() {
     const t = trips.find(x => String(x.id) === String(id));
     setForm(p => ({ ...p, travel_request_id: id, ...(t ? {
       customer_id: t.customer_id || p.customer_id, project_id: t.project_id || p.project_id, opportunity_id: t.opportunity_id || p.opportunity_id,
+      vendor_id: t.vendor_id || p.vendor_id,
       site_name: t.site_name || p.site_name, visit_type: t.travel_type || p.visit_type,
       visit_date: p.visit_date || String(t.from_date || '').slice(0, 10) } : {}) }));
   };
@@ -79,6 +83,7 @@ export default function VisitReports() {
   const save = async (submit) => {
     const f = form;
     if (!f.visit_type || !f.visit_date || !String(f.purpose).trim()) { setFormErr('Visit type, date and purpose are required.'); return; }
+    if (TYPE_FOR[f.visit_type] === 'supplier' && !f.vendor_id) { setFormErr('Pick the supplier visited.'); return; }
     if (f.visit_date > localDay()) { setFormErr('The visit date cannot be in the future.'); return; }
     if (submit && !String(f.discussion_summary || '').trim()) { setFormErr('Write the discussion summary before submitting.'); return; }
     setSaving(true); setFormErr('');
@@ -106,11 +111,11 @@ export default function VisitReports() {
   };
 
   const q = search.trim().toLowerCase();
-  const filtered = useMemo(() => rows.filter(r => (tab === 'All' || r.status === tab) && (!q || [r.report_number, r.customer_name, r.visited_by_name, r.purpose, r.visit_type, r.project_number, r.trip_number]
+  const filtered = useMemo(() => rows.filter(r => (tab === 'All' || r.status === tab) && (!q || [r.report_number, r.customer_name, r.vendor_name, r.visited_by_name, r.purpose, r.visit_type, r.project_number, r.trip_number]
     .some(v => String(v || '').toLowerCase().includes(q)))), [rows, tab, q]);
 
   return (
-    <PageShell dock={<PageHero icon={FileText} eyebrow="Travel" title="Visit Reports" subtitle="Write up each customer or site visit; your manager reviews it"
+    <PageShell dock={<PageHero icon={FileText} eyebrow="Travel" title="Visit Reports" subtitle="Write up each customer, site or supplier visit; your manager reviews it"
       actions={<button className="plh-cta" onClick={() => { setFormErr(''); setForm({ ...EMPTY, visit_date: localDay() }); }}><Plus size={15} /> New Report</button>} />}>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 12, marginBottom: 18 }}>
         {[['Reports', stats.total ?? 0], ['This month', stats.this_month ?? 0], ['Drafts / returned', stats.pending_reports ?? 0], ['Awaiting review', stats.awaiting_review ?? 0],
@@ -137,20 +142,21 @@ export default function VisitReports() {
         </div>
         {TABS.map(t => <button key={t} onClick={() => setTab(t)} style={{ ...btn(), padding: '6px 12px', fontSize: 12, ...(tab === t ? { background: '#6B3FDB', color: '#fff', borderColor: '#6B3FDB' } : {}) }}>{t}</button>)}
       </div>
+      <TripFilterBar value={filters} onChange={setFilters} fields={['travel_type', 'project_id', 'customer_id', 'vendor_id', 'dates']} dateLabel="Visit date" />
       <ErrorBox>{err}</ErrorBox>
       <div style={{ background: '#fff', borderRadius: 12, border: '1px solid #f0f0f4', overflowX: 'auto' }}>
         {loading ? <div style={{ padding: 40, textAlign: 'center', color: '#9ca3af' }}>Loading…</div>
           : filtered.length === 0 ? <div style={{ padding: 40, textAlign: 'center', color: '#9ca3af' }}>No visit reports.</div>
           : (
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
-              <thead><tr style={{ background: '#f9fafb' }}>{['Report #', 'Visit', 'Customer / Project', 'Visited by', 'Date', 'Outcome', 'Actions open', 'Status'].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
+              <thead><tr style={{ background: '#f9fafb' }}>{['Report #', 'Visit', 'Customer / Supplier / Project', 'Visited by', 'Date', 'Outcome', 'Actions open', 'Status'].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
               <tbody>{filtered.map(r => {
                 const open_ = (r.action_items || []).filter(a => a.status !== 'Done').length;
                 return (
-                  <tr key={r.id} onClick={() => open(r.id)} style={{ borderBottom: '1px solid #f3f4f6', cursor: 'pointer' }}>
+                  <tr key={r.id} {...rowOpen(() => open(r.id), { borderBottom: '1px solid #f3f4f6' })}>
                     <td style={{ ...td, fontWeight: 600, color: '#6B3FDB', whiteSpace: 'nowrap' }}>{r.report_number}{r.trip_number && <div style={{ fontSize: 11, color: '#9ca3af', fontWeight: 400 }}>{r.trip_number}</div>}</td>
                     <td style={td}><div>{r.visit_type}</div><div style={{ fontSize: 11, color: '#6b7280', maxWidth: 220 }}>{r.purpose}</div></td>
-                    <td style={td}>{r.customer_name || '—'}{r.project_number && <div style={{ fontSize: 11, color: '#6b7280' }}>{r.project_number}</div>}</td>
+                    <td style={td}>{r.vendor_name || r.customer_name || '—'}{r.vendor_name && <div style={{ fontSize: 11, color: '#6b7280' }}>Supplier</div>}{r.project_number && <div style={{ fontSize: 11, color: '#6b7280' }}>{r.project_number}</div>}</td>
                     <td style={td}>{r.visited_by_name}</td>
                     <td style={{ ...td, whiteSpace: 'nowrap' }}>{fmtDate(r.visit_date)}</td>
                     <td style={td}>{r.outcome || '—'}</td>
@@ -174,7 +180,7 @@ export default function VisitReports() {
           <StatusBadge status={detail.status} />
           {detail.status === 'Returned' && detail.review_remarks && <div style={{ margin: '10px 0', padding: 10, background: '#fef3c7', borderRadius: 8, fontSize: 13 }}><b>Sent back:</b> {detail.review_remarks}</div>}
           <div style={{ marginTop: 12 }}><Facts items={[
-            ['Visit type', detail.visit_type], ['Trip', detail.trip_number], ['Customer', detail.customer_name], ['Project', detail.project_number],
+            ['Visit type', detail.visit_type], ['Trip', detail.trip_number], ['Customer', detail.customer_name], ['Supplier', detail.vendor_name], ['Project', detail.project_number],
             ['Opportunity', detail.opportunity_ref], ['Site', detail.site_name], ['Location', detail.location],
             ['GPS', detail.gps_lat && detail.gps_lng ? <a href={`https://maps.google.com/?q=${detail.gps_lat},${detail.gps_lng}`} target="_blank" rel="noopener noreferrer">{Number(detail.gps_lat).toFixed(4)}, {Number(detail.gps_lng).toFixed(4)}</a> : null],
             ['Purpose', detail.purpose], ['Outcome', detail.outcome],
@@ -208,7 +214,9 @@ export default function VisitReports() {
             <Field label="Visit type" required><VocabSelect vocab="travel-types" value={form.visit_type} onChange={v => fld('visit_type', v)} selectStyle={inputStyle} /></Field>
             <Field label="Visit date" required><input type="date" max={localDay()} value={form.visit_date} onChange={e => fld('visit_date', e.target.value)} style={inputStyle} aria-label="Visit date" /></Field>
             <Field label="Outcome"><select value={form.outcome || ''} onChange={e => fld('outcome', e.target.value)} style={inputStyle} aria-label="Outcome"><option value="">— Choose —</option>{OUTCOMES.map(o => <option key={o}>{o}</option>)}</select></Field>
-            <Field label="Customer"><LookupSelect kind="customers" value={form.customer_id} onChange={v => fld('customer_id', v)} ariaLabel="Customer" /></Field>
+            {TYPE_FOR[form.visit_type] === 'supplier'
+              ? <Field label="Supplier" required><LookupSelect kind="vendors" value={form.vendor_id} onChange={v => fld('vendor_id', v)} ariaLabel="Supplier" /></Field>
+              : <Field label="Customer"><LookupSelect kind="customers" value={form.customer_id} onChange={v => fld('customer_id', v)} ariaLabel="Customer" /></Field>}
             <Field label="Project"><LookupSelect kind="projects" value={form.project_id} onChange={v => fld('project_id', v)} ariaLabel="Project" /></Field>
             <Field label="Opportunity"><LookupSelect kind="opportunities" value={form.opportunity_id} onChange={v => fld('opportunity_id', v)} ariaLabel="Opportunity" /></Field>
             <Field label="Service ticket"><LookupSelect kind="tickets" value={form.service_ticket_id} onChange={v => fld('service_ticket_id', v)} ariaLabel="Service ticket" /></Field>

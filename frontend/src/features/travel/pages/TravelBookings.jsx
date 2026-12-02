@@ -1,12 +1,13 @@
 import { useState, useEffect, useCallback } from 'react';
 import { Plus, Search, Ticket } from 'lucide-react';
 import api from '@/services/api/client';
-import { PageHero, PageShell } from '@/components/pulse-ui';
+import { PageHero, PageShell, RecordDialog, rowOpen } from '@/components/pulse-ui';
 import { useAuth } from '@/context/AuthContext';
 import { useToast } from '@/context/ToastContext';
 import { fmtDate } from '@/utils/dateFormatter';
 import { fmt } from './travelUtils';
-import { Dialog, Field, StatusBadge, ReasonDialog, LookupSelect, ErrorBox, inputStyle, sectionStyle, grid2, th, td, btn, apiError } from '../components/travelUi';
+import { Dialog, Field, StatusBadge, ReasonDialog, LookupSelect, ErrorBox, inputStyle, sectionStyle, grid2, th, td, btn, apiError,
+  PurposeBadge, linkedText, TripFilterBar, EMPTY_FILTERS, filterParams } from '../components/travelUi';
 
 /**
  * Bookings — tickets and hotels, booked by the TRAVEL DESK (admin) against an
@@ -21,6 +22,7 @@ const TYPES = ['Flight', 'Train', 'Bus', 'Cab', 'Hotel', 'Other'];
 const EMPTY = { travel_request_id: '', booking_type: 'Train', airline_train: '', booking_ref: '', amount: '', from_date: '', to_date: '', notes: '' };
 
 export default function TravelBookings() {
+  const [openRow, setOpenRow] = useState(null);
   const toast = useToast();
   const { hasAnyRole } = useAuth();
   const isDesk = hasAnyRole('admin', 'super_admin');
@@ -34,16 +36,19 @@ export default function TravelBookings() {
   const [formErr, setFormErr] = useState('');
   const [saving, setSaving] = useState(false);
   const [cancelFor, setCancelFor] = useState(null);
+  const [filters, setFilters] = useState({ ...EMPTY_FILTERS });
+  const [status, setStatus] = useState('All');
+  const [bType, setBType] = useState('All');
 
   const load = useCallback(() => {
     setLoading(true); setErr('');
     Promise.all([
-      api.get('/travel/bookings').then(r => r.data),
+      api.get('/travel/bookings', { params: { status: status === 'All' ? undefined : status, booking_type: bType === 'All' ? undefined : bType, ...filterParams(filters) } }).then(r => r.data),
       isDesk ? api.get('/travel/bookings/queue').then(r => r.data) : Promise.resolve([]),
     ]).then(([b, q]) => { setRows(Array.isArray(b) ? b : []); setQueue(Array.isArray(q) ? q : []); })
       .catch(e => setErr(apiError(e, 'Could not load bookings')))
       .finally(() => setLoading(false));
-  }, [isDesk]);
+  }, [isDesk, status, bType, filters]);
   useEffect(() => { load(); }, [load]);
 
   const fld = (k, v) => setForm(p => ({ ...p, [k]: v }));
@@ -75,7 +80,7 @@ export default function TravelBookings() {
   };
 
   const q = search.trim().toLowerCase();
-  const filtered = rows.filter(b => !q || [b.request_number, b.destination, b.employee_name, b.booking_ref, b.airline_train, b.booking_type]
+  const filtered = rows.filter(b => !q || [b.request_number, b.destination, b.employee_name, b.booking_ref, b.airline_train, b.booking_type, b.project_number, b.customer_name, b.vendor_name]
     .some(v => String(v || '').toLowerCase().includes(q)));
 
   return (
@@ -90,7 +95,7 @@ export default function TravelBookings() {
           <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
             <thead><tr>{['Trip #', 'Traveller', 'Destination', 'Dates', 'Mode', 'Hotel', ''].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
             <tbody>{queue.map(t => (
-              <tr key={t.id} style={{ borderTop: '1px solid #f3f4f6' }}>
+              <tr key={t.id} {...rowOpen(() => setOpenRow({ title: `Trip ${t.request_number || ''}`, rec: t }), { borderTop: '1px solid #f3f4f6' })}>
                 <td style={{ ...td, fontWeight: 600, color: '#6B3FDB' }}>{t.request_number}</td>
                 <td style={td}>{t.employee_name}</td><td style={td}>{t.destination}</td>
                 <td style={{ ...td, whiteSpace: 'nowrap' }}>{fmtDate(t.from_date)} → {fmtDate(t.to_date)}</td>
@@ -102,20 +107,30 @@ export default function TravelBookings() {
         </div>
       )}
 
-      <div style={{ position: 'relative', marginBottom: 14, maxWidth: 420 }}>
-        <Search size={14} style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: '#9ca3af' }} />
-        <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search trip, traveller, reference…" aria-label="Search bookings" style={{ ...inputStyle, paddingLeft: 32 }} />
+      <div style={{ display: 'flex', gap: 10, marginBottom: 12, flexWrap: 'wrap', alignItems: 'center' }}>
+        <div style={{ position: 'relative', flex: 1, minWidth: 220 }}>
+          <Search size={14} style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: '#9ca3af' }} />
+          <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search trip, traveller, reference, project…" aria-label="Search bookings" style={{ ...inputStyle, paddingLeft: 32 }} />
+        </div>
+        <select value={status} onChange={e => setStatus(e.target.value)} style={{ ...inputStyle, width: 160 }} aria-label="Booking status">
+          {['All', 'Confirmed', 'Cancelled'].map(s => <option key={s} value={s}>{s === 'All' ? 'All statuses' : s}</option>)}
+        </select>
+        <select value={bType} onChange={e => setBType(e.target.value)} style={{ ...inputStyle, width: 160 }} aria-label="Booking type">
+          {['All', ...TYPES].map(s => <option key={s} value={s}>{s === 'All' ? 'All booking types' : s}</option>)}
+        </select>
       </div>
+      <TripFilterBar value={filters} onChange={setFilters} dateLabel="Trip dates" />
       <div style={{ background: '#fff', borderRadius: 12, border: '1px solid #f0f0f4', overflowX: 'auto' }}>
         {loading ? <div style={{ padding: 40, textAlign: 'center', color: '#9ca3af' }}>Loading…</div>
           : filtered.length === 0 ? <div style={{ padding: 40, textAlign: 'center', color: '#9ca3af' }}>No bookings yet.</div>
           : (
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
-              <thead><tr style={{ background: '#f9fafb' }}>{['Trip #', 'Traveller', 'What', 'Carrier / Hotel', 'Reference', 'Dates', 'Cost', 'Status', ''].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
+              <thead><tr style={{ background: '#f9fafb' }}>{['Trip #', 'Traveller', 'For / Linked to', 'What', 'Carrier / Hotel', 'Reference', 'Dates', 'Cost', 'Status', ''].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
               <tbody>{filtered.map(b => (
-                <tr key={b.id} style={{ borderBottom: '1px solid #f3f4f6' }}>
+                <tr key={b.id} {...rowOpen(() => setOpenRow({ title: `Booking · ${b.request_number || ''}`, rec: b }), { borderBottom: '1px solid #f3f4f6' })}>
                   <td style={{ ...td, fontWeight: 600, color: '#6B3FDB', whiteSpace: 'nowrap' }}>{b.request_number || '—'}</td>
                   <td style={td}>{b.employee_name || '—'}</td>
+                  <td style={{ ...td, fontSize: 12 }}><PurposeBadge tripFor={b.trip_for} /><div style={{ marginTop: 3 }}>{linkedText(b) || '—'}</div></td>
                   <td style={td}>{b.booking_type || b.mode || '—'}</td>
                   <td style={td}>{b.airline_train || '—'}</td>
                   <td style={td}>{b.booking_ref || '—'}</td>
@@ -163,6 +178,7 @@ export default function TravelBookings() {
         onCancel={() => setCancelFor(null)} onConfirm={async (reason) => {
           await api.post(`/travel/bookings/${cancelFor.id}/cancel`, { reason }); toast.success('Booking cancelled'); setCancelFor(null); load();
         }} />}
+      {openRow && <RecordDialog title={openRow.title} subtitle={openRow.rec.employee_name} record={openRow.rec} onClose={() => setOpenRow(null)} />}
     </PageShell>
   );
 }

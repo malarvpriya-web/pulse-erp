@@ -4,21 +4,24 @@ import { BarChart, Bar, LineChart, Line, PieChart, Pie, Cell, XAxis, YAxis, Cart
 import { TrendingUp, Plane, IndianRupee, Users, BarChart3 } from 'lucide-react';
 import { fmt } from './travelUtils';
 import useDashboardFilters from '@/hooks/useDashboardFilters';
-import { DashboardFilterBar, PageHero, PageShell } from '@/components/pulse-ui';
+import { DashboardFilterBar, PageHero, PageShell, RecordDialog, rowOpen } from '@/components/pulse-ui';
+import { TRIP_FOR } from '../components/travelUi';
 
 const COLORS = ['#6366f1','#10b981','#7c5cf0','#ef4444','#8b5cf6','#3b82f6'];
 
 export default function TravelAnalytics() {
+  const [openRow, setOpenRow] = useState(null);
   const [trend,   setTrend]   = useState([]);
   const [deptData,setDeptData]= useState([]);
   const [stats,   setStats]   = useState({});
   const [topTravelers, setTopTravelers] = useState([]);
   const [loading, setLoading] = useState(false);
   const [departments, setDepartments] = useState([]);
+  const [byPurpose, setByPurpose] = useState([]);
 
   const filters = useDashboardFilters({
     defaultPeriod: 'last6m',
-    dimensions: { department: 'all' },
+    dimensions: { department: 'all', trip_for: 'all' },
     storageKey: 'travel-analytics',
   });
   const { params } = filters;
@@ -39,12 +42,14 @@ export default function TravelAnalytics() {
       api.get('/travel/analytics/department', { params }),
       api.get('/travel/analytics/stats', { params }),
       api.get('/travel/analytics/travelers', { params }),
-    ]).then(([tRes, dRes, sRes, tvRes]) => {
+      api.get('/travel/analytics/by-purpose', { params }),
+    ]).then(([tRes, dRes, sRes, tvRes, pRes]) => {
       if (cancelled) return;
       setTrend(tRes.status==='fulfilled'       ? (Array.isArray(tRes.value?.data)  ? tRes.value.data  : []) : []);
       setDeptData(dRes.status==='fulfilled'    ? (Array.isArray(dRes.value?.data)  ? dRes.value.data  : []) : []);
       setStats(sRes.status==='fulfilled'       ? (sRes.value?.data || {})           : {});
       setTopTravelers(tvRes.status==='fulfilled'? (Array.isArray(tvRes.value?.data) ? tvRes.value.data : []) : []);
+      setByPurpose(pRes.status==='fulfilled'    ? (Array.isArray(pRes.value?.data)  ? pRes.value.data  : []) : []);
     }).finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
   }, [params]);
@@ -76,10 +81,15 @@ export default function TravelAnalytics() {
           label: 'Department',
           allLabel: 'All Departments',
           options: departments.map(d => ({ value: d, label: d })),
+        }, {
+          key: 'trip_for',
+          label: 'Travelling for',
+          allLabel: 'All purposes',
+          options: TRIP_FOR.map(t => ({ value: t.key, label: t.label })),
         }]}
       />
 
-      <div style={{ display:'grid', gridTemplateColumns:'repeat(4,1fr)', gap:16, marginBottom:24 }}>
+      <div style={{ display:'grid', gridTemplateColumns:'repeat(auto-fit, minmax(180px, 1fr))', gap:16, marginBottom:24 }}>
         {kpis.map(k => (
           <div key={k.label} style={{ background:'#fff', borderRadius:12, padding:20, border:'1px solid #f0f0f4' }}>
             <div style={{ display:'flex', justifyContent:'space-between' }}>
@@ -129,6 +139,24 @@ export default function TravelAnalytics() {
         </div>
       </div>
 
+      <div style={{ background:'#fff', borderRadius:12, border:'1px solid #f0f0f4', padding:20, marginBottom:20 }}>
+        <h2 style={{ fontSize:15, fontWeight:600, color:'#1f2937', margin:'0 0 16px' }}>Spend by purpose</h2>
+        {loading ? <div style={{ height:160, display:'flex', alignItems:'center', justifyContent:'center', color:'#9ca3af' }}>Loading...</div> :
+         byPurpose.length === 0 ? <div style={{ height:120, display:'flex', alignItems:'center', justifyContent:'center', color:'#9ca3af', fontSize:13 }}>No data yet</div> : (
+          <ResponsiveContainer width="100%" height={Math.max(160, byPurpose.length * 44)}>
+            <BarChart data={byPurpose} layout="vertical" margin={{ left: 20 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke="#f0f0f4"/>
+              <XAxis type="number" tickFormatter={v => fmt(v)} tick={{ fontSize:11 }}/>
+              <YAxis type="category" dataKey="purpose" width={150} tick={{ fontSize:11 }}/>
+              <Tooltip formatter={(v, n) => [fmt(v), n]}/>
+              <Legend />
+              <Bar dataKey="actual" name="Actual" fill="#6B3FDB" radius={[0,4,4,0]}/>
+              <Bar dataKey="estimated" name="Estimated" fill="#c4b5fd" radius={[0,4,4,0]}/>
+            </BarChart>
+          </ResponsiveContainer>
+        )}
+      </div>
+
       {topTravelers.length > 0 && (
         <div style={{ background:'#fff', borderRadius:12, border:'1px solid #f0f0f4', overflow:'hidden' }}>
           <div style={{ padding:'16px 20px', borderBottom:'1px solid #f0f0f4' }}>
@@ -144,7 +172,7 @@ export default function TravelAnalytics() {
             </thead>
             <tbody>
               {topTravelers.map((t,i) => (
-                <tr key={i} style={{ borderBottom:'1px solid #f9fafb' }}>
+                <tr key={i} {...rowOpen(() => setOpenRow(t), { borderBottom:'1px solid #f9fafb' })}>
                   <td style={{ padding:'10px 16px', fontWeight:500, color:'#1f2937' }}>{t.employee_name || '—'}</td>
                   <td style={{ padding:'10px 16px', color:'#6b7280' }}>{t.department || '—'}</td>
                   <td style={{ padding:'10px 16px', color:'#374151' }}>{t.trip_count || 0}</td>
@@ -157,6 +185,7 @@ export default function TravelAnalytics() {
           </table>
         </div>
       )}
+      {openRow && <RecordDialog title={openRow.employee_name || 'Traveller'} subtitle={openRow.department} record={openRow} onClose={() => setOpenRow(null)} />}
     </PageShell>
   );
 }

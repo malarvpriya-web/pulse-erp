@@ -37,6 +37,11 @@ import {
   ADVANCE_FINANCE_ROLES, TRAVEL_ANALYTICS_ROLES, TRAVEL_DESK_ROLES,
 } from './travelAccess.js';
 import { postAdvanceDisbursement, postAdvanceRefund, TravelGlError } from './travelGl.service.js';
+import { consumeApproval } from '../finance/services/dailyPaymentRequest.service.js';
+import { TRIP_FOR, TRIP_FOR_KEYS, TYPE_FOR, tripForOf, assertPurposeLinks, stageSql } from './travelPurpose.js';
+import { projectTravelSpend, customerTravelSpend } from './travelSpend.service.js';
+import { syncTripToAttendance, reverseTripAttendance } from './travelAttendance.js';
+import { budgetUsage, tripBudgetImpact, checkBudgetAlerts, scopeLabel, SCOPES as BUDGET_SCOPES } from './travelBudget.service.js';
 
 const router = express.Router();
 
@@ -96,9 +101,12 @@ const TRIP_SELECT = `
          e.reporting_manager_id,
          st.ticket_number AS service_ticket_number,
          COALESCE(du.name, NULLIF(TRIM(CONCAT(de.first_name,' ',de.last_name)), '')) AS decided_by_name,
-         NULLIF(TRIM(CONCAT(dl.first_name,' ',dl.last_name)), '') AS delegate_name
+         NULLIF(TRIM(CONCAT(dl.first_name,' ',dl.last_name)), '') AS delegate_name,
+         spo.po_number AS supplier_po_number,
+         ${stageSql('tr.trip_for')} AS stage
     FROM travel_requests tr
     LEFT JOIN employees e  ON e.id  = tr.employee_id
+    LEFT JOIN purchase_orders spo ON spo.id = tr.purchase_order_id
     LEFT JOIN support_tickets st ON st.id = tr.service_ticket_id
     LEFT JOIN users du     ON du.id = tr.decided_by
     LEFT JOIN employees de ON de.id = du.employee_id
@@ -145,6 +153,25 @@ router.get('/lookups/:kind', async (req, res) => {
               AND ($2::text IS NULL OR CONCAT(opportunity_number, opportunity_name) ILIKE $2)
             ORDER BY id DESC LIMIT 300`, [cid, like]));
         break;
+      case 'vendors':
+        ({ rows } = await pool.query(
+          `SELECT id, COALESCE(NULLIF(vendor_name,''), name) AS name, city FROM vendors
+            WHERE deleted_at IS NULL AND ($1::int IS NULL OR company_id = $1)
+              AND ($2::text IS NULL OR CONCAT(vendor_name, name, vendor_code, city) ILIKE $2)
+            ORDER BY 2 LIMIT 300`, [cid, like]));
+        break;
+      case 'purchase-orders':
+        // A supplier visit is often about one order (inspection, expediting);
+        // picking it fills the supplier and the project it is bought for.
+        ({ rows } = await pool.query(
+          `SELECT po.id, po.po_number, po.supplier_id AS vendor_id, po.project_id,
+                  CONCAT_WS(' — ', po.po_number, COALESCE(NULLIF(v.vendor_name,''), v.name)) AS name
+             FROM purchase_orders po LEFT JOIN vendors v ON v.id = po.supplier_id
+            WHERE po.deleted_at IS NULL AND ($1::int IS NULL OR po.company_id = $1)
+              AND ($2::int IS NULL OR po.supplier_id = $2)
+              AND ($3::text IS NULL OR CONCAT(po.po_number, v.vendor_name) ILIKE $3)
+            ORDER BY po.id DESC LIMIT 300`, [cid, isId(req.query.vendor_id) ? Number(req.query.vendor_id) : null, like]));
+        break;
       case 'employees':
         // Raising a trip for someone else is the travel desk's job only.
         if (!isTravelDesk(req)) return res.status(403).json({ error: 'Only the travel desk raises trips for others' });
@@ -176,6 +203,7 @@ router.get('/lookups/:kind', async (req, res) => {
                   tr.destination, tr.travel_type, tr.from_date, tr.to_date, tr.budget, tr.mode,
                   tr.customer_id, tr.customer_name, tr.project_id, tr.project_number, tr.site_name,
                   tr.opportunity_id, tr.po_number, tr.employee_id, tr.employee_name,
+                  tr.trip_for, tr.vendor_id, tr.vendor_name,
                   CONCAT(COALESCE(tr.request_number, 'TR-' || tr.id), ' — ', tr.destination,
                          ' (', TO_CHAR(tr.from_date, 'DD Mon YY'), ')') AS name
              FROM travel_requests tr WHERE ${where}
@@ -195,8 +223,28 @@ router.get('/lookups/:kind', async (req, res) => {
  */
 export async function resolveLinks(db, companyId, b) {
   const out = { customer_id: null, customer_name: null, project_id: null, project_number: null,
-                opportunity_id: null, opportunity_ref: null, service_ticket_id: null };
+                opportunity_id: null, opportunity_ref: null, service_ticket_id: null,
+                vendor_id: null, vendor_name: null, purchase_order_id: null };
   const bad = (m) => { const e = new Error(m); e.status = 400; throw e; };
+  if (b.purchase_order_id) {
+    if (!isId(b.purchase_order_id)) bad('Invalid purchase order');
+    const { rows: [po] } = await db.query(
+      `SELECT id, supplier_id, project_id FROM purchase_orders
+        WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2)`, [Number(b.purchase_order_id), companyId]);
+    if (!po) bad('That purchase order was not found');
+    out.purchase_order_id = po.id;
+    if (!b.vendor_id && po.supplier_id) b = { ...b, vendor_id: po.supplier_id };
+    if (!b.project_id && po.project_id) b = { ...b, project_id: po.project_id };
+    if (b.vendor_id && po.supplier_id && Number(b.vendor_id) !== Number(po.supplier_id)) bad('That purchase order is with a different supplier');
+  }
+  if (b.vendor_id) {
+    if (!isId(b.vendor_id)) bad('Invalid supplier');
+    const { rows: [v] } = await db.query(
+      `SELECT id, COALESCE(NULLIF(vendor_name,''), name) AS name FROM vendors
+        WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2)`, [Number(b.vendor_id), companyId]);
+    if (!v) bad('That supplier was not found');
+    out.vendor_id = v.id; out.vendor_name = v.name;
+  }
   if (b.project_id) {
     if (!isId(b.project_id)) bad('Invalid project');
     const { rows: [p] } = await db.query(
@@ -216,10 +264,13 @@ export async function resolveLinks(db, companyId, b) {
   if (b.opportunity_id) {
     if (!isId(b.opportunity_id)) bad('Invalid opportunity');
     const { rows: [o] } = await db.query(
-      `SELECT id, opportunity_number FROM opportunities
-        WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2)`, [Number(b.opportunity_id), companyId]);
+      `SELECT o.id, o.opportunity_number, o.account_id, COALESCE(NULLIF(a.account_name,''), a.name) AS account_name
+         FROM opportunities o LEFT JOIN accounts a ON a.id = o.account_id
+        WHERE o.id = $1 AND o.deleted_at IS NULL AND ($2::int IS NULL OR o.company_id = $2)`, [Number(b.opportunity_id), companyId]);
     if (!o) bad('That opportunity was not found');
     out.opportunity_id = o.id; out.opportunity_ref = o.opportunity_number;
+    // The opportunity's customer, so the trip also shows on Customer 360.
+    if (!out.customer_id && o.account_id) { out.customer_id = o.account_id; out.customer_name = o.account_name; }
   }
   if (b.service_ticket_id) {
     if (!isId(b.service_ticket_id)) bad('Invalid service ticket');
@@ -253,8 +304,15 @@ async function cleanTrip(db, req, b, emp) {
       bad(`Your travel policy (${rule.rule_name}) does not allow flights — choose ${rule.train_class || 'train'} or another mode`);
     }
   }
+  // What the trip is for decides the record it must be linked to (a project
+  // trip to its project, a supplier visit to its supplier …), so its cost
+  // lands on Project 360 / Customer 360 / Vendor 360.
+  const tripFor = tripForOf(b);
+  if (!tripFor) bad(`Choose what this trip is for (${TRIP_FOR_KEYS.map(k => TRIP_FOR[k].label).join(', ')})`);
   const links = await resolveLinks(db, companyOf(req), b);
+  assertPurposeLinks(tripFor, links);
   return {
+    trip_for: tripFor,
     destination, purpose, travel_type: travelType, from_date: b.from_date, to_date: b.to_date, budget, mode,
     hotel_required: !!b.hotel_required, advance_required: !!b.advance_required,
     notes: b.notes ? String(b.notes) : null,
@@ -262,6 +320,13 @@ async function cleanTrip(db, req, b, emp) {
     po_number: b.po_number ? String(b.po_number).trim() : null,
     ...links,
   };
+}
+
+/** Purpose + supplier links (kept out of the long INSERT/UPDATE lists). */
+async function savePurpose(client, tripId, t) {
+  await client.query(
+    `UPDATE travel_requests SET trip_for = $1, vendor_id = $2, vendor_name = $3, purchase_order_id = $4 WHERE id = $5`,
+    [t.trip_for, t.vendor_id, t.vendor_name, t.purchase_order_id, tripId]);
 }
 
 async function travellerFor(req, client, bodyEmployeeId) {
@@ -276,6 +341,30 @@ async function travellerFor(req, client, bodyEmployeeId) {
   return emp;
 }
 
+/**
+ * The trip filters every list shares: ?trip_for, travel_type, project_id,
+ * customer_id, vendor_id, opportunity_id, employee_id, department, and a
+ * from/to date window (a trip matches when it overlaps the window).
+ * `a` is the travel_requests alias.
+ */
+export function tripFilters(qs, params, a = 'tr') {
+  let sql = '';
+  const add = (cond, v) => { params.push(v); sql += ` AND ${cond.replace('?', `$${params.length}`)}`; };
+  if (qs.trip_for && TRIP_FOR[qs.trip_for]) add(`${a}.trip_for = ?`, qs.trip_for);
+  if (qs.travel_type && qs.travel_type !== 'All') add(`${a}.travel_type = ?`, String(qs.travel_type));
+  for (const k of ['project_id', 'customer_id', 'vendor_id', 'opportunity_id', 'employee_id']) {
+    if (isId(qs[k])) add(`${a}.${k} = ?::int`, Number(qs[k]));
+  }
+  if (qs.department && qs.department !== 'All') add(`COALESCE(${a}.department, '') = ?`, String(qs.department));
+  if (isDate(qs.from)) add(`${a}.to_date >= ?::date`, qs.from);
+  if (isDate(qs.to)) add(`${a}.from_date <= ?::date`, qs.to);
+  return sql;
+}
+
+// What each "Travelling for" needs, for the trip form.
+router.get('/purposes', (_req, res) => res.json(
+  TRIP_FOR_KEYS.map(k => ({ key: k, ...TRIP_FOR[k], types: Object.keys(TYPE_FOR).filter(t => TYPE_FOR[t] === k) }))));
+
 // ── Trips ─────────────────────────────────────────────────────────────────────
 router.get('/requests', async (req, res) => {
   try {
@@ -287,6 +376,7 @@ router.get('/requests', async (req, res) => {
       q += ` AND (tr.employee_id = $${params.length - 1} OR tr.created_by = $${params.length})`;
     }
     if (req.query.status && req.query.status !== 'All') { params.push(String(req.query.status)); q += ` AND LOWER(tr.status) = LOWER($${params.length})`; }
+    q += tripFilters(req.query, params, 'tr');
     const lim = Math.min(Math.max(parseInt(req.query.limit, 10) || 200, 1), 1000);
     q += ` ORDER BY tr.created_at DESC LIMIT ${lim}`;
     const { rows } = await pool.query(q, params);
@@ -339,6 +429,7 @@ async function createTrip(req, res) {
        t.opportunity_id, t.opportunity_ref, t.po_number,
        t.destination, t.purpose, t.from_date, t.to_date, t.budget, t.mode, t.hotel_required, t.advance_required, t.notes,
        actorId, companyOf(req) ?? emp.company_id]);
+    await savePurpose(client, trip.id, t);
     await client.query('COMMIT');
     logAudit({ userId: actorId, module: 'travel', recordId: trip.id, recordType: 'travel_request', action: 'create', newData: trip, req });
     initiateWorkflow('travel', trip.id, 'travel_request', actorId)
@@ -372,8 +463,9 @@ router.put('/requests/:id', async (req, res) => {
        t.opportunity_id, t.opportunity_ref, t.po_number, t.destination, t.purpose, t.from_date, t.to_date, t.budget, t.mode,
        t.hotel_required, t.advance_required, t.notes, old.id]);
     if (!trip) { await client.query('ROLLBACK'); return decidedElsewhere(res, 'trip'); }
+    await savePurpose(client, trip.id, t);
     await client.query('COMMIT');
-    logAudit({ userId: uid(req), module: 'travel', recordId: trip.id, recordType: 'travel_request', action: 'update', oldData: old, newData: trip, req });
+    logAudit({ userId: uid(req), module: 'travel', recordId: trip.id, recordType: 'travel_request', action: 'update', oldData: old, newData: { ...trip, trip_for: t.trip_for, vendor_id: t.vendor_id, purchase_order_id: t.purchase_order_id }, req });
     res.json(trip);
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
@@ -415,6 +507,8 @@ router.post('/requests/:id/cancel', async (req, res) => {
     await client.query(`UPDATE expense_claims SET deleted_at=NOW(), updated_at=NOW() WHERE travel_request_id=$1 AND status='Draft' AND deleted_at IS NULL`, [tr.id]);
     await client.query('COMMIT');
     cancelWorkflow('travel', tr.id, actorId).catch(() => {});
+    // Tour days written at approval come off attendance (only rows the sync wrote).
+    if (tr.status === 'Approved') { await reverseTripAttendance(updated); checkBudgetAlerts(updated); }
     logAudit({ userId: actorId, module: 'travel', recordId: tr.id, recordType: 'travel_request', action: 'cancel', oldData: tr, newData: updated, req });
     res.json(updated);
   } catch (err) {
@@ -441,12 +535,32 @@ router.put('/requests/:id/status', async (req, res) => {
     if (!auth.authorized) return res.status(403).json({ error: DENIED_MESSAGE });
     if (status === 'Rejected' && !comments) return res.status(400).json({ error: 'Please give a reason for rejecting' });
 
+    // Travel budgets (travelBudget.service.js): a budget set to block refuses
+    // an approval that would take it over 100 %; others only warn.
+    let budgetImpact = [];
+    if (status === 'Approved') {
+      budgetImpact = await tripBudgetImpact(old, Number(old.budget || 0));
+      const blocked = budgetImpact.find(b => b.over && b.block_over);
+      if (blocked) {
+        return res.status(409).json({ code: 'TRAVEL_BUDGET_EXCEEDED',
+          error: `Approving this trip takes the ${blocked.label} travel budget over its limit (${blocked.after_pct}% of ₹${Math.round(blocked.amount).toLocaleString('en-IN')}). Finance must raise the budget first.`,
+          budget_impact: budgetImpact });
+      }
+    }
+
     const actorId = uid(req);
     const { rows: [updated] } = await pool.query(
       `UPDATE travel_requests SET status=$1::varchar, decided_by=$2::int, decided_at=NOW(), decision_comments=$3,
               approved_by_rm = CASE WHEN $1::varchar = 'Approved' THEN $2::int ELSE approved_by_rm END, updated_at=NOW()
         WHERE id=$4 AND status='Pending' RETURNING *`, [status, actorId, comments || null, old.id]);
     if (!updated) return decidedElsewhere(res, 'trip');
+    // Tour days → attendance as On Duty (tour), so the night auto-absent job
+    // does not mark the traveller Absent / LOP (travelAttendance.js).
+    if (status === 'Approved') {
+      updated.tour_days_marked = await syncTripToAttendance(updated);
+      updated.budget_impact = budgetImpact;
+      checkBudgetAlerts(updated);
+    }
 
     let advancedViaEngine = false;
     try {
@@ -502,6 +616,7 @@ router.get('/approvals', async (req, res) => {
     let q = `${TRIP_SELECT} WHERE ($1::int IS NULL OR tr.company_id = $1) AND tr.employee_id IS DISTINCT FROM $2`;
     q += await travelScope(req, params, { empCol: 'tr.employee_id', delegateCol: 'tr.delegate_approver_id' });
     if (status) { params.push(status); q += ` AND LOWER(tr.status) = LOWER($${params.length})`; }
+    q += tripFilters(req.query, params, 'tr');
     q += ` ORDER BY tr.created_at DESC LIMIT 300`;
     const { rows } = await pool.query(q, params);
     for (const r of rows) {
@@ -520,7 +635,9 @@ router.get('/calendar', async (req, res) => {
     const params = [`${m}-01`, monthEnd(y, mo), companyOf(req)];
     let q = `SELECT tr.id, COALESCE(tr.request_number, 'TR-' || LPAD(tr.id::text, 3, '0')) AS request_number,
                     COALESCE(NULLIF(TRIM(CONCAT(e.first_name,' ',e.last_name)), ''), tr.employee_name) AS employee_name,
-                    tr.destination, tr.purpose, tr.travel_type,
+                    tr.destination, tr.purpose, tr.travel_type, tr.trip_for,
+                    COALESCE(tr.department, e.department) AS department,
+                    tr.project_number, tr.customer_name, tr.vendor_name,
                     TO_CHAR(tr.from_date, 'YYYY-MM-DD') AS from_date,
                     TO_CHAR(COALESCE(tr.to_date, tr.from_date), 'YYYY-MM-DD') AS to_date, tr.status
                FROM travel_requests tr LEFT JOIN employees e ON e.id = tr.employee_id
@@ -528,6 +645,7 @@ router.get('/calendar', async (req, res) => {
                 AND tr.status IN ('Pending','Approved')
                 AND ($3::int IS NULL OR tr.company_id = $3)`;
     q += await travelScope(req, params, { empCol: 'tr.employee_id', creatorCol: 'tr.created_by', delegateCol: 'tr.delegate_approver_id' });
+    q += tripFilters({ ...req.query, from: undefined, to: undefined }, params, 'tr');
     q += ` ORDER BY tr.from_date`;
     const { rows } = await pool.query(q, params);
     res.json(rows);
@@ -577,6 +695,7 @@ router.get('/my-entries', async (req, res) => {
 router.get('/travel-types', (_req, res) => res.json([
   'Sales Visit', 'Customer Meeting', 'Tender Discussion', 'Site Survey', 'Application Engineering',
   'Design Discussion', 'FAT Support', 'Installation', 'Commissioning', 'Service Visit', 'AMC Visit',
+  'Supplier Visit', 'Vendor Audit', 'Material Inspection', 'Expediting',
   'Training', 'Internal Meeting',
 ]));
 
@@ -827,6 +946,9 @@ router.put('/advances/:id/disburse', async (req, res) => {
     const { rows: [locked] } = await client.query(`SELECT * FROM travel_advances WHERE id=$1 FOR UPDATE`, [adv.id]);
     if (locked.status !== 'Approved') { await client.query('ROLLBACK'); return res.status(409).json({ error: `This advance is ${locked.status} — only an approved advance is paid` }); }
     const { rows: [tr] } = await client.query(`SELECT request_number FROM travel_requests WHERE id=$1`, [adv.travel_request_id]);
+    // Daily Payment Request: the super admin must have approved paying this advance.
+    await consumeApproval(client, { companyId: locked.company_id, type: 'travel_advance', sourceId: locked.id, amount: Number(locked.amount),
+      reference: String(payment_ref).trim(), userId: uid(req), label: `Travel advance #${locked.id}` });
     const je = await postAdvanceDisbursement(client, locked, { date: payment_date, userId: uid(req), label: tr?.request_number });
     const { rows: [updated] } = await client.query(
       `UPDATE travel_advances SET status='Disbursed', payment_ref=$1, payment_date=$2, disbursed_by=$3, disbursed_at=NOW(),
@@ -880,7 +1002,8 @@ router.put('/advances/:id/refund', async (req, res) => {
 const BOOKING_SELECT = `
   SELECT tb.*, COALESCE(tr.request_number, 'TR-' || LPAD(tr.id::text,3,'0')) AS request_number,
          COALESCE(NULLIF(TRIM(CONCAT(e.first_name,' ',e.last_name)), ''), tb.employee_name, tr.employee_name) AS employee_name,
-         COALESCE(tb.destination, tr.destination) AS destination, tr.travel_type, tr.status AS trip_status
+         COALESCE(tb.destination, tr.destination) AS destination, tr.travel_type, tr.status AS trip_status,
+         tr.trip_for, tr.project_number, tr.customer_name, tr.vendor_name
     FROM travel_bookings tb
     LEFT JOIN travel_requests tr ON tr.id = tb.travel_request_id
     LEFT JOIN employees e ON e.id = tr.employee_id`;
@@ -891,6 +1014,8 @@ router.get('/bookings', async (req, res) => {
     let q = `${BOOKING_SELECT} WHERE ($1::int IS NULL OR COALESCE(tb.company_id, tr.company_id) = $1)`;
     q += await travelScope(req, params, { empCol: 'tr.employee_id', creatorCol: 'tr.created_by', delegateCol: 'tr.delegate_approver_id' });
     if (req.query.status && req.query.status !== 'All') { params.push(String(req.query.status)); q += ` AND tb.status = $${params.length}`; }
+    if (req.query.booking_type && req.query.booking_type !== 'All') { params.push(String(req.query.booking_type)); q += ` AND tb.booking_type = $${params.length}`; }
+    q += tripFilters(req.query, params, 'tr');
     const { rows } = await pool.query(`${q} ORDER BY COALESCE(tb.from_date, tr.from_date) DESC, tb.id DESC`, params);
     res.json(rows.map(r => ({ ...r, can_edit: isTravelDesk(req) && r.status !== 'Cancelled' })));
   } catch (err) { fail(res, err); }
@@ -940,6 +1065,7 @@ router.post('/bookings', deskOnly, async (req, res) => {
       [tr.id, b.booking_type, tr.destination, b.from_date, b.to_date, b.booking_type === 'Hotel' ? null : b.booking_type,
        b.airline_train, b.booking_ref, b.amount, b.notes, tr.employee_name, tr.company_id, uid(req)]);
     logAudit({ userId: uid(req), module: 'travel', recordId: bk.id, recordType: 'travel_booking', action: 'create', newData: bk, req });
+    checkBudgetAlerts(tr);
     res.status(201).json(bk);
   } catch (err) { fail(res, err); }
 });
@@ -957,6 +1083,7 @@ router.put('/bookings/:id', deskOnly, async (req, res) => {
       [b.booking_type, b.airline_train, b.booking_ref, b.amount, b.from_date, b.to_date, b.notes,
        b.booking_type === 'Hotel' ? null : b.booking_type, old.id]);
     logAudit({ userId: uid(req), module: 'travel', recordId: bk.id, recordType: 'travel_booking', action: 'update', oldData: old, newData: bk, req });
+    if (tr.id) checkBudgetAlerts(tr);
     res.json(bk);
   } catch (err) { fail(res, err); }
 });
@@ -1006,10 +1133,142 @@ export async function travelClosureBlockers(companyId, { project_id = null, oppo
   if (r.claims) out.push({ type: 'expense_claims', count: r.claims, message: `${r.claims} expense claim(s) not yet paid or closed` });
   return out;
 }
+/**
+ * Travel still open on an opportunity (27 Nov 26) — shown when the bid is
+ * closed Won / Lost. Closing is NOT blocked (owner, 16 Nov): the person closing
+ * sees the list and confirms. Open = trips Pending, or Approved and not yet
+ * over; claims on its trips (or booked to it) not yet paid / closed / rejected.
+ */
+export async function openTravelForOpportunity(companyId, opportunityId) {
+  const args = [companyId ?? null, Number(opportunityId)];
+  const [trips, claims] = await Promise.all([
+    pool.query(`
+      SELECT tr.id, COALESCE(tr.request_number, 'TR-' || tr.id) AS request_number, tr.status, tr.from_date, tr.to_date,
+             tr.destination, COALESCE(NULLIF(TRIM(CONCAT(e.first_name,' ',e.last_name)), ''), tr.employee_name) AS employee_name
+        FROM travel_requests tr LEFT JOIN employees e ON e.id = tr.employee_id
+       WHERE ($1::int IS NULL OR tr.company_id = $1) AND tr.opportunity_id = $2
+         AND (tr.status = 'Pending' OR (tr.status = 'Approved' AND COALESCE(tr.to_date, tr.from_date) >= CURRENT_DATE))
+       ORDER BY tr.from_date`, args),
+    pool.query(`
+      SELECT ec.id, ec.claim_number, ec.status, ec.total_amount,
+             COALESCE(NULLIF(TRIM(CONCAT(e.first_name,' ',e.last_name)), ''), ec.employee_name) AS employee_name
+        FROM expense_claims ec
+        LEFT JOIN travel_requests tr ON tr.id = ec.travel_request_id
+        LEFT JOIN employees e ON e.id = ec.employee_id
+       WHERE ($1::int IS NULL OR ec.company_id = $1) AND ec.deleted_at IS NULL
+         AND (ec.opportunity_id = $2 OR tr.opportunity_id = $2)
+         AND ec.status NOT IN ('Paid','Closed','Manager Rejected','Accounts Rejected','Mgmt Rejected')
+       ORDER BY ec.id`, args),
+  ]);
+  return { trips: trips.rows, claims: claims.rows, count: trips.rows.length + claims.rows.length };
+}
+
 router.get('/closure-check', async (req, res) => {
   try {
     const blocking = await travelClosureBlockers(companyOf(req), req.query);
     res.json({ canClose: blocking.length === 0, blocking });
+  } catch (err) { fail(res, err); }
+});
+
+// ── Travel budgets (27 Nov 26) ────────────────────────────────────────────────
+// Set by Finance / admin; read by the travel desks and line managers.
+// GET    /budgets                 every budget with used / actual / committed
+// POST   /budgets                 { scope_type, project_id|customer_id|vendor_id|department,
+//                                    period_from, period_to, amount, alert_pct, block_over, notes }
+// PUT    /budgets/:id             same fields
+// DELETE /budgets/:id             soft delete
+// GET    /requests/:id/budget-impact   what approving this trip does to its budgets
+const BUDGET_EDIT_ROLES = ADVANCE_FINANCE_ROLES;
+async function cleanBudget(req, b) {
+  const bad = (m) => { const e = new Error(m); e.status = 400; throw e; };
+  const scope = String(b.scope_type || '');
+  if (!BUDGET_SCOPES.includes(scope)) bad('Choose what the budget is for');
+  const out = { scope_type: scope, project_id: null, customer_id: null, vendor_id: null, department: null };
+  const cid = companyOf(req);
+  const mustExist = async (table, id, what) => {
+    if (!isId(id)) bad(`Choose the ${what}`);
+    const { rows } = await pool.query(`SELECT 1 FROM ${table} WHERE id = $1 AND ($2::int IS NULL OR company_id = $2)`, [Number(id), cid]);
+    if (!rows.length) bad(`That ${what} was not found`);
+    return Number(id);
+  };
+  if (scope === 'project') out.project_id = await mustExist('projects', b.project_id, 'project');
+  if (scope === 'customer') out.customer_id = await mustExist('accounts', b.customer_id, 'customer');
+  if (scope === 'vendor') out.vendor_id = await mustExist('vendors', b.vendor_id, 'supplier');
+  if (scope === 'department') { out.department = String(b.department || '').trim(); if (!out.department) bad('Choose the department'); }
+  if (!isDate(b.period_from) || !isDate(b.period_to)) bad('Give the period (from and to dates)');
+  if (b.period_to < b.period_from) bad('The period ends before it starts');
+  const amount = Number(b.amount);
+  if (!(amount > 0)) bad('The budget amount must be above 0');
+  const alert = b.alert_pct == null || b.alert_pct === '' ? 80 : Number(b.alert_pct);
+  if (!(Number.isInteger(alert) && alert >= 1 && alert <= 100)) bad('Alert at must be a whole percentage from 1 to 100');
+  return { ...out, period_from: b.period_from, period_to: b.period_to, amount, alert_pct: alert,
+           block_over: b.block_over === true || b.block_over === 'true', notes: String(b.notes || '').trim() || null };
+}
+
+router.get('/budgets', gate(TRAVEL_ANALYTICS_ROLES), async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT * FROM travel_budgets WHERE deleted_at IS NULL AND ($1::int IS NULL OR company_id = $1)
+        ORDER BY period_to DESC, scope_type, id DESC`, [companyOf(req)]);
+    const out = [];
+    for (const b of rows) out.push({ ...b, amount: Number(b.amount), label: await scopeLabel(b), ...(await budgetUsage(b)) });
+    res.json({ budgets: out, can_edit: hasRole(req, ...BUDGET_EDIT_ROLES) });
+  } catch (err) { fail(res, err); }
+});
+
+router.post('/budgets', gate(BUDGET_EDIT_ROLES), async (req, res) => {
+  try {
+    const b = await cleanBudget(req, req.body || {});
+    const { rows: [dup] } = await pool.query(
+      `SELECT id FROM travel_budgets WHERE deleted_at IS NULL AND ($1::int IS NULL OR company_id = $1) AND scope_type = $2
+          AND project_id IS NOT DISTINCT FROM $3::int AND customer_id IS NOT DISTINCT FROM $4::int
+          AND vendor_id IS NOT DISTINCT FROM $5::int AND department IS NOT DISTINCT FROM $6::text
+          AND period_from <= $8::date AND period_to >= $7::date LIMIT 1`,
+      [companyOf(req), b.scope_type, b.project_id, b.customer_id, b.vendor_id, b.department, b.period_from, b.period_to]);
+    if (dup) return res.status(409).json({ error: 'A budget for this already covers part of that period — edit it instead' });
+    const { rows: [row] } = await pool.query(
+      `INSERT INTO travel_budgets (company_id, scope_type, project_id, customer_id, vendor_id, department,
+              period_from, period_to, amount, alert_pct, block_over, notes, created_by, updated_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13) RETURNING *`,
+      [companyOf(req), b.scope_type, b.project_id, b.customer_id, b.vendor_id, b.department,
+       b.period_from, b.period_to, b.amount, b.alert_pct, b.block_over, b.notes, uid(req)]);
+    logAudit({ userId: uid(req), module: 'travel', recordId: row.id, recordType: 'travel_budget', action: 'create', newData: row, req });
+    res.status(201).json(row);
+  } catch (err) { fail(res, err); }
+});
+
+router.put('/budgets/:id', gate(BUDGET_EDIT_ROLES), async (req, res) => {
+  try {
+    const old = await loadInCompany('travel_budgets', req, req.params.id);
+    if (!old || old.deleted_at) return res.status(404).json({ error: 'Budget not found' });
+    const b = await cleanBudget(req, { ...old, period_from: String(old.period_from).slice(0, 10), period_to: String(old.period_to).slice(0, 10), ...req.body });
+    const { rows: [row] } = await pool.query(
+      `UPDATE travel_budgets SET scope_type=$1, project_id=$2, customer_id=$3, vendor_id=$4, department=$5,
+              period_from=$6, period_to=$7, amount=$8, alert_pct=$9, block_over=$10, notes=$11,
+              alerted_level=0, updated_by=$12, updated_at=NOW()
+        WHERE id=$13 RETURNING *`,
+      [b.scope_type, b.project_id, b.customer_id, b.vendor_id, b.department, b.period_from, b.period_to,
+       b.amount, b.alert_pct, b.block_over, b.notes, uid(req), old.id]);
+    logAudit({ userId: uid(req), module: 'travel', recordId: row.id, recordType: 'travel_budget', action: 'update', oldData: old, newData: row, req });
+    res.json(row);
+  } catch (err) { fail(res, err); }
+});
+
+router.delete('/budgets/:id', gate(BUDGET_EDIT_ROLES), async (req, res) => {
+  try {
+    const old = await loadInCompany('travel_budgets', req, req.params.id);
+    if (!old || old.deleted_at) return res.status(404).json({ error: 'Budget not found' });
+    await pool.query('UPDATE travel_budgets SET deleted_at = NOW(), updated_by = $1 WHERE id = $2', [uid(req), old.id]);
+    logAudit({ userId: uid(req), module: 'travel', recordId: old.id, recordType: 'travel_budget', action: 'delete', oldData: old, req });
+    res.json({ message: 'Budget removed' });
+  } catch (err) { fail(res, err); }
+});
+
+router.get('/requests/:id/budget-impact', async (req, res) => {
+  try {
+    const tr = await loadTrip(req, req.params.id);
+    if (!tr || !(await canSeeTrip(req, tr))) return res.status(404).json({ error: 'Trip not found' });
+    res.json(await tripBudgetImpact(tr, tr.status === 'Pending' ? Number(tr.budget || 0) : 0));
   } catch (err) { fail(res, err); }
 });
 
@@ -1023,14 +1282,16 @@ function spendRows(alias = 's') {
   return `(
     SELECT tr.id AS trip_id, tr.employee_id, COALESCE(tr.department, e.department) AS department,
            tr.project_id, tr.project_number, tr.customer_id, tr.customer_name, tr.travel_type,
-           tr.from_date AS d, tr.budget AS est, 0::numeric AS act, tr.company_id
+           tr.from_date AS d, tr.budget AS est, 0::numeric AS act, tr.company_id,
+           tr.trip_for, tr.vendor_id, tr.vendor_name, tr.opportunity_id
       FROM travel_requests tr LEFT JOIN employees e ON e.id = tr.employee_id
      WHERE tr.status = 'Approved'
     UNION ALL
     SELECT ec.travel_request_id, ec.employee_id, COALESCE(ec.department, e.department),
            COALESCE(ec.project_id, tr.project_id), COALESCE(ec.project_number, tr.project_number),
            COALESCE(ec.customer_id, tr.customer_id), COALESCE(ec.customer_name, tr.customer_name), tr.travel_type,
-           COALESCE(ec.payment_date, ec.expense_date), 0, ec.total_amount, ec.company_id
+           COALESCE(ec.payment_date, ec.expense_date), 0, ec.total_amount, ec.company_id,
+           tr.trip_for, tr.vendor_id, tr.vendor_name, COALESCE(ec.opportunity_id, tr.opportunity_id)
       FROM expense_claims ec
       LEFT JOIN travel_requests tr ON tr.id = ec.travel_request_id
       LEFT JOIN employees e ON e.id = ec.employee_id
@@ -1038,7 +1299,8 @@ function spendRows(alias = 's') {
     UNION ALL
     SELECT tr.id, tr.employee_id, COALESCE(tr.department, e.department), tr.project_id, tr.project_number,
            tr.customer_id, tr.customer_name, tr.travel_type, COALESCE(tb.from_date, tr.from_date), 0, tb.amount,
-           COALESCE(tb.company_id, tr.company_id)
+           COALESCE(tb.company_id, tr.company_id),
+           tr.trip_for, tr.vendor_id, tr.vendor_name, tr.opportunity_id
       FROM travel_bookings tb JOIN travel_requests tr ON tr.id = tb.travel_request_id
       LEFT JOIN employees e ON e.id = tr.employee_id
      WHERE tb.status = 'Confirmed'
@@ -1047,12 +1309,16 @@ function spendRows(alias = 's') {
 function spendScope(req, { defaultPeriod = 'last6m' } = {}) {
   const range = resolveRange(req.query, { defaultPeriod });
   const department = dimension(req.query, 'department');
-  return {
-    range,
-    params: [companyOf(req), range.from, range.to, department],
-    where: `($1::int IS NULL OR s.company_id = $1) AND ($2::date IS NULL OR s.d >= $2::date)
-            AND ($3::date IS NULL OR s.d <= $3::date) AND ($4::text IS NULL OR s.department = $4)`,
-  };
+  const params = [companyOf(req), range.from, range.to, department];
+  let where = `($1::int IS NULL OR s.company_id = $1) AND ($2::date IS NULL OR s.d >= $2::date)
+            AND ($3::date IS NULL OR s.d <= $3::date) AND ($4::text IS NULL OR s.department = $4)`;
+  // Purpose / type / linked-record filters (same names as the trip lists).
+  const qs = req.query;
+  const add = (cond, v) => { params.push(v); where += ` AND ${cond.replace('?', `$${params.length}`)}`; };
+  if (qs.trip_for && TRIP_FOR[qs.trip_for]) add('s.trip_for = ?', qs.trip_for);
+  if (qs.travel_type && qs.travel_type !== 'All') add('s.travel_type = ?', String(qs.travel_type));
+  for (const k of ['project_id', 'customer_id', 'vendor_id', 'employee_id']) if (isId(qs[k])) add(`s.${k} = ?::int`, Number(qs[k]));
+  return { range, params, where };
 }
 const nums = (r) => ({ ...r, estimated: Number(r.estimated || 0), actual: Number(r.actual || 0), total_spend: Number(r.actual || 0) });
 
@@ -1102,8 +1368,8 @@ analytics.get('/department', async (req, res) => {
   } catch (err) { fail(res, err); }
 });
 
-async function byEmployee(req, limit) {
-  const s = spendScope(req);
+async function byEmployee(req, limit, scopeOpts) {
+  const s = spendScope(req, scopeOpts);
   const { rows } = await pool.query(`
     SELECT e.id, CONCAT(e.first_name,' ',e.last_name) AS employee_name, e.designation, e.department,
            COUNT(DISTINCT s.trip_id)::int AS trip_count, COALESCE(SUM(s.est),0) AS estimated, COALESCE(SUM(s.act),0) AS actual
@@ -1149,6 +1415,31 @@ async function byTravelType(req, res) {
 }
 analytics.get('/by-travel-type', byTravelType);
 
+// Supplier visits — spend per supplier visited.
+analytics.get('/by-supplier', async (req, res) => {
+  try {
+    const s = spendScope(req);
+    const { rows } = await pool.query(`
+      SELECT s.vendor_id, COALESCE(s.vendor_name, 'Not linked to a supplier') AS vendor_name,
+             COUNT(DISTINCT s.trip_id)::int AS trip_count, COALESCE(SUM(s.est),0) AS estimated, COALESCE(SUM(s.act),0) AS actual
+        FROM ${spendRows()} WHERE ${s.where} AND s.trip_for = 'supplier'
+       GROUP BY s.vendor_id, 2 ORDER BY actual DESC, estimated DESC LIMIT 50`, s.params);
+    res.json(rows.map(nums));
+  } catch (err) { fail(res, err); }
+});
+
+// What the money was spent FOR (sales, project, service, supplier, internal).
+analytics.get('/by-purpose', async (req, res) => {
+  try {
+    const s = spendScope(req);
+    const { rows } = await pool.query(`
+      SELECT COALESCE(s.trip_for, 'none') AS trip_for, COUNT(DISTINCT s.trip_id)::int AS trip_count,
+             COALESCE(SUM(s.est),0) AS estimated, COALESCE(SUM(s.act),0) AS actual
+        FROM ${spendRows()} WHERE ${s.where} GROUP BY 1 ORDER BY actual DESC, estimated DESC`, s.params);
+    res.json(rows.map(r => ({ ...nums(r), purpose: TRIP_FOR[r.trip_for]?.label || 'Claims not on a trip', stage: TRIP_FOR[r.trip_for]?.stage || '—' })));
+  } catch (err) { fail(res, err); }
+});
+
 analytics.get('/filter-options', async (req, res) => {
   try {
     const { rows } = await pool.query(
@@ -1161,11 +1452,14 @@ analytics.get('/filter-options', async (req, res) => {
   } catch { res.json({ departments: [] }); }
 });
 
-// CEO Command Center — one call, admin desks.
+// CEO Command Center — one call, admin desks. Takes the same filters as the
+// other analytics (period, department, trip_for, travel_type, project_id,
+// customer_id, vendor_id); every block, the trend included, honours them.
 analytics.get('/ceo-summary', async (req, res) => {
   try {
-    const [by_employee, by_department, by_project, by_customer] = await Promise.all([
-      byEmployee(req, 10),
+    const scoped = () => spendScope(req, { defaultPeriod: 'fytd' });
+    const [by_employee, by_department, by_project, by_customer, by_supplier, by_purpose] = await Promise.all([
+      byEmployee(req, 10, { defaultPeriod: 'fytd' }),
       (async () => { const s = spendScope(req, { defaultPeriod: 'fytd' }); const { rows } = await pool.query(`
         SELECT COALESCE(s.department,'Unassigned') AS department, COUNT(DISTINCT s.trip_id)::int AS trips,
                COALESCE(SUM(s.est),0) AS estimated, COALESCE(SUM(s.act),0) AS actual
@@ -1178,14 +1472,32 @@ analytics.get('/ceo-summary', async (req, res) => {
         SELECT COALESCE(s.customer_name,'Not linked') AS customer_name, COUNT(DISTINCT s.trip_id)::int AS trips,
                COALESCE(SUM(s.est),0) AS estimated, COALESCE(SUM(s.act),0) AS actual
           FROM ${spendRows()} WHERE ${s.where} GROUP BY s.customer_id, 1 ORDER BY actual DESC LIMIT 10`, s.params); return rows.map(nums); })(),
+      (async () => { const s = scoped(); const { rows } = await pool.query(`
+        SELECT s.vendor_id, COALESCE(s.vendor_name,'Not linked') AS vendor_name, COUNT(DISTINCT s.trip_id)::int AS trips,
+               COALESCE(SUM(s.est),0) AS estimated, COALESCE(SUM(s.act),0) AS actual
+          FROM ${spendRows()} WHERE ${s.where} AND s.trip_for = 'supplier'
+         GROUP BY s.vendor_id, 2 ORDER BY actual DESC LIMIT 10`, s.params); return rows.map(nums); })(),
+      (async () => { const s = scoped(); const { rows } = await pool.query(`
+        SELECT COALESCE(s.trip_for,'none') AS trip_for, COUNT(DISTINCT s.trip_id)::int AS trips,
+               COALESCE(SUM(s.est),0) AS estimated, COALESCE(SUM(s.act),0) AS actual
+          FROM ${spendRows()} WHERE ${s.where} GROUP BY 1 ORDER BY actual DESC`, s.params);
+        return rows.map(r => ({ ...nums(r), purpose: TRIP_FOR[r.trip_for]?.label || 'Claims not on a trip' })); })(),
     ]);
+    // Trend: month by month across the chosen window (12 months when the
+    // window is "All time" or shorter than that is not wanted — the chart
+    // needs bounds).
+    const t = scoped();
     const { rows: trend } = await pool.query(`
-      WITH months AS (SELECT generate_series(date_trunc('month', NOW() - INTERVAL '11 months'), date_trunc('month', NOW()), '1 month') AS m)
+      WITH months AS (SELECT generate_series(
+               date_trunc('month', COALESCE($2::date, NOW() - INTERVAL '11 months')),
+               date_trunc('month', COALESCE($3::date, NOW())), '1 month') AS m)
       SELECT TO_CHAR(m.m, 'Mon YY') AS month, m.m AS month_date, COUNT(DISTINCT s.trip_id)::int AS trips,
              COALESCE(SUM(s.est),0) AS estimated, COALESCE(SUM(s.act),0) AS actual
-        FROM months m LEFT JOIN ${spendRows()} ON date_trunc('month', s.d) = m.m AND ($1::int IS NULL OR s.company_id = $1)
-       GROUP BY m.m ORDER BY m.m`, [companyOf(req)]);
-    res.json({ by_employee, by_department, by_project, by_customer, trend: trend.map(r => ({ ...nums(r), spend: Number(r.actual) })) });
+        FROM months m LEFT JOIN ${spendRows()} ON date_trunc('month', s.d) = m.m AND ${t.where}
+       GROUP BY m.m ORDER BY m.m`, t.params);
+    res.json({ by_employee, by_department, by_project, by_customer, by_supplier, by_purpose,
+               period_label: t.range.label,
+               trend: trend.map(r => ({ ...nums(r), spend: Number(r.actual) })) });
   } catch (err) { fail(res, err); }
 });
 
@@ -1201,51 +1513,81 @@ router.get('/customer-360/:customerId', async (req, res) => {
       return res.status(403).json({ error: 'You do not have access to this customer' });
     }
     const args = [Number(req.params.customerId), companyOf(req)];
-    const [visits, cost, trips] = await Promise.all([
+    // Cost = the same figure Customer 360 shows (travelSpend.service.js):
+    // paid claims + confirmed bookings on trips for this customer, its
+    // opportunities and its projects. It used to count paid claims only.
+    const [visits, spend] = await Promise.all([
       pool.query(`SELECT vr.id, vr.report_number, vr.visit_type, vr.visit_date, vr.purpose, vr.status, vr.outcome,
                          vr.next_followup AS next_followup_date, CONCAT(e.first_name,' ',e.last_name) AS visited_by_name
                     FROM visit_reports vr LEFT JOIN employees e ON e.id = vr.visited_by
                    WHERE vr.customer_id = $1 AND ($2::int IS NULL OR vr.company_id = $2)
                    ORDER BY vr.visit_date DESC LIMIT 20`, args),
-      pool.query(`SELECT COALESCE(SUM(total_amount),0) AS total_travel_cost, COUNT(*)::int AS expense_count
-                    FROM expense_claims WHERE customer_id = $1 AND status = 'Paid' AND borne_by = 'company'
-                     AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2)`, args),
-      pool.query(`SELECT tr.id, COALESCE(tr.request_number, 'TR-' || tr.id) AS request_number, tr.travel_type, tr.destination,
-                         tr.from_date, tr.to_date, tr.budget, tr.status, CONCAT(e.first_name,' ',e.last_name) AS employee_name
-                    FROM travel_requests tr LEFT JOIN employees e ON e.id = tr.employee_id
-                   WHERE tr.customer_id = $1 AND ($2::int IS NULL OR tr.company_id = $2)
-                   ORDER BY tr.from_date DESC LIMIT 20`, args),
+      customerTravelSpend([args[0]], args[1]),
     ]);
-    res.json({ visits: visits.rows, total_travel_cost: Number(cost.rows[0].total_travel_cost),
-               expense_count: cost.rows[0].expense_count, travel_requests: trips.rows });
+    res.json({ visits: visits.rows, total_travel_cost: spend.actual, estimated: spend.estimated,
+               in_process: spend.in_process, by_stage: spend.by_stage, by_type: spend.by_type,
+               expense_count: spend.direct_claims.count, travel_requests: spend.trips.slice(0, 20) });
   } catch (err) { fail(res, err); }
 });
 
 router.get('/project-360/:projectId', async (req, res) => {
   try {
     if (!isId(req.params.projectId)) return res.status(404).json({ error: 'Project not found' });
-    const args = [Number(req.params.projectId), companyOf(req)];
-    const [costSummary, trips, visits, costByType] = await Promise.all([
-      pool.query(`SELECT COALESCE(SUM(amount),0) AS base_amount, COALESCE(SUM(gst_amount),0) AS gst_amount,
-                         COALESCE(SUM(amount + COALESCE(gst_amount,0)),0) AS total_cost, COUNT(*)::int AS transaction_count
-                    FROM travel_cost_transactions WHERE project_id = $1 AND ($2::int IS NULL OR company_id = $2)`, args),
-      pool.query(`SELECT tr.id, COALESCE(tr.request_number, 'TR-' || tr.id) AS request_number, tr.travel_type, tr.destination,
-                         tr.from_date, tr.to_date, tr.budget, tr.status, tr.site_name, CONCAT(e.first_name,' ',e.last_name) AS employee_name
-                    FROM travel_requests tr LEFT JOIN employees e ON e.id = tr.employee_id
-                   WHERE tr.project_id = $1 AND ($2::int IS NULL OR tr.company_id = $2) ORDER BY tr.from_date DESC LIMIT 30`, args),
-      pool.query(`SELECT vr.id, vr.report_number, vr.visit_type, vr.visit_date, vr.visited_by, vr.purpose, vr.status,
-                         vr.customer_name, vr.site_name, CONCAT(e.first_name,' ',e.last_name) AS visited_by_name
-                    FROM visit_reports vr LEFT JOIN employees e ON e.id = vr.visited_by
-                   WHERE vr.project_id = $1 AND ($2::int IS NULL OR vr.company_id = $2) ORDER BY vr.visit_date DESC LIMIT 20`, args),
-      pool.query(`SELECT COALESCE(cost_type, 'OTHER') AS cost_type, COUNT(*)::int AS count, COALESCE(SUM(amount + COALESCE(gst_amount,0)),0) AS amount
-                    FROM travel_cost_transactions WHERE project_id = $1 AND ($2::int IS NULL OR company_id = $2)
-                   GROUP BY 1 ORDER BY amount DESC`, args),
+    // Had no access check at all. Now: the travel desks and project viewers.
+    if (!(seesAllTravel(req) || hasRole(req, ...TRAVEL_ANALYTICS_ROLES) || (await can(req, 'projects', 'view')))) {
+      return res.status(403).json({ error: 'You do not have access to this project' });
+    }
+    // The same figure Project 360 shows (travelSpend.service.js) — it used to
+    // read travel_cost_transactions, which only paid claims ever reach.
+    const spend = await projectTravelSpend(Number(req.params.projectId), companyOf(req));
+    if (!spend) return res.status(404).json({ error: 'Project not found' });
+    const { rows: visits } = await pool.query(
+      `SELECT vr.id, vr.report_number, vr.visit_type, vr.visit_date, vr.purpose, vr.status, vr.outcome,
+              vr.customer_name, vr.vendor_name, vr.site_name, CONCAT(e.first_name,' ',e.last_name) AS visited_by_name
+         FROM visit_reports vr LEFT JOIN employees e ON e.id = vr.visited_by
+        WHERE (vr.project_id = $1 OR vr.travel_request_id = ANY($3::int[])) AND ($2::int IS NULL OR vr.company_id = $2)
+        ORDER BY vr.visit_date DESC LIMIT 30`, [spend.project_id, companyOf(req), spend.trips.map(t => t.id)]);
+    res.json({ ...spend, visit_reports: visits });
+  } catch (err) { fail(res, err); }
+});
+
+// Vendor 360 → "Visits & Travel": every supplier visit, its cost and report.
+router.get('/vendor-360/:vendorId', async (req, res) => {
+  try {
+    if (!isId(req.params.vendorId)) return res.status(404).json({ error: 'Supplier not found' });
+    if (!(seesAllTravel(req) || hasRole(req, ...TRAVEL_ANALYTICS_ROLES) || (await can(req, 'procurement', 'view')))) {
+      return res.status(403).json({ error: 'You do not have access to this supplier' });
+    }
+    const args = [Number(req.params.vendorId), companyOf(req)];
+    const [trips, visits] = await Promise.all([
+      pool.query(`
+        SELECT tr.id, COALESCE(tr.request_number, 'TR-' || tr.id) AS request_number, tr.travel_type, tr.destination,
+               tr.purpose, tr.from_date, tr.to_date, tr.status, tr.project_number, spo.po_number AS supplier_po_number,
+               COALESCE(NULLIF(TRIM(CONCAT(e.first_name,' ',e.last_name)), ''), tr.employee_name) AS employee_name,
+               CASE WHEN tr.status = 'Approved' THEN COALESCE(tr.budget,0) ELSE 0 END AS estimated,
+               COALESCE((SELECT SUM(ec.total_amount) FROM expense_claims ec WHERE ec.travel_request_id = tr.id
+                           AND ec.deleted_at IS NULL AND ec.borne_by = 'company' AND ec.status = 'Paid'), 0)
+             + COALESCE((SELECT SUM(tb.amount) FROM travel_bookings tb WHERE tb.travel_request_id = tr.id AND tb.status = 'Confirmed'), 0) AS actual
+          FROM travel_requests tr
+          LEFT JOIN employees e ON e.id = tr.employee_id
+          LEFT JOIN purchase_orders spo ON spo.id = tr.purchase_order_id
+         WHERE tr.vendor_id = $1 AND ($2::int IS NULL OR tr.company_id = $2)
+         ORDER BY tr.from_date DESC LIMIT 50`, args),
+      pool.query(`
+        SELECT vr.id, vr.report_number, vr.visit_type, vr.visit_date, vr.purpose, vr.status, vr.outcome,
+               vr.discussion_summary, vr.next_followup, CONCAT(e.first_name,' ',e.last_name) AS visited_by_name
+          FROM visit_reports vr LEFT JOIN employees e ON e.id = vr.visited_by
+         WHERE vr.vendor_id = $1 AND ($2::int IS NULL OR vr.company_id = $2)
+         ORDER BY vr.visit_date DESC LIMIT 30`, args),
     ]);
-    const c = costSummary.rows[0];
+    const rows = trips.rows.map(t => ({ ...t, estimated: Number(t.estimated), actual: Number(t.actual) }));
+    const live = rows.filter(t => !['Rejected', 'Cancelled'].includes(t.status));
     res.json({
-      cost_summary: { base_amount: Number(c.base_amount), gst_amount: Number(c.gst_amount), total_cost: Number(c.total_cost), transaction_count: c.transaction_count },
-      travel_requests: trips.rows, visit_reports: visits.rows,
-      cost_by_type: costByType.rows.map(r => ({ ...r, amount: Number(r.amount) })),
+      trip_count: live.length,
+      actual: rows.reduce((s, t) => s + t.actual, 0),
+      estimated: rows.reduce((s, t) => s + t.estimated, 0),
+      last_visit: visits.rows[0]?.visit_date || live[0]?.from_date || null,
+      trips: rows, visit_reports: visits.rows,
     });
   } catch (err) { fail(res, err); }
 });

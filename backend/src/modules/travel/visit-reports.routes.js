@@ -93,7 +93,7 @@ async function cleanReport(req, b, visitedBy) {
   if (b.travel_request_id) {
     if (!isId(b.travel_request_id)) bad('Invalid trip');
     ({ rows: [tr] } = await pool.query(
-      `SELECT id, employee_id, status, customer_id, project_id, opportunity_id, service_ticket_id, site_name, company_id
+      `SELECT id, employee_id, status, customer_id, project_id, opportunity_id, service_ticket_id, site_name, company_id, vendor_id
          FROM travel_requests WHERE id = $1 AND ($2::int IS NULL OR company_id = $2)`, [Number(b.travel_request_id), companyOf(req)]));
     if (!tr) bad('That trip was not found');
     if (Number(tr.employee_id) !== Number(visitedBy)) bad('The trip must be the visitor\'s own');
@@ -102,6 +102,7 @@ async function cleanReport(req, b, visitedBy) {
   const links = await resolveLinks(pool, companyOf(req), {
     customer_id: b.customer_id || tr?.customer_id, project_id: b.project_id || tr?.project_id,
     opportunity_id: b.opportunity_id || tr?.opportunity_id, service_ticket_id: b.service_ticket_id || tr?.service_ticket_id,
+    vendor_id: b.vendor_id || tr?.vendor_id,
   });
   const lat = b.gps_lat === '' || b.gps_lat == null ? null : Number(b.gps_lat);
   const lng = b.gps_lng === '' || b.gps_lng == null ? null : Number(b.gps_lng);
@@ -128,7 +129,7 @@ router.get('/', async (req, res) => {
     let q = `${SELECT} WHERE ($1::int IS NULL OR vr.company_id = $1)`;
     q += await travelScope(req, params, { empCol: 'vr.visited_by', creatorCol: 'vr.created_by' });
     const f = req.query;
-    for (const [k, col] of [['customer_id', 'vr.customer_id'], ['project_id', 'vr.project_id'], ['visited_by', 'vr.visited_by'],
+    for (const [k, col] of [['customer_id', 'vr.customer_id'], ['project_id', 'vr.project_id'], ['vendor_id', 'vr.vendor_id'], ['visited_by', 'vr.visited_by'],
                             ['visit_type', 'vr.visit_type'], ['status', 'vr.status'], ['travel_request_id', 'vr.travel_request_id']]) {
       if (f[k] && f[k] !== 'All') { params.push(String(f[k])); q += ` AND ${col}::text = $${params.length}`; }
     }
@@ -241,6 +242,8 @@ router.post('/', async (req, res) => {
        v.discussion_summary, v.action_items, v.next_followup, v.next_followup_notes, v.attachments, v.photos,
        v.gps_lat, v.gps_lng, v.location, v.outcome, submit ? 'Submitted' : 'Draft', submit ? new Date() : null,
        companyOf(req), uid(req)]);
+    await client.query(`UPDATE visit_reports SET vendor_id = $1, vendor_name = $2 WHERE id = $3`, [v.vendor_id, v.vendor_name, r.id]);
+    Object.assign(r, { vendor_id: v.vendor_id, vendor_name: v.vendor_name });
     await client.query('COMMIT');
     logAudit({ userId: uid(req), module: 'visit_reports', recordId: r.id, recordType: 'visit_report', action: 'create', newData: r, req });
     res.status(201).json(r);
@@ -260,12 +263,13 @@ router.put('/:id', async (req, res) => {
       UPDATE visit_reports SET travel_request_id=$1, visit_type=$2, customer_id=$3, customer_name=$4, project_id=$5,
         project_number=$6, site_name=$7, opportunity_id=$8, opportunity_ref=$9, service_ticket_id=$10, visit_date=$11,
         purpose=$12, discussion_summary=$13, action_items=$14, next_followup=$15, next_followup_notes=$16,
-        attachments=$17, photos=$18, gps_lat=$19, gps_lng=$20, location=$21, outcome=$22, updated_at=NOW()
+        attachments=$17, photos=$18, gps_lat=$19, gps_lng=$20, location=$21, outcome=$22,
+        vendor_id=$25, vendor_name=$26, updated_at=NOW()
       WHERE id=$23 AND status = ANY($24) RETURNING *`,
       [v.travel_request_id, v.visit_type, v.customer_id, v.customer_name, v.project_id, v.project_number, v.site_name,
        v.opportunity_id, v.opportunity_ref, v.service_ticket_id, v.visit_date, v.purpose, v.discussion_summary,
        v.action_items, v.next_followup, v.next_followup_notes, v.attachments, v.photos, v.gps_lat, v.gps_lng,
-       v.location, v.outcome, old.id, EDITABLE]);
+       v.location, v.outcome, old.id, EDITABLE, v.vendor_id, v.vendor_name]);
     if (!r) return res.status(409).json({ error: 'This report was acted on by someone else — reload it' });
     logAudit({ userId: uid(req), module: 'visit_reports', recordId: r.id, recordType: 'visit_report', action: 'update', oldData: old, newData: r, req });
     res.json(r);

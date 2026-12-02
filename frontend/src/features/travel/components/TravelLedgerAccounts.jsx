@@ -20,6 +20,14 @@ const ROLES = [
   { key: 'gst_input_account_code', label: 'Input GST', type: 'Asset', required: false, hint: 'Optional — verified GST on bills; without it GST is part of the travel cost' },
 ];
 
+// The standard choice in the Pulse chart; shown pre-filled, saved only by Finance.
+const SUGGESTED = {
+  travel_expense_account_code: '5026',      // Travelling & Conveyance
+  advance_receivable_account_code: '1013',  // Employee Advances
+  payment_account_code: '1001',             // Cash & Bank
+  gst_input_account_code: '1022',           // Input IGST Receivable
+};
+
 export default function LedgerAccounts() {
   const toast = useToast();
   const [m, setM] = useState(null);
@@ -58,7 +66,16 @@ export default function LedgerAccounts() {
             </div>
           </div>
         </div>
-        {m.can_edit && !editing && <button style={btn(ok ? undefined : 'primary')} onClick={() => setEditing(true)}>{ok ? 'Change' : 'Choose accounts'}</button>}
+        {m.can_edit && !editing && <button style={btn(ok ? undefined : 'primary')} onClick={() => {
+          // First time: pre-fill the usual accounts (only those that exist in
+          // this chart). Finance still reviews and saves — nothing is assumed.
+          if (!ok) setCodes(c => {
+            const next = { ...c };
+            for (const [k, code] of Object.entries(SUGGESTED)) if (!next[k] && chart.some(a => a.code === code)) next[k] = code;
+            return next;
+          });
+          setEditing(true);
+        }}>{ok ? 'Change' : 'Choose accounts'}</button>}
       </div>
 
       {!editing && ok && (

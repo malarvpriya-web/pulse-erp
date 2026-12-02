@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { fmt } from './travelUtils';
 import { StatusBadge } from '../components/travelUi';
-import { PageHero, PageShell } from '@/components/pulse-ui';
+import { PageHero, PageShell, RecordDialog, rowOpen } from '@/components/pulse-ui';
 
 /**
  * Payment — the final leg of the reimbursement chain.
@@ -31,6 +31,7 @@ const th = { padding:'10px 12px', textAlign:'left', fontWeight:600, color:'#3741
 const td = { padding:'10px 12px', color:'#374151', whiteSpace:'nowrap' };
 
 export default function TravelPayment() {
+  const [openRow, setOpenRow] = useState(null);
   const toast = useToast();
   const [claims, setClaims]   = useState([]);
   const [advances, setAdvances] = useState([]);
@@ -206,7 +207,7 @@ export default function TravelPayment() {
                   ) : pageRows.map((c, i) => {
                     const { adjusted, net } = previewAdjustment(c);
                     return (
-                      <tr key={c.id||i} style={{ borderBottom:'1px solid #f9fafb', background:i%2===0?'#fff':'#fafafa' }}>
+                      <tr key={c.id||i} {...rowOpen(() => setOpenRow(c), { borderBottom:'1px solid #f9fafb', background:i%2===0?'#fff':'#fafafa' })}>
                         <td style={{ ...td, fontWeight:500, color:'#1f2937' }}>{c.claim_number||'—'}</td>
                         <td style={td}>{c.employee_full_name || c.employee_name || '—'}</td>
                         <td style={td}>{fmtDate(c.expense_date)}</td>
@@ -320,6 +321,8 @@ export default function TravelPayment() {
           </div>
         </div>
       )}
+      {openRow && <RecordDialog title={`Claim ${openRow.claim_number || ''}`} subtitle={openRow.employee_full_name || openRow.employee_name} record={openRow} onClose={() => setOpenRow(null)}
+        actions={<button className="pulse-btn-primary" onClick={() => setOpenRow(null)}>Close</button>} />}
     </PageShell>
   );
 }

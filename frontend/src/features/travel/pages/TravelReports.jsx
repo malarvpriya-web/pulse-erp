@@ -3,19 +3,35 @@ import api from '@/services/api/client';
 import { BarChart2, Download, Search, RefreshCw, BarChart3 } from 'lucide-react';
 import { fmt } from './travelUtils';
 import { localDay, fmtDate } from '@/utils/dateFormatter';
-import { PageHero, PageShell } from '@/components/pulse-ui';
+import { PageHero, PageShell, RecordDialog, rowOpen } from '@/components/pulse-ui';
+import { TripFilterBar, EMPTY_FILTERS, filterParams, ErrorBox, apiError } from '../components/travelUi';
 
 const REPORT_TYPES = [
+  { key: 'by-purpose',     label: 'By Purpose',    endpoint: '/travel/analytics/by-purpose' },
   { key: 'by-employee',    label: 'By Employee',   endpoint: '/travel/analytics/by-employee' },
   { key: 'by-department',  label: 'By Department', endpoint: '/travel/analytics/department' },
   { key: 'by-project',     label: 'By Project',    endpoint: '/travel/analytics/by-project' },
   { key: 'by-customer',    label: 'By Customer',   endpoint: '/travel/analytics/by-customer' },
+  { key: 'by-supplier',    label: 'By Supplier (visits)', endpoint: '/travel/analytics/by-supplier' },
   { key: 'by-travel-type', label: 'By Travel Type',endpoint: '/travel/reports/by-travel-type' },
   { key: 'expense-claims', label: 'Expense Claims', endpoint: '/reimbursement/claims' },
 ];
 
 // Config per report type: columns to display
 const COLUMNS = {
+  'by-purpose': [
+    { key: 'purpose',      label: 'Travelling for' },
+    { key: 'stage',        label: 'Cost stage' },
+    { key: 'trip_count',   label: 'Trips' },
+    { key: 'total_spend',  label: 'Actual spend', money: true },
+    { key: 'estimated',    label: 'Estimated', money: true },
+  ],
+  'by-supplier': [
+    { key: 'vendor_name',  label: 'Supplier' },
+    { key: 'trip_count',   label: 'Visits' },
+    { key: 'total_spend',  label: 'Actual spend', money: true },
+    { key: 'estimated',    label: 'Estimated', money: true },
+  ],
   'by-employee': [
     { key: 'employee_name', label: 'Employee' },
     { key: 'designation',   label: 'Designation' },
@@ -84,7 +100,10 @@ function downloadCSV(data, columns, filename) {
 }
 
 export default function TravelReports() {
-  const [reportType, setReportType] = useState('by-employee');
+  const [openRow, setOpenRow] = useState(null);
+  const [reportType, setReportType] = useState('by-purpose');
+  const [filters, setFilters] = useState({ ...EMPTY_FILTERS });
+  const [error, setError] = useState('');
   const [data,    setData]    = useState([]);
   const [loading, setLoading] = useState(false);
   const [search,  setSearch]  = useState('');
@@ -96,22 +115,25 @@ export default function TravelReports() {
 
   const loadReport = useCallback(async () => {
     setLoading(true);
-    setData([]);
+    setData([]); setError('');
     try {
       if (reportConfig?.endpoint) {
         // The spend reports read ?from / ?to (shared dashboardFilters) and fall
         // back to the last 6 months without them — so "no dates" now means all
         // time. The claims list reads from_date / to_date.
+        // Purpose / type / project / customer / supplier filters apply to every
+        // report (claims are filtered through their trip).
+        const { from: _f, to: _t, ...links } = filterParams(filters);
         const params = reportType === 'expense-claims'
-          ? { limit: 1000, ...(fromDate ? { from_date: fromDate } : {}), ...(toDate ? { to_date: toDate } : {}) }
-          : (fromDate || toDate ? { ...(fromDate ? { from: fromDate } : {}), ...(toDate ? { to: toDate } : {}) } : { period: 'all' });
+          ? { limit: 1000, ...links, travel_type: undefined, ...(fromDate ? { from_date: fromDate } : {}), ...(toDate ? { to_date: toDate } : {}) }
+          : { ...links, ...(fromDate || toDate ? { ...(fromDate ? { from: fromDate } : {}), ...(toDate ? { to: toDate } : {}) } : { period: 'all' }) };
         const r = await api.get(reportConfig.endpoint, { params });
         setData(Array.isArray(r.data) ? r.data : []);
       }
-    } catch {
-      setData([]);
+    } catch (e) {
+      setData([]); setError(apiError(e, 'Could not load this report'));
     } finally { setLoading(false); }
-  }, [reportType, fromDate, toDate, reportConfig]);
+  }, [reportType, fromDate, toDate, reportConfig, filters]);
 
   useEffect(() => { loadReport(); }, [loadReport]);
 
@@ -175,6 +197,9 @@ export default function TravelReports() {
         </div>
       </div>
 
+      <TripFilterBar value={filters} onChange={setFilters} fields={['trip_for', 'travel_type', 'project_id', 'customer_id', 'vendor_id']} />
+      <ErrorBox>{error}</ErrorBox>
+
       {/* Summary strip */}
       <div style={{ display: 'flex', gap: 14, marginBottom: 16, flexWrap: 'wrap' }}>
         <div style={{ background: '#fff', borderRadius: 10, padding: '10px 16px', border: '1px solid #f0f0f4', fontSize: 13 }}>
@@ -209,7 +234,7 @@ export default function TravelReports() {
             </thead>
             <tbody>
               {filtered.map((row, i) => (
-                <tr key={i} style={{ borderBottom: '1px solid #f9fafb', background: i % 2 === 0 ? '#fff' : '#fafafa' }}>
+                <tr key={i} {...rowOpen(() => setOpenRow(row), { borderBottom: '1px solid #f9fafb', background: i % 2 === 0 ? '#fff' : '#fafafa' })}>
                   <td style={{ padding: '9px 14px', color: '#9ca3af', fontSize: 12 }}>{i + 1}</td>
                   {columns.map(c => {
                     let val = row[c.key];
@@ -247,6 +272,7 @@ export default function TravelReports() {
           </table>
         )}
       </div>
+      {openRow && <RecordDialog title={openRow.employee_name || openRow.request_number || openRow.claim_number || 'Record'} fields={columns.map(c => [c.label, openRow[c.key]])} onClose={() => setOpenRow(null)} />}
     </PageShell>
   );
 }

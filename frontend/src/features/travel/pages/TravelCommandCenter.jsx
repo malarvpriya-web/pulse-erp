@@ -2,10 +2,12 @@ import { useState, useEffect } from 'react';
 import api from '@/services/api/client';
 import {
   TrendingUp, Users, Building2, Briefcase, User, BarChart2,
-  LayoutDashboard,
+  LayoutDashboard, Truck, Compass,
 } from 'lucide-react';
 import { fmt } from './travelUtils';
-import { PageHero, PageShell } from '@/components/pulse-ui';
+import useDashboardFilters from '@/hooks/useDashboardFilters';
+import { DashboardFilterBar, PageHero, PageShell, RecordDialog, rowOpen } from '@/components/pulse-ui';
+import { TRIP_FOR } from '../components/travelUi';
 
 const COLORS = ['#6366f1','#6B3FDB','#8b5cf6','#a78bfa','#c4b5fd','#10b981','#7c5cf0','#ef4444','#06b6d4','#7c5cf0'];
 
@@ -55,28 +57,93 @@ function RankTable({ rows, keyCol, labelCol = 'Name', amountCol, countCol, maxAm
 }
 
 export default function TravelCommandCenter() {
+  const [openRow, setOpenRow] = useState(null);
   const [data,    setData]    = useState(null);
   const [loading, setLoading] = useState(true);
+  const [options, setOptions] = useState({ departments: [], projects: [], customers: [], vendors: [] });
+
+  // Same filters as Travel Analytics, plus the linked project / customer / supplier.
+  const filters = useDashboardFilters({
+    defaultPeriod: 'fytd',
+    dimensions: { department: 'all', trip_for: 'all', project_id: 'all', customer_id: 'all', vendor_id: 'all' },
+    storageKey: 'travel-command-center',
+  });
+  const { params } = filters;
 
   useEffect(() => {
-    api.get('/travel/analytics/ceo-summary')
-      .then(r => setData(r.data))
-      .catch(() => setData(null))
-      .finally(() => setLoading(false));
+    let cancelled = false;
+    Promise.allSettled([
+      api.get('/travel/analytics/filter-options'),
+      api.get('/travel/lookups/projects'),
+      api.get('/travel/lookups/customers'),
+      api.get('/travel/lookups/vendors'),
+    ]).then(([d, p, c, v]) => {
+      if (cancelled) return;
+      const list = (r) => (r.status === 'fulfilled' && Array.isArray(r.value?.data) ? r.value.data : []);
+      setOptions({
+        departments: d.status === 'fulfilled' ? (d.value?.data?.departments || []) : [],
+        projects: list(p), customers: list(c), vendors: list(v),
+      });
+    });
+    return () => { cancelled = true; };
   }, []);
 
-  if (loading) return (
-    <div style={{ padding: 40, textAlign: 'center', color: '#9ca3af' }}>Loading CEO Command Center...</div>
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    api.get('/travel/analytics/ceo-summary', { params })
+      .then(r => { if (!cancelled) setData(r.data); })
+      .catch(() => { if (!cancelled) setData(null); })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, [params]);
+
+  const filterBar = (
+    <DashboardFilterBar
+      filters={filters}
+      dimensions={[
+        { key: 'department', label: 'Department', allLabel: 'All Departments',
+          options: options.departments.map(d => ({ value: d, label: d })) },
+        { key: 'trip_for', label: 'Travelling for', allLabel: 'All purposes',
+          options: TRIP_FOR.map(t => ({ value: t.key, label: t.label })) },
+        { key: 'project_id', label: 'Project', allLabel: 'All projects',
+          options: options.projects.map(p => ({ value: String(p.id), label: p.name })) },
+        { key: 'customer_id', label: 'Customer', allLabel: 'All customers',
+          options: options.customers.map(c => ({ value: String(c.id), label: c.name })) },
+        { key: 'vendor_id', label: 'Supplier', allLabel: 'All suppliers',
+          options: options.vendors.map(v => ({ value: String(v.id), label: v.name })) },
+      ]}
+    />
+  );
+
+  const hero = (
+    <PageHero
+      icon={LayoutDashboard}
+      eyebrow="Travel"
+      title="Travel Command Center"
+      subtitle="CEO-level travel cost analytics across all dimensions"
+    />
+  );
+
+  if (loading && !data) return (
+    <PageShell dock={hero}>{filterBar}
+      <div style={{ padding: 40, textAlign: 'center', color: '#9ca3af' }}>Loading CEO Command Center...</div>
+    </PageShell>
   );
 
   if (!data) return (
-    <div style={{ padding: 40, textAlign: 'center', color: '#9ca3af' }}>No data available</div>
+    <PageShell dock={hero}>{filterBar}
+      <div style={{ padding: 40, textAlign: 'center', color: '#9ca3af' }}>No data available</div>
+    </PageShell>
   );
 
   const maxByEmp  = Math.max(...(data.by_employee?.map(r => Number(r.total_spend)) || [0]));
   const maxByDept = Math.max(...(data.by_department?.map(r => Number(r.total_spend)) || [0]));
   const maxByProj = Math.max(...(data.by_project?.map(r => Number(r.total_spend)) || [0]));
   const maxByCust = Math.max(...(data.by_customer?.map(r => Number(r.total_spend)) || [0]));
+  const maxBySupp = Math.max(...(data.by_supplier?.map(r => Number(r.total_spend)) || [0]));
+  const maxByPurp = Math.max(...(data.by_purpose?.map(r => Number(r.total_spend)) || [0]));
+  const periodLabel = data.period_label || 'Selected period';
 
   // ACTUAL = paid company-borne claims + confirmed bookings; ESTIMATED = budget of approved trips.
   const totalSpend = (data.trend || []).reduce((s, r) => s + Number(r.actual || 0), 0);
@@ -85,19 +152,13 @@ export default function TravelCommandCenter() {
   const maxSpend   = Math.max(...(data.trend?.map(r => Number(r.spend)) || [0]));
 
   return (
-    <PageShell dock={
-      <PageHero
-        icon={LayoutDashboard}
-        eyebrow="Travel"
-        title="Travel Command Center"
-        subtitle="CEO-level travel cost analytics across all dimensions"
-      />
-    }>
+    <PageShell dock={hero}>
+      {filterBar}
 
       {/* KPI banner */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: 14, marginBottom: 24 }}>
         {[
-          { label: 'Actual spend · 12 months', value: fmt(totalSpend), icon: TrendingUp, color: '#6B3FDB' },
+          { label: `Actual spend · ${periodLabel}`, value: fmt(totalSpend), icon: TrendingUp, color: '#6B3FDB' },
           { label: 'Estimated (approved trips)', value: fmt(totalEst), icon: TrendingUp, color: '#9ca3af' },
           { label: 'Total Trips',         value: totalTrips,      icon: Briefcase,  color: '#6366f1' },
           { label: 'Projects with Travel', value: data.by_project?.filter(r => r.project_number !== 'Not linked').length || 0, icon: BarChart2, color: '#7c5cf0' },
@@ -117,7 +178,7 @@ export default function TravelCommandCenter() {
       </div>
 
       {/* Trend chart (bar) */}
-      <Section title="Travel Spend Trend — Last 12 Months" icon={TrendingUp} color="#6B3FDB">
+      <Section title={`Travel Spend Trend — ${periodLabel}`} icon={TrendingUp} color="#6B3FDB">
         {data.trend?.length === 0 ? (
           <p style={{ color: '#9ca3af', fontSize: 13 }}>No trend data</p>
         ) : (
@@ -188,6 +249,18 @@ export default function TravelCommandCenter() {
             maxAmount={maxByCust}
           />
         </Section>
+
+        <Section title="Supplier Visits — Spend by Supplier" icon={Truck} color="#0ea5e9">
+          {(data.by_supplier || []).length === 0
+            ? <p style={{ color: '#9ca3af', fontSize: 13, margin: 0 }}>No supplier trips in this period</p>
+            : <RankTable rows={data.by_supplier} keyCol="vendor_name" amountCol="total_spend" countCol="trips" maxAmount={maxBySupp} />}
+        </Section>
+
+        <Section title="Spend by Purpose (Travelling for)" icon={Compass} color="#f59e0b">
+          {(data.by_purpose || []).length === 0
+            ? <p style={{ color: '#9ca3af', fontSize: 13, margin: 0 }}>No travel in this period</p>
+            : <RankTable rows={data.by_purpose} keyCol="purpose" amountCol="total_spend" countCol="trips" maxAmount={maxByPurp} />}
+        </Section>
       </div>
 
       {/* Travel type breakdown */}
@@ -207,7 +280,7 @@ export default function TravelCommandCenter() {
               </thead>
               <tbody>
                 {data.by_employee?.map((r, i) => (
-                  <tr key={i} style={{ borderBottom: '1px solid #f9fafb' }}>
+                  <tr key={i} {...rowOpen(() => setOpenRow(r), { borderBottom: '1px solid #f9fafb' })}>
                     <td style={{ padding: '10px 16px', textAlign: 'center', fontWeight: 700, color: '#9ca3af', fontSize: 12 }}>{i + 1}</td>
                     <td style={{ padding: '10px 16px', fontWeight: 600, color: '#1f2937' }}>{r.employee_name}</td>
                     <td style={{ padding: '10px 16px', color: '#6b7280' }}>{r.designation}</td>
@@ -223,6 +296,7 @@ export default function TravelCommandCenter() {
           </div>
         </div>
       )}
+      {openRow && <RecordDialog title={openRow.employee_name} record={openRow} onClose={() => setOpenRow(null)} />}
     </PageShell>
   );
 }

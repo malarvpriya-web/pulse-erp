@@ -5,7 +5,7 @@ import { useToast } from '@/context/ToastContext';
 import { fmtDate, localDay } from '@/utils/dateFormatter';
 import { ShieldCheck, Download, AlertTriangle, CheckCircle2 } from 'lucide-react';
 import { fmt } from './travelUtils';
-import { PageHero, PageShell } from '@/components/pulse-ui';
+import { PageHero, PageShell, RecordDialog, rowOpen } from '@/components/pulse-ui';
 import LedgerAccounts from '../components/TravelLedgerAccounts';
 
 /**
@@ -76,6 +76,7 @@ const Kpi = ({ label, value, tone = 'default', sub }) => {
 };
 
 export default function TravelAudit() {
+  const [openRow, setOpenRow] = useState(null);
   const toast = useToast();
   const [data, setData]       = useState(null);
   const [years, setYears]     = useState([]);
@@ -233,7 +234,7 @@ export default function TravelAudit() {
                       </td>
                     </tr>
                   ) : rows.map((r, i) => (
-                    <tr key={r.id ?? i} style={{ borderBottom:'1px solid #f9fafb', background:i%2===0?'#fff':'#fafafa' }}>
+                    <tr key={r.id ?? i} {...rowOpen(() => setOpenRow(r), { borderBottom:'1px solid #f9fafb', background:i%2===0?'#fff':'#fafafa' })}>
                       {cols.map(([key, label, kind]) => (
                         <td key={label} style={{
                           ...td,
@@ -257,6 +258,7 @@ export default function TravelAudit() {
           </div>
         </>
       )}
+      {openRow && <RecordDialog title={openRow.claim_number || openRow.request_number || 'Record'} subtitle={openRow.employee_name} record={openRow} onClose={() => setOpenRow(null)} />}
     </PageShell>
   );
 }

@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { Plus, Search, Plane } from 'lucide-react';
 import api from '@/services/api/client';
-import { PageHero, PageShell } from '@/components/pulse-ui';
+import { PageHero, PageShell, rowOpen } from '@/components/pulse-ui';
 import VocabSelect from '@/components/core/VocabSelect';
 import { useAuth } from '@/context/AuthContext';
 import { useToast } from '@/context/ToastContext';
@@ -10,6 +10,8 @@ import { fmt } from './travelUtils';
 import {
   Dialog, Field, Facts, StatusBadge, ReasonDialog, LookupSelect, ErrorBox,
   inputStyle, sectionStyle, grid2, th, td, btn, apiError,
+  TRIP_FOR, TRIP_FOR_LABEL, TYPE_FOR, purposeLinked, PurposeBadge, PurposePicker, linkedText,
+  TripFilterBar, EMPTY_FILTERS, filterParams,
 } from '../components/travelUi';
 
 /**
@@ -27,7 +29,7 @@ import {
 const TRAVEL_MODES = ['Flight', 'Train', 'Bus', 'Car', 'Cab', 'Two-Wheeler', 'Other'];
 const STATUSES = ['All', 'Pending', 'Approved', 'Rejected', 'Cancelled'];
 const EMPTY = {
-  employee_id: '', travel_type: '', destination: '', purpose: '', from_date: '', to_date: '',
+  employee_id: '', trip_for: '', travel_type: '', vendor_id: '', purchase_order_id: '', destination: '', purpose: '', from_date: '', to_date: '',
   budget: '', mode: 'Train', hotel_required: false, advance_required: false, notes: '',
   customer_id: '', project_id: '', opportunity_id: '', service_ticket_id: '', site_name: '', po_number: '',
 };
@@ -43,19 +45,28 @@ export default function TravelRequests() {
   const [search, setSearch] = useState('');
   const [status, setStatus] = useState('All');
   const [mineOnly, setMineOnly] = useState(false);
+  const [filters, setFilters] = useState({ ...EMPTY_FILTERS });
   const [form, setForm] = useState(null);      // { ...fields, id? }
   const [saving, setSaving] = useState(false);
   const [formErr, setFormErr] = useState('');
   const [detail, setDetail] = useState(null);
   const [cancelFor, setCancelFor] = useState(null);
+  const [poRows, setPoRows] = useState([]);
+  const purposeInfo = form ? TRIP_FOR.find(p => p.key === form.trip_for) : null;
+  // A chosen supplier PO fills the supplier and the project it was bought for.
+  useEffect(() => {
+    if (!form?.purchase_order_id) return;
+    const po = poRows.find(r => String(r.id) === String(form.purchase_order_id));
+    if (po) setForm(p => ({ ...p, vendor_id: p.vendor_id || po.vendor_id || '', project_id: p.project_id || po.project_id || '' }));
+  }, [form?.purchase_order_id, poRows]);
 
   const load = useCallback(() => {
     setLoading(true); setLoadErr('');
-    api.get('/travel/requests', { params: { limit: 500, mine: mineOnly ? 1 : undefined } })
+    api.get('/travel/requests', { params: { limit: 500, mine: mineOnly ? 1 : undefined, ...filterParams(filters) } })
       .then(r => setRows(Array.isArray(r.data) ? r.data : []))
       .catch(e => { setRows([]); setLoadErr(apiError(e, 'Could not load trips')); })
       .finally(() => setLoading(false));
-  }, [mineOnly]);
+  }, [mineOnly, filters]);
   useEffect(() => { load(); }, [load]);
 
   const openDetail = async (id) => {
@@ -66,9 +77,11 @@ export default function TravelRequests() {
   const fld = (k, v) => setForm(p => ({ ...p, [k]: v }));
   const save = async () => {
     const f = form;
+    if (!f.trip_for) { setFormErr('Choose what this trip is for.'); return; }
     if (!f.travel_type || !f.destination.trim() || !f.purpose.trim() || !f.from_date || !f.to_date) {
-      setFormErr('Travel type, destination, purpose and both dates are required.'); return;
+      setFormErr('Travel type, destination, reason and both dates are required.'); return;
     }
+    if (!purposeLinked(f)) { setFormErr(TRIP_FOR.find(p => p.key === f.trip_for)?.needs + ' — the trip cost is booked to it.'); return; }
     if (f.to_date < f.from_date) { setFormErr('The end date cannot be before the start date.'); return; }
     if (f.budget !== '' && Number(f.budget) < 0) { setFormErr('Estimated cost cannot be negative.'); return; }
     setSaving(true); setFormErr('');
@@ -91,7 +104,7 @@ export default function TravelRequests() {
 
   const q = search.trim().toLowerCase();
   const filtered = rows.filter(r => (status === 'All' || r.status === status) &&
-    (!q || [r.request_number, r.destination, r.purpose, r.employee_name, r.customer_name, r.project_number, r.po_number, r.travel_type]
+    (!q || [r.request_number, r.destination, r.purpose, r.employee_name, r.customer_name, r.project_number, r.po_number, r.travel_type, r.vendor_name, r.opportunity_ref]
       .some(v => String(v || '').toLowerCase().includes(q))));
 
   return (
@@ -115,6 +128,7 @@ export default function TravelRequests() {
         </label>
       </div>
 
+      <TripFilterBar value={filters} onChange={setFilters} />
       <ErrorBox>{loadErr}</ErrorBox>
       <div style={{ background: '#fff', borderRadius: 12, border: '1px solid #f0f0f4', overflowX: 'auto' }}>
         {loading ? <div style={{ padding: 40, textAlign: 'center', color: '#9ca3af' }}>Loading…</div>
@@ -122,16 +136,16 @@ export default function TravelRequests() {
           : (
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
               <thead><tr style={{ background: '#f9fafb' }}>
-                {['Trip #', 'Employee', 'Type', 'Destination', 'Customer / Project', 'Dates', 'Estimate', 'Status'].map(h => <th key={h} style={th}>{h}</th>)}
+                {['Trip #', 'Employee', 'For / Type', 'Destination', 'Linked to', 'Dates', 'Estimate', 'Status'].map(h => <th key={h} style={th}>{h}</th>)}
               </tr></thead>
               <tbody>
                 {filtered.map(r => (
-                  <tr key={r.id} onClick={() => openDetail(r.id)} style={{ borderBottom: '1px solid #f3f4f6', cursor: 'pointer' }}>
+                  <tr key={r.id} {...rowOpen(() => openDetail(r.id), { borderBottom: '1px solid #f3f4f6' })}>
                     <td style={{ ...td, fontWeight: 600, color: '#6B3FDB', whiteSpace: 'nowrap' }}>{r.request_number}</td>
                     <td style={td}><div style={{ fontWeight: 500 }}>{r.employee_name || '—'}</div><div style={{ fontSize: 11, color: '#9ca3af' }}>{r.department}</div></td>
-                    <td style={td}>{r.travel_type || '—'}</td>
+                    <td style={td}><PurposeBadge tripFor={r.trip_for} /><div style={{ marginTop: 3 }}>{r.travel_type || '—'}</div></td>
                     <td style={td}>{r.destination}</td>
-                    <td style={td}>{r.customer_name && <div>{r.customer_name}</div>}{r.project_number && <div style={{ fontSize: 11, color: '#6b7280' }}>{r.project_number}</div>}{!r.customer_name && !r.project_number && '—'}</td>
+                    <td style={{ ...td, fontSize: 12 }}>{linkedText(r) || '—'}</td>
                     <td style={{ ...td, whiteSpace: 'nowrap' }}>{fmtDate(r.from_date)} → {fmtDate(r.to_date)}</td>
                     <td style={td}>{fmt(r.budget)}</td>
                     <td style={td}><StatusBadge status={r.status} />
@@ -153,9 +167,11 @@ export default function TravelRequests() {
           </>}>
           <div style={{ marginBottom: 14 }}><StatusBadge status={detail.status} /></div>
           <Facts items={[
+            ['Travelling for', TRIP_FOR_LABEL[detail.trip_for]], ['Cost stage', detail.stage],
             ['Travel type', detail.travel_type], ['Dates', `${fmtDate(detail.from_date)} → ${fmtDate(detail.to_date)}`],
             ['Mode', detail.mode], ['Estimated cost', fmt(detail.budget)], ['Purpose', detail.purpose],
             ['Customer', detail.customer_name], ['Project', detail.project_number], ['Opportunity', detail.opportunity_ref],
+            ['Supplier', detail.vendor_name], ['Supplier PO', detail.supplier_po_number],
             ['Service ticket', detail.service_ticket_number], ['Site', detail.site_name], ['PO number', detail.po_number],
             ['Hotel needed', detail.hotel_required ? 'Yes' : 'No'], ['Advance needed', detail.advance_required ? 'Yes' : 'No'],
           ]} />
@@ -201,10 +217,18 @@ export default function TravelRequests() {
             </div>
           </>)}
 
+          <div style={sectionStyle}>Travelling for *</div>
+          <div style={{ marginBottom: 6 }}><PurposePicker value={form.trip_for} onChange={v => fld('trip_for', v)} /></div>
+          <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 16 }}>
+            {purposeInfo ? <>Cost shows under <b>{purposeInfo.stage}</b> on Project 360{purposeInfo.needs ? <> · {purposeInfo.needs}</> : null}</>
+              : 'Sales trips are charged to the customer / opportunity (and later its project), project trips to the project, supplier visits to the supplier.'}
+          </div>
+
           <div style={sectionStyle}>Trip</div>
           <div style={grid2}>
             <Field label="Travel type" required>
-              <VocabSelect vocab="travel-types" value={form.travel_type} onChange={v => fld('travel_type', v)} selectStyle={inputStyle} />
+              <VocabSelect vocab="travel-types" value={form.travel_type}
+                onChange={v => setForm(p => ({ ...p, travel_type: v, trip_for: p.trip_for || TYPE_FOR[v] || '' }))} selectStyle={inputStyle} />
             </Field>
             <Field label="Travel mode">
               <select value={form.mode} onChange={e => fld('mode', e.target.value)} style={inputStyle} aria-label="Travel mode">
@@ -214,8 +238,8 @@ export default function TravelRequests() {
             <Field label="Destination" required full>
               <input value={form.destination} onChange={e => fld('destination', e.target.value)} placeholder="City — customer / site" style={inputStyle} aria-label="Destination" />
             </Field>
-            <Field label="Purpose" required full>
-              <input value={form.purpose} onChange={e => fld('purpose', e.target.value)} placeholder="What will this trip achieve?" style={inputStyle} aria-label="Purpose" />
+            <Field label="Reason for travel" required full hint="Be specific, e.g. 'Pre-dispatch inspection of transformer lot 2' or 'Tender T-118 technical discussion'">
+              <input value={form.purpose} onChange={e => fld('purpose', e.target.value)} placeholder="Why is this trip needed and what will it achieve?" style={inputStyle} aria-label="Purpose" />
             </Field>
             <Field label="Start date" required>
               <input type="date" value={form.from_date} onChange={e => fld('from_date', e.target.value)} style={inputStyle} aria-label="Start date" />
@@ -238,13 +262,32 @@ export default function TravelRequests() {
           </div>
 
           <div style={sectionStyle}>Linked to</div>
+          {!form.trip_for && <div style={{ fontSize: 12, color: '#9ca3af', marginBottom: 14 }}>Choose what the trip is for to see what it must be linked to.</div>}
           <div style={grid2}>
-            <Field label="Customer"><LookupSelect kind="customers" value={form.customer_id} onChange={v => fld('customer_id', v)} ariaLabel="Customer" /></Field>
-            <Field label="Project" hint="Its spend posts to this project's cost"><LookupSelect kind="projects" value={form.project_id} onChange={v => fld('project_id', v)} ariaLabel="Project" /></Field>
-            <Field label="Opportunity"><LookupSelect kind="opportunities" value={form.opportunity_id} onChange={v => fld('opportunity_id', v)} ariaLabel="Opportunity" /></Field>
-            <Field label="Service ticket"><LookupSelect kind="tickets" value={form.service_ticket_id} onChange={v => fld('service_ticket_id', v)} ariaLabel="Service ticket" /></Field>
-            <Field label="Site"><input value={form.site_name} onChange={e => fld('site_name', e.target.value)} placeholder="Site / plant" style={inputStyle} aria-label="Site" /></Field>
-            <Field label="Customer PO number"><input value={form.po_number} onChange={e => fld('po_number', e.target.value)} style={inputStyle} aria-label="PO number" /></Field>
+            {form.trip_for === 'supplier' && (<>
+              <Field label="Supplier" required><LookupSelect kind="vendors" value={form.vendor_id} onChange={v => setForm(p => ({ ...p, vendor_id: v, purchase_order_id: '' }))} ariaLabel="Supplier" /></Field>
+              <Field label="Purchase order" hint="Optional. Picking one fills the supplier and the project">
+                <LookupSelect kind="purchase-orders" query={form.vendor_id ? { vendor_id: form.vendor_id } : undefined} value={form.purchase_order_id}
+                  onChange={v => fld('purchase_order_id', v)} onRows={setPoRows} ariaLabel="Purchase order" /></Field>
+              <Field label="For project" hint="Its cost goes under Procurement on Project 360"><LookupSelect kind="projects" value={form.project_id} onChange={v => fld('project_id', v)} ariaLabel="Project" /></Field>
+            </>)}
+            {['sales', 'service', 'project'].includes(form.trip_for) && (<>
+              <Field label="Customer" required={form.trip_for === 'sales' && !form.opportunity_id}><LookupSelect kind="customers" value={form.customer_id} onChange={v => fld('customer_id', v)} ariaLabel="Customer" /></Field>
+              <Field label="Opportunity" hint={form.trip_for === 'sales' ? 'Once won, this trip counts as Pre-sales cost of its project' : undefined}><LookupSelect kind="opportunities" value={form.opportunity_id} onChange={v => fld('opportunity_id', v)} ariaLabel="Opportunity" /></Field>
+              <Field label="Project" required={form.trip_for === 'project'} hint="Its spend posts to this project's cost"><LookupSelect kind="projects" value={form.project_id} onChange={v => fld('project_id', v)} ariaLabel="Project" /></Field>
+            </>)}
+            {form.trip_for === 'service' && (
+              <Field label="Service ticket"><LookupSelect kind="tickets" value={form.service_ticket_id} onChange={v => fld('service_ticket_id', v)} ariaLabel="Service ticket" /></Field>
+            )}
+            {form.trip_for === 'internal' && (
+              <Field label="Project (optional)" hint="Only if this internal trip should be charged to a project"><LookupSelect kind="projects" value={form.project_id} onChange={v => fld('project_id', v)} ariaLabel="Project" /></Field>
+            )}
+            {form.trip_for && form.trip_for !== 'internal' && (
+              <Field label="Site"><input value={form.site_name} onChange={e => fld('site_name', e.target.value)} placeholder="Site / plant" style={inputStyle} aria-label="Site" /></Field>
+            )}
+            {['sales', 'service', 'project'].includes(form.trip_for) && (
+              <Field label="Customer PO number"><input value={form.po_number} onChange={e => fld('po_number', e.target.value)} style={inputStyle} aria-label="PO number" /></Field>
+            )}
             <Field label="Notes" full>
               <textarea rows={3} value={form.notes} onChange={e => fld('notes', e.target.value)} placeholder="Itinerary, special needs…" style={{ ...inputStyle, resize: 'vertical' }} aria-label="Notes" />
             </Field>

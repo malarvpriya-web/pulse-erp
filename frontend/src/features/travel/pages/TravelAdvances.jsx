@@ -2,7 +2,7 @@ import { useState, useEffect, useMemo, useCallback } from 'react';
 import * as XLSX from 'xlsx';
 import { Plus, Search, Wallet, Download } from 'lucide-react';
 import api from '@/services/api/client';
-import { PageHero, PageShell } from '@/components/pulse-ui';
+import { PageHero, PageShell, rowOpen } from '@/components/pulse-ui';
 import { useToast } from '@/context/ToastContext';
 import { fmtDate, localDay } from '@/utils/dateFormatter';
 import { fmt } from './travelUtils';
@@ -136,7 +136,7 @@ export default function TravelAdvances() {
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
               <thead><tr style={{ background: '#f9fafb' }}>{['Trip', 'Employee', 'Purpose', 'Requested', 'Paid', 'Outstanding', 'Trip claims', 'Status', ''].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
               <tbody>{filtered.map(a => (
-                <tr key={a.id} style={{ borderBottom: '1px solid #f3f4f6' }}>
+                <tr key={a.id} {...rowOpen(() => setView(a), { borderBottom: '1px solid #f3f4f6' })}>
                   <td style={{ ...td, whiteSpace: 'nowrap', cursor: 'pointer' }} onClick={() => setView(a)}>
                     <div style={{ fontWeight: 600, color: '#6B3FDB' }}>{a.request_number || '—'}</div>
                     <div style={{ fontSize: 11, color: '#9ca3af' }}>{a.destination} · {fmtDate(a.travel_from)}</div></td>

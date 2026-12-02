@@ -107,6 +107,9 @@ export function monthEnd(y, m) {
 export const MANDATORY_REPORT_TYPES = new Set([
   'Sales Visit', 'Application Engineering', 'Commissioning',
   'Service Visit', 'AMC Visit', 'Site Survey', 'Installation',
+  // Supplier visits (26 Nov 26): what was found at the supplier is recorded
+  // and shows on Vendor 360. Expediting trips need no report.
+  'Supplier Visit', 'Vendor Audit', 'Material Inspection',
 ]);
 
 /**

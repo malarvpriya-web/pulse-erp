@@ -7,7 +7,7 @@ import {
 } from 'lucide-react';
 import { STATUS_COLOR, fmt } from './travelUtils';
 import useDashboardFilters from '@/hooks/useDashboardFilters';
-import { DashboardFilterBar, PageHero, PageShell } from '@/components/pulse-ui';
+import { DashboardFilterBar, PageHero, PageShell, RecordDialog, rowOpen } from '@/components/pulse-ui';
 import '@/components/dashboard/dashkit.css';
 import { fmtDate } from '@/utils/dateFormatter';
 
@@ -129,6 +129,7 @@ function EmployeeDashboard({ setPage, params }) {
 
 // ── Recent Travel Requests (shared admin/manager section) ────────────────────
 function RecentTravelRequests({ setPage }) {
+  const [openRow, setOpenRow] = useState(null);
   const [data,    setData]    = useState({ requests: [], total_requests: 0, total_budget: 0, pending_count: 0, approved_count: 0 });
   const [loading, setLoading] = useState(true);
 
@@ -172,7 +173,7 @@ function RecentTravelRequests({ setPage }) {
               ) : requests.map((r, i) => {
                 const sc = STATUS_COLOR[r?.status] ?? { bg: '#f3f4f6', color: '#374151' };
                 return (
-                  <tr key={r?.id} style={{ borderBottom: '1px solid #f9fafb', background: i % 2 === 0 ? '#fff' : '#fafafa' }}>
+                  <tr key={r?.id} {...rowOpen(() => setOpenRow(r), { borderBottom: '1px solid #f9fafb', background: i % 2 === 0 ? '#fff' : '#fafafa' })}>
                     <td style={{ padding: '9px 14px', fontWeight: 600, color: '#6B3FDB' }}>{r?.request_number ?? '—'}</td>
                     <td style={{ padding: '9px 14px', fontWeight: 500 }}>{r?.employee_name ?? 'Unassigned'}</td>
                     <td style={{ padding: '9px 14px', color: '#6b7280' }}>{r?.destination ?? '—'}</td>
@@ -189,12 +190,14 @@ function RecentTravelRequests({ setPage }) {
           </table>
         </div>
       </div>
+      {openRow && <RecordDialog title={`Trip ${openRow.request_number || ''}`} subtitle={openRow.employee_name} record={openRow} onClose={() => setOpenRow(null)} />}
     </div>
   );
 }
 
 // ── Manager Dashboard ─────────────────────────────────────────────────────────
 function ManagerDashboard({ setPage, params }) {
+  const [openRow, setOpenRow] = useState(null);
   const [stats,    setStats]    = useState({});
   const [pending,  setPending]  = useState([]);
   const [overPolicy, setOverPolicy] = useState([]);
@@ -242,7 +245,7 @@ function ManagerDashboard({ setPage, params }) {
               {pending.length === 0 ? (
                 <tr><td colSpan={7} style={{ padding: 24, textAlign: 'center', color: '#9ca3af' }}>No pending approvals</td></tr>
               ) : pending.slice(0, 8).map((c, i) => (
-                <tr key={c.id} style={{ borderBottom: '1px solid #f9fafb', background: i % 2 === 0 ? '#fff' : '#fafafa' }}>
+                <tr key={c.id} {...rowOpen(() => setOpenRow(c), { borderBottom: '1px solid #f9fafb', background: i % 2 === 0 ? '#fff' : '#fafafa' })}>
                   <td style={{ padding: '9px 14px', fontWeight: 600, color: '#6B3FDB' }}>{c.claim_number}</td>
                   <td style={{ padding: '9px 14px', fontWeight: 500 }}>{c.employee_full_name || c.employee_name}</td>
                   <td style={{ padding: '9px 14px', color: '#6b7280' }}>{c.expense_type}</td>
@@ -275,12 +278,14 @@ function ManagerDashboard({ setPage, params }) {
       )}
 
       <RecentTravelRequests setPage={setPage} />
+      {openRow && <RecordDialog title={`Claim ${openRow.claim_number || ''}`} subtitle={openRow.employee_full_name || openRow.employee_name} record={openRow} onClose={() => setOpenRow(null)} />}
     </div>
   );
 }
 
 // ── Accounts Dashboard ────────────────────────────────────────────────────────
 function AccountsDashboard({ setPage, params }) {
+  const [openRow, setOpenRow] = useState(null);
   const [stats,   setStats]   = useState({});
   const [pending, setPending] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -322,7 +327,7 @@ function AccountsDashboard({ setPage, params }) {
               {pending.length === 0 ? (
                 <tr><td colSpan={10} style={{ padding: 24, textAlign: 'center', color: '#9ca3af' }}>No claims pending verification</td></tr>
               ) : pending.filter(c => c.status === 'Manager Approved').slice(0, 10).map((c, i) => (
-                <tr key={c.id} style={{ borderBottom: '1px solid #f9fafb', background: i % 2 === 0 ? '#fff' : '#fafafa' }}>
+                <tr key={c.id} {...rowOpen(() => setOpenRow(c), { borderBottom: '1px solid #f9fafb', background: i % 2 === 0 ? '#fff' : '#fafafa' })}>
                   <td style={{ padding: '9px 14px', fontWeight: 600, color: '#6B3FDB' }}>{c.claim_number}</td>
                   <td style={{ padding: '9px 14px', fontWeight: 500 }}>{c.employee_full_name || c.employee_name}</td>
                   <td style={{ padding: '9px 14px', color: '#6b7280' }}>{c.expense_category}</td>
@@ -345,6 +350,7 @@ function AccountsDashboard({ setPage, params }) {
           </table>
         </div>
       </div>
+      {openRow && <RecordDialog title={`Claim ${openRow.claim_number || ''}`} subtitle={openRow.employee_full_name || openRow.employee_name} record={openRow} onClose={() => setOpenRow(null)} />}
     </div>
   );
 }

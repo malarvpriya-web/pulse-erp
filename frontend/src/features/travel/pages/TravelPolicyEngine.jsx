@@ -6,7 +6,7 @@ import { Plus, X, Settings, CheckCircle, AlertCircle, SlidersHorizontal } from '
 import { fmt } from './travelUtils';
 import ConfirmDialog from '@/components/core/ConfirmDialog';
 import MasterSelect from '@/components/core/MasterSelect';
-import { PageHero, PageShell } from '@/components/pulse-ui';
+import { PageHero, PageShell, RecordDialog, rowOpen } from '@/components/pulse-ui';
 
 const RULE_TYPES = ['grade', 'role', 'department'];
 // Grades come from master_grades via <MasterSelect>. The hardcoded L1-L6 that
@@ -36,6 +36,7 @@ const RULE_TYPE_COLORS = {
 };
 
 export default function TravelPolicyEngine() {
+  const [openRow, setOpenRow] = useState(null);
   const toast  = useToast();
   const { hasAnyRole } = useAuth();
   const [rules,    setRules]    = useState([]);
@@ -218,7 +219,7 @@ export default function TravelPolicyEngine() {
                   : rule.rule_type === 'role' ? rule.role
                   : rule.department;
                 return (
-                  <tr key={rule.id} style={{ borderBottom: '1px solid #f9fafb', background: i % 2 === 0 ? '#fff' : '#fafafa' }}>
+                  <tr key={rule.id} {...rowOpen(() => setOpenRow(rule), { borderBottom: '1px solid #f9fafb', background: i % 2 === 0 ? '#fff' : '#fafafa' })}>
                     <td style={{ padding: '10px 14px', fontWeight: 600, color: '#1f2937' }}>{rule.rule_name}</td>
                     <td style={{ padding: '10px 14px' }}>
                       <span style={{ background: tc.bg, color: tc.color, padding: '2px 8px', borderRadius: 12, fontSize: 11, fontWeight: 600, textTransform: 'capitalize' }}>
@@ -421,6 +422,7 @@ export default function TravelPolicyEngine() {
           </div>
         </div>
       )}
+      {openRow && <RecordDialog title={openRow.rule_name} subtitle="Travel policy rule" record={openRow} onClose={() => setOpenRow(null)} />}
     </PageShell>
   );
 }
