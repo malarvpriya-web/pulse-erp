@@ -89,6 +89,8 @@ const TYPE_PAGE = {
   asset_warranty_expiring: 'AssetRegister',
   maintenance_due:         'AssetMaintenance',
   document_expiring:       'DocumentMaster',
+  esign:                   'DocumentSigning', // signed / declined / offer signed (esignCore.notifyUser)
+  esign_request:           'MySignature',     // a signature is asked of you (esignCore.notifyInternalSigner)
   // marketing
   campaign_close_out: 'Campaigns',
   // service
@@ -194,8 +196,8 @@ const MODULE_PAGE = {
   rd:          'RDHub',
   iot:         'AlertCenter',
 
-  service:       'Tickets',
-  serviceticket: 'Tickets',
+  service:       'AllTickets',
+  serviceticket: 'AllTickets',
   amccontract:   'AMCManagement',
   warranty:      'WarrantyManagement',
 

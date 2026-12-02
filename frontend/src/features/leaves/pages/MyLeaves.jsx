@@ -15,8 +15,8 @@ import { useAuth } from '@/context/AuthContext';
 import { useToast } from '@/context/ToastContext';
 import { Calendar, Clock, RefreshCw, CalendarDays, Paperclip, History } from 'lucide-react';
 import ConfirmDialog from '@/components/core/ConfirmDialog';
-import { PageHero, PageShell } from '@/components/pulse-ui';
-import { ApprovalChain, StatusChip, LeaveHistoryDialog, fmtDate, localISO, AttachmentLink } from '../components/leaveShared';
+import { PageHero, PageShell, rowOpen } from '@/components/pulse-ui';
+import { ApprovalChain, StatusChip, LeaveHistoryDialog, LeaveDetailDialog, fmtDate, localISO, AttachmentLink } from '../components/leaveShared';
 
 const YEAR = new Date().getFullYear();
 
@@ -29,11 +29,11 @@ function Comment({ who, text }) {
   );
 }
 
-function LeaveCard({ leave, onCancel, cancelling, onHistory }) {
+function LeaveCard({ leave, onCancel, cancelling, onHistory, onOpen }) {
   const canCancel = ['pending', 'approved'].includes(leave.status) && String(leave.start_date).slice(0, 10) >= localISO();
   const lop = leave.is_lop ? Number(leave.number_of_days) : Number(leave.lop_days || 0);
   return (
-    <div style={{ background: '#fff', borderRadius: 12, border: '1px solid #e5e7eb', padding: '14px 16px', marginBottom: 10 }}>
+    <div {...rowOpen(() => onOpen(leave), { background: '#fff', borderRadius: 12, border: '1px solid #e5e7eb', padding: '14px 16px', marginBottom: 10 })}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 10, gap: 10, flexWrap: 'wrap' }}>
         <div>
           <div style={{ fontWeight: 700, fontSize: 14, color: '#1f2937' }}>{leave.leave_name}</div>
@@ -98,6 +98,7 @@ export default function MyLeaves({ setPage }) {
   const [fStatus, setFStatus] = useState('');
   const [fYear, setFYear] = useState(String(YEAR));
   const [historyId, setHistoryId] = useState(null);
+  const [openLeave, setOpenLeave] = useState(null);
   const isMounted = useRef(true);
   useEffect(() => { isMounted.current = true; return () => { isMounted.current = false; }; }, []);
 
@@ -162,6 +163,7 @@ export default function MyLeaves({ setPage }) {
         onCancel={() => setPendingCancel(null)}
       />
       {historyId && <LeaveHistoryDialog leaveId={historyId} onClose={() => setHistoryId(null)} />}
+      {openLeave && <LeaveDetailDialog leave={openLeave} onClose={() => setOpenLeave(null)} />}
 
       {/* Balance */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(170px,1fr))', gap: 10, marginBottom: 18 }}>
@@ -226,7 +228,7 @@ export default function MyLeaves({ setPage }) {
         </div>
       ) : (
         shown.map(leave => (
-          <LeaveCard key={leave.id} leave={leave} onCancel={setPendingCancel} cancelling={cancelling} onHistory={setHistoryId} />
+          <LeaveCard key={leave.id} leave={leave} onCancel={setPendingCancel} cancelling={cancelling} onHistory={setHistoryId} onOpen={setOpenLeave} />
         ))
       )}
     </PageShell>

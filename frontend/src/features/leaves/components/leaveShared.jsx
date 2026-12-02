@@ -10,6 +10,7 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle, XCircle, Clock } from 'lucide-react';
 import api from '@/services/api/client';
+import RecordDialog from '@/components/pulse-ui/RecordDialog';
 
 export const fmtDate = d => d ? new Date(d).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—';
 
@@ -76,16 +77,41 @@ export function ApprovalChain({ leave }) {
 
 const LEVEL = { 1: 'Manager', 2: 'Department head', 3: 'HR', 0: 'Employee / system' };
 
-/** Centered dialog with the leave's decision trail and every comment. */
-export function LeaveHistoryDialog({ leaveId, onClose }) {
+/** The leave's decision trail and every comment (used by both dialogs below). */
+export function LeaveHistoryList({ leaveId }) {
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
   useEffect(() => {
+    setLoading(true);
     api.get(`/leaves/applications/${leaveId}/history`)
       .then(r => setRows(Array.isArray(r.data) ? r.data : []))
       .catch(() => setRows([]))
       .finally(() => setLoading(false));
   }, [leaveId]);
+  if (loading) return <div style={{ textAlign: 'center', padding: 24, color: '#9ca3af' }}>Loading…</div>;
+  if (rows.length === 0) return <div style={{ textAlign: 'center', padding: 20, color: '#9ca3af', fontSize: 13 }}>No decision yet — the request is waiting for its first approver.</div>;
+  return rows.map((h, i) => {
+    const col = h.action === 'approved' ? '#10b981' : h.action === 'rejected' ? '#ef4444' : '#6b7280';
+    return (
+      <div key={h.id || i} style={{ display: 'flex', gap: 12, marginBottom: 16 }}>
+        <div style={{ width: 30, height: 30, borderRadius: '50%', background: col + '22', border: `2px solid ${col}`, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+          {h.action === 'approved' ? <CheckCircle size={13} color={col} /> : h.action === 'rejected' ? <XCircle size={13} color={col} /> : <Clock size={13} color={col} />}
+        </div>
+        <div style={{ flex: 1 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+            <span style={{ fontWeight: 600, fontSize: 13, color: '#1f2937' }}>{LEVEL[h.approval_level] || `Level ${h.approval_level}`} · {h.action}</span>
+            <span style={{ fontSize: 11, color: '#9ca3af', whiteSpace: 'nowrap' }}>{fmtDate(h.created_at)}</span>
+          </div>
+          {h.approver_name && <div style={{ fontSize: 12, color: '#6b7280' }}>by {h.approver_name}{h.approver_designation ? ` · ${h.approver_designation}` : ''}</div>}
+          {h.comments && <div style={{ marginTop: 6, padding: '6px 10px', background: '#f9fafb', borderRadius: 6, fontSize: 12, color: '#374151', borderLeft: '3px solid #e5e7eb' }}>{h.comments}</div>}
+        </div>
+      </div>
+    );
+  });
+}
+
+/** Centered dialog with the leave's decision trail and every comment. */
+export function LeaveHistoryDialog({ leaveId, onClose }) {
   return (
     <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.4)', zIndex: 9999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24 }}
       onClick={onClose}>
@@ -95,28 +121,50 @@ export function LeaveHistoryDialog({ leaveId, onClose }) {
           <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700, color: '#1f2937' }}>Approval history</h3>
           <button onClick={onClose} aria-label="Close" style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#6b7280', fontSize: 20 }}>×</button>
         </div>
-        {loading ? <div style={{ textAlign: 'center', padding: 32, color: '#9ca3af' }}>Loading…</div>
-          : rows.length === 0 ? <div style={{ textAlign: 'center', padding: 32, color: '#9ca3af' }}>No decision yet — the request is waiting for its first approver.</div>
-          : rows.map((h, i) => {
-            const col = h.action === 'approved' ? '#10b981' : h.action === 'rejected' ? '#ef4444' : '#6b7280';
-            return (
-              <div key={h.id || i} style={{ display: 'flex', gap: 12, marginBottom: 16 }}>
-                <div style={{ width: 30, height: 30, borderRadius: '50%', background: col + '22', border: `2px solid ${col}`, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
-                  {h.action === 'approved' ? <CheckCircle size={13} color={col} /> : h.action === 'rejected' ? <XCircle size={13} color={col} /> : <Clock size={13} color={col} />}
-                </div>
-                <div style={{ flex: 1 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                    <span style={{ fontWeight: 600, fontSize: 13, color: '#1f2937' }}>{LEVEL[h.approval_level] || `Level ${h.approval_level}`} · {h.action}</span>
-                    <span style={{ fontSize: 11, color: '#9ca3af', whiteSpace: 'nowrap' }}>{fmtDate(h.created_at)}</span>
-                  </div>
-                  {h.approver_name && <div style={{ fontSize: 12, color: '#6b7280' }}>by {h.approver_name}{h.approver_designation ? ` · ${h.approver_designation}` : ''}</div>}
-                  {h.comments && <div style={{ marginTop: 6, padding: '6px 10px', background: '#f9fafb', borderRadius: 6, fontSize: 12, color: '#374151', borderLeft: '3px solid #e5e7eb' }}>{h.comments}</div>}
-                </div>
-              </div>
-            );
-          })}
+        <LeaveHistoryList leaveId={leaveId} />
       </div>
     </div>
+  );
+}
+
+/**
+ * Click a leave anywhere (My Leaves, All Leaves, Leave Approvals…) and see the
+ * whole request: dates, days, LOP, reason, attachment, where it is in the
+ * chain, and the decision trail (2026-11-26). `actions` = the page's own
+ * buttons (approve, cancel…) for the footer.
+ */
+export function LeaveDetailDialog({ leave: l, onClose, actions }) {
+  const sameDay = String(l.start_date).slice(0, 10) === String(l.end_date).slice(0, 10);
+  const lop = l.is_lop ? Number(l.number_of_days) : Number(l.lop_days || 0);
+  const fields = [
+    ['Employee', l.employee_name ? `${l.employee_name}${l.employee_code ? ` (${l.employee_code})` : ''}` : null],
+    ['Department', l.department],
+    ['Leave type', l.leave_name || l.leave_type],
+    ['From', fmtDate(l.start_date)],
+    ['To', sameDay ? null : fmtDate(l.end_date)],
+    ['Days', l.number_of_days != null ? `${Number(l.number_of_days)}${l.half_day ? ` (half day${l.half_day_session ? ` · ${l.half_day_session}` : ''})` : ''}` : null],
+    ['Loss of pay', lop > 0 ? `${lop} day${lop !== 1 ? 's' : ''}` : null],
+    ['Punched in on leave', Number(l.worked_days) > 0 ? `${Number(l.worked_days)} day(s)` : null],
+    ['Applied', fmtDate(l.applied_at || l.created_at)],
+    ['Manager', l.manager_name || l.approver_name],
+    ['Reason', l.reason],
+    ['Manager comment', l.manager_comments || l.manager_comment],
+    ['Department head comment', l.l2_comments],
+    ['HR comment', l.hr_comments],
+    ['Rejection / cancel reason', l.rejection_reason || l.cancel_reason || l.cancellation_reason],
+    ['Withdrawn because', l.withdrawal_reason],
+    ['Escalated', l.status === 'pending' && l.escalated_at ? fmtDate(l.escalated_at) : null],
+  ];
+  return (
+    <RecordDialog title={`${l.leave_name || 'Leave'} request`} badge={<StatusChip status={l.status} />}
+      subtitle={l.employee_name ? `${l.employee_name}${l.department ? ` · ${l.department}` : ''}` : undefined}
+      fields={fields} onClose={onClose} actions={actions}>
+      {l.attachment_url && <div style={{ marginBottom: 14 }}><AttachmentLink url={l.attachment_url} label="Open attachment" style={{ fontSize: 13 }} /></div>}
+      <div style={{ fontSize: 11, fontWeight: 600, color: '#9ca3af', textTransform: 'uppercase', marginBottom: 6 }}>Approval</div>
+      <div style={{ marginBottom: 14 }}><ApprovalChain leave={l} /></div>
+      <div style={{ fontSize: 11, fontWeight: 600, color: '#9ca3af', textTransform: 'uppercase', marginBottom: 10 }}>History</div>
+      {l.id ? <LeaveHistoryList leaveId={l.id} /> : null}
+    </RecordDialog>
   );
 }
 

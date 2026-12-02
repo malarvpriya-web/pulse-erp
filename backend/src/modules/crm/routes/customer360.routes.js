@@ -4,6 +4,7 @@ import pool from '../../../config/db.js';
 import { requirePermission } from '../../../middlewares/auth.middleware.js';
 import { companyOf } from '../../../shared/scope.js';
 import { respondError } from '../../../shared/pgErrors.js';
+import { customerTravelSpend } from '../../travel/travelSpend.service.js';
 
 // ── Customer 360 ──────────────────────────────────────────────────────────────
 // The party-keyed endpoints below (`/customer360/:partyId/*`) are the live ones —
@@ -653,10 +654,17 @@ router.get('/customer360/:partyId/manufacturing', requirePermission('crm', 'view
 
   try {
     const r = await pool.query(
-      `SELECT id, ncr_number, description, status, severity, created_at
-       FROM non_conformance_reports
-       WHERE customer_id = $1
-       ORDER BY created_at DESC`,
+      // Was non_conformance_reports.customer_id — a column that never existed on
+      // a table since retired (30 Nov 26), inside a swallowed catch, so this
+      // panel was always empty. NCRs reach a customer through their project,
+      // the same path the FAT panel above uses.
+      `SELECT n.id, n.ncr_number, COALESCE(n.description, n.title) AS description, n.status, n.severity, n.created_at
+       FROM ncr_reports n
+       JOIN projects p       ON p.id = n.project_id AND p.deleted_at IS NULL
+       LEFT JOIN opportunities o ON o.id = p.opportunity_id
+       LEFT JOIN accounts     a ON a.id = o.account_id AND a.deleted_at IS NULL
+       WHERE a.party_id = $1
+       ORDER BY n.created_at DESC`,
       [partyId]
     );
     ncrs = r.rows;
@@ -1173,71 +1181,43 @@ router.get('/customer360/:partyId/tenders', requirePermission('crm', 'view'), as
 });
 
 // ── GET /customer360/:partyId/travel — travel cost breakdown ──────────────────
+// Rebuilt 27 Nov 26. It read the retired customer_visits table, matched trips
+// on a lowercase 'approved' status that never exists ('Approved'), and showed
+// the trip ESTIMATE as cost — so the tab was always empty. It now uses the
+// same calculation as CRM Account → "Visits & Travel" (travelSpend.service.js):
+// actual = paid company claims + confirmed bookings on every trip for this
+// customer, its opportunities and its projects; estimated = approved budgets.
 router.get('/customer360/:partyId/travel', requirePermission('crm', 'view'), async (req, res) => {
-  const { partyId } = req.params;
-
-  let salesVisits = [], projectTravel = [], customerVisitsList = [];
-
-  // Customer visits (sales/pre-sales travel)
   try {
-    const r = await pool.query(
-      `SELECT cv.id, cv.visit_date, cv.visit_type, cv.purpose, cv.location,
-              cv.discussion_notes, cv.next_followup_date,
-              e.name AS visited_by_name
-       FROM customer_visits cv
-       LEFT JOIN employees e ON e.id = cv.visited_by
-       WHERE cv.customer_id = $1
-       ORDER BY cv.visit_date DESC LIMIT 30`,
-      [partyId]
-    );
-    customerVisitsList = r.rows;
-  } catch (_) {}
-
-  // Project-linked travel (commissioning/engineering travel)
-  try {
-    const r = await pool.query(
-      // travel_requests has budget and estimated_amount; actual_cost never
-      // existed. estimated_amount is surfaced under the name the callers below
-      // already read, so the cost roll-ups keep working.
-      `SELECT tr.id, COALESCE(tr.request_number, 'TR-' || LPAD(tr.id::text, 3, '0')) AS request_number, tr.travel_type, tr.from_date, tr.to_date,
-              tr.purpose, tr.status, tr.budget,
-              tr.estimated_amount AS actual_cost, tr.destination,
-              p.project_code, p.project_name
-       FROM travel_requests tr
-       JOIN projects p ON p.id = tr.project_id AND p.deleted_at IS NULL
-       LEFT JOIN opportunities o ON o.id = p.opportunity_id
-       LEFT JOIN accounts a      ON a.id = o.account_id AND a.deleted_at IS NULL
-       LEFT JOIN parties pt      ON pt.id = $1
-       WHERE ( a.party_id = $1
-               OR (pt.id IS NOT NULL AND crm_norm_name(p.customer_name) = crm_norm_name(pt.name)) )
-         AND tr.status IN ('approved','completed')
-       ORDER BY tr.from_date DESC LIMIT 50`,
-      [partyId]
-    );
-    projectTravel = r.rows;
-  } catch (_) {}
-
-  // Summarise by travel type
-  const byType = {};
-  projectTravel.forEach(t => {
-    const key = t.travel_type || 'General';
-    if (!byType[key]) byType[key] = { type: key, trips: 0, cost: 0 };
-    byType[key].trips += 1;
-    byType[key].cost  += parseFloat(t.actual_cost || t.budget || 0);
-  });
-
-  const totalProjectTravel = projectTravel.reduce((s, t) => s + parseFloat(t.actual_cost || t.budget || 0), 0);
-
-  res.json({
-    customer_visits: customerVisitsList,
-    project_travel: projectTravel,
-    by_type: Object.values(byType),
-    summary: {
-      total_visits: customerVisitsList.length,
-      total_project_trips: projectTravel.length,
-      total_travel_cost: totalProjectTravel,
-    },
-  });
+    const cid = companyOf(req);
+    const { rows: accs } = await pool.query(
+      `SELECT id FROM accounts WHERE party_id::text = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2)`,
+      [String(req.params.partyId), cid]);
+    const accountIds = accs.map(r => r.id);
+    const [spend, visits] = await Promise.all([
+      customerTravelSpend(accountIds, cid),
+      accountIds.length ? pool.query(
+        `SELECT vr.id, vr.report_number, vr.visit_date, vr.visit_type, vr.purpose, vr.status, vr.outcome,
+                COALESCE(vr.site_name, vr.customer_name) AS location, vr.next_followup AS next_followup_date,
+                NULLIF(TRIM(CONCAT(e.first_name,' ',e.last_name)), '') AS visited_by_name
+           FROM visit_reports vr LEFT JOIN employees e ON e.id = vr.visited_by
+          WHERE vr.customer_id = ANY($1::int[]) AND ($2::int IS NULL OR vr.company_id = $2)
+          ORDER BY vr.visit_date DESC LIMIT 30`, [accountIds, cid]) : { rows: [] },
+    ]);
+    res.json({
+      customer_visits: visits.rows,
+      project_travel: spend.trips.map(t => ({ ...t, actual_cost: t.actual })),
+      by_type: spend.by_type.map(t => ({ type: t.travel_type, trips: t.trips, cost: t.actual, estimated: t.estimated })),
+      by_stage: spend.by_stage,
+      summary: {
+        total_visits: visits.rows.length,
+        total_project_trips: spend.trip_count,
+        total_travel_cost: spend.actual,
+        estimated: spend.estimated,
+        in_process: spend.in_process,
+      },
+    });
+  } catch (err) { respondError(res, err); }
 });
 
 // ── GET /customer360/:partyId/products ────────────────────────────────────────

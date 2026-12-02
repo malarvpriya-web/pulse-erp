@@ -25,8 +25,8 @@ import { CheckCircle, XCircle, Clock, Search, RefreshCw, History, Users, UserChe
 import api from '@/services/api/client';
 import { useAuth } from '@/context/AuthContext';
 import { useToast } from '@/context/ToastContext';
-import { PageHero, PageShell } from '@/components/pulse-ui';
-import { ApprovalChain, StatusChip, LeaveHistoryDialog, fmtDate, AttachmentLink, downloadCsv, localISO } from '../components/leaveShared';
+import { PageHero, PageShell, rowOpen } from '@/components/pulse-ui';
+import { ApprovalChain, StatusChip, LeaveHistoryDialog, LeaveDetailDialog, fmtDate, AttachmentLink, downloadCsv, localISO } from '../components/leaveShared';
 import { useApproverStatus } from '@/features/approvals/approverStatus';
 
 const ADMIN_ROLES = ['admin', 'super_admin', 'hr', 'hr_manager', 'hr_exec', 'hr_admin'];
@@ -255,6 +255,7 @@ function QueueTable({ queue, toast, me = null, isAdmin = false, focusId = null, 
   const [comment, setComment] = useState({});
   const [selected, setSelected] = useState(new Set());
   const [historyId, setHistoryId] = useState(null);
+  const [openLeave, setOpenLeave] = useState(null);
   const [decision, setDecision] = useState(null);     // { action, rows, warning, comment }
   const [delegateLeave, setDelegateLeave] = useState(null);
   const [delegateEmpId, setDelegateEmpId] = useState('');
@@ -396,6 +397,11 @@ function QueueTable({ queue, toast, me = null, isAdmin = false, focusId = null, 
   return (
     <div>
       {historyId && <LeaveHistoryDialog leaveId={historyId} onClose={() => setHistoryId(null)} />}
+      {openLeave && <LeaveDetailDialog leave={openLeave} onClose={() => setOpenLeave(null)}
+        actions={waitsForManager(openLeave) ? null : <>
+          <button className="pulse-btn-secondary" onClick={() => { const l = openLeave; setOpenLeave(null); ask('reject', [l]); }}>Reject</button>
+          <button className="pulse-btn-primary" onClick={() => { const l = openLeave; setOpenLeave(null); ask('approve', [l]); }}>Approve</button>
+        </>} />}
       {decision && <DecisionDialog decision={decision} busy={acting != null}
         onCancel={() => setDecision(null)} onConfirm={c => run(decision.action, decision.rows, c)} />}
 
@@ -478,7 +484,8 @@ function QueueTable({ queue, toast, me = null, isAdmin = false, focusId = null, 
                 const busy = acting === l.id || acting === 'bulk';
                 return (
                   <tr key={l.id} ref={focus ? (el => el?.scrollIntoView({ block: 'center' })) : undefined}
-                    style={{ borderBottom: '1px solid #f3f4f6', background: focus ? '#fef9c3' : selected.has(l.id) ? '#f5f3ff' : i % 2 === 0 ? '#fff' : '#fafafa' }}>
+                    {...rowOpen(() => setOpenLeave(l))}
+                    style={{ cursor: 'pointer', borderBottom: '1px solid #f3f4f6', background: focus ? '#fef9c3' : selected.has(l.id) ? '#f5f3ff' : i % 2 === 0 ? '#fff' : '#fafafa' }}>
                     <td style={S.td}>
                       <input type="checkbox" checked={selected.has(l.id)} onChange={() => toggleSelect(l.id)} disabled={waitMgr}
                         aria-label={`Select ${l.employee_name}`} title={waitMgr ? 'Waiting for the reporting manager' : undefined} />
@@ -589,6 +596,7 @@ function TeamView() {
   const [fType, setFType] = useState('');
   const [fDept, setFDept] = useState('');
   const [historyId, setHistoryId] = useState(null);
+  const [openLeave, setOpenLeave] = useState(null);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
@@ -630,6 +638,7 @@ function TeamView() {
   return (
     <div>
       {historyId && <LeaveHistoryDialog leaveId={historyId} onClose={() => setHistoryId(null)} />}
+      {openLeave && <LeaveDetailDialog leave={openLeave} onClose={() => setOpenLeave(null)} />}
       <div style={{ display: 'flex', gap: 10, marginBottom: 16, flexWrap: 'wrap', alignItems: 'center' }}>
         {[['', 'All', base.length], ['pending', 'Pending', counts.pending], ['approved', 'Approved', counts.approved], ['rejected', 'Rejected', counts.rejected], ['cancelled', 'Cancelled', counts.cancelled]].map(([v, lbl, cnt]) => (
           <button key={lbl} onClick={() => setFStatus(v)} aria-pressed={fStatus === v}
@@ -678,7 +687,7 @@ function TeamView() {
             </thead>
             <tbody>
               {displayed.map((l, i) => (
-                <tr key={l.id} style={{ borderBottom: '1px solid #f3f4f6', background: i % 2 === 0 ? '#fff' : '#fafafa' }}>
+                <tr key={l.id} {...rowOpen(() => setOpenLeave(l), { borderBottom: '1px solid #f3f4f6', background: i % 2 === 0 ? '#fff' : '#fafafa' })}>
                   <td style={{ padding: '10px 12px', fontWeight: 500 }}>
                     {l.employee_name || '—'}
                     {l.employee_code && <div style={{ fontSize: 11, color: '#9ca3af', fontWeight: 400 }}>{l.employee_code}</div>}

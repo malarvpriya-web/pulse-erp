@@ -322,8 +322,11 @@ describe('POST /document-master/:id/approve and /reject', () => {
     expect(res.status).toBe(403);
   });
 
-  it('lets an approver of the same company reject', async () => {
-    const res = await request(app).post(`/api/document-master/${doc.toRejectA.id}/reject`).set('Authorization', as('admin2A'));
+  it('lets an approver of the same company reject — with a reason (required since 26 Nov 26)', async () => {
+    const none = await request(app).post(`/api/document-master/${doc.toRejectA.id}/reject`).set('Authorization', as('admin2A'));
+    expect(none.status).toBe(400);
+    const res = await request(app).post(`/api/document-master/${doc.toRejectA.id}/reject`).set('Authorization', as('admin2A'))
+      .send({ reason: 'Wrong revision' });
     expect(res.status).toBe(200);
     expect((await reload('toRejectA')).approval_status).toBe('rejected');
   });

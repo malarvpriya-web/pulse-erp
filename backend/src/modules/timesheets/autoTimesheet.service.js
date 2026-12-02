@@ -202,9 +202,12 @@ export function weekStatus(entries) {
 export async function getWeek(employeeId, companyId, weekStart, db = pool) {
   const sug = await suggestWeek(employeeId, companyId, weekStart, db);
   const entries = await weekEntries(employeeId, companyId, sug, db);
-  const { rows: [next] } = await db.query(
-    `SELECT to_char($1::date + interval '7 days', 'YYYY-MM-DD') AS d`, [sug.week_start]);
-  return { ...sug, entries, ...weekStatus(entries), auto_submit_on: next.d };
+  const [{ rows: [next] }, settings] = await Promise.all([
+    db.query(`SELECT to_char($1::date + interval '7 days', 'YYYY-MM-DD') AS d`, [sug.week_start]),
+    timesheetSettings(companyId, db),
+  ]);
+  // auto_submit_on is null when Timesheet Settings switched auto-submit off.
+  return { ...sug, entries, ...weekStatus(entries), auto_submit_on: settings.auto_submit ? next.d : null };
 }
 
 /**
@@ -275,6 +278,48 @@ export async function saveWeek(employeeId, companyId, weekStart, rows, { submit 
   return getWeek(employeeId, companyId, w.week_start, db);
 }
 
+/**
+ * Timesheet Settings (company_settings, module 'timesheets'). Only these keys
+ * do anything; the old screen's nine fields (period, rounding, overtime
+ * multiplier, approval chain…) were saved and never read by any code.
+ */
+export const SETTINGS_DEFAULTS = Object.freeze({ auto_submit: true, auto_approve_after_days: 0 });
+
+export async function timesheetSettings(companyId, db = pool) {
+  const { rows } = await db.query(
+    `SELECT settings FROM company_settings WHERE company_id = $1 AND module = 'timesheets' LIMIT 1`,
+    [companyId ?? 0]).catch(() => ({ rows: [] }));
+  const s = rows[0]?.settings || {};
+  const days = Math.floor(Number(s.auto_approve_after_days));
+  return {
+    auto_submit: s.auto_submit === undefined ? SETTINGS_DEFAULTS.auto_submit : s.auto_submit !== false && s.auto_submit !== 'false',
+    auto_approve_after_days: Number.isFinite(days) && days > 0 ? Math.min(days, 60) : 0,
+  };
+}
+
+/**
+ * Approve weeks a manager has left waiting more than `days` days (setting
+ * "Auto-approve after"). approved_by stays NULL so it reads as automatic;
+ * the employee is told. Returns the touched project ids for the cost rollup.
+ */
+export async function autoApproveStale(companyId, days, db = pool) {
+  if (!(days > 0)) return { approved: 0, projectIds: [] };
+  const { rows } = await db.query(
+    `UPDATE timesheet_entries SET status = 'approved', approved_at = NOW(), approved_by = NULL,
+            description = COALESCE(description, '') || CASE WHEN description ILIKE '%auto-approved%' THEN '' ELSE ' · auto-approved' END
+      WHERE company_id = $1 AND status = 'submitted' AND deleted_at IS NULL
+        AND COALESCE(submitted_at, created_at) < NOW() - make_interval(days => $2::int)
+      RETURNING id, employee_id, project_id, to_char(date_trunc('week', work_date), 'YYYY-MM-DD') AS week`,
+    [companyId, days]);
+  const weeks = new Map();
+  for (const r of rows) weeks.set(`${r.employee_id}|${r.week}`, r);
+  for (const r of weeks.values()) {
+    await notify(r.employee_id, `Timesheet approved — week of ${r.week}`,
+      `Your timesheet for the week of ${r.week} was approved automatically after ${days} days without a decision.`, db);
+  }
+  return { approved: rows.length, projectIds: [...new Set(rows.map(r => r.project_id).filter(Boolean))] };
+}
+
 /** Is this employee on any bookable project right now (drives the menu row)? */
 export async function onAProject(employeeId, companyId, today, db = pool) {
   if (employeeId == null) return false;
@@ -304,10 +349,12 @@ async function notify(employeeId, title, message, db) {
  */
 export async function autoSubmitWeek(companyId, weekStart, db = pool) {
   const w = await weekOf(weekStart, db);
+  // Active projects only — the same rule projectsFor() books against. People
+  // on a planning-stage project used to be counted and then found "empty".
   const { rows: people } = await db.query(
     `SELECT DISTINCT e.id, e.reporting_manager_id
        FROM project_members pm
-       JOIN projects p ON p.id = pm.project_id
+       JOIN projects p ON p.id = pm.project_id AND p.status = 'active' AND p.deleted_at IS NULL
        JOIN employees e ON e.id = pm.employee_id
       WHERE p.company_id = $1 AND e.company_id = $1
         AND e.deleted_at IS NULL AND NOT (${isExitedSql('e.status')})

@@ -6,6 +6,7 @@ import {
   AlertTriangle, Clock, Info, UserCheck, Settings, Zap,
   Users, Package, Layers, Briefcase, FolderOpen, Database, SlidersHorizontal,
   LayoutGrid,
+  PenTool,
 } from "lucide-react";
 import api from "@/services/api/client";
 import "./Topbar.css";
@@ -455,6 +456,9 @@ export default function Topbar({ goBack, currentPage }) {
               </button>
               <button className="tb-drop-item" onClick={() => navigate('MyRequests')}>
                 <CheckCheck size={14} /> My requests
+              </button>
+              <button className="tb-drop-item" onClick={() => navigate('MySignature')}>
+                <PenTool size={14} /> My signature
               </button>
               <button className="tb-drop-item" onClick={() => navigate('UserPreferences')}>
                 <SlidersHorizontal size={14} /> Preferences

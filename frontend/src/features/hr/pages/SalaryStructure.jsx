@@ -121,6 +121,10 @@ export default function SalaryStructure({ embedded = false } = {}) {
   const [ctcPreview, setCtcPreview] = useState(null);
   const [ctcBusy,    setCtcBusy]    = useState(false);
   const [proposals,  setProposals]  = useState([]);
+  // Appraisal hikes approved by the super admin (Final Approval), waiting
+  // for Finance to raise the salary proposal (owner, 2026-11-26).
+  const [hikes,      setHikes]      = useState([]);
+  const [hikeBusy,   setHikeBusy]   = useState(null);
   const [assignForm, setAssignForm]   = useState({ structure_id:'', basic_salary:'', special_allowance:'', effective_from:'' });
 
   // bulk assign modal
@@ -157,16 +161,18 @@ export default function SalaryStructure({ embedded = false } = {}) {
 
   const load = useCallback(async () => {
     setLoading(true);
-    const [sRes, aRes, lRes, pRes, setRes, arRes] = await Promise.allSettled([
+    const [sRes, aRes, lRes, pRes, setRes, arRes, hRes] = await Promise.allSettled([
       api.get('/salary-structures'),
       api.get('/salary-structures/assignments'),
       api.get('/payroll/loan-advances', { params: { status: loanStatus } }),
       api.get('/salary-structures/proposals', { params: { status: 'draft' } }),
       api.get('/settings/payroll'),
       api.get('/payroll/arrears'),
+      api.get('/performance/increments/recommendations', { params: { status: 'approved' } }),
     ]);
     if (arRes.status === 'fulfilled') setArrearsList(Array.isArray(arRes.value.data) ? arRes.value.data : []);
     if (pRes.status === 'fulfilled') setProposals(Array.isArray(pRes.value.data) ? pRes.value.data : []);
+    if (hRes.status === 'fulfilled') setHikes((Array.isArray(hRes.value.data) ? hRes.value.data : []).filter(h => !h.proposal_id && !h.payroll_synced));
     if (setRes.status === 'fulfilled') {
       const v = setRes.value.data?.ctc_mode;
       setCtcMode(v === true || v === 'true');
@@ -339,6 +345,15 @@ export default function SalaryStructure({ embedded = false } = {}) {
       setAssignModal(null); setCtcPreview(null); setAnnualCtc(''); load();
     } catch (err) { flash(err.response?.data?.message || 'Could not prepare the proposal', 'error'); }
     finally { setCtcBusy(false); }
+  };
+  const prepareHike = async (h) => {
+    setHikeBusy(h.id);
+    try {
+      await api.post(`/performance/increments/recommendations/${h.id}/push-payroll`, {});
+      flash(`Salary proposal prepared for ${h.employee_name} — awaiting approval`);
+      load();
+    } catch (err) { flash(err.response?.data?.error || err.response?.data?.message || 'Could not prepare the proposal', 'error'); }
+    finally { setHikeBusy(null); }
   };
   const decideProposal = async (p, action) => {
     try {
@@ -797,6 +812,44 @@ export default function SalaryStructure({ embedded = false } = {}) {
                     </table>
                   </div>
                 )}
+              </div>
+            )}
+
+            {hikes.length > 0 && (
+              <div data-testid="appraisal-hikes" style={{ background: '#f5f3ff', border: '1px solid #ddd6fe', borderRadius: 10, padding: 12, marginBottom: 14 }}>
+                <div style={{ fontWeight: 700, fontSize: 13, color: '#5b21b6', marginBottom: 2 }}>Appraisal hikes approved by the super admin ({hikes.length})</div>
+                <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 8 }}>Prepare the salary proposal for each; it then waits for approval below. The salary changes only when the proposal is approved.</div>
+                <div style={{ overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+                  <thead><tr>{['Employee', 'Department', 'Hike', 'Current CTC', 'New CTC', 'Increase / year', 'From', 'Why', ''].map(h => <th key={h} style={{ textAlign: 'left', padding: '4px 6px', color: '#5b21b6', whiteSpace: 'nowrap' }}>{h}</th>)}</tr></thead>
+                  <tbody>
+                    {hikes.map(h => {
+                      const before = h.current_annual_ctc ?? h.current_ctc;
+                      const after = h.final_new_ctc ?? h.new_annual_ctc ?? h.recommended_new_ctc;
+                      return (
+                        <tr key={h.id}>
+                          <td style={{ padding: '4px 6px' }}>{h.employee_name} <span style={{ color: '#6b7280' }}>{h.employee_code}</span></td>
+                          <td style={{ padding: '4px 6px' }}>{h.department || '—'}</td>
+                          <td style={{ padding: '4px 6px', fontWeight: 700 }}>{Number(h.final_increment_pct ?? h.recommended_increment_pct)}%</td>
+                          <td style={{ padding: '4px 6px' }}>{fmtINR(before)}</td>
+                          <td style={{ padding: '4px 6px' }}>{fmtINR(after)}</td>
+                          <td style={{ padding: '4px 6px' }}>{before != null && after != null ? fmtINR(after - before) : '—'}</td>
+                          <td style={{ padding: '4px 6px', whiteSpace: 'nowrap' }}>{h.effective_date ? String(h.effective_date).slice(0, 10) : '—'}</td>
+                          <td style={{ padding: '4px 6px', color: '#6b7280', maxWidth: 260 }}>{h.justification || '—'}</td>
+                          <td style={{ padding: '4px 6px', whiteSpace: 'nowrap' }}>
+                            {canEdit ? (
+                              <button onClick={() => prepareHike(h)} disabled={hikeBusy === h.id}
+                                style={{ background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 6, padding: '3px 10px', cursor: 'pointer', fontSize: 11, fontWeight: 600 }}>
+                                {hikeBusy === h.id ? 'Preparing…' : 'Prepare proposal'}
+                              </button>
+                            ) : <span style={{ color: '#6b7280' }}>Payroll prepares</span>}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+                </div>
               </div>
             )}
 

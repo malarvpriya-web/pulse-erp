@@ -347,8 +347,32 @@ for (const [n, path] of [[6, '/api/timesheets/timesheets/weekly-report'], [20, '
       expect(names).not.toContain(`${TAG}empB`);
       expect(names).not.toContain(`${TAG}mgrB`);
     });
+    // Owner 2026-11-25: a manager sees only their team (reporting line or
+    // project they manage), never themselves; admin / HR the company.
+    it("shows a manager only their team", async () => {
+      const res = await request(app).get(path).query({ week_start: WEEK_START }).set('Authorization', as('mgrA'));
+      expect(res.status).toBe(200);
+      const names = res.body.employees.map(e => e.name).join('|');
+      expect(names).toContain(`${TAG}emp1A`);
+      expect(names).not.toContain(`${TAG}emp2A`);
+      expect(names).not.toContain(`${TAG}mgrA`);
+    });
   });
 }
+
+describe('20b. POST /timesheets/timesheets/remind', () => {
+  it('reaches only the manager\'s team', async () => {
+    const res = await request(app).post('/api/timesheets/timesheets/remind').set('Authorization', as('mgrA'))
+      .send({ employee_ids: [emp.emp1A, emp.emp2A], week_start: WEEK_START });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ requested: 2, sent: 1 });
+  });
+  it('is refused without a reviewer or export grant', async () => {
+    const res = await request(app).post('/api/timesheets/timesheets/remind').set('Authorization', as('emp1A'))
+      .send({ employee_ids: [emp.emp2A], week_start: WEEK_START });
+    expect(res.status).toBe(403);
+  });
+});
 
 // ── 7. GET /timesheets/:id ──────────────────────────────────────────────────
 describe('7. GET /timesheets/timesheets/:id', () => {
@@ -636,11 +660,23 @@ describe('19. GET /timesheets/utilization', () => {
     expect(res.status).toBe(403);
   });
   it("lists only the caller company's employees", async () => {
-    const res = await request(app).get('/api/timesheets/utilization').set('Authorization', as('adminA'));
+    // { from, to, full_day_hours, rows } since the 11-25 rewrite (teamReports.service.js).
+    const res = await request(app).get('/api/timesheets/utilization')
+      .query({ period: 'custom', from: WEEK_START, to: WEEK_END }).set('Authorization', as('adminA'));
     expect(res.status).toBe(200);
-    const names = res.body.map(r => r.name).join('|');
+    const names = res.body.rows.map(r => r.name).join('|');
     expect(names).toContain(`${TAG}emp1A`);
+    expect(names).toContain(`${TAG}emp2A`);
     expect(names).not.toContain(`${TAG}empB`);
+  });
+  it('shows a manager only their team', async () => {
+    const res = await request(app).get('/api/timesheets/utilization')
+      .query({ period: 'custom', from: WEEK_START, to: WEEK_END }).set('Authorization', as('mgrA'));
+    expect(res.status).toBe(200);
+    const names = res.body.rows.map(r => r.name).join('|');
+    expect(names).toContain(`${TAG}emp1A`);
+    expect(names).not.toContain(`${TAG}emp2A`);
+    expect(names).not.toContain(`${TAG}mgrA`);
   });
 });
 

@@ -52,7 +52,7 @@ export default function Layout({ selectedEmployee, setSelectedEmployee }) {
   }, [navigate]);
 
   useEffect(() => {
-    const handler = (e) => { if (e.detail?.page) setPage(e.detail.page); };
+    const handler = (e) => { if (e.detail?.page) setPage(e.detail.page, e.detail.params); };
     window.addEventListener('pulse:navigate', handler);
     return () => window.removeEventListener('pulse:navigate', handler);
   }, [setPage]);

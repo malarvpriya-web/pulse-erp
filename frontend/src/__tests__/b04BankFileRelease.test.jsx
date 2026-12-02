@@ -10,6 +10,13 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 
 vi.mock('../services/api/client', () => ({ default: { get: vi.fn(), post: vi.fn(), put: vi.fn() } }));
 vi.mock('../features/finance/pages/PDCManagement', () => ({ default: () => null }));
+// Buttons follow the finance permission (useAuth().hasPermission), not a role string.
+let granted = new Set();
+vi.mock('../context/AuthContext', () => ({ useAuth: () => ({ hasPermission: (m, a) => granted.has(`${m}:${a}`) }) }));
+const ROLE_GRANTS = {
+  finance_manager: ['finance:view', 'finance:add', 'finance:edit', 'finance:delete', 'finance:approve'],
+  accounts_exec:   ['finance:view', 'finance:add', 'finance:edit'],
+};
 import api from '../services/api/client';
 import PaymentBatch from '../features/finance/pages/PaymentBatch';
 
@@ -19,7 +26,7 @@ const batchOf = (over = {}) => ({
 });
 
 function renderPage(batch, role = 'finance_manager') {
-  localStorage.setItem('role', role);
+  granted = new Set(ROLE_GRANTS[role] || []);
   api.get.mockImplementation((url) => {
     if (url === '/finance/payment-batches') return Promise.resolve({ data: [batch] });
     if (url.endsWith('/bank-file')) return Promise.resolve({ data: new Blob(['stored']) });

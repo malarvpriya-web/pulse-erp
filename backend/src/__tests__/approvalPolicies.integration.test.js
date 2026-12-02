@@ -86,6 +86,7 @@ async function cleanup() {
   await pool.query(`UPDATE employees SET reporting_manager_id = NULL WHERE company_id = ANY($1::int[])`, [c]);
   await pool.query(`DELETE FROM employees WHERE company_id = ANY($1::int[])`, [c]);
   await pool.query(`DELETE FROM interview_questions WHERE company_id = ANY($1::int[])`, [c]);
+  await pool.query(`DELETE FROM company_settings WHERE company_id = ANY($1::int[]) AND module = 'daily_payment_approval'`, [c]);
   await pool.query(`DELETE FROM companies WHERE id = ANY($1::int[])`, [c]);
 }
 
@@ -135,6 +136,8 @@ const used = async (key, cid) => Number((await one(
 beforeAll(async () => {
   await cleanup();
   await pool.query(`INSERT INTO companies (id, name, code) VALUES ($1, 'ZZ ApPol A', 'ZZAPPA'), ($2, 'ZZ ApPol B', 'ZZAPPB')`, [A, B]);
+  // the Daily Payment Request gate has its own suite; here it would refuse the batches under test
+  await pool.query(`INSERT INTO company_settings (company_id, module, settings) VALUES ($1, 'daily_payment_approval', '{"required": false}'::jsonb), ($2, 'daily_payment_approval', '{"required": false}'::jsonb)`, [A, B]);
   // Company A — every level has more than one eligible approver.
   await person('mgr', 'manager', A);
   await person('req', 'employee', A, 'mgr');
@@ -153,6 +156,9 @@ beforeAll(async () => {
   await person('dhB', 'department_head', B, 'mgrB');
   await person('finB', 'finance', B);
   fx.payingAccount = await paymentGlFixture(pool, A, fx.user.fin2);
+  // B's own paying account: a batch may only be paid from its company's
+  // active bank account (refused at save since 01 Dec 26).
+  fx.payingAccountB = await paymentGlFixture(pool, B, fx.user.finB);
   await leaveTypeFor(A);
   await leaveTypeFor(B);
   for (const k of ['req', 'dh1', 'hr1']) await balanceFor(k, A);
@@ -354,8 +360,8 @@ describe('ECN: decided only by named approvers', () => {
 
 // ── 3. Payment batch maker ≠ checker ─────────────────────────────────────────
 const batch = (id) => one('SELECT status, approved_by, approved_at FROM payment_batches WHERE id = $1', [id]);
-const createBatch = async (who) => {
-  const r = await api(who, 'post', '/finance/payment-batches', { status: 'pending_approval', notes: 'Zz policy', bank_account_id: fx.payingAccount });
+const createBatch = async (who, bankId = fx.payingAccount) => {
+  const r = await api(who, 'post', '/finance/payment-batches', { status: 'pending_approval', notes: 'Zz policy', bank_account_id: bankId });
   expect(r.status).toBe(201);
   return r.body.id;
 };
@@ -428,7 +434,7 @@ describe('Payment batch: the creator cannot approve it', () => {
   });
 
   it('with no independent approver in the company the batch stays pending and the error says so', async () => {
-    const idB = await createBatch('finB');
+    const idB = await createBatch('finB', fx.payingAccountB);
     const r = await api('finB', 'post', `/finance/payment-batches/${idB}/approve`);
     expect(r.status).toBe(403);
     expect(r.body).toMatchObject({ code: 'SELF_APPROVAL_BLOCKED', eligible_alternates: 0 });

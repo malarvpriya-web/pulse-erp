@@ -6,6 +6,7 @@ import {
 import api from '@/services/api/client';
 import { useToast } from '@/context/ToastContext';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import LinkedSignatures from '@/features/documents/components/LinkedSignatures';
 
 const STATUS_META = {
   draft:       { label: 'Draft',       color: '#9ca3af', bg: '#f3f4f6' },
@@ -232,6 +233,13 @@ function ECNDetail({ ecn, onClose, onRefresh }) {
             <SeverityPill severity={d.severity} />
             <span style={{ fontSize: 12, color: '#6b7280', padding: '2px 8px', background: '#f3f4f6', borderRadius: 20 }}>{d.change_type}</span>
           </div>
+
+          {/* Customer / authority sign-off on the change (owner 26 Nov 26). */}
+          {d.id && (
+            <div style={{ marginBottom: 16 }}>
+              <LinkedSignatures entityType="ecn" entityId={d.id} recordLabel={`${d.ecn_number || 'ECN'} — ${d.title}`} docType="ECN Approval" title="ECN sign-off (e-signature)" />
+            </div>
+          )}
 
           <div style={{ background: '#f9fafb', borderRadius: 8, padding: '12px 14px', marginBottom: 16 }}>
             <div style={{ fontSize: 12, fontWeight: 600, color: '#374151', marginBottom: 4 }}>Reason for Change</div>

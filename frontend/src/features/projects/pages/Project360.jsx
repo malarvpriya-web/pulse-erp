@@ -789,7 +789,7 @@ function TabAMC({ data }) {
 function TabCost({ data }) {
   const fin = data.finance || {};
   const categories = [
-    { label: 'Sales Travel',         value: fin.travel_cost },
+    { label: 'Travel (all stages)',  value: fin.travel_cost },
     { label: 'Engineering',          value: fin.engineering_cost },
     { label: 'Materials',            value: fin.material_cost },
     { label: 'Production',           value: fin.production_cost },
@@ -930,33 +930,100 @@ function TabProfitability({ data }) {
 }
 
 // ── Tab: Travel ───────────────────────────────────────────────────────────────
+// Travel "top to bottom" (26 Nov 26): every trip on this project AND on the
+// opportunity it was won from (pre-sales visits), placed in the stage it was
+// for — Pre-sales, Execution, Procurement (supplier visits), After-sales — with
+// ACTUAL spend (paid claims + confirmed bookings) next to the approved estimate.
+// Read live from /project-360 (travelSpend.service.js on the server).
+const STAGE_COLOR = { 'Pre-sales': '#8b5cf6', Execution: '#10b981', Procurement: '#3b82f6', 'After-sales': '#f59e0b', Internal: '#9ca3af', Other: '#9ca3af', 'Direct claims': '#6b7280' };
 function TabTravel({ data }) {
-  const { travel = [] } = data.service || {};
-  const totalBudget = travel.reduce((s,t)=>s+parseFloat(t.budget||0),0);
-  const approved = travel.filter(t=>t.status==='approved'||t.status==='Approved').length;
+  const spend = data.travel_spend;
+  const trips = spend?.trips || data.service?.travel || [];
+  const [stage, setStage] = useState('All');
+  const [status, setStatus] = useState('All');
+  const [q, setQ] = useState('');
+  const stages = spend?.by_stage || [];
+  const statuses = ['All', ...new Set(trips.map(t => t.status).filter(Boolean))];
+  const shown = trips.filter(t => (stage === 'All' || t.stage === stage) && (status === 'All' || t.status === status)
+    && (!q || [t.request_number, t.employee_name, t.travel_type, t.destination, t.purpose, t.vendor_name].some(v => String(v || '').toLowerCase().includes(q.toLowerCase()))));
+  const sel = { padding: '7px 10px', border: '1px solid #e5e7eb', borderRadius: 8, fontSize: 12, background: '#fff' };
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: 12 }}>
-        <KpiCard label="Total Travel Requests" value={travel.length} color={C.primary} />
-        <KpiCard label="Approved" value={approved} color={C.green} />
-        <KpiCard label="Total Budget" value={fmtINR(totalBudget)} color={C.blue} />
-        <KpiCard label="Travel Cost (actual)" value={fmtINR(data.finance?.travel_cost)} color={C.amber} />
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 12 }}>
+        <KpiCard label="Travel cost (actual)" value={fmtINR(spend?.actual ?? data.finance?.travel_cost)} sub="Paid claims + confirmed bookings" color={C.primary} />
+        {(spend?.budgets || []).slice(0, 1).map(b => (
+          <KpiCard key={b.id} label="Travel budget used" value={`${b.used_pct}%`}
+            sub={`${fmtINR(b.used)} of ${fmtINR(b.amount)} (spent + approved trips)`}
+            color={b.state === 'over' ? '#dc2626' : b.state === 'warning' ? '#d97706' : '#059669'} />
+        ))}
+        <KpiCard label="Estimated (approved trips)" value={fmtINR(spend?.estimated || 0)} color={C.blue} />
+        <KpiCard label="Claims in process" value={fmtINR(spend?.in_process || 0)} sub="Submitted, not yet paid" color={C.amber} />
+        <KpiCard label="Trips" value={spend?.trip_count ?? trips.length} sub={spend?.opportunity_id ? 'Incl. pre-sales trips on the opportunity' : undefined} color={C.green} />
       </div>
-      <SectionCard title="Travel Requests" icon="✈️" count={travel.length}>
+
+      {stages.length > 0 && (
+        <SectionCard title="Travel cost by stage — top to bottom" icon="🧭">
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 10, padding: 4 }}>
+            {stages.map(g => (
+              <button key={g.stage} onClick={() => setStage(stage === g.stage ? 'All' : g.stage)}
+                style={{ textAlign: 'left', padding: 12, borderRadius: 10, cursor: 'pointer', background: stage === g.stage ? '#f5f3ff' : '#fff',
+                  border: `1px solid ${stage === g.stage ? '#6B3FDB' : '#f0f0f4'}`, borderLeft: `4px solid ${STAGE_COLOR[g.stage] || '#9ca3af'}` }}>
+                <div style={{ fontSize: 11, color: '#6b7280', fontWeight: 600, textTransform: 'uppercase' }}>{g.stage}</div>
+                <div style={{ fontSize: 18, fontWeight: 700, color: '#1f2937', marginTop: 4 }}>{fmtINR(g.actual)}</div>
+                <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 2 }}>
+                  {g.trips ? `${g.trips} trip${g.trips === 1 ? '' : 's'} · ` : ''}est. {fmtINR(g.estimated)}{g.in_process ? ` · ${fmtINR(g.in_process)} in process` : ''}
+                </div>
+              </button>
+            ))}
+          </div>
+          {spend?.by_type?.length > 0 && (
+            <div style={{ marginTop: 12 }}>
+              <MiniTable
+                cols={[
+                  { key: 'travel_type', label: 'Travel type' },
+                  { key: 'trips', label: 'Trips', right: true },
+                  { key: 'estimated', label: 'Estimated', right: true, render: v => fmtINR(v) },
+                  { key: 'actual', label: 'Actual', right: true, render: v => fmtINR(v) },
+                ]}
+                rows={spend.by_type}
+                empty="—"
+              />
+            </div>
+          )}
+        </SectionCard>
+      )}
+
+      <SectionCard title="Trips" icon="✈️" count={shown.length}>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
+          <input value={q} onChange={e => setQ(e.target.value)} placeholder="Search trip, employee, type, supplier…" aria-label="Search trips" style={{ ...sel, flex: 1, minWidth: 200 }} />
+          <select value={stage} onChange={e => setStage(e.target.value)} style={sel} aria-label="Stage">
+            {['All', ...stages.map(g => g.stage).filter(s => s !== 'Direct claims')].map(s => <option key={s} value={s}>{s === 'All' ? 'All stages' : s}</option>)}
+          </select>
+          <select value={status} onChange={e => setStatus(e.target.value)} style={sel} aria-label="Status">
+            {statuses.map(s => <option key={s} value={s}>{s === 'All' ? 'All statuses' : s}</option>)}
+          </select>
+        </div>
         <MiniTable
           cols={[
-            { key: 'request_number', label: 'Request #' },
+            { key: 'request_number', label: 'Trip #' },
+            { key: 'stage', label: 'Stage', render: v => <span style={{ color: STAGE_COLOR[v] || '#6b7280', fontWeight: 600, fontSize: 12 }}>{v || '—'}</span> },
             { key: 'employee_name', label: 'Employee' },
             { key: 'travel_type', label: 'Type' },
+            { key: 'purpose', label: 'Reason', render: (v, r) => <span title={v}>{r.vendor_name ? `${r.vendor_name} — ` : ''}{v || '—'}</span> },
             { key: 'destination', label: 'Destination' },
-            { key: 'from_date', label: 'From', render: v => fmtDate(v) },
-            { key: 'to_date', label: 'To', render: v => fmtDate(v) },
-            { key: 'budget', label: 'Budget', right: true, render: v => fmtINR(v) },
+            { key: 'from_date', label: 'Dates', render: (v, r) => `${fmtDate(v)} → ${fmtDate(r.to_date)}` },
+            { key: 'estimated', label: 'Estimated', right: true, render: v => fmtINR(v) },
+            { key: 'actual', label: 'Actual', right: true, render: v => fmtINR(v) },
             { key: 'status', label: 'Status', render: v => statusBadge(v) },
           ]}
-          rows={travel}
-          empty="No travel requests"
+          rows={shown}
+          empty="No trips linked to this project or its opportunity"
         />
+        {spend?.direct_claims?.actual > 0 && (
+          <div style={{ fontSize: 12, color: '#6b7280', marginTop: 8 }}>
+            Plus {fmtINR(spend.direct_claims.actual)} in {spend.direct_claims.count} paid claim{spend.direct_claims.count === 1 ? '' : 's'} booked to this project without a trip (e.g. local conveyance).
+          </div>
+        )}
       </SectionCard>
     </div>
   );

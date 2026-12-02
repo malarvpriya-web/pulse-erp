@@ -22,6 +22,7 @@
 
 import pool from '../../shared/db.js';
 import projectCostRepository from '../repositories/projectCost.repository.js';
+import { projectTravelActual } from '../../travel/travelSpend.service.js';
 
 /* ── Helper: safe column/table existence checks ────────────────────────── */
 async function tableExists(name) {
@@ -110,23 +111,13 @@ async function getLabourCost(projectId) {
   return parseFloat(rows[0]?.total || 0);
 }
 
-/* ── 3. Travel cost — approved travel requests ─────────────────────────── */
+/* ── 3. Travel cost — ACTUAL travel spend (26 Nov 26) ───────────────────────
+ * Paid company-borne claims + confirmed bookings on the project's trips AND on
+ * its opportunity's pre-sales trips (travelSpend.service.js — the same figure
+ * Project 360 and Project Profitability show). It used to sum the estimated
+ * budget of every pending/approved trip. */
 async function getTravelCost(projectId) {
-  if (!await tableExists('travel_requests')) return 0;
-  const hasProjId    = await columnExists('travel_requests', 'project_id');
-  if (!hasProjId) return 0;
-
-  const hasTotalAmt  = await columnExists('travel_requests', 'total_amount');
-  const hasBudget    = await columnExists('travel_requests', 'budget');
-  const amtExpr      = hasTotalAmt ? 'COALESCE(total_amount,0)' : hasBudget ? 'COALESCE(budget,0)' : '0';
-
-  const { rows } = await pool.query(
-    `SELECT COALESCE(SUM(${amtExpr}), 0) AS total
-     FROM travel_requests
-     WHERE project_id=$1 AND status NOT IN ('Rejected','Cancelled')`,
-    [projectId]
-  );
-  return parseFloat(rows[0]?.total || 0);
+  return projectTravelActual(projectId);
 }
 
 /* ── 4. Manufacturing cost — production orders ──────────────────────────── */

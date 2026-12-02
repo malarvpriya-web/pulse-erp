@@ -95,10 +95,14 @@ export function FYProvider({ children, startYear = 2020 }) {
       const y   = m >= 3 ? calYear : calYear + 1;
       const d   = new Date(y, m, 1);
       const end = new Date(y, m + 1, 0); // last day of month
+      // LOCAL calendar dates. toISOString() is UTC: in IST local midnight of
+      // 1 Apr is 31 Mar 18:30Z, so every month started a day early and GST's
+      // "Apr 2026" period resolved to March (1 Dec 26).
+      const ymd = (x) => `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`;
       months.push({
         month:    d.toLocaleString('en-IN', { month: 'short', year: 'numeric' }),
-        startStr: d.toISOString().slice(0, 10),
-        endStr:   end.toISOString().slice(0, 10),
+        startStr: ymd(d),
+        endStr:   ymd(end),
         index:    i,
       });
     }

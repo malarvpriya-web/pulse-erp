@@ -2054,8 +2054,9 @@ export default function Customer360() {
         <div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))', gap: 12, marginBottom: 20 }}>
             <KpiCard label="Customer Visits" value={travel.summary.total_visits} color={C.blue} />
-            <KpiCard label="Project Trips" value={travel.summary.total_project_trips} color={C.primary} />
-            <KpiCard label="Total Travel Cost" value={fmtINR(travel.summary.total_travel_cost)} color={C.amber} />
+            <KpiCard label="Trips" value={travel.summary.total_project_trips} color={C.primary} />
+            <KpiCard label="Travel Cost (actual)" value={fmtINR(travel.summary.total_travel_cost)} color={C.amber} />
+            <KpiCard label="Estimated (approved trips)" value={fmtINR(travel.summary.estimated || 0)} color={C.blue} />
           </div>
 
           {/* By Type breakdown */}
@@ -2083,7 +2084,7 @@ export default function Customer360() {
 
           {/* Customer Visits */}
           <Card style={{ marginBottom: 20, padding: 0 }}>
-            <SectionHeader title="Customer Visits (Sales / Pre-Sales)" count={travel.customer_visits.length} />
+            <SectionHeader title="Visit Reports" count={travel.customer_visits.length} />
             <Table
               headers={['Visit Date', 'Type', 'Purpose', 'Location', 'Visited By', 'Next Follow-up']}
               emptyMsg="No customer visits recorded"
@@ -2102,18 +2103,19 @@ export default function Customer360() {
 
           {/* Project Travel */}
           <Card style={{ padding: 0 }}>
-            <SectionHeader title="Project Travel (Commissioning / Engineering)" count={travel.project_travel.length} />
+            <SectionHeader title="Trips — sales, project and service (all stages)" count={travel.project_travel.length} />
             <Table
-              headers={['Request No.', 'Type', 'From', 'To', 'Destination', 'Project', 'Budget', 'Actual Cost', 'Status']}
-              emptyMsg="No project travel records"
+              headers={['Request No.', 'Type', 'Stage', 'From', 'To', 'Destination', 'Project', 'Estimate', 'Actual Cost', 'Status']}
+              emptyMsg="No trips linked to this customer, its opportunities or its projects"
               rows={(travel.project_travel || []).map(t => (
                 <tr key={t.id}>
                   <TD primary>{t.request_number || t.id}</TD>
                   <TD>{t.travel_type || '—'}</TD>
+                  <TD>{t.stage || '—'}</TD>
                   <TD>{fmtDate(t.from_date)}</TD>
                   <TD>{fmtDate(t.to_date)}</TD>
                   <TD>{t.destination || '—'}</TD>
-                  <TD bold>{t.project_code ? `${t.project_code} — ${t.project_name}` : '—'}</TD>
+                  <TD bold>{t.project_number || '—'}</TD>
                   <TD>{fmtINR(t.budget)}</TD>
                   <TD bold>{fmtINR(t.actual_cost)}</TD>
                   <td style={{ padding: '9px 14px', borderBottom: '1px solid #f8f8fc' }}><Badge status={t.status} /></td>

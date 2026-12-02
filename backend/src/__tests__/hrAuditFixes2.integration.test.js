@@ -34,7 +34,7 @@ const { default: stipendRouter, stipendDue } = await import('../modules/hr/inter
 const { freshClearance } = await import('../modules/hr/exitCase.js');
 const { updateEmployee } = await import('../employees/employee.service.js');
 const { SOURCES } = await import('../modules/approvals/approvals.sources.js');
-const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies } = await import('./helpers/isolatedCompany.js');
+const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, paymentApprovalOff } = await import('./helpers/isolatedCompany.js');
 
 const PREFIX = 'ZZHRAU2';
 const app = express();
@@ -96,7 +96,9 @@ async function cleanupCompany(id) {
 beforeAll(async () => {
   for (const id of await leftoverCompanies(pool, PREFIX)) await cleanupCompany(id);
   fx.co = await createIsolatedCompany(pool, `${PREFIX}A`);
+  await paymentApprovalOff(pool, fx.co.companyId);   // Daily Payment Request gate is tested in its own suite
   fx.other = await createIsolatedCompany(pool, `${PREFIX}B`);
+  await paymentApprovalOff(pool, fx.other.companyId);   // Daily Payment Request gate is tested in its own suite
 });
 afterAll(async () => {
   await new Promise(r => setTimeout(r, 500));

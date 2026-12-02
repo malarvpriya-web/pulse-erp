@@ -26453,3 +26453,67 @@ flowchart LR
   HOL --> ABS[Auto-absent / reminders per zone]
   ENC[Encashment claim] -->|HR / payroll, not own| ADJ[payroll_adjustments earning]
 ```
+
+## §282. e-Signatures rebuilt — locked down, one signing API, editable requests, documents sent for e-sign from their own page, Zoho Sign removed (2026-11-26 / 2026-11-27)
+
+**Why.** Audit of 26 Nov 26: every e-sign row was SEED/TEST junk; any logged-in user could sign any request *as the recipient* ("Quick Sign", `POST /signatures/:id/sign`), read every signer's link token and live OTP (`GET /:id/signers`, `send-otp`), edit / revoke / delete any company's requests, templates and webhooks, and make the server call any URL (webhook Test). The Document Vault discarded the file whenever Google Drive was not configured. Three ways to send existed (native `/signatures`, legacy `/documents/signing`, Zoho Sign).
+
+**One signing engine.**
+- `/api/signatures` (authenticated, `documents` view / add) — `modules/documents/routes/signatures.routes.js`; access decided in `modules/documents/esignCore.js`: super_admin/admin see the whole company; everyone else sees what they **raised** (`created_by_user_id` = login, `created_by` = employee) and what is **addressed to them** (recipient / signer e-mail, login + employee e-mails). Tokens, OTP codes and signature images never leave the server.
+- `/api/sign/:token` (public) — `publicSign.routes.js`; every action re-checks expiry, revoked/declined, CC role and sequential turn; a signer writes only their own fields; attachments type/count-limited; constant-time OTP / payment checks.
+- Nobody signs from inside Pulse except through their own link: **Waiting for me** → `GET /signatures/:id/my-link`. "In person" (sender hands the device over) stays, audited.
+- Retired: `/documents/signing*` (410), `/webhooks/zoho-sign` (410), `/integrations/zoho-sign` (unmounted, file deleted), Zoho Sign config keys, Platform Center tab, Integrations card, Settings/System Settings cards, Setup Wizard step, `NativeSignature` route alias.
+
+**Statuses** (`document_signings_status_check`): `pending` (draft) → `sent` → `signed` | `declined` | `revoked` | `expired`. Expiry is applied hourly by `esignReminder.cron.js` and on every list / link open. CC recipients never count towards completion. Signing order is explicit: `parallel` (default) or `sequential`.
+
+**Linked records** (`esignCore.LINK_TYPES`, picker `GET /signatures/link-targets`): offer, joining letter, employee, purchase order, vendor, AMC contract, FAT, SAT, commissioning report, ECN, BOM, project. `linked_entity_id` is TEXT (offers are UUIDs). `GET /signatures/workflow/:type/:id` lists a record's requests — also read by ECN / BOM / Quality traceability.
+
+**Sent from the record's own page** (owner: "change from email to e-sign"; `components/LinkedSignatures.jsx`):
+- Pulse builds the PDF — `POST /signatures/from-record`: **offer letter** (Offer & Onboarding: *Approve & send* asks **E-sign (recommended)** or **E-mail only**; sent offers get *Send for e-sign*; on signing `offer_letters.esign_signed_at` is set and HR is told to mark Accepted), **joining letters** (appointment / confidentiality / offer: *Send for e-sign* or *Issue (file only)*; the signed copy is filed on the employee slot + `employee_letter_issues`), **purchase order** (vendor signs; PO detail).
+- Upload your own PDF — FAT, SAT, commissioning, AMC contract, ECN, BOM open Sign & Send with the record linked and the recipient filled.
+- On completion (`esignCore.onSigningCompleted`): signed PDF + certificate → Document Vault row (`signing_id`, `signed_status = signed`, HR paperwork confidential) → record follow-up → in-app notification to the sender (`notification_type = 'esign'` → Sign & Send); decline notifies too.
+
+**Document Vault** (`documentMaster.routes.js`): file kept on the server (`document_master.local_file_path`, `uploads/vault`, never served statically) when Drive is off; `PUT /:id` edits every detail; `POST /:id/submit` (draft/rejected → pending_approval); reject needs a reason; `POST /:id/send-for-signature`; linked record chosen from the list (other modules' own types such as `leave_application` still pass).
+
+**Pages.** Sign & Send (`DocumentSigning.jsx`): tabs Waiting for me · Requests · Templates · Webhooks (admin); shared ListFilters (status, type, linked record, whose, dates) + clickable tiles; every row opens the request — details, recipient, signers (add/edit/remove), PDF, fields, reminders, payment, order — editable until someone signs; copy link per signer (mail not set up). Templates keep their field layout (`SignatureDesigner` template mode) and are editable; bulk send uses them. Vault (`DocumentMaster.jsx`): search + 5 filters, row opens the document. Public page: in-page dialogs, download only once everyone has signed.
+
+**Webhooks**: admin only, own company only (a NULL-company hook used to receive every tenant's events), public https addresses only — checked at save, test and every delivery.
+
+Migration `20261127000002_esign_rebuild.js` (junk wipe incl. 5 active `example.invalid` webhooks, status CHECK, TEXT link id, `created_by_user_id`, `letter_type`, `revoked_at`, Vault `local_file_path`/`title`/`reject_reason`, `offer_letters.esign_signed_at`, Zoho credentials deleted). Samples: `scripts/samples/esign-sample-data.mjs` (template, draft + signed request, Vault document). Tests: `integration.esignRebuild.test.js` (18), `integration.documentMasterSecurity.test.js` updated.
+
+```mermaid
+flowchart LR
+  OFFER[Offer approved] -->|E-sign| FR[/signatures/from-record/]
+  JL[Joining letters] -->|Send for e-sign| FR
+  PO[Purchase order] -->|Vendor e-sign| FR
+  REC[FAT · SAT · AMC · Commissioning · ECN · BOM] -->|Upload PDF, linked| SS[Sign & Send]
+  VAULT[Document Vault PDF] -->|send-for-signature| SS
+  FR --> SS
+  SS -->|invite / copied link| LINK[/sign/:token/]
+  LINK -->|all signers signed| DONE[Signed PDF + certificate]
+  DONE --> VAULT2[Vault: signed copy filed]
+  DONE --> FOLLOW[Offer esign_signed_at · employee letter slot]
+  DONE --> NOTE[Sender notified]
+  LINK -->|declined| NOTE
+```
+
+## §282.1. Saved signatures — create once, insert with a click, confirm with your password (2026-11-27)
+
+**Owner:** "When I log in — employee, production engineer, super admin, HR — I should create a signature and store it; when someone asks me to sign I open the file, check it, click insert and send."
+
+- **My Signature** page (`features/documents/pages/MySignature.jsx`, `PERSONAL_PAGES` — every role; also in the profile menu and e-Signatures › My Signature). Make a signature and optional initials by typing, drawing or uploading (`components/SignatureInput.jsx`). Stored in `user_signatures` (one row per login, migration `20261127000003_user_saved_signatures.js`) **encrypted** with AES-256-GCM (`integrationConfig.encrypt`, `ENCRYPTION_KEY`); only its owner can read it (`GET/PUT/DELETE /signatures/my-signature`).
+- **Waiting for my signature** (`GET /signatures/my-waiting`, any role — security / store keeper hold no `documents` permission but can still be asked to sign) → **Open & sign** (`components/SignAsMe.jsx`): the PDF with your boxes; *Insert my signature* places the saved one; text boxes pre-filled (name, e-mail, date); **Finish & Sign** asks for the **login password** (`POST /signatures/:id/sign-as-me`, bcrypt check, rate-limited 8 / 15 min, failures audited). The server stamps the SAVED signature — a value sent by the browser for a signature box is ignored. *Sign via link* (draw a fresh one) and *Decline* (`/decline-as-me`) remain. Sign & Send's "Sign now" opens the same screen.
+- **One signing implementation:** `modules/documents/signCore.js` (`gate`, `applySignature`, `declineSigning`, `signerFields`) is used by both the public link and the in-Pulse path, so expiry / revoked / CC / turn order / own-fields / completion / filing / notifications are identical. Audit event `signed_with_saved_signature` (method on the certificate trail).
+- **Notifications:** when a request is sent (and when it becomes the next sequential signer's turn, or is delegated) a signer with a Pulse login gets `notification_type = 'esign_request'` → My Signature (`esignCore.notifyInternalSigner`) — needed while SMTP is not configured.
+- External signers (candidates, vendors, customers) keep the link flow.
+
+```mermaid
+flowchart LR
+  SAVE[My Signature: create once, encrypted] --> WAIT[Waiting for my signature]
+  REQ[Request sent to my e-mail] -->|in-app notification| WAIT
+  WAIT --> OPEN[Open PDF · Insert my signature]
+  OPEN --> PW{Login password}
+  PW -->|correct| CORE[signCore.applySignature]
+  LINK[/sign/:token — external signers/] --> CORE
+  CORE --> DONE[Signed PDF · certificate · Vault · sender notified]
+```

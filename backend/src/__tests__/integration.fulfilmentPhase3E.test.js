@@ -110,7 +110,7 @@ async function sweep() {
     `DELETE FROM invoice_items WHERE invoice_id IN (SELECT id FROM invoices WHERE company_id = ANY($1))`,
     `DELETE FROM invoices WHERE company_id = ANY($1)`,
     `DELETE FROM journal_lines WHERE entry_id IN (SELECT id FROM journal_entries WHERE company_id = ANY($1))`,
-    `DELETE FROM journal_entry_lines WHERE journal_entry_id IN (SELECT id FROM journal_entries WHERE company_id = ANY($1))`,
+    `DELETE FROM journal_lines WHERE entry_id IN (SELECT id FROM journal_entries WHERE company_id = ANY($1))`,
     `DELETE FROM journal_entries WHERE company_id = ANY($1)`,
     `UPDATE serial_numbers SET package_id = NULL, shipment_id = NULL WHERE company_id = ANY($1)`,
     `DELETE FROM package_lines WHERE company_id = ANY($1)`,

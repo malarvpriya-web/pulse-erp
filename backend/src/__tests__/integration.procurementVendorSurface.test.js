@@ -491,19 +491,27 @@ describe('the public registration portal', () => {
     expect(withToken.body.id).toBe(id);
   });
 
-  it('requires both channels verified before a registration is submitted', async () => {
+  // 30 Nov 26: mobile verification is required only where an SMS gateway can
+  // deliver the code. It used to be required always while nothing ever SENT the
+  // code, so no supplier could finish registering (see vendor-registration.routes.js).
+  it('requires both channels verified before a registration is submitted, when SMS is configured', async () => {
     await clearRateLimit();
-    const submit = await request(publicApp).post('/api/vendor-registration/submit').send({
-      vendor_name: `${TAG} Finalize`, email: 'zzvs-final@example.test', phone: '9990000009',
-    });
-    if (submit.status !== 201) return;
-    const id = submit.body.registration_id;
-    // Email verified, mobile not: the mobile OTP was generated, stored and
-    // verifiable, and then never required.
-    await pool.query(`UPDATE vendor_registrations SET email_verified=true WHERE id=$1`, [id]);
-    const res = await request(publicApp).post(`/api/vendor-registration/${id}/finalize`).send({});
-    expect(res.status).toBe(400);
-    expect(res.body.error).toMatch(/Mobile not verified/i);
+    const saved = { p: process.env.SMS_PROVIDER, u: process.env.SMS_WEBHOOK_URL };
+    process.env.SMS_PROVIDER = 'generic'; process.env.SMS_WEBHOOK_URL = 'http://127.0.0.1:9/sms';
+    try {
+      const submit = await request(publicApp).post('/api/vendor-registration/submit').send({
+        vendor_name: `${TAG} Finalize`, email: 'zzvs-final@example.test', phone: '9990000009',
+      });
+      if (submit.status !== 201) return;
+      const id = submit.body.registration_id;
+      await pool.query(`UPDATE vendor_registrations SET email_verified=true WHERE id=$1`, [id]);
+      const res = await request(publicApp).post(`/api/vendor-registration/${id}/finalize`).send({});
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/Mobile not verified/i);
+    } finally {
+      if (saved.p === undefined) delete process.env.SMS_PROVIDER; else process.env.SMS_PROVIDER = saved.p;
+      if (saved.u === undefined) delete process.env.SMS_WEBHOOK_URL; else process.env.SMS_WEBHOOK_URL = saved.u;
+    }
   });
 
   it('gates the internal registration list on the procurement grant', async () => {

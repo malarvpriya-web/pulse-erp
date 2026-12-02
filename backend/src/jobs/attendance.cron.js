@@ -8,6 +8,7 @@ import cron from 'node-cron';
 import pool from '../modules/shared/db.js';
 import { getFullDayHours } from '../shared/attendanceRules.js';
 import { getWeekendDays, dayIsWeekend } from '../shared/weekend.js';
+import { ON_TOUR_SQL } from '../modules/travel/travelAttendance.js';
 import notificationsRepository from '../modules/notifications/repositories/notifications.repository.js';
 
 // ── Helper: write to attendance_audit_logs ──────────────────────────────────
@@ -113,6 +114,9 @@ export async function runAutoAbsent() {
               WHERE la.employee_id = e.id AND la.status = 'approved'
                 AND $1::date BETWEEN la.start_date AND la.end_date
            )
+           -- Skip employees on an approved trip (their tour days are written
+           -- as on_duty when the trip is approved — travelAttendance.js)
+           AND NOT ${ON_TOUR_SQL('e.id', '$1')}
       `, [today]).catch(() => ({ rows: [] }));
 
       for (const emp of unmarked) {

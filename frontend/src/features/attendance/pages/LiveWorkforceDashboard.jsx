@@ -87,9 +87,9 @@ const StatCard = ({ icon: Icon, label, value, sub, color, bg, index = 0 }) => (
 const FILTER = { padding: '7px 10px', borderRadius: 8, border: '1px solid #e5e7eb', fontSize: 13, background: '#fff' };
 const STATUS_LABEL = {
   present: 'Present', late: 'Late', half_day: 'Half day', absent: 'Absent', not_punched: 'Not punched',
-  on_leave: 'On leave', holiday: 'Holiday', weekly_off: 'Weekly off', wfh: 'WFH',
+  on_leave: 'On leave', holiday: 'Holiday', weekly_off: 'Weekly off', wfh: 'WFH', on_duty: 'On tour',
 };
-const SOURCE_LABEL = { biometric: 'Machine', manual: 'HR (manual)', regularization: 'Regularization', holiday_sync: 'Holiday', auto_absent: 'Auto (absent)', offline: 'App (offline)' };
+const SOURCE_LABEL = { biometric: 'Machine', manual: 'HR (manual)', regularization: 'Regularization', holiday_sync: 'Holiday', auto_absent: 'Auto (absent)', offline: 'App (offline)', travel_sync: 'Approved trip', leave_sync: 'Approved leave' };
 
 const StatusBadge = ({ status }) => {
   const map = {
@@ -103,6 +103,7 @@ const StatusBadge = ({ status }) => {
     weekly_off:  { bg: '#f3f4f6', color: '#4b5563', label: 'Weekly off' },
     wfh:         { bg: '#dbeafe', color: '#1e40af', label: 'WFH' },
     field:       { bg: '#e0f2fe', color: '#0369a1', label: 'Field' },
+    on_duty:     { bg: '#e0f2fe', color: '#0369a1', label: 'On tour' },
   };
   const s = map[status] || { bg: '#f3f4f6', color: '#6b7280', label: status };
   return (

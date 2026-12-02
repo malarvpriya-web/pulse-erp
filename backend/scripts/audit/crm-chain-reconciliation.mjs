@@ -134,7 +134,7 @@ try {
     await del(`UPDATE sales_orders SET invoice_id=NULL WHERE invoice_id=$1`, [ids.invoice]);
     await del(`DELETE FROM invoices WHERE id=$1`, [ids.invoice]);
     if (je) {
-      await del(`DELETE FROM journal_entry_lines WHERE journal_entry_id=$1`, [je]);
+      await del(`DELETE FROM journal_lines WHERE entry_id=$1`, [je]);
       await del(`DELETE FROM journal_entries WHERE id=$1`, [je]);
     }
   }

@@ -18,6 +18,7 @@ import path        from 'path';
 import fs          from 'fs';
 import { verifyToken, permissionFor, rolesOf } from '../../middlewares/auth.middleware.js';
 import pool              from '../../config/db.js';
+import { TRAVEL_ALL_ROLES } from '../travel/travelAccess.js';
 // The writer's own constant, not a second path.resolve() of our own. This file
 // used to compute '../../../../uploads' from src/modules/files/, which resolves
 // to Pulse/uploads — one level ABOVE the backend/uploads that StorageService
@@ -389,6 +390,34 @@ async function leaveAttachmentPermission(req, owner) {
   return roles.some(r => ['department_head', 'l2_approver'].includes(r)) && !!owner.department && me.department === owner.department;
 }
 
+/**
+ * An expense claim's uploaded bill (expense_claims.bill_attachment, POST
+ * /reimbursement/claims/bill — 27 Nov 26). Readable by the claimant, their
+ * reporting manager, the claim's delegate, the company-wide travel / finance
+ * desks (travelAccess.TRAVEL_ALL_ROLES) and anyone holding expense_claims:view
+ * (the Accounts reviewers). Nobody else.
+ */
+async function claimBillOwner(filename) {
+  const { rows } = await pool.query(
+    `SELECT ec.employee_id, ec.delegate_approver_id, ec.company_id, e.reporting_manager_id
+       FROM expense_claims ec LEFT JOIN employees e ON e.id = ec.employee_id
+      WHERE ec.bill_attachment LIKE $1 AND ec.deleted_at IS NULL
+      LIMIT 1`, [`%/${filename}`]);
+  return rows[0] || null;
+}
+async function claimBillPermission(req, owner) {
+  if (rolesOf(req).some(r => TRAVEL_ALL_ROLES.includes(r))) return true;
+  try {
+    const perm = await permissionFor(req, 'expense_claims');
+    if (perm?.can_view === true) return true;
+  } catch { /* fall through */ }
+  const { rows: [me] } = await pool.query(
+    'SELECT employee_id FROM users WHERE id = $1', [req.user?.id ?? req.user?.userId ?? null]);
+  if (!me?.employee_id) return false;
+  return [owner.employee_id, owner.reporting_manager_id, owner.delegate_approver_id]
+    .some(x => x != null && Number(x) === Number(me.employee_id));
+}
+
 async function canReadFile(req, filename) {
   const { userId, role } = req.user;
   const companyId = req.scope?.company_id ?? null;
@@ -452,6 +481,12 @@ async function canReadFile(req, filename) {
     if (leaveDoc) {
       if (companyId != null && leaveDoc.company_id !== companyId) return false;
       return await leaveAttachmentPermission(req, leaveDoc);
+    }
+
+    const bill = await claimBillOwner(filename);
+    if (bill) {
+      if (companyId != null && bill.company_id !== companyId) return false;
+      return await claimBillPermission(req, bill);
     }
 
     const doc = await employeeDocumentOwner(filename);
@@ -606,6 +641,14 @@ router.get('/:filename', async (req, res) => {
       if (leaveDoc) {
         if (companyId != null && leaveDoc.company_id !== companyId) return res.status(403).json({ error: 'Forbidden' });
         if (!(await leaveAttachmentPermission(req, leaveDoc))) return res.status(403).json({ error: 'Forbidden' });
+        return sendFile(req, res, absPath, filename, userId);
+      }
+
+      // Expense-claim bills — see claimBillOwner(); the same question canReadFile() asks.
+      const bill = await claimBillOwner(filename);
+      if (bill) {
+        if (companyId != null && bill.company_id !== companyId) return res.status(403).json({ error: 'Forbidden' });
+        if (!(await claimBillPermission(req, bill))) return res.status(403).json({ error: 'Forbidden' });
         return sendFile(req, res, absPath, filename, userId);
       }
 

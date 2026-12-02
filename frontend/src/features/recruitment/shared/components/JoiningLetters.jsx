@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { FileText, Eye, Send, ExternalLink, RefreshCw } from 'lucide-react';
+import { FileText, Eye, Send, ExternalLink, RefreshCw, PenTool } from 'lucide-react';
 import api from '@/services/api/client';
 import { fmtDate } from '@/utils/dateFormatter';
 import { openEmployeeFile } from '@/features/employees/shared/employeeFiles';
@@ -7,17 +7,20 @@ import { openEmployeeFile } from '@/features/employees/shared/employeeFiles';
 /**
  * Joining letters for one hire (owner 18 Nov 26).
  *
- * The candidate got the offer by e-mail only. Here HR issues the offer letter,
- * appointment letter and confidentiality letter. Issuing files the PDF on the
- * employee record — the same Offer / Appointment / Confidentiality Letter slots
- * as Add / Edit Employee → Upload Documents, named "<EMP code>_<Name>_<Letter>".
- * A signed copy can be uploaded over it there. Backend: /onboarding/letters
- * (HR only — the letters show the salary), recruitment/joiningLetters.js.
+ * HR sends each letter (offer, appointment, confidentiality) one of two ways
+ * (owner 26 Nov 26 — "change from email to e-sign"):
+ *   · Send for e-sign (default) — the employee signs online; the SIGNED copy is
+ *     filed on the employee record automatically (esignCore.onSigningCompleted);
+ *   · Issue (file only) — the unsigned PDF is filed on the record, as before.
+ * Slots are the same as Add / Edit Employee → Upload Documents. Backend:
+ * /onboarding/letters (HR only — the letters show the salary) and
+ * /signatures/from-record (entity_type joining_letter).
  */
 export default function JoiningLetters({ employeeId, onToast }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(null);
+  const [signs, setSigns] = useState({}); // letter type → newest signing request
   const toast = onToast || (() => {});
 
   const load = useCallback(async () => {
@@ -28,6 +31,10 @@ export default function JoiningLetters({ employeeId, onToast }) {
       // odd response cannot take down the page this card sits on.
       if (!Array.isArray(res?.data?.letters)) throw new Error('bad response');
       setData(res.data);
+      const sr = await api.get('/signatures', { params: { linked_entity_type: 'joining_letter', linked_entity_id: employeeId } }).catch(() => null);
+      const by = {};
+      for (const r of sr?.data?.data || []) if (r.letter_type && !by[r.letter_type]) by[r.letter_type] = r;
+      setSigns(by);
     } catch (e) {
       setData(null);
       setError(e?.response?.status === 403
@@ -63,6 +70,20 @@ export default function JoiningLetters({ employeeId, onToast }) {
     } finally { setBusy(null); }
   };
 
+  const esign = async (l) => {
+    setBusy(`e${l.type}`);
+    try {
+      const r = await api.post('/signatures/from-record', { entity_type: 'joining_letter', entity_id: employeeId, letter_type: l.type });
+      const mailed = (r.data?.sent || []).some(x => x.sent);
+      toast(mailed ? `${l.label} sent to ${data?.name} for e-signature` : `${l.label} sent for e-signature — e-mail is not set up, copy the signing link from Sign & Send`);
+      load();
+    } catch (e) {
+      toast(e?.response?.data?.error || e?.response?.data?.message || 'Could not send for e-signature', 'error');
+    } finally { setBusy(null); }
+  };
+  const openSign = (r) => window.dispatchEvent(new CustomEvent('pulse:navigate', { detail: { page: 'DocumentSigning', params: { open: String(r.id) } } }));
+  const SIGN_LABEL = { pending: 'E-sign draft', sent: 'Awaiting signature', signed: 'Signed', declined: 'Declined to sign', revoked: 'E-sign revoked', expired: 'E-sign expired' };
+
   const view = async (l) => {
     const msg = await openEmployeeFile(l.file_url);
     if (msg) toast(msg, 'error');
@@ -77,8 +98,8 @@ export default function JoiningLetters({ employeeId, onToast }) {
         <button type="button" className="pulse-btn-secondary" onClick={load} style={{ fontSize: 12 }}><RefreshCw size={12} /> Refresh</button>
       </div>
       <p style={{ fontSize: 12, color: '#6b7280', margin: '0 0 10px' }}>
-        The offer went by e-mail only. Issue the letters here; each is saved to the employee&apos;s documents
-        (Edit Employee → Upload Documents), where the signed copy can be uploaded over it.
+        Send each letter for e-signature — the signed copy is saved to the employee&apos;s documents automatically.
+        Or issue it without signature (file only). Both land in Edit Employee → Upload Documents.
       </p>
       {error ? <p style={{ fontSize: 13, color: '#6b7280', margin: 0 }}>{error}</p>
         : !data ? <p style={{ fontSize: 13, color: '#9ca3af', margin: 0 }}>Loading…</p>
@@ -91,6 +112,13 @@ export default function JoiningLetters({ employeeId, onToast }) {
                   : l.source === 'uploaded' ? 'On file (uploaded on the employee record)'
                   : l.blocked_reason || 'Not issued yet'}
               </div>
+              {signs[l.type] && (
+                <button type="button" onClick={() => openSign(signs[l.type])} title="Open the signing request"
+                  style={{ marginTop: 2, padding: 0, border: 'none', background: 'none', cursor: 'pointer', fontSize: 11, fontWeight: 700, display: 'inline-flex', gap: 4, alignItems: 'center',
+                    color: signs[l.type].status === 'signed' ? '#15803d' : ['declined', 'revoked', 'expired'].includes(signs[l.type].status) ? '#b91c1c' : '#5b21b6' }}>
+                  <PenTool size={11} /> {SIGN_LABEL[signs[l.type].status] || signs[l.type].status} · {fmtDate(signs[l.type].sent_date || signs[l.type].created_at)}
+                </button>
+              )}
             </div>
             {l.file_url && (
               <button type="button" className="pulse-btn-secondary" style={{ fontSize: 12 }} onClick={() => view(l)}>
@@ -100,9 +128,15 @@ export default function JoiningLetters({ employeeId, onToast }) {
             <button type="button" className="pulse-btn-secondary" style={{ fontSize: 12 }} disabled={!l.can_issue || busy === `p${l.type}`} onClick={() => preview(l)}>
               <Eye size={12} /> Preview
             </button>
-            <button type="button" className="pulse-btn-primary" style={{ fontSize: 12 }} disabled={!l.can_issue || busy === `i${l.type}`}
-                    title={l.blocked_reason || undefined} onClick={() => issue(l)}>
-              <Send size={12} /> {busy === `i${l.type}` ? 'Issuing…' : l.file_url ? 'Issue again' : 'Issue'}
+            <button type="button" className="pulse-btn-secondary" style={{ fontSize: 12 }} disabled={!l.can_issue || busy === `i${l.type}`}
+                    title={l.blocked_reason || 'File the unsigned letter on the record'} onClick={() => issue(l)}>
+              <Send size={12} /> {busy === `i${l.type}` ? 'Issuing…' : l.file_url ? 'Issue again (file only)' : 'Issue (file only)'}
+            </button>
+            <button type="button" className="pulse-btn-primary" style={{ fontSize: 12 }}
+                    disabled={!l.can_issue || busy === `e${l.type}` || ['pending', 'sent'].includes(signs[l.type]?.status)}
+                    title={['pending', 'sent'].includes(signs[l.type]?.status) ? 'Already out for signature' : (l.blocked_reason || 'The employee signs online; the signed copy is filed automatically')}
+                    onClick={() => esign(l)}>
+              <PenTool size={12} /> {busy === `e${l.type}` ? 'Sending…' : 'Send for e-sign'}
             </button>
           </div>
         ))}

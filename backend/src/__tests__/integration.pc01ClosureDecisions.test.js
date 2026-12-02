@@ -190,13 +190,26 @@ describe('decision 1 — salary proposals are approved by Finance and the admini
 });
 
 // ── 2. Company-wide increments ──────────────────────────────────────────────
-describe('decision 2 — finance_manager has no company-wide increment view', () => {
+// Decision 2 was REVERSED by the owner on 2026-11-26: approved appraisal hikes
+// are "shared to the finance team", so finance_manager (payroll:approve) READS
+// them company-wide. It still cannot create, approve or reject one.
+describe('decision 2 (reversed 26 Nov) — finance_manager reads increments, never writes them', () => {
   const ids = (b) => b.map(r => Number(r.id)).sort((x, y) => x - y);
 
-  it('finance_manager is refused the list, a row and the budget', async () => {
-    expect((await call(U.finance_manager, 'get', '/api/performance/increments/recommendations')).status).toBe(403);
-    expect((await call(U.finance_manager, 'get', `/api/performance/increments/recommendations/${R.SELF}`)).status).toBe(403);
-    expect((await call(U.finance_manager, 'get', '/api/performance/increments/budget-summary')).status).toBe(403);
+  it('finance_manager reads the list, a row and the budget', async () => {
+    const list = await call(U.finance_manager, 'get', '/api/performance/increments/recommendations');
+    expect(list.status).toBe(200);
+    expect(ids(list.body)).toEqual([R.SELF, R.EXEC].sort((x, y) => x - y));
+    expect((await call(U.finance_manager, 'get', `/api/performance/increments/recommendations/${R.SELF}`)).status).toBe(200);
+    expect((await call(U.finance_manager, 'get', '/api/performance/increments/budget-summary')).status).toBe(200);
+  });
+
+  it('finance_manager cannot create, approve or reject an increment', async () => {
+    const created = await call(U.finance_manager, 'post', '/api/performance/increments/recommendations')
+      .send({ employee_id: 1, recommended_increment_pct: 5 });
+    expect(created.status).toBe(403);
+    expect((await call(U.finance_manager, 'patch', `/api/performance/increments/recommendations/${R.SELF}/approve`).send({})).status).toBe(403);
+    expect((await call(U.finance_manager, 'patch', `/api/performance/increments/recommendations/${R.SELF}/reject`).send({})).status).toBe(403);
   });
 
   it('payroll_admin, hr_manager (payroll:edit) and hr (performance:approve) keep the company-wide view', async () => {

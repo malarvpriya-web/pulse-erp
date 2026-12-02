@@ -18,14 +18,19 @@ const timesheetRepository = {
   async findAll(filters = {}) {
     let query = `
       SELECT te.*,
+        to_char(te.work_date, 'YYYY-MM-DD') AS work_date,
         e.name as employee_name,
+        e.office_id,
         e.department,
         p.project_name,
-        t.task_title
+        p.project_code,
+        t.task_title,
+        ap.name AS approver_name
       FROM timesheet_entries te
       LEFT JOIN employees e ON te.employee_id = e.id
       LEFT JOIN projects p ON te.project_id = p.id
       LEFT JOIN tasks t ON te.task_id = t.id
+      LEFT JOIN employees ap ON ap.id = te.approved_by
       WHERE te.deleted_at IS NULL
     `;
     const params = [];
@@ -55,13 +60,24 @@ const timesheetRepository = {
       paramCount++;
     }
 
-    if (filters.start_date && filters.end_date) {
-      query += ` AND te.work_date BETWEEN $${paramCount} AND $${paramCount + 1}`;
-      params.push(filters.start_date, filters.end_date);
-      paramCount += 2;
+    // Either end may be given on its own (the register's From / To filters).
+    if (filters.start_date) {
+      query += ` AND te.work_date >= $${paramCount}::date`;
+      params.push(filters.start_date);
+      paramCount++;
+    }
+    if (filters.end_date) {
+      query += ` AND te.work_date <= $${paramCount}::date`;
+      params.push(filters.end_date);
+      paramCount++;
+    }
+    if (filters.department) {
+      query += ` AND e.department = $${paramCount}`;
+      params.push(filters.department);
+      paramCount++;
     }
 
-    query += ` ORDER BY te.work_date DESC`;
+    query += ` ORDER BY te.work_date DESC, e.name, p.project_name`;
 
     const result = await pool.query(query, params);
     return result.rows;

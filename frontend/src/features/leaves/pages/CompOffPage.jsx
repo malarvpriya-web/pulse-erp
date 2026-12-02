@@ -6,7 +6,7 @@ import {
 import api from '@/services/api/client';
 import { useAuth } from '@/context/AuthContext';
 import { useToast } from '@/context/ToastContext';
-import { PageHero, PageShell } from '@/components/pulse-ui';
+import { PageHero, PageShell, RecordDialog, rowOpen } from '@/components/pulse-ui';
 
 const fmt = d => d ? new Date(d).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—';
 
@@ -159,6 +159,7 @@ function RequestModal({ holidays, projects, onSave, onClose }) {
 }
 
 export default function CompOffPage() {
+  const [openRow, setOpenRow] = useState(null);
   const { hasAnyRole } = useAuth();
   const toast    = useToast();
   // hasAnyRole, not user.role: `role` is only the PRIMARY role of a many-to-many
@@ -334,7 +335,7 @@ export default function CompOffPage() {
                 const creditDays = creditDaysFor(r.hours_worked ?? 8);
                 const isExpiringSoon = r.expires_on && new Date(r.expires_on) < new Date(Date.now() + 14*86400000);
                 return (
-                  <tr key={r.id} style={{ borderBottom:'1px solid #f9fafb', background:i%2===0?'#fff':'#fafafa' }}>
+                  <tr key={r.id} {...rowOpen(() => setOpenRow(r), { borderBottom:'1px solid #f9fafb', background:i%2===0?'#fff':'#fafafa' })}>
                     {isAdmin && <td style={{ padding:'10px 14px', fontWeight:500 }}>{r.employee_name||'—'}<br/><span style={{ color:'#9ca3af',fontSize:11 }}>{r.department||''}</span></td>}
                     <td style={{ padding:'10px 14px' }}>{fmt(r.work_date)}</td>
                     <td style={{ padding:'10px 14px', textAlign:'center' }}>
@@ -383,6 +384,7 @@ export default function CompOffPage() {
           </table>
         )}
       </div>
+      {openRow && <RecordDialog title="Comp-off" subtitle={openRow.employee_name} record={openRow} onClose={() => setOpenRow(null)} />}
     </PageShell>
   );
 }

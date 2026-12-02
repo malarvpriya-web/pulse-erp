@@ -11,6 +11,13 @@ import pool from '../config/db.js';
 import { sendSigningReminder } from '../utils/mailer.js';
 
 async function runReminderSweep() {
+  // Requests past their expiry date stop being "Awaiting" (audit 26 Nov 26:
+  // nothing ever set 'expired').
+  const { rowCount: expired } = await pool.query(
+    `UPDATE document_signings SET status = 'expired', updated_at = NOW()
+      WHERE status IN ('pending','sent') AND expiry_date IS NOT NULL AND expiry_date < CURRENT_DATE`);
+  if (expired) console.log(`[esignReminder] ${expired} request(s) expired`);
+
   const { rows: due } = await pool.query(
     `SELECT * FROM document_signings
       WHERE auto_reminder = TRUE
@@ -29,7 +36,7 @@ async function runReminderSweep() {
   for (const doc of due) {
     const { rows: pending } = await pool.query(
       `SELECT * FROM signature_signers
-        WHERE signing_id = $1 AND status NOT IN ('signed','declined')
+        WHERE signing_id = $1 AND role <> 'cc' AND status NOT IN ('signed','declined')
         ORDER BY signing_order`,
       [doc.id]
     );
@@ -41,7 +48,7 @@ async function runReminderSweep() {
     for (const s of targets) {
       try {
         await sendSigningReminder(s.signer_email, {
-          signerName: s.signer_name, documentTitle: doc.title, token: s.sign_token,
+          signerName: s.signer_name, documentTitle: doc.title, token: s.sign_token, companyId: doc.company_id,
         });
       } catch (e) {
         console.error(`[esignReminder] ${doc.id}/${s.signer_email}:`, e.message);

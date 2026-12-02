@@ -21,7 +21,7 @@ import { downloadCsv } from '@/features/leaves/components/leaveShared';
 import api from '@/services/api/client';
 import { useAuth } from '@/context/AuthContext';
 import { useToast } from '@/context/ToastContext';
-import { PageHero, PageShell } from '@/components/pulse-ui';
+import { PageHero, PageShell, RecordDialog, rowOpen } from '@/components/pulse-ui';
 
 const cur = v => v != null ? `₹${Number(v).toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}` : '—';
 const NOW = new Date();
@@ -204,6 +204,7 @@ function ReasonDialog({ claim, onConfirm, onClose }) {
 }
 
 export default function LeaveEncashmentPage() {
+  const [openRow, setOpenRow] = useState(null);
   const { user, hasPermission, hasAnyRole } = useAuth();
   const toast = useToast();
   // PC-01 decision 3: a claim for someone else is payroll:edit work.
@@ -369,7 +370,8 @@ export default function LeaveEncashmentPage() {
                 const py = r.payroll_year || r.encashment_year;
                 return (
                   <tr key={r.id} ref={String(r.id) === String(focusId) ? (el => el?.scrollIntoView({ block: 'center' })) : undefined}
-                    style={{ borderBottom: '1px solid #f9fafb', background: String(r.id) === String(focusId) ? '#fef9c3' : i % 2 === 0 ? '#fff' : '#fafafa' }}>
+                    {...rowOpen(() => setOpenRow(r))}
+                    style={{ cursor: 'pointer', borderBottom: '1px solid #f9fafb', background: String(r.id) === String(focusId) ? '#fef9c3' : i % 2 === 0 ? '#fff' : '#fafafa' }}>
                     <td style={{ padding: '10px 12px' }}>
                       <div style={{ fontWeight: 600 }}>{r.employee_name || '—'}</div>
                       <div style={{ fontSize: 11, color: '#9ca3af' }}>{[r.employee_code, r.department].filter(Boolean).join(' · ')}</div>
@@ -416,6 +418,7 @@ export default function LeaveEncashmentPage() {
           </table>
         )}
       </div>
+      {openRow && <RecordDialog title={`Leave encashment${openRow.leave_name ? ` · ${openRow.leave_name}` : ''}`} subtitle={openRow.employee_name} record={openRow} onClose={() => setOpenRow(null)} />}
     </PageShell>
   );
 }

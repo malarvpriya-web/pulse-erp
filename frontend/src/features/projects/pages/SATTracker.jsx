@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { MapPin, Plus, X, RefreshCw, CheckCircle, ShieldCheck } from 'lucide-react';
 import { getProjectSAT, createSATRecord, updateSATRecord, getProjects } from '../services/projectsService';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import LinkedSignatures from '@/features/documents/components/LinkedSignatures';
 
 const STATUS_META = {
   scheduled:        { bg: '#dbeafe', color: '#1d4ed8', label: 'Scheduled' },
@@ -181,6 +182,14 @@ export default function SATTracker({ setPage, urlParams }) {
               <h3 style={{ margin: 0 }}>{editItem ? 'Update SAT Record' : 'Schedule SAT'}</h3>
               <button onClick={() => setDrawer(false)} style={{ background: 'none', border: 'none', cursor: 'pointer' }}><X size={20} /></button>
             </div>
+
+            {/* Client sign-off by e-signature (owner 26 Nov 26). */}
+            {editItem?.id && (
+              <div style={{ marginBottom: 16 }}>
+                <LinkedSignatures entityType="sat" entityId={editItem.id} recordLabel={`SAT ${editItem.sat_number || editItem.id}`}
+                  recipientName={editItem.client_representative} docType="SAT Certificate" title="Client sign-off (e-signature)" />
+              </div>
+            )}
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 14 }}>
               {[

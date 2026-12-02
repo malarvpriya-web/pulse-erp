@@ -102,22 +102,16 @@ const PAGE_DISPLAY_NAMES = {
   MTBFReport:             'MTBF Report',
   FinanceDashboard:       'Finance Dashboard',
   FinanceDashboardNew:    'Finance Dashboard',
-  BudgetVsActuals:        'Budget vs Actuals',
   BudgetManagement:       'Budget Management',
   ChartOfAccounts:        'Chart of Accounts',
-  JournalEntry:           'Journal Entry',
   PeriodClosing:          'Period Closing',
   BankAccounts:           'Bank Accounts',
   AccountingEngine:       'Accounting Engine',
-  FinancialRatios:        'Financial Ratios',
-  FinancialStatements:    'Financial Statements',
   CustomerOutstanding:    'Customer Outstanding',
   SupplierOutstanding:    'Supplier Outstanding',
   SupplierBills:          'Supplier Bills',
   PaymentBatch:           'Payments',
-  PDCOutstanding:         'PDC Outstanding',
-  PurchaseDashboard:      'Purchase Dashboard',
-  ReportPDC:              'PDC Report',
+  DailyPaymentRequest:    'Daily Payment Request',
   ReportPurchase:         'Purchase Report',
   ForexManagement:        'Forex Management',
   CommissionManagement:   'Commission Management',
@@ -242,8 +236,6 @@ const DUPLICATE_PAGE_ALIASES = new Set([
   // subset of a page that IS in the menu — same endpoints, fewer features —
   // so surfacing it a second time was a duplicate menu row onto one feature.
   // Kept routable so old links/bookmarks still resolve.
-  'PDCOutstanding',      // ⊂ PDCManagement, live as Payments → 'PDC Management'
-  'ReportPDC',           // re-export of PDCOutstanding
   'FieldService',        // ⊂ FieldVisitScheduler ('Field Service')
 ]);
 

@@ -9,7 +9,10 @@ export const ROUTES = {
   // HR > Self Service > My Details: View Employee on the caller's OWN record in
   // self view (read-only) with "Request change" → a Record correction ticket.
   MyEmployeeRecord:      { component: lazy(() => import('@/pages/MyEmployeeRecord')), props: ctx => ({ setPage: ctx.setPage }) },
-  MyAnalytics:           { component: lazy(() => import('@/pages/MyAnalytics')),         props: ctx => ({ setPage: ctx.setPage }) },
+  // Retired 2026-11-25 (Timesheet audit): repeated My Timesheet / My Dashboard
+  // and its "missed timesheet days" no longer apply to a self-filling week.
+  // Old links land on My Dashboard, like EmployeeSelfService below.
+  MyAnalytics:           { component: () => <Navigate to="/EmployeeDashboard" replace /> },
   ExecutiveDashboard:    { component: lazy(() => import('@/pages/ExecutiveDashboard')),  props: ctx => ({ setPage: ctx.setPage }) },
   HRDashboard:           { component: lazy(() => import('@/pages/HRDashboard')),         props: ctx => ({ setPage: ctx.setPage }) },
   Unauthorized:          { component: lazy(() => import('@/pages/Unauthorized')),         props: ctx => ({ setPage: ctx.setPage }) },
@@ -49,7 +52,6 @@ export const ROUTES = {
   MasterConfig:          { component: lazy(() => import('@/features/admin/pages/MasterConfig')) },
   SystemHealth:          { component: lazy(() => import('@/features/admin/pages/SystemHealth')) },
   TallyIntegration:      { component: lazy(() => import('@/features/admin/pages/TallyIntegration')) },
-  ZohoSignIntegration:   { component: lazy(() => import('@/features/admin/pages/ZohoSignIntegration')), props: ctx => ({ setPage: ctx.setPage }) },
   UserSetup:             { component: lazy(() => import('@/features/admin/pages/UserSetup')) },
   WorkflowBuilder:       { component: lazy(() => import('@/features/admin/pages/WorkflowBuilder')), props: ctx => ({ setPage: ctx.setPage }) },
 
@@ -115,10 +117,13 @@ export const ROUTES = {
   PowerQualityAnalytics:    { module: 'engineering', component: lazy(() => import('@/features/engineering/pages/PowerQualityAnalytics')) },
 
   // ── Documents ────────────────────────────────────────────────────────────
-  // NativeSignature re-exports DocumentSigning — both names render the unified page
-  DocumentSigning:       { component: lazy(() => import('@/features/documents/pages/DocumentSigning')) },
-  NativeSignature:       { component: lazy(() => import('@/features/documents/pages/DocumentSigning')) },
-  DocumentMaster:        { component: lazy(() => import('@/features/documents/pages/DocumentMaster')) },
+  // e-Signatures (rebuilt 26 Nov 26). The NativeSignature alias was a second
+  // door onto this page and is gone; other pages open it with
+  // setPage('DocumentSigning', { prefill | open }) to send a linked record.
+  DocumentSigning:       { component: lazy(() => import('@/features/documents/pages/DocumentSigning')), props: ctx => ({ setPage: ctx.setPage, pageParams: ctx.pageParams }) },
+  DocumentMaster:        { component: lazy(() => import('@/features/documents/pages/DocumentMaster')), props: ctx => ({ setPage: ctx.setPage, pageParams: ctx.pageParams }) },
+  // Every login's own saved signature + what is waiting for them (PERSONAL_PAGES).
+  MySignature:           { component: lazy(() => import('@/features/documents/pages/MySignature')), props: ctx => ({ setPage: ctx.setPage }) },
   QRCodeStudio:          { component: lazy(() => import('@/features/tools/pages/QRCodeStudio')) },
 
   // ── Approvals / Notifications ────────────────────────────────────────────
@@ -323,7 +328,8 @@ export const ROUTES = {
   ReceivablesPage:       { module: 'finance', component: lazy(() => import('@/features/finance/pages/ReceivablesPage')),     props: ctx => ({ setPage: ctx.setPage }) },
   PayablesPage:          { module: 'finance', component: lazy(() => import('@/features/finance/pages/PayablesPage')),        props: ctx => ({ setPage: ctx.setPage }) },
   PaymentBatch:          { module: 'finance', component: lazy(() => import('@/features/finance/pages/PaymentBatch')) },
-  TaxManagement:         { module: 'finance', component: lazy(() => import('@/features/finance/pages/TaxPage')) },
+  DailyPaymentRequest:   { module: 'finance', component: lazy(() => import('@/features/finance/pages/DailyPaymentRequest')) },
+  TaxManagement:         { module: 'finance', component: lazy(() => import('@/features/finance/pages/TaxPage')), props: ctx => ({ setPage: ctx.setPage }) },
   BudgetManagement:      { module: 'finance', component: lazy(() => import('@/features/finance/pages/BudgetManagement')) },
   FixedAssets:           { module: 'finance', component: lazy(() => import('@/features/finance/pages/FixedAssets')) },
   FinanceReports:        { module: 'finance', component: lazy(() => import('@/features/finance/pages/Reports')) },
@@ -331,30 +337,25 @@ export const ROUTES = {
   FinanceSettings:       { module: 'finance', component: lazy(() => import('@/features/finance/pages/FinanceSettings')),     props: ctx => ({ setPage: ctx.setPage }) },
   CostCenters:           { module: 'finance', component: lazy(() => import('@/features/finance/pages/CostCenters')),         props: ctx => ({ setPage: ctx.setPage }) },
   // Still-accessible pages (not in sidebar but reachable via direct nav / links)
-  CFODashboard:          { module: 'finance', component: lazy(() => import('@/features/finance/pages/CFODashboard')),        props: ctx => ({ setPage: ctx.setPage }) },
+  // CFO Dashboard merged into the Finance Dashboard's Executive tab (30 Nov 26).
+  CFODashboard:          { module: 'finance', component: () => <Navigate to="/FinanceDashboardNew?tab=executive" replace /> },
   BankAccounts:          { module: 'finance', component: lazy(() => import('@/features/finance/pages/BankAccounts')) },
-  BudgetVsActuals:       { module: 'finance', component: lazy(() => import('@/features/finance/pages/BudgetVsActuals')) },
   ChartOfAccounts:       { module: 'finance', component: lazy(() => import('@/features/finance/pages/ChartOfAccounts')) },
   CustomerOutstanding:   { module: 'finance', component: lazy(() => import('@/features/finance/pages/CustomerOutstanding')) },
-  FinancialRatios:       { module: 'finance', component: lazy(() => import('@/features/finance/pages/FinancialRatios')) },
   // Needs setPage: its header has a "Financial Reports" button. Without the
   // prop the optional call silently no-ops and the click does nothing at all,
   // with a clean console — the page looks fine and the link is simply dead.
-  FinancialStatements:   { module: 'finance', component: lazy(() => import('@/features/finance/pages/FinancialStatements')),  props: ctx => ({ setPage: ctx.setPage }) },
   ForexManagement:       { module: 'finance', component: lazy(() => import('@/features/finance/pages/ForexManagement')) },
   GSTModule:             { module: 'finance', component: lazy(() => import('@/features/finance/pages/GSTModule')) },
   InvoicesNew:           { module: 'finance', component: lazy(() => import('@/features/finance/pages/Invoices')) },
-  JournalEntry:          { module: 'finance', component: lazy(() => import('@/features/finance/pages/JournalEntry')) },
   PDCManagement:         { module: 'finance', component: lazy(() => import('@/features/finance/pages/PDCManagement')) },
   PaymentGateway:        { module: 'finance', component: lazy(() => import('@/features/finance/pages/PaymentGateway')) },
   PeriodClosing:         { module: 'finance', component: lazy(() => import('@/features/finance/pages/PeriodClosing')) },
-  PurchaseDashboard:     { module: 'finance', component: lazy(() => import('@/features/finance/pages/PurchaseDashboard')) },
   ReportPurchase:        { module: 'finance', component: lazy(() => import('@/features/finance/pages/ReportPurchase')) },
   SupplierBills:         { module: 'finance', component: lazy(() => import('@/features/finance/pages/SupplierBills')) },
   SupplierOutstanding:   { module: 'finance', component: lazy(() => import('@/features/finance/pages/SupplierOutstanding')) },
   TDSManagement:         { module: 'finance', component: lazy(() => import('@/features/finance/pages/TDSManagement')) },
   TCSManagement:         { module: 'finance', component: lazy(() => import('@/features/finance/pages/TCSManagement')) },
-  Tickets:               { module: 'finance', component: lazy(() => import('@/features/finance/pages/Tickets')) },
   CreditNotes:           { module: 'finance', component: lazy(() => import('@/features/finance/pages/CreditNotes')),         props: ctx => ({ setPage: ctx.setPage }) },
   DebitNotes:            { module: 'finance', component: lazy(() => import('@/features/finance/pages/DebitNotes')),          props: ctx => ({ setPage: ctx.setPage }) },
   ComplianceSettings:    { module: 'finance', component: lazy(() => import('@/features/finance/pages/ComplianceSettings')),  props: ctx => ({ setPage: ctx.setPage }) },
@@ -377,14 +378,26 @@ export const ROUTES = {
   VendorCenter:             { module: 'procurement', component: lazy(() => import('@/features/procurement/pages/VendorCenter')), props: ctx => ({ setPage: ctx.setPage }) },
 
   PurchaseRequestDashboard: { module: 'procurement', component: lazy(() => import('@/features/procurement/pages/PurchaseRequest')) },
-  PurchaseOrderManagement:  { module: 'procurement', component: lazy(() => import('@/features/procurement/pages/PurchaseOrderManagement')) },
+  // PO Management retired 30 Nov 26 (it duplicated Purchase Orders: same list,
+  // half the actions each). The old address stays, opening the one PO page.
+  PurchaseOrderManagement:  { module: 'procurement', component: lazy(() => import('@/features/procurement/pages/PurchaseOrders')) },
   PurchaseOrders:           { module: 'procurement', component: lazy(() => import('@/features/procurement/pages/PurchaseOrders')) },
   GoodsReceipt:             { module: 'procurement', component: lazy(() => import('@/features/procurement/pages/GoodsReceipt')) },
   VendorManagement:         { module: 'procurement', component: lazy(() => import('@/features/procurement/pages/VendorManagement')) },
   Vendor360:                { module: 'procurement', component: lazy(() => import('@/features/procurement/pages/Vendor360')) },
   PriceHistory:             { module: 'procurement', component: lazy(() => import('@/features/procurement/pages/PriceHistory')) },
   VendorComparison:         { module: 'procurement', component: lazy(() => import('@/features/procurement/pages/VendorComparison')) },
-  MRPPlanning:              { module: 'procurement', component: lazy(() => import('@/features/procurement/pages/MRPPlanning')) },
+  // "MRP Planning" retired 30 Nov 26: its alerts + suggestions repeated Inventory
+  // → Stock Control → Alerts, its EOQ calculator moved to Inventory → Planning,
+  // and real MRP is Production → Planning. The old address opens Inventory Planning.
+  MRPPlanning:              { module: 'inventory', component: lazy(() => import('@/features/inventory/pages/InventoryPlanning')), props: ctx => ({ setPage: ctx.setPage }) },
+  // 30 Nov 26 audit — screens for features that had an API and no page.
+  SupplierReturns:          { module: 'procurement', component: lazy(() => import('@/features/procurement/pages/SupplierReturns')) },
+  LocalPurchases:           { module: 'procurement', component: lazy(() => import('@/features/procurement/pages/LocalPurchases')) },
+  SavingsRegister:          { module: 'procurement', component: lazy(() => import('@/features/procurement/pages/SavingsRegister')) },
+  ThreeWayMatch:            { module: 'procurement', component: lazy(() => import('@/features/procurement/pages/ThreeWayMatch')) },
+  RfqWorkspace:             { module: 'procurement', component: lazy(() => import('@/features/procurement/pages/RfqWorkspace')) },
+  ApprovedVendorList:       { module: 'procurement', component: lazy(() => import('@/features/procurement/pages/ApprovedVendorList')) },
   QualityInspection:        { module: 'procurement', component: lazy(() => import('@/features/procurement/pages/QualityInspection')) },
   ProcurementReports:       { module: 'procurement', component: lazy(() => import('@/features/procurement/pages/ProcurementReports')) },
   VendorPortal:             { module: 'procurement', component: lazy(() => import('@/features/procurement/pages/VendorPortal')) },
@@ -431,6 +444,7 @@ export const ROUTES = {
   InventoryPlanningParameters:{ module: 'inventory', component: lazy(() => import('@/features/inventory/pages/InventoryPlanningParameters')) },
   InventoryHealth:           { module: 'inventory', component: lazy(() => import('@/features/inventory/pages/InventoryHealth')) },
   KanbanLoops:               { module: 'inventory', component: lazy(() => import('@/features/inventory/pages/KanbanLoops')) },
+  EoqCalculator:             { module: 'inventory', component: lazy(() => import('@/features/inventory/pages/EoqCalculator')) },
   WarehouseOperations:       { module: 'inventory', component: lazy(() => import('@/features/inventory/pages/WarehouseOperations')) },
   ServiceLevelDashboard:     { module: 'inventory', component: lazy(() => import('@/features/inventory/pages/ServiceLevelDashboard')) },
   ReturnsRMA:                { module: 'inventory', component: lazy(() => import('@/features/inventory/pages/ReturnsRMA')) },
@@ -502,12 +516,15 @@ export const ROUTES = {
   PerformanceReviews:    { module: 'performance', component: lazy(() => import('@/features/performance/pages/PerformanceReviews')), props: ctx => ({ setPage: ctx.setPage }) },
   Goals:                 { module: 'performance', component: lazy(() => import('@/features/performance/pages/Goals')) },
   TeamPerformance:       { module: 'performance', component: lazy(() => import('@/features/performance/pages/TeamPerformance')) },
-  OKRManagement:         { module: 'performance', component: lazy(() => import('@/features/performance/pages/OKRManagement')) },
+  // OKRs retired 2026-11-25: Goals & KPIs is the one goal system. Old links land there.
+  OKRManagement:         { module: 'performance', component: () => <Navigate to="/Goals" replace /> },
   KRAManagement:         { module: 'performance', component: lazy(() => import('@/features/performance/pages/KRAManagement')) },
   ReviewCycleManager:    { module: 'performance', component: lazy(() => import('@/features/performance/pages/ReviewCycleManager')) },
   Feedback360:           { module: 'performance', component: lazy(() => import('@/features/performance/pages/Feedback360')) },
   CalibrationCenter:     { module: 'performance', component: lazy(() => import('@/features/performance/pages/CalibrationCenter')) },
+  FinalApproval:         { module: 'performance', component: lazy(() => import('@/features/performance/pages/FinalApproval')) },
   IncrementPlanning:     { module: 'performance', component: lazy(() => import('@/features/performance/pages/IncrementPlanning')) },
+  IncrementDashboard:    { module: 'performance', component: lazy(() => import('@/features/performance/pages/IncrementDashboard')) },
   PromotionPlanning:     { module: 'performance', component: lazy(() => import('@/features/performance/pages/PromotionPlanning')) },
   PerformanceReports:    { module: 'performance', component: lazy(() => import('@/features/performance/pages/PerformanceReports')) },
 
@@ -685,6 +702,7 @@ export const ROUTES = {
   VisitReports:           { component: lazy(() => import('@/features/travel/pages/VisitReports')) },
   TravelReports:          { component: lazy(() => import('@/features/travel/pages/TravelReports')) },
   TravelCommandCenter:    { component: lazy(() => import('@/features/travel/pages/TravelCommandCenter')) },
+  TravelBudgets:          { component: lazy(() => import('@/features/travel/pages/TravelBudgets')) },
 
   // ── Operations ───────────────────────────────────────────────────────────
   // Hub pages — merged workflow + lifecycle submenus
@@ -827,7 +845,6 @@ export const NAV_ITEMS = [
     { name: 'System Health',       page: 'SystemHealth' },
     { name: 'Manager',             separator: true },
     { name: 'Executive Dashboard', page: 'ExecutiveDashboard' },
-    { name: 'CFO Dashboard',       page: 'CFODashboard' },
     { name: 'HR Dashboard',        page: 'HRDashboard' },
     { name: 'HR Benchmarking',     page: 'HRBenchmarkingDashboard' },
   ]},
@@ -981,13 +998,15 @@ export const NAV_ITEMS = [
     { name: 'Settings',                  page: 'ProcurementSettings' },
     { name: 'Manager',                   separator: true },
     { name: 'Purchase Requests',         page: 'PurchaseRequestDashboard' },
-    { name: 'PO Management',             page: 'PurchaseOrderManagement' },
     { name: 'Vendor Center',             page: 'VendorCenter' },
-    { name: 'Sourcing & Strategy',       page: 'SourcingCenter' },   // Strategy·RFx·Capacity·Performance·Development
-    { name: 'MRP Planning',              page: 'MRPPlanning' },
+    { name: 'Sourcing & Strategy',       page: 'SourcingCenter' },   // RFQs & Quotes·Strategy·RFx·Capacity·Performance·Development
+    { name: '3-Way Match',               page: 'ThreeWayMatch' },
+    { name: 'Savings Register',          page: 'SavingsRegister' },
+    { name: 'Local Purchases',           page: 'LocalPurchases' },
     { name: 'Employee',                  separator: true },
     { name: 'Purchase Orders',           page: 'PurchaseOrders' },
     { name: 'Goods Receipt',             page: 'GoodsReceipt' },
+    { name: 'Supplier Returns',          page: 'SupplierReturns' },
     { name: 'Quality Inspection',        page: 'QualityInspection' },
 
     // ── Consolidated into the hubs above (2026-09-16 IA pass) ──────────
@@ -997,6 +1016,11 @@ export const NAV_ITEMS = [
     // which makes canRoleAccessPageBySection wave it through for every
     // role. Keeping them preserves the section gate exactly, and TabHub
     // re-checks each tab with canRoleOpenPage() before drawing it.
+    // Old PO Management address — now the Purchase Orders page. Hidden, kept so
+    // the address keeps the Procurement section gate (see comment above).
+    { name: 'PurchaseOrderManagement',   page: 'PurchaseOrderManagement', inHub: 'PurchaseOrders', alias: true },
+    { name: 'RfqWorkspace',              page: 'RfqWorkspace', inHub: 'SourcingCenter' },
+    { name: 'ApprovedVendorList',        page: 'ApprovedVendorList', inHub: 'VendorCenter' },
     { name: 'SupplierPerformanceIndex',  page: 'SupplierPerformanceIndex', inHub: 'SourcingCenter' },
     { name: 'SupplierDevelopment',       page: 'SupplierDevelopment', inHub: 'SourcingCenter' },
     { name: 'SourcingStrategy',          page: 'SourcingStrategy', inHub: 'SourcingCenter' },
@@ -1037,6 +1061,10 @@ export const NAV_ITEMS = [
     { name: 'InventoryPlanningParameters', page: 'InventoryPlanningParameters', inHub: 'InventoryPlanning' },
     { name: 'InventoryHealth',           page: 'InventoryHealth', inHub: 'InventoryPlanning' },
     { name: 'KanbanLoops',               page: 'KanbanLoops', inHub: 'InventoryPlanning' },
+    { name: 'EoqCalculator',             page: 'EoqCalculator', inHub: 'InventoryPlanning' },
+    // Old MRP Planning address — the page was retired 30 Nov 26 (its EOQ tool is
+    // the EoqCalculator tab). An alias, not a tab: /MRPPlanning opens the hub.
+    { name: 'MRPPlanning',               page: 'MRPPlanning', inHub: 'InventoryPlanning', alias: true },
     { name: 'WarehouseManagement',       page: 'WarehouseManagement', inHub: 'WarehouseCenter' },
     { name: 'WarehouseOperations',       page: 'WarehouseOperations', inHub: 'WarehouseCenter' },
     { name: 'StoresDashboard',           page: 'StoresDashboard', inHub: 'WarehouseCenter' },
@@ -1199,6 +1227,7 @@ export const NAV_ITEMS = [
     { name: 'Settings',                  page: 'FinanceSettings' },
     { name: 'Manager',                   separator: true },
     { name: 'Accounting',                page: 'FinanceAccounting' },   // Engine·Chart of Accounts·Period Close·Cost Centres
+    { name: 'Daily Payment Request',     page: 'DailyPaymentRequest' },
     { name: 'Payments',                  page: 'PaymentBatch' },
     { name: 'Tax & Compliance',          page: 'TaxManagement' },
     { name: 'Fixed Assets',              page: 'FixedAssets' },
@@ -1219,6 +1248,10 @@ export const NAV_ITEMS = [
     { name: 'ChartOfAccounts',           page: 'ChartOfAccounts', inHub: 'FinanceAccounting' },
     { name: 'PeriodClosing',             page: 'PeriodClosing', inHub: 'FinanceAccounting' },
     { name: 'CostCenters',               page: 'CostCenters', inHub: 'FinanceAccounting' },
+    { name: 'GSTModule',                 page: 'GSTModule', inHub: 'TaxManagement' },
+    { name: 'TDSManagement',             page: 'TDSManagement', inHub: 'TaxManagement' },
+    { name: 'TCSManagement',             page: 'TCSManagement', inHub: 'TaxManagement' },
+    { name: 'ComplianceSettings',        page: 'ComplianceSettings', inHub: 'TaxManagement' },
   ]},
 
   { divider: true, section: 'People' },
@@ -1466,7 +1499,11 @@ export const NAV_ITEMS = [
     { name: 'Approvals',           page: 'TimesheetApprovals' },
     { name: 'Employee',            separator: true },
     { name: 'My Timesheet',        page: 'MyTimesheet' },
-    { name: 'My Analytics',        page: 'MyAnalytics' },
+    // 'My Analytics' row removed 2026-11-25 (Timesheet audit): its hours /
+    // leave / travel charts repeat My Timesheet and My Dashboard, and its
+    // "missed timesheet days" table no longer means anything now that a week
+    // fills itself from attendance and is auto-submitted. Already gone from the
+    // employee menu since 11-11; the route stays so old links still open.
   ]},
 
   // Eight of these twelve pages (Review Cycles, KRA, OKR, Calibration,
@@ -1478,9 +1515,9 @@ export const NAV_ITEMS = [
   { name: 'Performance', icon: <FaTrophy />, module: 'performance', submenu: [
     { name: 'Admin',                     separator: true },
     { name: 'Insights & Setup',          page: 'PerformanceInsights' },   // Dashboard·Reports·Settings
-    { name: 'Talent Decisions',          page: 'TalentDecisions' },   // Calibration·Increment·Promotion
+    { name: 'Talent Decisions',          page: 'TalentDecisions' },   // Final Approval·Calibration·Increment·Promotion
     { name: 'Manager',                   separator: true },
-    { name: 'Cycles & Goals',            page: 'PerformanceManage' },   // Team·Cycles·KRA·OKR
+    { name: 'Cycles & Goals',            page: 'PerformanceManage' },   // Team·Cycles·KRA templates
     { name: 'Employee',                  separator: true },
     { name: 'My Reviews',                page: 'PerformanceReviews' },
     { name: 'Goals & KPIs',              page: 'Goals' },
@@ -1496,8 +1533,9 @@ export const NAV_ITEMS = [
     { name: 'TeamPerformance',           page: 'TeamPerformance', inHub: 'PerformanceManage' },
     { name: 'ReviewCycleManager',        page: 'ReviewCycleManager', inHub: 'PerformanceManage' },
     { name: 'KRAManagement',             page: 'KRAManagement', inHub: 'PerformanceManage' },
-    { name: 'OKRManagement',             page: 'OKRManagement', inHub: 'PerformanceManage' },
+    { name: 'FinalApproval',             page: 'FinalApproval', inHub: 'TalentDecisions' },
     { name: 'CalibrationCenter',         page: 'CalibrationCenter', inHub: 'TalentDecisions' },
+    { name: 'IncrementDashboard',        page: 'IncrementDashboard', inHub: 'TalentDecisions' },
     { name: 'IncrementPlanning',         page: 'IncrementPlanning', inHub: 'TalentDecisions' },
     { name: 'PromotionPlanning',         page: 'PromotionPlanning', inHub: 'TalentDecisions' },
     { name: 'PerformanceDashboard',      page: 'PerformanceDashboard', inHub: 'PerformanceInsights' },
@@ -1552,6 +1590,7 @@ export const NAV_ITEMS = [
     { name: 'TravelCommandCenter',       page: 'TravelCommandCenter', inHub: 'TravelInsights' },
     { name: 'TravelAnalytics',           page: 'TravelAnalytics', inHub: 'TravelInsights' },
     { name: 'TravelReports',             page: 'TravelReports', inHub: 'TravelInsights' },
+    { name: 'TravelBudgets',             page: 'TravelBudgets', inHub: 'TravelInsights' },
     { name: 'TravelPolicyEngine',        page: 'TravelPolicyEngine', inHub: 'TravelInsights' },
   ]},
 
@@ -1569,8 +1608,9 @@ export const NAV_ITEMS = [
   { divider: true, section: 'Tools' },
 
   { name: 'e-Signatures', icon: <FaFileSignature />, submenu: [
-    { name: 'Document Vault',      page: 'DocumentMaster' },
+    { name: 'My Signature',        page: 'MySignature' },
     { name: 'Sign & Send',         page: 'DocumentSigning' },
+    { name: 'Document Vault',      page: 'DocumentMaster' },
   ]},
 
   // Standalone item (no submenu) — visible to every role incl. employees;
@@ -1623,7 +1663,6 @@ export const NAV_ITEMS = [
     { name: 'SystemSettings',            page: 'SystemSettings', inHub: 'PlatformCenter' },
     { name: 'IntegrationsHub',           page: 'IntegrationsHub', inHub: 'PlatformCenter' },
     { name: 'TallyIntegration',          page: 'TallyIntegration', inHub: 'PlatformCenter' },
-    { name: 'ZohoSignIntegration',       page: 'ZohoSignIntegration', inHub: 'PlatformCenter' },
     { name: 'APIDocumentation',          page: 'APIDocumentation', inHub: 'PlatformCenter' },
     { name: 'DatabaseTest',              page: 'DatabaseTest', inHub: 'PlatformCenter' },
   ]},

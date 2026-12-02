@@ -25,6 +25,7 @@ import pool from '../shared/db.js';
 import { companyOf, callerIdentity } from '../../shared/scope.js';
 import { hasRole } from '../../middlewares/auth.middleware.js';
 import { presenceOf } from '../../shared/presence.js';
+import { budgetPositions, budgetToDate, currentFy } from '../finance/services/budgetFigures.service.js';
 
 const router = express.Router();
 
@@ -206,10 +207,10 @@ async function rosterWhere(predicate, params, excludeId, companyId) {
  * that has elapsed — `?period=fy` (default) uses months elapsed in the financial
  * year, `?period=month` uses one twelfth.
  *
- * budgets.financial_year is NOT filtered on: the column carries free text in
- * this database ('SEED finan' alongside '2026-2027'), so filtering on it drops
- * every real budget. Active (non-draft) budgets are the population; the date
- * window is applied to the actuals instead, which is where it belongs.
+ * 1 Dec 26: figures come from finance/services/budgetFigures.service.js — the
+ * running FY's approved/closed budgets, actual = posted ledger expense — so
+ * this card and Budget Management show the same numbers. (The 'SEED finan'
+ * free-text financial years are gone; the FY is '2026-2027'.)
  */
 router.get('/budget', async (req, res) => {
   try {
@@ -239,34 +240,27 @@ router.get('/budget', async (req, res) => {
     const seesAll = hasRole(req, COMPANY_BUDGET_ROLES);
     const deptFilter = req.query.department || (seesAll ? null : (me.department || null));
 
-    const { rows } = await pool.query(
-      `SELECT COALESCE(NULLIF(TRIM(b.department), ''), 'Unassigned') AS dept,
-              SUM(b.total_amount)::float                            AS annual_budget,
-              COALESCE(SUM(a.actual), 0)::float                     AS actual
-         FROM budgets b
-         LEFT JOIN LATERAL (
-              SELECT SUM(ba.actual_amount) AS actual
-                FROM budget_actuals ba
-               WHERE ba.budget_id = b.id
-                 AND COALESCE(
-                       ba.transaction_date,
-                       ba.recorded_date,
-                       CASE WHEN ba.year IS NOT NULL AND ba.month IS NOT NULL
-                            THEN make_date(ba.year, ba.month, 1) END
-                     ) BETWEEN $1::date AND $2::date
-         ) a ON TRUE
-        WHERE b.deleted_at IS NULL
-          AND LOWER(COALESCE(b.status, '')) <> 'draft'
-          AND ($3::int IS NULL OR b.company_id = $3)
-          AND ($4::text IS NULL OR b.department = $4)
-        GROUP BY 1
-        ORDER BY annual_budget DESC
-        LIMIT 12`,
-      [ymd(from), ymd(to), companyId, deptFilter]
-    );
+    // Same figures as Budget Management (budgetFigures.service.js, 1 Dec 26):
+    // approved/closed budgets only, actual = posted ledger expense on the
+    // department's cost centres. It used to read budget_actuals, which nothing
+    // ever wrote to. Budget side: phased by line-item quarters to date (fy) or
+    // this month's share (month).
+    const pos = await budgetPositions({ companyId, financialYear: currentFy(now).label, department: deptFilter });
+    const curMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    const rows = pos.budgets
+      .map(b => ({
+        dept: b.department || 'Unassigned',
+        budget: mode === 'month'
+          ? b.budget_to_date - budgetToDate(b.total_amount, b.lines, Math.max(0, pos.elapsed_months - 1))
+          : b.budget_to_date,
+        actual: mode === 'month' ? (b.monthly.find(m => m.month === curMonth)?.actual || 0) : b.actual,
+      }))
+      .sort((a, b) => b.budget - a.budget)
+      .slice(0, 12);
+    void proRate;
 
     const categories = rows.map(r => {
-      const budget = round1(num(r.annual_budget) * proRate);
+      const budget = round1(num(r.budget));
       const actual = round1(num(r.actual));
       return {
         dept: r.dept,
@@ -434,12 +428,9 @@ router.get('/team-capacity', async (req, res) => {
 
 // ── GET /manager/targets ──────────────────────────────────────────────────────
 /**
- * Team targets vs actuals for the current quarter, from the OKR key results
- * whose objective overlaps the quarter.
- *
- * Draft and cancelled objectives are excluded — a draft OKR is not a commitment.
- * An objective qualifies when it is company-level, sits in the caller's
- * department, or is owned by the caller or someone on their roster.
+ * Team targets vs actuals for the current quarter: the goals (Goals & KPIs)
+ * of the caller and their roster that are still open in the quarter. Read
+ * OKR key results until OKRs were retired (2026-11-25).
  */
 router.get('/targets', async (req, res) => {
   try {
@@ -449,28 +440,27 @@ router.get('/targets', async (req, res) => {
     const dept = req.query.department || me.department || null;
     const { start, end, label } = quarterBounds();
 
+    // OKRs were retired 2026-11-25: targets are the team's goals (Goals &
+    // KPIs) still open this quarter — due in or after it, or with no due date.
+    void dept;
     const { rows } = await pool.query(
-      `SELECT kr.id,
-              kr.title                AS metric,
-              kr.unit,
-              kr.target_value::float  AS target,
-              kr.current_value::float AS actual,
-              o.title                 AS objective,
-              o.department,
-              o.level
-         FROM okr_key_results kr
-         JOIN okr_objectives  o ON o.id = kr.objective_id
-        WHERE ($1::int IS NULL OR o.company_id = $1)
-          AND LOWER(COALESCE(o.status, '')) NOT IN ('draft', 'cancelled')
-          AND COALESCE(o.start_date, $2::date) <= $3::date
-          AND COALESCE(o.end_date,   $3::date) >= $2::date
-          AND ( o.level = 'company'
-                OR ($4::text IS NOT NULL AND o.department = $4)
-                OR o.owner_id  = ANY($5::int[])
-                OR kr.owner_id = ANY($5::int[]) )
-        ORDER BY o.level, kr.id
+      `SELECT g.id,
+              g.goal_title || ' · ' || e.name AS metric,   -- the widget shows this line only
+              g.unit,
+              g.target_value::float    AS target,
+              g.achieved_value::float  AS actual,
+              e.name                   AS objective,
+              e.department
+         FROM performance_goals g
+         JOIN employees e ON e.id = g.employee_id
+        WHERE ($1::int IS NULL OR g.company_id = $1)
+          AND g.deleted_at IS NULL
+          AND g.employee_id = ANY($4::int[])
+          AND COALESCE(g.due_date, $3::date) >= $2::date
+          AND COALESCE(g.created_at::date, $2::date) <= $3::date
+        ORDER BY (g.status = 'at_risk') DESC, g.due_date NULLS LAST, g.id
         LIMIT 12`,
-      [companyId, ymd(start), ymd(end), dept, owners]
+      [companyId, ymd(start), ymd(end), owners]
     );
 
     res.json({

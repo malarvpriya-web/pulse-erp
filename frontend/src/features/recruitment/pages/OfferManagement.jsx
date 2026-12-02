@@ -3,7 +3,7 @@ import { useSearchParams } from 'react-router-dom';
 import api from '@/services/api/client';
 import { candidateRows } from '../shared/constants';
 import { useToast } from '@/context/ToastContext';
-import { Plus, FileText, X, Search, CheckCircle, XCircle, Send, UserPlus, Pencil, Download, CalendarPlus, AlertTriangle, RefreshCw } from 'lucide-react';
+import { Plus, FileText, X, Search, CheckCircle, XCircle, Send, UserPlus, Pencil, Download, CalendarPlus, AlertTriangle, RefreshCw, PenTool } from 'lucide-react';
 import { matchesSearch } from '../shared/search';
 import { PageHero, PageShell } from '@/components/pulse-ui';
 import { fmtDate, localDay } from '@/utils/dateFormatter';
@@ -307,6 +307,10 @@ export default function OfferManagement({ embedded = false, setPage }) {
   const [reason, setReason] = useState(null); // { kind, offer }
   const [extend, setExtend] = useState(null);
   const [busy, setBusy] = useState(null);
+  // e-Signatures linked to offers (owner 26 Nov 26: the offer letter goes for
+  // e-signature; e-mail only stays as a choice). id → latest request.
+  const [esign, setEsign] = useState({});
+  const [approving, setApproving] = useState(null); // offer being approved → choose delivery
 
   // Arriving from Candidate Detail → "Offer" with ?candidate=<id>.
   useEffect(() => {
@@ -324,7 +328,13 @@ export default function OfferManagement({ embedded = false, setPage }) {
       api.get('/recruitment/openings'),
       api.get('/approvals/pending'),
       api.get('/recruitment/setup-status'),
-    ]).then(([offersRes, candsRes, openingsRes, apprRes, setupRes]) => {
+      api.get('/signatures', { params: { linked_entity_type: 'offer' } }),
+    ]).then(([offersRes, candsRes, openingsRes, apprRes, setupRes, signRes]) => {
+      const bySign = {};
+      for (const r of (signRes.status === 'fulfilled' ? signRes.value.data?.data || [] : [])) {
+        if (!bySign[r.linked_entity_id]) bySign[r.linked_entity_id] = r; // newest first
+      }
+      setEsign(bySign);
       if (setupRes.status === 'fulfilled' && setupRes.value.data) setSetup(setupRes.value.data);
       if (offersRes.status === 'fulfilled' && Array.isArray(offersRes.value.data)) {
         setOffers(offersRes.value.data); setLoadError('');
@@ -376,7 +386,16 @@ export default function OfferManagement({ embedded = false, setPage }) {
   };
 
   const submitForApproval = (o) => run(`s${o.id}`, () => api.put(`/recruitment/offers/${o.id}`, { offer_status: 'pending_approval' }), 'Submitted for approval');
-  const approveOffer = (o) => run(`a${o.id}`, () => api.post(`/approvals/offer:${o.id}/approve`), 'Offer approved and sent to the candidate');
+  // Approve, then deliver: 'esign' sends the offer letter for the candidate's
+  // e-signature (their signature is their acceptance); 'email' is the e-mail only.
+  const approveOffer = (o, how) => run(`a${o.id}`, async () => {
+    await api.post(`/approvals/offer:${o.id}/approve`);
+    if (how === 'esign') await api.post('/signatures/from-record', { entity_type: 'offer', entity_id: o.id });
+  }, how === 'esign' ? 'Offer approved — the letter has gone to the candidate for e-signature' : 'Offer approved and e-mailed to the candidate');
+  const sendForEsign = (o) => run(`e${o.id}`, () => api.post('/signatures/from-record', { entity_type: 'offer', entity_id: o.id }),
+    'Offer letter sent for the candidate’s e-signature');
+  const openEsign = (r) => setPage ? setPage('DocumentSigning', { open: String(r.id) })
+    : window.dispatchEvent(new CustomEvent('pulse:navigate', { detail: { page: 'DocumentSigning', params: { open: String(r.id) } } }));
   const acceptOffer = async (o) => {
     const late = o.is_expired;
     const msg = late
@@ -431,8 +450,9 @@ export default function OfferManagement({ embedded = false, setPage }) {
         Once an offer is sent, only its valid-until date can change; to change the terms, withdraw it and make a new offer.
         An expired offer can still be accepted, after a confirmation. An accepted offer cannot be withdrawn; if the person
         does not join, that is handled in Exit Management.
-        The candidate gets the offer by e-mail only. The offer letter, appointment letter and confidentiality letter are
-        issued at onboarding and saved with the employee's documents.
+        On approval the offer letter goes to the candidate for e-signature (or, if you choose, by e-mail only); their
+        signature is filed with the offer, and you then mark the offer Accepted. The appointment and confidentiality
+        letters are sent for e-signature at onboarding.
       </p>
 
       <div style={{ background: '#fff', borderRadius: 12, border: '1px solid #f0f0f4', overflow: 'auto' }}>
@@ -483,6 +503,13 @@ export default function OfferManagement({ embedded = false, setPage }) {
                       {o.close_reason && ['declined', 'withdrawn'].includes(o.offer_status) && <div style={{ fontSize: 11, color: '#6b7280', marginTop: 4 }}>{o.close_reason}</div>}
                       {o.offer_status === 'accepted' && o.employee_code && <div style={{ fontSize: 11, color: '#065f46', marginTop: 4 }}>Employee {o.employee_code}</div>}
                       {o.offer_status === 'accepted' && <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 4 }}>Final. A no-show goes to Exit Management.</div>}
+                      {esign[o.id] && (
+                        <button type="button" onClick={() => openEsign(esign[o.id])} title="Open the signing request"
+                          style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 4, padding: 0, border: 'none', background: 'none', cursor: 'pointer', fontSize: 11, fontWeight: 700,
+                            color: esign[o.id].status === 'signed' ? '#15803d' : ['declined', 'revoked', 'expired'].includes(esign[o.id].status) ? '#b91c1c' : '#5b21b6' }}>
+                          <PenTool size={11} /> {{ pending: 'E-sign draft', sent: 'Awaiting candidate’s signature', signed: 'Signed by candidate', declined: 'Candidate declined to sign', revoked: 'E-sign revoked', expired: 'E-sign expired' }[esign[o.id].status] || esign[o.id].status}
+                        </button>
+                      )}
                     </td>
                     <td style={{ padding: '10px 14px' }}>
                       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -494,12 +521,16 @@ export default function OfferManagement({ embedded = false, setPage }) {
                         <button type="button" onClick={() => openOfferLetter(o).catch(() => showToast('Could not open the letter', 'error'))} title="Preview the offer letter. It is not sent with the e-mail — HR issues it at onboarding."
                           style={actBtn('#f3f4f6', '#374151')}><Download size={11} /> Preview letter</button>
                         {o.offer_status === 'pending_approval' && approver && (<>
-                          <button type="button" disabled={busy === `a${o.id}`} onClick={() => approveOffer(o)} style={actBtn('#d1fae5', '#065f46')}><CheckCircle size={11} /> Approve &amp; send</button>
+                          <button type="button" disabled={busy === `a${o.id}`} onClick={() => setApproving(o)} style={actBtn('#d1fae5', '#065f46')}><CheckCircle size={11} /> Approve &amp; send</button>
                           <button type="button" onClick={() => setReason({ kind: 'sendback', offer: o })} style={actBtn('#fef3c7', '#92400e')}><XCircle size={11} /> Send back</button>
                         </>)}
                         {o.offer_status === 'pending_approval' && !approver && <span style={{ fontSize: 11, color: '#6b7280', alignSelf: 'center' }}>With the approver</span>}
                         {o.offer_status === 'sent' && (<>
-                          <button type="button" disabled={busy === `c${o.id}`} onClick={() => acceptOffer(o)} style={actBtn('#d1fae5', '#065f46')}><CheckCircle size={11} /> Accepted</button>
+                          {(!esign[o.id] || ['declined', 'revoked', 'expired'].includes(esign[o.id].status)) && (
+                            <button type="button" disabled={busy === `e${o.id}`} onClick={() => sendForEsign(o)} title="Send the offer letter to the candidate for e-signature"
+                              style={actBtn('#ede9fe', '#5b21b6')}><PenTool size={11} /> Send for e-sign</button>
+                          )}
+                          <button type="button" disabled={busy === `c${o.id}`} onClick={() => acceptOffer(o)} style={actBtn('#d1fae5', '#065f46')}><CheckCircle size={11} /> {esign[o.id]?.status === 'signed' ? 'Signed — mark Accepted' : 'Accepted'}</button>
                           <button type="button" onClick={() => setReason({ kind: 'declined', offer: o })} style={actBtn('#fee2e2', '#991b1b')}><XCircle size={11} /> Declined</button>
                           <button type="button" onClick={() => setExtend(o)} title="Only the valid-until date can change after sending. To change the terms, withdraw and make a new offer."
                             style={actBtn('#f3f4f6', '#374151')}><CalendarPlus size={11} /> Extend</button>
@@ -540,6 +571,24 @@ export default function OfferManagement({ embedded = false, setPage }) {
         />
       )}
       {reason && <ReasonDialog kind={reason.kind} offer={reason.offer} onClose={() => setReason(null)} onDone={() => { setReason(null); load(); }} showToast={showToast} />}
+      {approving && (
+        <Dialog width={460}>
+          <DialogHead title="Approve and send the offer" sub={`${approving.candidate_name} · ${approving.offer_no || ''}`} onClose={() => setApproving(null)} />
+          <div style={{ padding: '4px 20px 16px', display: 'grid', gap: 10, fontSize: 13 }}>
+            <p style={{ margin: 0, color: '#6b7280' }}>How should the candidate receive it?</p>
+            <button type="button" disabled={!!busy} onClick={() => { const o = approving; setApproving(null); approveOffer(o, 'esign'); }}
+              style={{ textAlign: 'left', padding: 12, border: '2px solid #6B3FDB', borderRadius: 10, background: '#f5f3ff', cursor: 'pointer' }}>
+              <strong style={{ color: '#5b21b6' }}>E-sign (recommended)</strong>
+              <div style={{ fontSize: 12, color: '#4b5563', marginTop: 3 }}>The candidate gets the offer letter and signs it online. Their signed copy is kept with the offer.</div>
+            </button>
+            <button type="button" disabled={!!busy} onClick={() => { const o = approving; setApproving(null); approveOffer(o, 'email'); }}
+              style={{ textAlign: 'left', padding: 12, border: '1px solid #e5e7eb', borderRadius: 10, background: '#fff', cursor: 'pointer' }}>
+              <strong>E-mail only</strong>
+              <div style={{ fontSize: 12, color: '#4b5563', marginTop: 3 }}>The offer e-mail without the letter, as before. You can still send the letter for e-sign later.</div>
+            </button>
+          </div>
+        </Dialog>
+      )}
       {extend && <ExtendDialog offer={extend} onClose={() => setExtend(null)} onDone={() => { setExtend(null); load(); }} showToast={showToast} />}
     </>
   );

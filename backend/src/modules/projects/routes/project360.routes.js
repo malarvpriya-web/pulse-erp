@@ -1,6 +1,8 @@
 import express from 'express';
 import pool from '../../../config/db.js';
 import { companyOf } from '../../../shared/scope.js';
+import { projectTravelSpend } from '../../travel/travelSpend.service.js';
+import { budgetUsage } from '../../travel/travelBudget.service.js';
 
 const router = express.Router();
 const cid = req => companyOf(req);
@@ -443,7 +445,20 @@ router.get('/:id', async (req, res) => {
     const revenue      = parseFloat(cs.revenue || proj.budget_amount || 0);
     const materialCost = parseFloat(cs.material_cost || 0);
     const labourCost   = parseFloat(cs.labour_cost || 0);
-    const travelCost   = parseFloat(cs.travel_cost || 0);
+    // Travel is read LIVE (travelSpend.service.js): actual paid claims + confirmed
+    // bookings on the project AND on its opportunity (pre-sales visits). The
+    // summary row held the estimated budget of unapproved trips and went stale.
+    const travelSpend  = await projectTravelSpend(pid, companyId).catch((e) => { console.warn('[project360] travel', e.message); return null; });
+    const travelCost   = travelSpend ? travelSpend.actual : parseFloat(cs.travel_cost || 0);
+    // This project's travel budgets (Travel Desk → Insights & Policy → Budgets).
+    if (travelSpend) {
+      const { rows: tbs } = await pool.query(
+        `SELECT * FROM travel_budgets WHERE deleted_at IS NULL AND scope_type = 'project' AND project_id = $1
+            AND ($2::int IS NULL OR company_id = $2) ORDER BY period_from DESC`, [pid, companyId]).catch(() => ({ rows: [] }));
+      travelSpend.budgets = [];
+      for (const b of tbs) travelSpend.budgets.push({ id: b.id, period_from: b.period_from, period_to: b.period_to,
+        amount: Number(b.amount), alert_pct: b.alert_pct, block_over: b.block_over, ...(await budgetUsage(b)) });
+    }
     const overhead     = parseFloat(cs.overhead || 0);
     const engCost      = parseFloat(cs.engineering_cost || 0);
     const prodCost     = parseFloat(cs.production_cost || 0);
@@ -566,8 +581,9 @@ router.get('/:id', async (req, res) => {
         tickets:    serviceTicketRows,
         warranty:   safe(warrantyR),
         amc:        amcRows,
-        travel:     safe(travelRequestsR),
+        travel:     travelSpend ? travelSpend.trips : safe(travelRequestsR),
       },
+      travel_spend: travelSpend,
       issues:     safe(issuesR),
       milestones: milestoneRows,
       tasks:      taskRows,

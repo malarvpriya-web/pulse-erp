@@ -34,7 +34,7 @@ if (!process.env.DATABASE_URL) {
 const { default: pool }              = await import('../config/db.js');
 const { verifyToken }                = await import('../middlewares/auth.middleware.js');
 const { buildApp }                   = await import('./helpers/testApp.js');
-const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser } = await import('./helpers/isolatedCompany.js');
+const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser, paymentApprovalOff } = await import('./helpers/isolatedCompany.js');
 const { default: payrollRoutes }     = await import('../modules/payroll/payroll.routes.js');
 const { default: accountingRoutes }  = await import('../modules/finance/accounting.routes.js');
 const { postPayrollJournal }         = await import('../modules/finance/services/payrollJournal.service.js');
@@ -108,7 +108,9 @@ const unlock = () => pool.query(`DELETE FROM company_settings WHERE company_id =
 beforeAll(async () => {
   for (const id of await leftoverCompanies(pool, PREFIX)) { await sweep(id); await dropIsolatedCompany(pool, id); }
   co = await createIsolatedCompany(pool, PREFIX);
+  await paymentApprovalOff(pool, co.companyId);   // Daily Payment Request gate is tested in its own suite
   other = await createIsolatedCompany(pool, `${PREFIX}X`);
+  await paymentApprovalOff(pool, other.companyId);   // Daily Payment Request gate is tested in its own suite
   ({ rows: [{ d: today }] } = await pool.query(`SELECT ((NOW() AT TIME ZONE 'Asia/Kolkata')::date)::text AS d`));
   U.preparer = await addUser(pool, co, { label: 'preparer', roleCode: 'payroll_admin' });
   U.approver = await addUser(pool, co, { label: 'approver', roleCode: 'finance_manager' });

@@ -393,28 +393,11 @@ describe('§12.4 — webhook signature verification fails CLOSED', () => {
     }
   });
 
-  it('the zoho-sign handler rejects a missing signature too — it used to skip the check entirely', async () => {
-    const zBody = { requests: { request_id: 'zzfollowup-req', request_status: 'completed' }, notifications: { event_type: 'REQUEST_COMPLETED' } };
-    const zRaw  = JSON.stringify(zBody);
-    const prev  = process.env.ZOHO_SIGN_WEBHOOK_SECRET;
-    process.env.ZOHO_SIGN_WEBHOOK_SECRET = 'zoho-deployment-secret';
-    try {
-      // No signature header at all — the old code fell through the inner
-      // `if (incomingSig)` and processed the forged completion.
-      const res = await request(app).post('/api/webhooks/zoho-sign')
-        .set('Content-Type', 'application/json').send(zRaw);
-      expect(res.status).toBe(401);
-
-      // And the paired positive.
-      const ok = await request(app).post('/api/webhooks/zoho-sign')
-        .set('Content-Type', 'application/json')
-        .set('x-zoho-sign-hmac', crypto.createHmac('sha256', 'zoho-deployment-secret').update(zRaw).digest('hex'))
-        .send(zRaw);
-      expect(ok.status).toBe(200);
-    } finally {
-      if (prev === undefined) delete process.env.ZOHO_SIGN_WEBHOOK_SECRET;
-      else process.env.ZOHO_SIGN_WEBHOOK_SECRET = prev;
-    }
+  it('the zoho-sign webhook is retired (Zoho Sign removed 26 Nov 26) and changes nothing', async () => {
+    const res = await request(app).post('/api/webhooks/zoho-sign')
+      .set('Content-Type', 'application/json')
+      .send(JSON.stringify({ requests: { request_id: 'zzfollowup-req', request_status: 'completed' } }));
+    expect(res.status).toBe(410);
   });
 });
 
@@ -571,7 +554,7 @@ describe('§12.2 / §12.3 — credential consumers resolve per tenant', () => {
       '../services/emailTrigger.js':                      [],
       '../modules/crm/services/journeyEngine.js':         [],
       // Deployment-level by design, listed explicitly rather than allowed by omission.
-      '../routes/webhooks.routes.js':                     ['RAZORPAY_WEBHOOK_SECRET', 'ZOHO_SIGN_WEBHOOK_SECRET'],
+      '../routes/webhooks.routes.js':                     ['RAZORPAY_WEBHOOK_SECRET'],
       '../modules/integrations/whatsapp.routes.js':        ['WHATSAPP_VERIFY_TOKEN'],
     };
     const PATTERN = /process\.env\.(WHATSAPP|SENDGRID|AWS_SES|SMTP|RAZORPAY|TALLY|ZOHO_BOOKS|ZOHO_SIGN)_[A-Z_]+/g;

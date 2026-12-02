@@ -17,6 +17,14 @@
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
+// 2026-11-26: a manager review rates every behaviour parameter 1–5 (the
+// default list in shared/performanceScorecard.js — not imported here: it
+// loads the db pool before this file points it at the test database).
+const BEHAVIOUR_STARS = Object.fromEntries(['job_knowledge', 'quality', 'communication', 'team_coordination',
+  'ownership', 'customer_focus', 'discipline_safety'].map((k) => [k, 4]));
+// The test company has no goals / tasks / attendance / training: every system
+// part has no data, so the manager marks each one (here: not applicable).
+const SYSTEM_NA = { goals: 'na', tasks: 'na', attendance: 'na', leave: 'na', training: 'na' };
 import express from 'express';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -161,7 +169,7 @@ describe('goals are set by the manager (2026-11-11)', () => {
 
 describe("manager review: by the reporting manager, never one's own (2026-11-11)", () => {
   it('waits for the self-assessment', async () => {
-    const res = await request(fx.asLead).post(`/api/performance/reviews/${fx.myReview}/manager-review`).send({ manager_rating: 4, final_rating: 4 });
+    const res = await request(fx.asLead).post(`/api/performance/reviews/${fx.myReview}/manager-review`).send({ system_manual: SYSTEM_NA, behaviour_stars: BEHAVIOUR_STARS, final_rating: 4, manager_comments: 'set in test' });
     expect(res.status).toBe(409);
     expect(res.body.code).toBe('SELF_NOT_SUBMITTED');
   });
@@ -181,15 +189,15 @@ describe("manager review: by the reporting manager, never one's own (2026-11-11)
   });
 
   it('the employee cannot manager-review their own; a manager-role outsider cannot either', async () => {
-    const own = await request(fx.asMe).post(`/api/performance/reviews/${fx.myReview}/manager-review`).send({ manager_rating: 5, final_rating: 5 });
+    const own = await request(fx.asMe).post(`/api/performance/reviews/${fx.myReview}/manager-review`).send({ system_manual: SYSTEM_NA, behaviour_stars: BEHAVIOUR_STARS, final_rating: 5, manager_comments: 'set in test' });
     expect(own.status).toBe(403);
-    const outsider = await request(fx.asManager).post(`/api/performance/reviews/${fx.myReview}/manager-review`).send({ manager_rating: 5, final_rating: 5 });
+    const outsider = await request(fx.asManager).post(`/api/performance/reviews/${fx.myReview}/manager-review`).send({ system_manual: SYSTEM_NA, behaviour_stars: BEHAVIOUR_STARS, final_rating: 5, manager_comments: 'set in test' });
     expect(outsider.status).toBe(403);
   });
 
   it('the lead (employee role) submits it; then the self-assessment is locked', async () => {
     const ok = await request(fx.asLead).post(`/api/performance/reviews/${fx.myReview}/manager-review`)
-      .send({ manager_rating: 4, final_rating: 4, manager_comments: 'Good half' });
+      .send({ system_manual: SYSTEM_NA, behaviour_stars: BEHAVIOUR_STARS, final_rating: 4, manager_comments: 'Good half' });
     expect(ok.status).toBe(200);
     expect(ok.body.status).toBe('manager_submitted');
     expect(ok.body.manager_id).toBe(fx.lead);

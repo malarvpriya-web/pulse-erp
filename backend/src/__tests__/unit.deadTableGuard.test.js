@@ -58,6 +58,10 @@ const DEAD_TABLES = {
     reason: 'redundant copy of journal_lines — all 4 depreciation entries verified present in both',
     allowed: [],
   },
+  // Dropped 2026-11-27 (migration 20261127000004) — finance twin tables.
+  financial_periods:      { reason: 'twin of accounting_periods, dropped', allowed: [] },
+  gst_returns:            { reason: 'twin of gst_filings, dropped',        allowed: [] },
+  tds_entries:            { reason: 'twin of tds_transactions, dropped',   allowed: [] },
   stock_movements:        { reason: 'superseded by stock_ledger', allowed: [] },
   payroll_slips:          { reason: 'superseded by payslips',     allowed: [] },
   putaway_tasks:          { reason: 'superseded by put_away_tasks', allowed: [] },

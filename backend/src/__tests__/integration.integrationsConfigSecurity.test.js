@@ -358,7 +358,6 @@ describe('PULSE-01 — integration configuration authorization', () => {
       ['smtp',     { SMTP_HOST: 'user:pass@evil.test' },              'SMTP_HOST'],
       ['tally',    { TALLY_GATEWAY_URL: 'file:///etc/passwd' },       'TALLY_GATEWAY_URL'],
       ['tally',    { TALLY_GATEWAY_URL: 'http://u:p@gw.test' },       'TALLY_GATEWAY_URL'],
-      ['zoho-sign',{ ZOHO_SIGN_DC: 'XX' },                            'ZOHO_SIGN_DC'],
       ['sendgrid', { SENDGRID_FROM_EMAIL: 'bad@@example' },           'SENDGRID_FROM_EMAIL'],
       // Objects and arrays must not be coerced — String({}) is '[object Object]'.
       ['smtp',     { SMTP_HOST: { toString: 'x' } },                  'SMTP_HOST'],
@@ -637,7 +636,7 @@ describe('PULSE-01 — no code path writes process.env from a request', () => {
 
     const unexpected = [];
     for (const file of ['whatsapp.routes.js', 'email.routes.js', 'payment.routes.js',
-                        'tally.routes.js', 'zoho-books.routes.js', 'zoho-sign.routes.js']) {
+                        'tally.routes.js', 'zoho-books.routes.js']) {
       const code = read(resolve(dir, file), 'utf8')
         .replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
       const allowed = EXPECTED_ENV_READS[file] ?? [];

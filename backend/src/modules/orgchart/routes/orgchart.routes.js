@@ -1,8 +1,8 @@
 import express from 'express';
+import pool from '../../../config/db.js';
 import orgChartRepository from '../repositories/orgchart.repository.js';
 import { verifyToken, allowRoles } from '../../../middlewares/auth.middleware.js';
 import { logAudit } from '../../../services/AuditService.js';
-import { assertValidManager } from '../../../shared/employeeHierarchy.js';
 import { requireCompanyScope } from '../../../shared/scope.js';
 
 const router = express.Router();
@@ -19,350 +19,165 @@ router.use(verifyToken);
 // login. See shared/scope.js requireCompanyScope (2026-11-10).
 router.use(requireCompanyScope);
 
-// Org chart membership. One row per org_relationships record, enriched from the
-// employees master at read time — identity fields are never copied into the org
-// table. LEFT JOIN is deliberate: a member whose employee record has been
-// soft-deleted still returns its row with NULL identity, which the UI renders as
-// an unresolved member (Employee ID only) rather than silently dropping it.
-router.get('/members', async (req, res) => {
-  try {
-    const cid = req.scope?.company_id ?? null;
-    const { rows } = await (await import('../../../config/db.js')).default.query(`
-      SELECT
-        o.employee_id              AS id,
-        e.office_id                AS employee_id,
-        e.first_name,
-        e.last_name,
-        e.designation,
-        e.department,
-        e.sub_department,
-        e.photo_url                AS profile_photo,
-        e.reporting_manager_id     AS reports_to,
-        COALESCE(e.company_email, e.personal_email) AS email,
-        e.status,
-        o.role,
-        o.display_order,
-        o.is_active,
-        (e.id IS NULL)             AS unresolved
-      FROM org_relationships o
-      LEFT JOIN employees e
-        ON e.id = o.employee_id
-       AND e.deleted_at IS NULL
-      WHERE ($1::int IS NULL OR o.company_id = $1 OR o.company_id IS NULL)
-      ORDER BY COALESCE(e.department, ''), o.display_order, e.first_name
-    `, [cid]);
-    res.json(rows);
-  } catch (err) {
-    res.status(500).json({ error: 'Failed to load org chart members' });
-  }
-});
+const cidOf = (req) => req.scope?.company_id ?? null;
+const userOf = (req) => req.user?.userId ?? req.user?.id;
+const fail = (res, err) =>
+  res.status(err.statusCode || 500).json({ error: err.statusCode ? err.message : (err.message || 'Request failed') });
 
-// Employees in the master who are NOT yet org members — feeds the Add Member
-// picker. Selecting one of these is what auto-populates the detail fields.
-router.get('/member-candidates', async (req, res) => {
-  try {
-    const cid = req.scope?.company_id ?? null;
-    const { rows } = await (await import('../../../config/db.js')).default.query(`
-      SELECT
-        e.id,
-        e.office_id      AS employee_id,
-        e.first_name,
-        e.last_name,
-        e.department,
-        e.sub_department,
-        e.designation,
-        e.photo_url      AS profile_photo,
-        e.status
-      FROM employees e
-      WHERE e.deleted_at IS NULL
-        AND LOWER(e.status) IN ('active', 'probation', 'notice')
-        AND ($1::int IS NULL OR e.company_id = $1)
-        AND NOT EXISTS (SELECT 1 FROM org_relationships o WHERE o.employee_id = e.id)
-      ORDER BY e.first_name, e.last_name
-    `, [cid]);
-    res.json(rows);
-  } catch (err) {
-    res.status(500).json({ error: 'Failed to load candidate employees' });
-  }
-});
-
-// Add an employee to the org structure. Only role / display_order / is_active are
-// caller-supplied; department is denormalised from the master for grouping.
-router.post('/members', allowRoles(...HR_ROLES), async (req, res) => {
-  try {
-    const { employee_id, role = 'member', display_order = 0, is_active = true } = req.body;
-    if (!employee_id) return res.status(400).json({ error: 'employee_id is required' });
-    if (!['head', 'member'].includes(role)) {
-      return res.status(400).json({ error: "role must be 'head' or 'member'" });
-    }
-    const cid = req.scope?.company_id ?? null;
-    const pool = (await import('../../../config/db.js')).default;
-
-    const { rows: emp } = await pool.query(
-      `SELECT id, department, company_id FROM employees
-        WHERE id = $1 AND deleted_at IS NULL
-          AND ($2::int IS NULL OR company_id = $2)`,
-      [employee_id, cid]
-    );
-    if (!emp.length) return res.status(404).json({ error: 'Employee not found in master' });
-
-    const { rows } = await pool.query(
-      `INSERT INTO org_relationships
-         (employee_id, department, company_id, role, display_order, is_active)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       ON CONFLICT (employee_id) DO UPDATE SET
-         role = EXCLUDED.role,
-         display_order = EXCLUDED.display_order,
-         is_active = EXCLUDED.is_active,
-         updated_at = CURRENT_TIMESTAMP
-       RETURNING *`,
-      [employee_id, emp[0].department, emp[0].company_id, role, display_order, is_active]
-    );
-
-    logAudit({
-      userId: req.user?.userId ?? req.user?.id,
-      module: 'orgchart', action: 'create',
-      recordId: employee_id, recordType: 'org_member',
-      newData: rows[0], req,
-    });
-    res.status(201).json(rows[0]);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Edit the manual fields of an existing member.
-router.put('/members/:employee_id', allowRoles(...HR_ROLES), async (req, res) => {
-  try {
-    const { role, display_order, is_active } = req.body;
-    if (role !== undefined && !['head', 'member'].includes(role)) {
-      return res.status(400).json({ error: "role must be 'head' or 'member'" });
-    }
-    const cid = req.scope?.company_id ?? null;
-    const pool = (await import('../../../config/db.js')).default;
-    const { rows } = await pool.query(
-      `UPDATE org_relationships
-          SET role          = COALESCE($1, role),
-              display_order = COALESCE($2, display_order),
-              is_active     = COALESCE($3, is_active),
-              updated_at    = CURRENT_TIMESTAMP
-        WHERE employee_id = $4
-          AND ($5::int IS NULL OR company_id = $5 OR company_id IS NULL)
-        RETURNING *`,
-      [role ?? null, display_order ?? null, is_active ?? null, req.params.employee_id, cid]
-    );
-    if (!rows.length) return res.status(404).json({ error: 'Member not found' });
-
-    logAudit({
-      userId: req.user?.userId ?? req.user?.id,
-      module: 'orgchart', action: 'update',
-      recordId: req.params.employee_id, recordType: 'org_member',
-      newData: rows[0], req,
-    });
-    res.json(rows[0]);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Remove from the org structure only — the employee master record is untouched.
-router.delete('/members/:employee_id', allowRoles(...HR_ROLES), async (req, res) => {
-  try {
-    const cid = req.scope?.company_id ?? null;
-    const pool = (await import('../../../config/db.js')).default;
-    const { rowCount } = await pool.query(
-      `DELETE FROM org_relationships
-        WHERE employee_id = $1
-          AND ($2::int IS NULL OR company_id = $2 OR company_id IS NULL)`,
-      [req.params.employee_id, cid]
-    );
-    if (!rowCount) return res.status(404).json({ error: 'Member not found' });
-
-    logAudit({
-      userId: req.user?.userId ?? req.user?.id,
-      module: 'orgchart', action: 'delete',
-      recordId: req.params.employee_id, recordType: 'org_member', req,
-    });
-    res.json({ success: true });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Update reporting manager for a single employee
-router.put('/reporting-manager', allowRoles(...HR_ROLES), async (req, res) => {
-  try {
-    const { employee_id, manager_id } = req.body;
-    if (!employee_id) return res.status(400).json({ error: 'employee_id is required' });
-    const cid = req.scope?.company_id ?? null;
-    const pool = (await import('../../../config/db.js')).default;
-
-    // The SINGLE-employee path had no cycle check while the BULK path
-    // (PUT /hierarchy, below) and the org_relationships upsert both had one — so
-    // the assignment the Org Chart screen makes one drag at a time was the one
-    // that could close a loop. Same shared validator as Add/Edit Employee, so
-    // there is one implementation rather than three.
-    await assertValidManager(pool, {
-      employeeId: Number(employee_id),
-      managerId: manager_id,
-      companyId: cid,
-    });
-
-    await pool.query(
-      `UPDATE employees
-          SET reporting_manager_id = $1,
-              -- Keep the denormalised NAME in step with the FK. Leaving it stale
-              -- is what produced rows whose Manager column named someone who was
-              -- no longer their manager, and rows holding the string 'null'.
-              reporting_manager = (
-                SELECT COALESCE(NULLIF(TRIM(m.name), ''),
-                                NULLIF(TRIM(COALESCE(m.first_name,'') || ' ' || COALESCE(m.last_name,'')), ''))
-                  FROM employees m WHERE m.id = $1
-              )
-        WHERE id = $2 AND ($3::int IS NULL OR company_id = $3)`,
-      [manager_id ?? null, employee_id, cid]
-    );
-    logAudit({
-      userId: req.user?.userId ?? req.user?.id,
-      module: 'orgchart',
-      action: 'update',
-      recordId: employee_id,
-      recordType: 'reporting_manager',
-      req,
-    });
-    res.json({ success: true });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
+/*
+ * ── Reads ───────────────────────────────────────────────────────────────────
+ * Every read is the company's live employees (Active / Probation / Notice);
+ * hierarchy = employees.reporting_manager_id. See the repository header.
+ */
 router.get('/hierarchy', async (req, res) => {
-  try {
-    const cid = req.scope?.company_id ?? null;
-    const hierarchy = await orgChartRepository.getHierarchy(cid);
-    res.json(hierarchy);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-router.get('/tree', async (req, res) => {
-  try {
-    const cid = req.scope?.company_id ?? null;
-    const tree = await orgChartRepository.buildTree(cid);
-    res.json(tree);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
+  try { res.json(await orgChartRepository.getHierarchy(cidOf(req))); } catch (err) { fail(res, err); }
 });
 
 router.get('/auto-tree', async (req, res) => {
-  try {
-    const cid = req.scope?.company_id ?? null;
-    const tree = await orgChartRepository.buildAutoTree(cid);
-    res.json({ success: true, data: tree });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
+  try { res.json({ success: true, data: await orgChartRepository.buildAutoTree(cidOf(req)) }); } catch (err) { fail(res, err); }
+});
+
+router.get('/tree', async (req, res) => {
+  try { res.json(await orgChartRepository.buildTree(cidOf(req))); } catch (err) { fail(res, err); }
 });
 
 router.get('/departments', async (req, res) => {
-  try {
-    const cid = req.scope?.company_id ?? null;
-    const depts = await orgChartRepository.getDepartments(cid);
-    res.json({ success: true, data: depts });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
+  try { res.json({ success: true, data: await orgChartRepository.getDepartments(cidOf(req)) }); } catch (err) { fail(res, err); }
 });
 
 router.get('/department/:department', async (req, res) => {
-  try {
-    const cid = req.scope?.company_id ?? null;
-    const employees = await orgChartRepository.getByDepartment(req.params.department, cid);
-    res.json(employees);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
+  try { res.json(await orgChartRepository.getByDepartment(req.params.department, cidOf(req))); } catch (err) { fail(res, err); }
 });
 
 router.get('/direct-reports/:manager_id', async (req, res) => {
+  try { res.json(await orgChartRepository.getDirectReports(req.params.manager_id, cidOf(req))); } catch (err) { fail(res, err); }
+});
+
+// Org Setup grid: every live employee with their chart settings. There is no
+// separate "membership" any more — everyone live is on the chart unless HR
+// hides them, so the old Add / Remove Member flow (and /member-candidates)
+// is gone. Same rows as /hierarchy; kept as its own path for the Setup screen.
+router.get('/members', async (req, res) => {
+  try { res.json(await orgChartRepository.getHierarchy(cidOf(req))); } catch (err) { fail(res, err); }
+});
+
+/*
+ * ── Writes (HR only, audited) ──────────────────────────────────────────────
+ */
+
+// Edit one employee's place on the chart: reporting manager, display order,
+// show in chart. Any subset of the three may be sent.
+router.put('/members/:employee_id', allowRoles(...HR_ROLES), async (req, res) => {
+  const client = await pool.connect();
   try {
-    const cid = req.scope?.company_id ?? null;
-    const reports = await orgChartRepository.getDirectReports(req.params.manager_id, cid);
-    res.json(reports);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
+    const cid = cidOf(req);
+    const empId = Number(req.params.employee_id);
+    const body = req.body || {};
+    const hasMgr = Object.prototype.hasOwnProperty.call(body, 'manager_id');
+    const order = body.display_order === undefined || body.display_order === '' ? undefined : Number(body.display_order);
+    if (order !== undefined && (!Number.isInteger(order) || order < 0 || order > 9999)) {
+      return res.status(400).json({ error: 'Display order must be a whole number from 0 to 9999' });
+    }
+    if (body.is_active !== undefined && typeof body.is_active !== 'boolean') {
+      return res.status(400).json({ error: 'is_active must be true or false' });
+    }
+
+    const { rows: emp } = await client.query(
+      `SELECT id, department, company_id, reporting_manager_id FROM employees
+        WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2)`,
+      [empId, cid],
+    );
+    if (!emp.length) return res.status(404).json({ error: 'Employee not found' });
+
+    await client.query('BEGIN');
+    if (hasMgr && String(body.manager_id ?? '') !== String(emp[0].reporting_manager_id ?? '')) {
+      await orgChartRepository.setReportingManager(client, { employeeId: empId, managerId: body.manager_id, companyId: cid });
+    }
+    let row = null;
+    if (order !== undefined || body.is_active !== undefined) {
+      const { rows } = await client.query(
+        `INSERT INTO org_relationships (employee_id, department, company_id, display_order, is_active)
+         VALUES ($1, $2, $3, COALESCE($4, 0), COALESCE($5, TRUE))
+         ON CONFLICT (employee_id) DO UPDATE SET
+           display_order = COALESCE($4, org_relationships.display_order),
+           is_active     = COALESCE($5, org_relationships.is_active),
+           department    = EXCLUDED.department,
+           company_id    = EXCLUDED.company_id,
+           updated_at    = CURRENT_TIMESTAMP
+         RETURNING employee_id, display_order, is_active`,
+        [empId, emp[0].department, emp[0].company_id, order ?? null, body.is_active ?? null],
+      );
+      row = rows[0];
+    }
+    await client.query('COMMIT');
+
+    logAudit({
+      userId: userOf(req), module: 'orgchart', action: 'update',
+      recordId: empId, recordType: 'org_member',
+      oldData: { manager_id: emp[0].reporting_manager_id },
+      newData: { ...(hasMgr ? { manager_id: body.manager_id ?? null } : {}), ...(row || {}) }, req,
+    });
+    res.json({ success: true, employee_id: empId });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    fail(res, err);
+  } finally {
+    client.release();
   }
 });
 
-// Bulk hierarchy update — sets reporting_manager_id for multiple employees at once
+// Set or clear one employee's reporting manager (manager_id null = top level).
+router.put('/reporting-manager', allowRoles(...HR_ROLES), async (req, res) => {
+  try {
+    const out = await orgChartRepository.setReportingManager(pool, {
+      employeeId: req.body?.employee_id, managerId: req.body?.manager_id, companyId: cidOf(req),
+    });
+    logAudit({ userId: userOf(req), module: 'orgchart', action: 'update', recordId: out.employee_id, recordType: 'reporting_manager', newData: out, req });
+    res.json({ success: true, ...out });
+  } catch (err) { fail(res, err); }
+});
+
+// Old name for the same write. It used to upsert org_relationships.manager_id
+// with no company check — an HR user of one company could re-point another
+// company's employees — and skipped the shared validator. Now an alias.
+router.post('/relationship', allowRoles(...HR_ROLES), async (req, res) => {
+  try {
+    const out = await orgChartRepository.setReportingManager(pool, {
+      employeeId: req.body?.employee_id, managerId: req.body?.manager_id, companyId: cidOf(req),
+    });
+    logAudit({ userId: userOf(req), module: 'orgchart', action: 'update', recordId: out.employee_id, recordType: 'reporting_manager', newData: out, req });
+    res.json(out);
+  } catch (err) { fail(res, err); }
+});
+
+// Bulk reporting-manager update. Each row goes through the same scoped,
+// validated setter; bad rows are reported, good rows still apply.
 router.put('/hierarchy', allowRoles(...HR_ROLES), async (req, res) => {
   try {
-    const { updates } = req.body;
+    const { updates } = req.body || {};
     if (!Array.isArray(updates) || updates.length === 0) {
       return res.status(400).json({ error: 'updates array is required' });
     }
-    const cid = req.scope?.company_id ?? null;
-    const pool = (await import('../../../config/db.js')).default;
-    const cycleErrors = [];
+    const cid = cidOf(req);
+    const errors = [];
     let updated = 0;
-
     for (const { employee_id, manager_id } of updates) {
-      if (!employee_id) continue;
-      if (manager_id && await orgChartRepository.wouldCreateCycle(employee_id, manager_id)) {
-        cycleErrors.push(`Circular chain for employee ${employee_id}`);
-        continue;
+      try {
+        await orgChartRepository.setReportingManager(pool, { employeeId: employee_id, managerId: manager_id, companyId: cid });
+        updated++;
+      } catch (e) {
+        errors.push(`Employee ${employee_id}: ${e.message}`);
       }
-      await pool.query(
-        `UPDATE employees
-            SET reporting_manager_id = $1,
-                reporting_manager = COALESCE(
-                  (SELECT TRIM(first_name || ' ' || COALESCE(last_name,'')) FROM employees WHERE id = $1),
-                  reporting_manager
-                )
-          WHERE id = $2
-            AND ($3::int IS NULL OR company_id = $3)`,
-        [manager_id ?? null, employee_id, cid]
-      );
-      updated++;
     }
-
-    logAudit({
-      userId: req.user?.userId ?? req.user?.id,
-      module: 'orgchart',
-      action: 'bulk_update',
-      recordType: 'hierarchy',
-      req,
-    });
-
-    if (cycleErrors.length > 0) {
-      return res.status(207).json({ success: true, updated, errors: cycleErrors });
-    }
+    logAudit({ userId: userOf(req), module: 'orgchart', action: 'bulk_update', recordType: 'hierarchy', newData: { updated, errors }, req });
+    if (errors.length) return res.status(207).json({ success: updated > 0, updated, errors });
     res.json({ success: true, updated });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+  } catch (err) { fail(res, err); }
 });
 
-// Relationship writes are HR-only and fully audited
-router.post('/relationship', allowRoles(...HR_ROLES), async (req, res) => {
-  try {
-    const relationship = await orgChartRepository.upsert(req.body);
-    logAudit({
-      userId: req.user?.id,
-      module: 'orgchart',
-      recordId: relationship.employee_id,
-      recordType: 'org_relationship',
-      action: 'upsert',
-      newData: relationship,
-      req,
-    });
-    res.json(relationship);
-  } catch (error) {
-    const isCycle = error.message.includes('Circular');
-    res.status(isCycle ? 409 : 500).json({ error: error.message });
-  }
-});
+// Retired: there is no separate org membership to add or remove.
+router.post('/members', (_req, res) => res.status(410).json({ error: 'Every live employee is on the org chart. Use PUT /orgchart/members/:employee_id to change their place or hide them.' }));
+router.delete('/members/:employee_id', (_req, res) => res.status(410).json({ error: 'Every live employee is on the org chart. Hide them with PUT /orgchart/members/:employee_id { is_active: false }.' }));
+router.get('/member-candidates', (_req, res) => res.status(410).json({ error: 'Retired — every live employee is on the org chart.' }));
 
 export default router;

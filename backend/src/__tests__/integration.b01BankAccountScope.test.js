@@ -81,7 +81,10 @@ async function account(company, name) {
 async function txn(accountId, amount, ref) {
   const { rows: [r] } = await pool.query(
     `INSERT INTO bank_transactions (bank_account_id, transaction_date, transaction_type, amount, reference_number, description)
-     VALUES ($1, CURRENT_DATE, 'Debit', $2, $3, 'ZZB01 txn') RETURNING id`, [accountId, amount, ref]);
+     VALUES ($1, CURRENT_DATE, 'Credit', $2, $3, 'ZZB01 txn') RETURNING id`, [accountId, amount, ref]);
+  // 'Credit' = money in, as createTransaction() and MTD inflow read it; the
+  // statement lines below are credits (deposits), so they pair with Credits.
+  // (This was 'Debit', which only matched under the inverted auto-match rule.)
   return r.id;
 }
 async function line(accountId, credit, ref) {

@@ -103,7 +103,9 @@ describe('employee self-service pages inside the shared menus', () => {
   });
 
   it.each(['EmployeeRecords', 'Policies', 'Downloads', 'EmployeeAssets',
-    'ShiftCalendar', 'LeaveCalendar', 'LeaveEncashment', 'MyAnalytics', 'CompOff'])(
+    // MyAnalytics left this list 2026-11-25: the page is retired for everyone
+    // (route redirects to My Dashboard), so it is in no menu to restrict.
+    'ShiftCalendar', 'LeaveCalendar', 'LeaveEncashment', 'CompOff'])(
     '%s is refused by URL too', (page) => {
       expect(canEmployeeAccessPage(page)).toBe(false);
     });

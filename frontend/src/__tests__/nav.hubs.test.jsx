@@ -18,8 +18,19 @@ import { getSectionForPage } from '@/config/menuCatalog';
 // itself still lazy-loads them through routes.jsx.
 const HUB_MODULES = import.meta.glob('../features/*/pages/*.jsx', { eager: true });
 
+// A ROUTES key may load a file of another name ('TaxManagement' loads
+// TaxPage.jsx), so resolve the key to the file routes.jsx actually imports.
+const ROUTES_SRC = import.meta.glob('../config/routes.jsx', {
+  eager: true, query: '?raw', import: 'default',
+})['../config/routes.jsx'];
+const routeFile = new Map();
+for (const m of ROUTES_SRC.matchAll(/^\s*([A-Za-z0-9_]+):\s*\{[^\n]*?import\(['"]([^'"]+)['"]\)/gm)) {
+  routeFile.set(m[1], m[2].split('/').pop().replace(/\.jsx?$/, ''));
+}
+
 function hubTabs(hubKey) {
-  const entry = Object.entries(HUB_MODULES).find(([p]) => p.endsWith(`/${hubKey}.jsx`));
+  const file = routeFile.get(hubKey) || hubKey;
+  const entry = Object.entries(HUB_MODULES).find(([p]) => p.endsWith(`/${file}.jsx`));
   return entry?.[1]?.TABS ?? null;
 }
 
@@ -29,6 +40,11 @@ const rows = NAV_ITEMS.flatMap(item =>
     .map(s => ({ ...s, group: item.name })));
 
 const hubbed = rows.filter(r => r.inHub);
+// `alias: true` rows are retired page addresses that now open the hub itself
+// (e.g. /PurchaseOrderManagement → Purchase Orders). They are hidden and keep
+// the section gate, but they are not tabs, so they get their own check below.
+const aliases = hubbed.filter(r => r.alias);
+const tabRows = hubbed.filter(r => !r.alias);
 const visible = rows.filter(r => !r.inHub);
 
 describe('hub consolidation', () => {
@@ -37,7 +53,17 @@ describe('hub consolidation', () => {
     expect(hubbed.length).toBeGreaterThan(100);
   });
 
-  it.each(hubbed.map(r => [r.page, r.inHub]))(
+  it.each(aliases.map(r => [r.page, r.inHub]))(
+    '%s (retired address) opens the %s page itself',
+    (page, hub) => {
+      expect(MERGED_ROUTES[page], `${page} has no route`).toBeTruthy();
+      // Each route builds its own React.lazy(), so compare what they load.
+      const loads = (c) => String(c?._payload?._result ?? c);
+      expect(loads(MERGED_ROUTES[page].component), `${page} must render the same page as ${hub}`)
+        .toBe(loads(MERGED_ROUTES[hub]?.component));
+    });
+
+  it.each(tabRows.map(r => [r.page, r.inHub]))(
     '%s is an actual tab of %s',
     (page, hub) => {
       const tabs = hubTabs(hub);
@@ -61,7 +87,8 @@ describe('hub consolidation', () => {
     const missing = [];
     for (const hub of hubKeys) {
       for (const tab of hubTabs(hub) || []) {
-        if (!getSectionForPage(tab.page)) missing.push(`${hub} > ${tab.page}`);
+        // A tab without `page` is drawn inside the hub only and has no address of its own.
+        if (tab.page && !getSectionForPage(tab.page)) missing.push(`${hub} > ${tab.page}`);
       }
     }
     expect(missing).toEqual([]);
@@ -87,7 +114,7 @@ describe('hub consolidation', () => {
       const hubModule = MERGED_ROUTES[hub]?.module;
       if (!hubModule) continue;
       for (const tab of hubTabs(hub) || []) {
-        if (MERGED_ROUTES[tab.page]?.module !== hubModule) {
+        if (tab.page && MERGED_ROUTES[tab.page]?.module !== hubModule) {
           offenders.push(`${hub} (module: ${hubModule}) > ${tab.page} (module: ${MERGED_ROUTES[tab.page]?.module ?? 'none'})`);
         }
       }

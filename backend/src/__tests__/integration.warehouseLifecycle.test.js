@@ -114,7 +114,7 @@ async function sweep() {
     `DELETE FROM production_orders WHERE company_id = ANY($1)`,
     `DELETE FROM invoice_items WHERE invoice_id IN (SELECT id FROM invoices WHERE company_id = ANY($1))`,
     `DELETE FROM invoices WHERE company_id = ANY($1)`,
-    `DELETE FROM journal_entry_lines WHERE journal_entry_id IN (SELECT id FROM journal_entries WHERE company_id = ANY($1))`,
+    `DELETE FROM journal_lines WHERE entry_id IN (SELECT id FROM journal_entries WHERE company_id = ANY($1))`,
     `DELETE FROM journal_entries WHERE company_id = ANY($1)`,
     `DELETE FROM sales_order_items WHERE order_id IN (SELECT id FROM sales_orders WHERE company_id = ANY($1))`,
     `DELETE FROM sales_orders WHERE company_id = ANY($1)`,

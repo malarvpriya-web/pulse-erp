@@ -1,5 +1,5 @@
 import { lazy, Suspense, useState } from "react";
-import { Routes, Route, Navigate, useNavigate } from "react-router-dom";
+import { Routes, Route, Navigate, useNavigate, useLocation } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
 import Layout from "./components/Layout";
 import Login from "./pages/Login";
@@ -11,6 +11,15 @@ const PublicSigning          = lazy(() => import('@/features/documents/pages/Pub
 const CareersPortal          = lazy(() => import('@/features/recruitment/pages/CareersPortal'));
 const VendorRegistration     = lazy(() => import('@/features/procurement/pages/VendorRegistration'));
 const CustomerPortalDashboard = lazy(() => import('@/features/servicedesk/pages/CustomerPortalDashboard'));
+
+// Old Payables page paths → the hub tab, keeping the query (?q= from
+// Financial Reports' "open this supplier's bills" was dropped by a plain
+// <Navigate>, and every path landed on the Bills tab).
+function ToHubTab({ to, tab }) {
+  const sp = new URLSearchParams(useLocation().search);
+  sp.set('tab', tab);
+  return <Navigate to={`${to}?${sp}`} replace />;
+}
 
 function App() {
   const { isLoggedIn, initializing, needsSetup, user } = useAuth();
@@ -114,21 +123,26 @@ function App() {
             redirect made all three real, complete pages unreachable — see §24 in
             MODULE_FEATURE_CONNECTION_MANUAL.md. They now resolve normally via
             routes.jsx's ROUTES map like every other standalone page. */}
-        <Route path="/JournalEntry"          element={<Navigate to="/AccountingEngine" replace />} />
-        <Route path="/FinancialStatements"   element={<Navigate to="/AccountingEngine" replace />} />
-        <Route path="/FinancialRatios"       element={<Navigate to="/AccountingEngine" replace />} />
+        <Route path="/JournalEntry"          element={<Navigate to="/FinanceAccounting" replace />} />
+        <Route path="/FinancialStatements"   element={<Navigate to="/FinanceReports" replace />} />
+        <Route path="/FinancialRatios"       element={<Navigate to="/FinanceReports" replace />} />
         <Route path="/CustomerOutstanding"   element={<Navigate to="/ReceivablesPage" replace />} />
         <Route path="/CreditNotes"           element={<Navigate to="/ReceivablesPage" replace />} />
-        <Route path="/SupplierOutstanding"   element={<Navigate to="/PayablesPage" replace />} />
-        <Route path="/SupplierBills"         element={<Navigate to="/PayablesPage" replace />} />
-        <Route path="/DebitNotes"            element={<Navigate to="/PayablesPage" replace />} />
-        <Route path="/ReportPurchase"        element={<Navigate to="/PayablesPage" replace />} />
-        <Route path="/PurchaseDashboard"     element={<Navigate to="/PayablesPage" replace />} />
-        <Route path="/BankAccounts"          element={<Navigate to="/PaymentBatch" replace />} />
-        <Route path="/PDCManagement"         element={<Navigate to="/PaymentBatch" replace />} />
-        <Route path="/ForexManagement"       element={<Navigate to="/PaymentBatch" replace />} />
-        <Route path="/PaymentGateway"        element={<Navigate to="/PaymentBatch" replace />} />
+        <Route path="/SupplierOutstanding"   element={<ToHubTab to="/PayablesPage" tab="outstanding" />} />
+        <Route path="/SupplierBills"         element={<ToHubTab to="/PayablesPage" tab="bills" />} />
+        <Route path="/DebitNotes"            element={<ToHubTab to="/PayablesPage" tab="debit-notes" />} />
+        <Route path="/ReportPurchase"        element={<ToHubTab to="/PayablesPage" tab="purchase-report" />} />
+        <Route path="/PurchaseDashboard"     element={<ToHubTab to="/PayablesPage" tab="purchase-report" />} />
+        <Route path="/BankAccounts"          element={<Navigate to="/PaymentBatch?tab=bank" replace />} />
+        <Route path="/PDCManagement"         element={<Navigate to="/PaymentBatch?tab=pdc" replace />} />
+        <Route path="/ForexManagement"       element={<Navigate to="/PaymentBatch?tab=forex" replace />} />
+        <Route path="/PaymentGateway"        element={<Navigate to="/PaymentBatch?tab=gateway" replace />} />
         <Route path="/BudgetVsActuals"       element={<Navigate to="/BudgetManagement" replace />} />
+        {/* Tax & Compliance hub (1 Dec 26): the four tax pages are its tabs. */}
+        <Route path="/GSTModule"             element={<Navigate to="/TaxManagement?tab=gst" replace />} />
+        <Route path="/TDSManagement"         element={<Navigate to="/TaxManagement?tab=tds" replace />} />
+        <Route path="/TCSManagement"         element={<Navigate to="/TaxManagement?tab=tcs" replace />} />
+        <Route path="/ComplianceSettings"    element={<Navigate to="/TaxManagement?tab=settings" replace />} />
         <Route path="/Tickets"              element={<Navigate to="/SupportDashboard" replace />} />
 
         {/* Attendance consolidation redirects (§278). Settings is one page in

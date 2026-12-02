@@ -31,7 +31,7 @@ if (!process.env.DATABASE_URL) {
 const { default: pool }             = await import('../config/db.js');
 const { verifyToken }               = await import('../middlewares/auth.middleware.js');
 const { buildApp }                  = await import('./helpers/testApp.js');
-const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser } = await import('./helpers/isolatedCompany.js');
+const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser, paymentApprovalOff } = await import('./helpers/isolatedCompany.js');
 const { paymentGlFixture, verifiedVendorFixture, dropBeneficiaryFixtures, withBankFileTriggerSkipped } = await import('./helpers/paymentGlFixture.js');
 const { default: financeRoutes }    = await import('../modules/finance/routes/extended.routes.js');
 const { default: paymentBatchService } = await import('../modules/finance/services/paymentBatch.service.js');
@@ -99,7 +99,9 @@ async function replaceFile(id, change) {
 beforeAll(async () => {
   for (const id of await leftoverCompanies(pool, PREFIX)) { await sweep(id); await dropIsolatedCompany(pool, id); }
   co = await createIsolatedCompany(pool, PREFIX);
+  await paymentApprovalOff(pool, co.companyId);   // Daily Payment Request gate is tested in its own suite
   other = await createIsolatedCompany(pool, `${PREFIX}X`);
+  await paymentApprovalOff(pool, other.companyId);   // Daily Payment Request gate is tested in its own suite
   ({ rows: [{ d: today }] } = await pool.query(`SELECT CURRENT_DATE::text AS d`));
   U.maker = await addUser(pool, co, { label: 'r_maker', roleCode: 'accounts_exec' });
   U.checker = await addUser(pool, co, { label: 'r_checker', roleCode: 'finance_manager' });
@@ -187,7 +189,16 @@ describe('verified beneficiaries only', () => {
       [ambiguous.vendorId, /none is primary/],
       [null, /no supplier/],
     ];
-    const id = await approved([{ supplier_id: good.vendorId, amount: 100 }, ...bad.map(([v]) => ({ supplier_id: v, supplier_name: 'ZZ Line', amount: 10 }))]);
+    // Saving refuses a line whose supplier is not this company's live vendor
+    // (01 Dec 26), so the batch is saved with valid lines and each is then
+    // pointed at a bad beneficiary past the API — the state a vendor reaches
+    // when it is blocked, deleted or loses its verified detail after the save.
+    // The release must still refuse every one of them.
+    const id = await approved([{ supplier_id: good.vendorId, amount: 100 }, ...bad.map(() => ({ supplier_id: good.vendorId, supplier_name: 'ZZ Line', amount: 10 }))]);
+    const { rows: saved } = await pool.query(`SELECT id FROM payment_batch_items WHERE batch_id = $1 ORDER BY id`, [id]);
+    for (const [n, [v]] of bad.entries()) {
+      await pool.query(`UPDATE payment_batch_items SET supplier_id = $1 WHERE id = $2`, [v, saved[n + 1].id]);
+    }
     const { rows: lines } = await pool.query(`SELECT id, supplier_id FROM payment_batch_items WHERE batch_id = $1`, [id]);
 
     const r = await release(U.checker, id);

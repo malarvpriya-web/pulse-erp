@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import {
   Building2, Users, Calendar, IndianRupee, Package, ShoppingCart,
   Wrench, Factory, CheckSquare, TrendingUp, Headphones, Bell, FileText,
-  Cloud, PenTool, Link2, Shield, Activity, BarChart2, Search,
+  Cloud, Link2, Shield, Activity, BarChart2, Search,
   ChevronRight, Settings, PlayCircle, CheckCircle, AlertCircle, Clock,
   Globe, Lock, Database, Cpu, Mail, Zap, Star, ArrowRight,
   ExternalLink, Layers, RefreshCw,
@@ -86,7 +86,7 @@ const CATEGORIES = [
     desc: 'Vendor onboarding, RFQ workflows, PO approvals, and GRN',
     items: [
       { label: 'Vendor Management',    page: 'VendorManagement',        desc: 'Supplier profiles and scorecards',      status: 'configured' },
-      { label: 'Purchase Orders',      page: 'PurchaseOrderManagement', desc: 'PO templates and approval flows',       status: 'configured' },
+      { label: 'Purchase Orders',      page: 'PurchaseOrders', desc: 'PO templates and approval flows',       status: 'configured' },
       { label: 'Order Policy',         page: 'OrderPolicy',             desc: 'Min order qty, lead times, tolerances', status: 'configured' },
       { label: 'Price History',        page: 'PriceHistory',            desc: 'Historical vendor pricing data',        status: 'configured' },
     ],
@@ -161,7 +161,6 @@ const CATEGORIES = [
     items: [
       { label: 'Document Setup',       page: 'DocumentSetup',       desc: 'Document types and approval chains',    status: 'configured' },
       { label: 'Document Master',      page: 'DocumentMaster',      desc: 'Master document library and revisions', status: 'configured' },
-      { label: 'Document Signing',     page: 'DocumentSigning',     desc: 'E-signature workflow configuration',    status: 'configured' },
     ],
     wizard: null,
   },
@@ -170,15 +169,6 @@ const CATEGORIES = [
     desc: 'Google Drive integration for document sync and backup',
     items: [
       { label: 'Drive Integration',    page: 'IntegrationsHub',     desc: 'OAuth connection and folder mapping',   status: 'not_configured' },
-    ],
-    wizard: null,
-  },
-  {
-    id: 'signature', label: 'Digital Signature', icon: PenTool, color: '#ec4899',
-    desc: 'ZohoSign integration and native signature setup',
-    items: [
-      { label: 'ZohoSign Setup',       page: 'ZohoSignIntegration', desc: 'API keys and workflow configuration',   status: 'not_configured' },
-      { label: 'Native Signature',     page: 'NativeSignature',     desc: 'On-device signature capture setup',     status: 'configured' },
     ],
     wizard: null,
   },
@@ -480,7 +470,7 @@ export default function SystemSettings() {
                 gap: 14,
               }}>
                 {active.items.map(item => (
-                  <SettingCard key={item.page} item={item} onClick={() => goto(item.page)} />
+                  <SettingCard key={`${item.page}-${item.label}`} item={item} onClick={() => goto(item.page)} />
                 ))}
               </div>
             </>

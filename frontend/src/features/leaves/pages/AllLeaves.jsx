@@ -18,8 +18,8 @@ import { CalendarDays, Plus, RefreshCw, Search, Download, History, ClipboardChec
 import api from '@/services/api/client';
 import { useAuth } from '@/context/AuthContext';
 import { useToast } from '@/context/ToastContext';
-import { PageHero, PageShell } from '@/components/pulse-ui';
-import { ApprovalChain, StatusChip, LeaveHistoryDialog, downloadCsv, fmtDate, AttachmentLink } from '../components/leaveShared';
+import { PageHero, PageShell, rowOpen } from '@/components/pulse-ui';
+import { ApprovalChain, StatusChip, LeaveHistoryDialog, LeaveDetailDialog, downloadCsv, fmtDate, AttachmentLink } from '../components/leaveShared';
 import './AllLeaves.css';
 
 const YEAR = new Date().getFullYear();
@@ -78,6 +78,7 @@ export default function AllLeaves({ setPage }) {
   const [depts, setDepts] = useState([]);
   const [f, setF] = useState({ year: String(YEAR), status: '', department: '', leave_type_id: '', from: '', to: '', q: '' });
   const [historyId, setHistoryId] = useState(null);
+  const [openLeave, setOpenLeave] = useState(null);
   const [shown, setShown] = useState(PAGE);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
@@ -223,7 +224,7 @@ export default function AllLeaves({ setPage }) {
                 {filtered.slice(0, shown).map(l => {
                   const lop = l.is_lop ? Number(l.number_of_days) : Number(l.lop_days || 0);
                   return (
-                    <tr key={l.id}>
+                    <tr key={l.id} {...rowOpen(() => setOpenLeave(l))}>
                       <td>
                         <div style={{ fontWeight: 600, color: '#111827' }}>{l.employee_name || '—'}</div>
                         <div style={{ fontSize: 11, color: '#9ca3af' }}>{[l.employee_code, l.department].filter(Boolean).join(' · ')}</div>
@@ -275,6 +276,7 @@ export default function AllLeaves({ setPage }) {
         )}
       </div>
 
+      {openLeave && <LeaveDetailDialog leave={openLeave} onClose={() => setOpenLeave(null)} />}
       {historyId && <LeaveHistoryDialog leaveId={historyId} onClose={() => setHistoryId(null)} />}
       {cancelFor && <CancelDialog leave={cancelFor} onClose={() => setCancelFor(null)} onDone={() => { setCancelFor(null); load(); }} />}
     </PageShell>

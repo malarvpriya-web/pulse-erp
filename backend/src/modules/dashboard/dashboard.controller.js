@@ -1838,9 +1838,8 @@ export const getCFODashboard = async (req, res) => {
 
     // ── Core KPIs ──────────────────────────────────────────────────────────────
     // Cash-basis figures, from invoices/claims/bills.
-    const revenue     = safeFloat(revRow?.total);
-    const opex        = safeFloat(expRow?.total) + safeFloat(billsPaidRow?.total);
-    const grossProfit = revenue - opex;
+    const cashRevenue = safeFloat(revRow?.total);
+    const cashOpex    = safeFloat(expRow?.total) + safeFloat(billsPaidRow?.total);
 
     // Accrual figures, from the posted general ledger. `glPosted` is false when
     // no journal entries exist for the period — the KPIs then report null and the
@@ -1855,6 +1854,17 @@ export const getCFODashboard = async (req, res) => {
     const glDep     = safeFloat(gl.depreciation);
     const glInt     = safeFloat(gl.interest);
     const glTax     = safeFloat(gl.tax);
+
+    // One number per thing (finance audit, 27 Nov 26): the headline revenue and
+    // cost are the LEDGER's whenever it has entries for the period — the same
+    // figures as the P&L, Finance Dashboard and Growth tab. Invoice totals
+    // include GST and paid bills mix stock with expense, so the cash-basis
+    // figures are kept only as "collected / paid out", or as the headline when
+    // nothing is posted yet (revenue_basis says which).
+    const revenue     = glPosted ? glRevenue : cashRevenue;
+    const opex        = glPosted ? glCogs + glOpex : cashOpex;
+    const grossProfit = revenue - opex;
+    const revenueBasis = glPosted ? 'ledger' : 'cash';
 
     const glGrossProfit     = glPosted ? glRevenue - glCogs : null;
     const glOperatingProfit = glPosted ? glGrossProfit - glOpex : null;
@@ -2001,6 +2011,7 @@ export const getCFODashboard = async (req, res) => {
       },
       kpis: {
         revenue, opex, grossProfit, netProfit, ebitda, cashBalance, ar, ap,
+        revenueBasis, cashCollected: cashRevenue, cashPaidOut: cashOpex,
         dso, dpo, monthlyBurn, runway,
       },
       // Tells the UI which figures are accrual (GL) and whether the GL has

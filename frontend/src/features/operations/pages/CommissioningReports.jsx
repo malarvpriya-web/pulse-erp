@@ -3,6 +3,7 @@ import api from '@/services/api/client';
 import { useToast } from '@/context/ToastContext';
 import { Plus, X, ClipboardCheck, CheckSquare, Square, Search, BarChart3 } from 'lucide-react';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import LinkedSignatures from '@/features/documents/components/LinkedSignatures';
 
 const STATUS_COLOR = {
   open:        { bg: '#ede9fe', color: '#5b21b6' },
@@ -243,6 +244,14 @@ export default function CommissioningReports() {
               </h2>
               <button onClick={() => { setShowForm(false); setEditingId(null); }} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#9ca3af' }}><X size={20} /></button>
             </div>
+
+            {/* Customer / witness signs the commissioning report (owner 26 Nov 26). */}
+            {editingId && (
+              <div style={{ marginBottom: 16 }}>
+                <LinkedSignatures entityType="commissioning" entityId={editingId} recordLabel={`Commissioning #${editingId}${form.site_name ? ` — ${form.site_name}` : ''}`}
+                  recipientName={form.witness_name} docType="Commissioning Report" title="Customer e-signature" />
+              </div>
+            )}
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, marginBottom: 20 }}>
               <div style={{ gridColumn: '1/-1' }}>

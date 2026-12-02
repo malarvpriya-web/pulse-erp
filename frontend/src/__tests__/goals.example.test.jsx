@@ -76,7 +76,9 @@ describe('Goals & KPIs', () => {
     const { container } = render(<Goals />);
     expect(await screen.findByText('My real KPI')).toBeTruthy();
     expect(screen.getByText(/Your goals are set by your manager/)).toBeTruthy();
-    expect(screen.getByRole('button', { name: /check in/i })).toBeTruthy();
+    // Rows are clickable (role=button, 26 Nov) and their accessible name includes
+    // the text of the buttons inside them — count real <button>s only.
+    expect(screen.getAllByRole('button', { name: /check in/i }).filter(b => b.tagName === 'BUTTON')).toHaveLength(1);
     expect(screen.queryByRole('button', { name: /add goal/i })).toBeNull();
     expect(screen.queryByRole('button', { name: /edit/i })).toBeNull();
     expect(container.querySelector('.gl-btn-del')).toBeNull();
@@ -89,7 +91,8 @@ describe('Goals & KPIs', () => {
     api.delete.mockResolvedValue({ data: { success: true } });
     const { container } = render(<Goals />);
     const viewing = await screen.findByLabelText('Viewing');
-    await waitFor(() => expect(viewing.querySelectorAll('option')).toHaveLength(2));
+    // My goals · Whole team (2026-11-26) · the one team member
+    await waitFor(() => expect(viewing.querySelectorAll('option')).toHaveLength(3));
     fireEvent.change(viewing, { target: { value: '9' } });
     expect(await screen.findByText('Team KPI')).toBeTruthy();
 

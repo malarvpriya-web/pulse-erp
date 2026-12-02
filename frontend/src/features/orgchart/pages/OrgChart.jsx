@@ -1,83 +1,61 @@
 // PATH: frontend/src/features/orgchart/pages/OrgChart.jsx
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+/**
+ * Org Chart (reviewed 2026-11-26).
+ *
+ *   Chart  — the reporting tree (employees.reporting_manager_id, the same line
+ *            approvals use). Search finds a person and opens the path to them;
+ *            the department filter keeps matching people plus the managers
+ *            above them, so the chain still reads.
+ *   List   — the same people as a table, with manager and team size; CSV.
+ *   Manage — HR only: set reporting manager, display order, show in chart
+ *            (OrganizationSetup, also embedded in Company Setup).
+ *
+ * "Head" badges are the real department heads from HR › Department Heads.
+ * The old "Assign Reporting Manager" panel and the always-open "All
+ * Employees" table were removed — Manage and List replace them.
+ */
+import { useState, useEffect, useRef, useCallback, useMemo, lazy, Suspense } from 'react';
 import {
-  Users, ChevronDown, ChevronRight, RefreshCw, AlertCircle, Building2,
-  List, Network,
+  Users, ChevronDown, ChevronRight, RefreshCw, AlertCircle, Network, List as ListIcon,
+  Settings2, Search, Crown, UserX, Building2, Download, ExternalLink, X,
 } from 'lucide-react';
 import api from '@/services/api/client';
 import { useAuth } from '@/context/AuthContext';
+import { MERGED_ROUTES } from '@/config/autoRouter';
+import { canRenderPage } from '@/config/menuCatalog';
+import { PageHero, PageShell, StatBand, Stat, RecordDialog, rowOpen } from '@/components/pulse-ui';
 import './OrgChart.css';
-import { PageHero, PageShell } from '@/components/pulse-ui';
 
-// Mirrors backend orgchart.routes.js's HR_ROLES — only these roles can call
-// POST /orgchart/relationship, so the assignment panel is hidden for everyone
-// else instead of rendering a control that would 403 on submit.
+const OrganizationSetup = lazy(() => import('./OrganizationSetup'));
+
+// Mirrors backend orgchart.routes.js HR_ROLES (the write routes).
 const HR_ROLES = ['admin', 'super_admin', 'hr', 'hr_manager', 'hr_exec'];
 
 const DEPT_COLORS = [
-  '#6366f1','#0ea5e9','#10b981','#7c5cf0','#ef4444',
-  '#8b5cf6','#ec4899','#14b8a6','#7c5cf0','#84cc16',
+  '#6B3FDB', '#0ea5e9', '#10b981', '#f59e0b', '#ef4444',
+  '#8b5cf6', '#ec4899', '#14b8a6', '#64748b', '#84cc16',
 ];
 
 function initials(name = '') {
-  return name.split(' ').map(w => w[0]).join('').slice(0, 2).toUpperCase();
+  return String(name).split(' ').filter(Boolean).map(w => w[0]).join('').slice(0, 2).toUpperCase() || '?';
 }
 
-function deptColor(dept, depts) {
-  const idx = depts.indexOf(dept);
-  return DEPT_COLORS[idx % DEPT_COLORS.length] || '#6b7280';
-}
+const colorFor = (dept, depts) => {
+  const i = depts.indexOf(dept);
+  return i < 0 ? '#9ca3af' : DEPT_COLORS[i % DEPT_COLORS.length];
+};
 
-function OrgNode({ node, depth, departments, expanded, toggleNode, onNodeClick }) {
-  const hasChildren = node.children?.length > 0;
-  const isOpen = expanded.has(node.id);
-  const color = deptColor(node.department, departments);
+const matchesQuery = (p, q) => !q || [p.name, p.designation, p.department, p.employee_code, p.email]
+  .some(v => String(v || '').toLowerCase().includes(q));
 
-  return (
-    <li className="org-node-wrap">
-      <div className={`org-node-card org-depth-${Math.min(depth, 4)}`} style={{ '--nd': color }}>
-        {node.photo
-          ? <img src={node.photo} alt={node.name} className="org-node-avatar org-node-photo" style={{ background: color }} />
-          : <div className="org-node-avatar" style={{ background: color }}>{initials(node.name)}</div>
-        }
-        <div className="org-node-info">
-          <div
-            className="org-node-name org-node-link"
-            onClick={() => onNodeClick && onNodeClick(node)}
-            title="View profile"
-            style={{ cursor: onNodeClick ? 'pointer' : 'default' }}
-          >{node.name}</div>
-          <div className="org-node-title">{node.designation || '—'}</div>
-          <div className="org-node-dept">{node.department || '—'}</div>
-        </div>
-        {hasChildren && (
-          <button className="org-node-toggle" onClick={() => toggleNode(node.id)} title={isOpen ? 'Collapse' : 'Expand'}>
-            {isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-            <span>{node.children.length}</span>
-          </button>
-        )}
-      </div>
-      {hasChildren && isOpen && (
-        <ul className="org-children">
-          {node.children.map(child => (
-            <OrgNode
-              key={child.id}
-              node={child}
-              depth={depth + 1}
-              departments={departments}
-              expanded={expanded}
-              toggleNode={toggleNode}
-              onNodeClick={onNodeClick}
-            />
-          ))}
-        </ul>
-      )}
-    </li>
-  );
-}
-
-function countNodes(nodes) {
-  return nodes.reduce((acc, n) => acc + 1 + countNodes(n.children || []), 0);
+/** Keep nodes that match `keep`, plus every ancestor of a match. */
+function pruneTree(nodes, keep) {
+  const out = [];
+  for (const n of nodes) {
+    const kids = pruneTree(n.children || [], keep);
+    if (keep(n) || kids.length) out.push({ ...n, children: kids });
+  }
+  return out;
 }
 
 function collectIds(nodes, ids = new Set()) {
@@ -85,114 +63,251 @@ function collectIds(nodes, ids = new Set()) {
   return ids;
 }
 
-function collectIdsUpToDepth(nodes, maxDepth, depth = 0, ids = new Set()) {
+function idsUpToDepth(nodes, maxDepth, depth = 0, ids = new Set()) {
   if (depth >= maxDepth) return ids;
-  nodes.forEach(n => {
-    ids.add(n.id);
-    if (n.children?.length) collectIdsUpToDepth(n.children, maxDepth, depth + 1, ids);
-  });
+  nodes.forEach(n => { ids.add(n.id); idsUpToDepth(n.children || [], maxDepth, depth + 1, ids); });
   return ids;
 }
 
-// Deep check: node matches if it OR any descendant belongs to the dept
-function nodeMatchesDept(node, dept) {
-  if ((node.department || '') === dept) return true;
-  return (node.children || []).some(c => nodeMatchesDept(c, dept));
+/** Ids of every ancestor of each node that satisfies `hit`. */
+function ancestorsOf(nodes, hit, trail = [], out = new Set()) {
+  for (const n of nodes) {
+    if (hit(n)) trail.forEach(id => out.add(id));
+    ancestorsOf(n.children || [], hit, [...trail, n.id], out);
+  }
+  return out;
+}
+
+function Avatar({ person, color, size = 34 }) {
+  return person.photo
+    ? <img src={person.photo} alt="" className="org-avatar" style={{ width: size, height: size, background: color }} />
+    : <span className="org-avatar" style={{ width: size, height: size, background: color, fontSize: size < 30 ? 10 : 12 }}>{initials(person.name)}</span>;
+}
+
+function OrgNode({ node, depth, ctx }) {
+  const { depts, expanded, toggle, open, highlight, meId, teamSize } = ctx;
+  const kids = node.children || [];
+  const isOpen = expanded.has(node.id);
+  const color = colorFor(node.department, depts);
+  const isHead = node.heads_departments?.length > 0;
+  const total = teamSize.get(node.id) || 0;
+
+  return (
+    <li className="org-node-wrap">
+      <div
+        id={`org-node-${node.id}`}
+        {...rowOpen(
+          () => open(node),
+          { '--nd': color },
+          `org-node-card${highlight.has(node.id) ? ' is-hit' : ''}${String(node.id) === String(meId) ? ' is-me' : ''}${depth === 0 ? ' is-root' : ''}`,
+        )}
+        title="Open details"
+      >
+        <Avatar person={node} color={color} />
+        <div className="org-node-info">
+          <div className="org-node-name">
+            {node.name}
+            {String(node.id) === String(meId) && <span className="org-chip org-chip--me">You</span>}
+          </div>
+          <div className="org-node-title">{node.designation || '—'}</div>
+          <div className="org-node-dept">
+            {node.department || 'No department'}
+            {isHead && (
+              <span className="org-chip org-chip--head" title={`Head of ${node.heads_departments.join(', ')}`}>
+                <Crown size={10} /> Head{node.heads_departments.length > 1 ? ` ×${node.heads_departments.length}` : ''}
+              </span>
+            )}
+          </div>
+        </div>
+        {kids.length > 0 && (
+          <button
+            type="button"
+            className="org-node-toggle"
+            onClick={() => toggle(node.id)}
+            aria-expanded={isOpen}
+            aria-label={`${isOpen ? 'Collapse' : 'Expand'} ${node.name}'s team`}
+            title={`${kids.length} direct · ${total} in team`}
+          >
+            {isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            <span>{kids.length}{total > kids.length ? ` / ${total}` : ''}</span>
+          </button>
+        )}
+      </div>
+      {kids.length > 0 && isOpen && (
+        <ul className="org-children">
+          {kids.map(c => <OrgNode key={c.id} node={c} depth={depth + 1} ctx={ctx} />)}
+        </ul>
+      )}
+    </li>
+  );
+}
+
+function toCsv(rows) {
+  const head = ['Employee ID', 'Name', 'Designation', 'Department', 'Reporting Manager', 'Direct Reports', 'Heads Departments', 'Email', 'Status'];
+  const esc = v => {
+    const s = v == null ? '' : String(v);
+    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  return [head, ...rows.map(r => [r.employee_code, r.name, r.designation, r.department, r.manager_name, r.direct, (r.heads_departments || []).join('; '), r.email, r.status])]
+    .map(r => r.map(esc).join(',')).join('\n');
 }
 
 export default function OrgChart({ setPage, setSelectedEmployee }) {
-  const { hasAnyRole } = useAuth();
+  const { user, role, hasAnyRole, hasPermission, menuAccess } = useAuth();
   const canEdit = hasAnyRole(...HR_ROLES);
+  const meId = user?.employee_id ?? user?.employeeId ?? null;
+
+  const [tab, setTab]           = useState('chart');
   const [tree, setTree]         = useState([]);
-  const [employees, setEmployees] = useState([]);
-  const [departments, setDepts] = useState([]);
+  const [people, setPeople]     = useState([]);
   const [loading, setLoading]   = useState(false);
   const [error, setError]       = useState(null);
   const [expanded, setExpanded] = useState(new Set());
-  const [filterDept, setFilter] = useState('');
-  const [showEmpList, setShowEmpList] = useState(true);
-  const [empSearch, setEmpSearch] = useState('');
+  const [dept, setDept]         = useState('');
+  const [query, setQuery]       = useState('');
+  const [openId, setOpenId]     = useState(null);
+  const [onlyNoMgr, setOnlyNoMgr] = useState(false);
 
-  // Manual assignment panel
-  const [selEmployee, setSelEmployee] = useState('');
-  const [selManager, setSelManager]   = useState('');
-  const [saving, setSaving]           = useState(false);
-  const [saveMsg, setSaveMsg]         = useState(null);
-
-  const isMounted = useRef(true);
-  useEffect(() => { isMounted.current = true; return () => { isMounted.current = false; }; }, []);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [autoRes, flatRes, deptRes] = await Promise.allSettled([
+      const [treeRes, flatRes] = await Promise.all([
         api.get('/orgchart/auto-tree'),
         api.get('/orgchart/hierarchy'),
-        api.get('/orgchart/departments'),
       ]);
-
-      if (!isMounted.current) return;
-
-      const treeData = autoRes.status === 'fulfilled' ? (autoRes.value.data?.data || []) : [];
-      const flatData = flatRes.status === 'fulfilled' ? (flatRes.value.data || []) : [];
-      const deptData = deptRes.status === 'fulfilled' ? (deptRes.value.data?.data || []) : [];
-
-      setTree(treeData);
-      setEmployees(flatData);
-      setDepts(deptData);
-      // Expand first 2 levels so 3 levels are visible by default
-      setExpanded(collectIdsUpToDepth(treeData, 2));
+      if (!mounted.current) return;
+      const t = treeRes.data?.data || [];
+      setTree(t);
+      setPeople(Array.isArray(flatRes.data) ? flatRes.data : []);
+      setExpanded(idsUpToDepth(t, 2));
     } catch (err) {
-      if (isMounted.current) setError(err.message || 'Failed to load org chart');
+      if (mounted.current) setError(err?.response?.data?.error || err.message || 'Failed to load org chart');
     } finally {
-      if (isMounted.current) setLoading(false);
+      if (mounted.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => { load(); }, [load]);
 
-  const toggleNode = useCallback((id) => {
-    setExpanded(prev => {
-      const next = new Set(prev);
-      next.has(id) ? next.delete(id) : next.add(id);
-      return next;
+  const depts = useMemo(
+    () => [...new Set(people.map(p => p.department).filter(Boolean))].sort(),
+    [people],
+  );
+  const byId = useMemo(() => new Map(people.map(p => [String(p.id), p])), [people]);
+  const directOf = useMemo(() => {
+    const m = new Map();
+    people.forEach(p => {
+      if (p.manager_id == null) return;
+      const k = String(p.manager_id);
+      m.set(k, [...(m.get(k) || []), p]);
     });
-  }, []);
+    return m;
+  }, [people]);
+  // Whole team size (all levels) per node of the drawn tree.
+  const teamSize = useMemo(() => {
+    const m = new Map();
+    const walk = n => { const s = (n.children || []).reduce((a, c) => a + 1 + walk(c), 0); m.set(n.id, s); return s; };
+    tree.forEach(walk);
+    return m;
+  }, [tree]);
 
-  const expandAll = () => setExpanded(collectIds(tree));
-  const collapseAll = () => setExpanded(new Set());
+  // Same gate Layout applies to the EmployeeProfile route, so the button never
+  // leads to Access Denied (most roles may see the chart but not profiles).
+  const canOpenProfile = useMemo(
+    () => !!setPage && canRenderPage(role, 'EmployeeProfile', {
+      route: MERGED_ROUTES.EmployeeProfile, menuAccess, hasPermission,
+      hasDirectReports: meId != null && directOf.has(String(meId)), employeeLinked: meId != null,
+    }),
+    [role, menuAccess, hasPermission, setPage, meId, directOf],
+  );
 
-  const handleUpdateManager = async () => {
-    if (!selEmployee || !selManager) return;
-    setSaving(true);
-    setSaveMsg(null);
+  const q = query.trim().toLowerCase();
+  const visibleTree = useMemo(() => {
+    let t = tree;
+    if (dept) t = pruneTree(t, n => (n.department || '') === dept);
+    if (q)    t = pruneTree(t, n => matchesQuery(n, q));
+    return t;
+  }, [tree, dept, q]);
+
+  const highlight = useMemo(() => {
+    if (!q && !dept) return new Set();
+    const s = new Set();
+    const walk = ns => ns.forEach(n => {
+      if ((!dept || (n.department || '') === dept) && matchesQuery(n, q)) s.add(n.id);
+      walk(n.children || []);
+    });
+    walk(visibleTree);
+    return s;
+  }, [visibleTree, q, dept]);
+
+  // Searching / filtering opens the path down to every match.
+  useEffect(() => {
+    if (!q && !dept) return;
+    setExpanded(prev => new Set([...prev, ...ancestorsOf(visibleTree, n => highlight.has(n.id))]));
+  }, [visibleTree, highlight, q, dept]);
+
+  // Scroll the first match into view.
+  useEffect(() => {
+    if (!q || tab !== 'chart') return;
+    const first = [...highlight][0];
+    if (first == null) return;
+    const t = setTimeout(() => document.getElementById(`org-node-${first}`)?.scrollIntoView({ block: 'center', inline: 'center', behavior: 'smooth' }), 60);
+    return () => clearTimeout(t);
+  }, [highlight, q, tab]);
+
+  const toggle = useCallback(id => setExpanded(prev => {
+    const next = new Set(prev);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    return next;
+  }), []);
+
+  const noManager = useMemo(() => people.filter(p => p.manager_id == null), [people]);
+  const headCount = useMemo(() => people.filter(p => p.heads_departments?.length).length, [people]);
+  const hiddenCount = useMemo(() => people.filter(p => !p.show_in_chart).length, [people]);
+
+  const listRows = useMemo(() => people
+    .filter(p => (!dept || (p.department || '') === dept) && matchesQuery(p, q) && (!onlyNoMgr || p.manager_id == null))
+    .map(p => ({ ...p, direct: (directOf.get(String(p.id)) || []).length })),
+  [people, dept, q, onlyNoMgr, directOf]);
+
+  const openPerson = useCallback(p => setOpenId(p?.id ?? null), []);
+  const opened = openId != null ? byId.get(String(openId)) : null;
+
+  const goProfile = (p) => {
+    const emp = { id: p.id, name: p.name, designation: p.designation, department: p.department, photo_url: p.photo };
     try {
-      await api.post('/orgchart/relationship', { employee_id: selEmployee, manager_id: selManager });
-      setSaveMsg({ type: 'ok', text: 'Reporting structure updated' });
-      await load();
-    } catch (err) {
-      const msg = err?.response?.data?.error || err.message || 'Failed to update';
-      setSaveMsg({ type: 'err', text: msg });
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleNodeClick = (node) => {
-    if (!setPage || !setSelectedEmployee) return;
-    const emp = { id: node.id, name: node.name, designation: node.designation, department: node.department, photo_url: node.photo };
-    sessionStorage.setItem('selectedEmployeeId', String(node.id));
-    sessionStorage.setItem('selectedEmployee', JSON.stringify(emp));
-    setSelectedEmployee(emp);
+      sessionStorage.setItem('selectedEmployeeId', String(p.id));
+      sessionStorage.setItem('selectedEmployee', JSON.stringify(emp));
+    } catch { /* storage blocked — the prop below still carries it */ }
+    setSelectedEmployee?.(emp);
     setPage('EmployeeProfile');
   };
 
-  const visibleTree = filterDept
-    ? tree.filter(n => nodeMatchesDept(n, filterDept))
-    : tree;
+  const showInChart = (p) => {
+    setOpenId(null);
+    setTab('chart');
+    setDept('');
+    setQuery(p.name);
+  };
 
-  const total = countNodes(tree);
+  const exportCsv = () => {
+    const blob = new Blob([toCsv(listRows)], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `org-chart-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  };
+
+  const tabs = [
+    { id: 'chart', label: 'Chart', icon: Network },
+    { id: 'list', label: 'List', icon: ListIcon },
+    ...(canEdit ? [{ id: 'manage', label: 'Manage', icon: Settings2 }] : []),
+  ];
 
   return (
     <PageShell dock={
@@ -200,162 +315,201 @@ export default function OrgChart({ setPage, setSelectedEmployee }) {
         icon={Network}
         eyebrow="Organisation"
         title="Organization Chart"
+        subtitle="Who reports to whom — the same reporting line leave, attendance and timesheet approvals follow"
         actions={<>
-          <button className="plh-cta plh-cta--ghost" onClick={expandAll}>Expand All</button>
-          <button className="plh-cta plh-cta--ghost" onClick={collapseAll}>Collapse All</button>
-          <button className="plh-cta" onClick={load} disabled={loading}>
+          {tab === 'chart' && <>
+            <button type="button" className="plh-cta plh-cta--ghost" onClick={() => setExpanded(collectIds(tree))}>Expand all</button>
+            <button type="button" className="plh-cta plh-cta--ghost" onClick={() => setExpanded(new Set())}>Collapse all</button>
+          </>}
+          {tab === 'list' && (
+            <button type="button" className="plh-cta plh-cta--ghost" onClick={exportCsv} disabled={!listRows.length}>
+              <Download size={14} /> Export CSV
+            </button>
+          )}
+          <button type="button" className="plh-cta" onClick={load} disabled={loading} aria-label="Refresh" title="Refresh">
             <RefreshCw size={14} className={loading ? 'org-spin' : ''} />
           </button>
         </>}
       />
     }>
+      <StatBand cols={4}>
+        <Stat icon={Users} label="People" value={people.length} sub={hiddenCount ? `${hiddenCount} hidden from chart` : 'current employees'} loading={loading && !people.length} />
+        <Stat icon={Building2} label="Departments" value={depts.length} index={1} loading={loading && !people.length} />
+        <Stat icon={Crown} label="Department heads" value={headCount} sub="from HR › Department Heads" index={2} loading={loading && !people.length} />
+        <Stat
+          icon={UserX}
+          label="No reporting manager"
+          value={noManager.length}
+          sub={noManager.length > 1 ? 'only the top person should have none' : 'top of the chart'}
+          warn={noManager.length > 1}
+          index={3}
+          loading={loading && !people.length}
+          onClick={noManager.length ? () => { setTab('list'); setOnlyNoMgr(true); } : undefined}
+        />
+      </StatBand>
 
-      {/* Filters */}
-      <div className="org-toolbar">
-        <select className="org-select" value={filterDept} onChange={e => setFilter(e.target.value)}>
-          <option value="">All Departments</option>
-          {departments.map(d => <option key={d} value={d}>{d}</option>)}
-        </select>
-        <div className="org-legend">
-          {departments.slice(0, 6).map((d, i) => (
-            <span key={d} className="org-legend-item">
-              <span className="org-legend-dot" style={{ background: DEPT_COLORS[i % DEPT_COLORS.length] }} />
-              {d}
-            </span>
-          ))}
-        </div>
+      <div className="org-tabs" role="tablist" aria-label="Org chart views">
+        {tabs.map(t => (
+          <button key={t.id} type="button" role="tab" aria-selected={tab === t.id}
+            className={`org-tab${tab === t.id ? ' is-active' : ''}`} onClick={() => setTab(t.id)}>
+            <t.icon size={14} /> {t.label}
+          </button>
+        ))}
       </div>
 
-      {/* Manual assignment panel — HR-only, matches backend allowRoles(...HR_ROLES) */}
-      {canEdit && (
-        <div className="org-assign-panel">
-          <div className="org-assign-title"><Building2 size={14} /> Assign Reporting Manager</div>
-          <div className="org-assign-row">
-            <select className="org-select" value={selEmployee} onChange={e => setSelEmployee(e.target.value)}>
-              <option value="">Select Employee</option>
-              {employees.map(e => <option key={e.id} value={e.id}>{e.name} — {e.designation || '—'}</option>)}
-            </select>
-            <span className="org-assign-arrow">→</span>
-            <select className="org-select" value={selManager} onChange={e => setSelManager(e.target.value)}>
-              <option value="">Select Manager</option>
-              {employees.filter(e => String(e.id) !== selEmployee).map(e => (
-                <option key={e.id} value={e.id}>{e.name} — {e.designation || '—'}</option>
+      {tab !== 'manage' && (
+        <div className="org-toolbar">
+          <label className="org-search">
+            <Search size={14} aria-hidden />
+            <input
+              type="search"
+              placeholder="Find a person — name, designation, department, ID"
+              value={query}
+              onChange={e => setQuery(e.target.value)}
+              aria-label="Find a person"
+            />
+            {query && <button type="button" onClick={() => setQuery('')} aria-label="Clear search"><X size={13} /></button>}
+          </label>
+          <select className="org-select" value={dept} onChange={e => setDept(e.target.value)} aria-label="Department">
+            <option value="">All departments</option>
+            {depts.map(d => <option key={d} value={d}>{d}</option>)}
+          </select>
+          {tab === 'list' && (
+            <label className="org-check">
+              <input type="checkbox" checked={onlyNoMgr} onChange={e => setOnlyNoMgr(e.target.checked)} />
+              No reporting manager only
+            </label>
+          )}
+          {tab === 'chart' && (
+            <div className="org-legend">
+              {depts.map(d => (
+                <button type="button" key={d} className={`org-legend-item${dept === d ? ' is-on' : ''}`} onClick={() => setDept(dept === d ? '' : d)}>
+                  <span className="org-legend-dot" style={{ background: colorFor(d, depts) }} />{d}
+                </button>
               ))}
-            </select>
-            <button className="org-btn-primary" onClick={handleUpdateManager} disabled={!selEmployee || !selManager || saving}>
-              {saving ? 'Saving…' : 'Update'}
-            </button>
-          </div>
-          {saveMsg && (
-            <div className={`org-save-msg org-save-${saveMsg.type}`}>{saveMsg.text}</div>
+            </div>
           )}
         </div>
       )}
 
-      {/* Employees List */}
-      <div className="org-emp-panel">
-        <div className="org-emp-panel-header" onClick={() => setShowEmpList(v => !v)}>
-          <span className="org-emp-panel-title">
-            <List size={14} /> All Employees
-            <span className="org-emp-count">{employees.length}</span>
-          </span>
-          {showEmpList ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+      {error && tab !== 'manage' ? (
+        <div className="org-card org-state-center">
+          <AlertCircle size={28} color="var(--color-danger, #dc2626)" />
+          <p className="org-error">{error}</p>
+          <button type="button" className="pulse-btn-primary" onClick={load}>Retry</button>
         </div>
-        {showEmpList && (
-          <div className="org-emp-body">
-            <input
-              className="org-emp-search"
-              placeholder="Search by name, department or designation…"
-              value={empSearch}
-              onChange={e => setEmpSearch(e.target.value)}
-            />
-            <table className="org-emp-table">
+      ) : tab === 'chart' ? (
+        <div className="org-card org-tree-wrap">
+          {loading && !tree.length ? (
+            <div className="org-state-center"><RefreshCw size={28} className="org-spin" color="var(--color-primary, #6B3FDB)" /><p>Building hierarchy…</p></div>
+          ) : visibleTree.length === 0 ? (
+            <div className="org-state-center">
+              <Users size={40} color="#d1d5db" />
+              <p>{tree.length ? 'Nobody matches this search or department.' : 'No employees yet. Reporting lines are set on each employee record or in Manage.'}</p>
+            </div>
+          ) : (
+            <ul className="org-root">
+              {visibleTree.map(n => (
+                <OrgNode key={n.id} node={n} depth={0}
+                  ctx={{ depts, expanded, toggle, open: openPerson, highlight, meId, teamSize }} />
+              ))}
+            </ul>
+          )}
+        </div>
+      ) : tab === 'list' ? (
+        <div className="org-card org-list">
+          <div className="org-table-scroll">
+            <table className="org-table">
               <thead>
                 <tr>
-                  <th>Name</th>
-                  <th>Designation</th>
-                  <th>Department</th>
-                  <th>Reporting Manager</th>
-                  <th>Email</th>
+                  <th>Name</th><th>Designation</th><th>Department</th><th>Reporting manager</th><th className="num">Direct reports</th><th>Email</th>
                 </tr>
               </thead>
               <tbody>
-                {employees
-                  .filter(emp => {
-                    if (!empSearch) return true;
-                    const q = empSearch.toLowerCase();
-                    return (
-                      (emp.name || '').toLowerCase().includes(q) ||
-                      (emp.designation || '').toLowerCase().includes(q) ||
-                      (emp.department || '').toLowerCase().includes(q)
-                    );
-                  })
-                  .map(emp => (
-                    <tr key={emp.id} style={{ cursor: setPage ? 'pointer' : 'default' }} onClick={() => handleNodeClick(emp)} title="View profile">
-                      <td>
-                        {emp.photo
-                          ? <img src={emp.photo} alt={emp.name} className="org-emp-avatar" style={{ width: 28, height: 28, borderRadius: '50%', objectFit: 'cover', verticalAlign: 'middle', marginRight: 6 }} />
-                          : <span className="org-emp-avatar" style={{ background: deptColor(emp.department, departments) }}>{initials(emp.name)}</span>
-                        }
-                        <span style={{ color: setPage ? '#6B3FDB' : 'inherit', fontWeight: 600 }}>{emp.name}</span>
-                      </td>
-                      <td>{emp.designation || '—'}</td>
-                      <td>
-                        {emp.department ? (
-                          <span className="org-emp-dept-badge" style={{ background: deptColor(emp.department, departments) + '22', color: deptColor(emp.department, departments) }}>
-                            {emp.department}
-                          </span>
-                        ) : '—'}
-                      </td>
-                      <td>{emp.manager_name || '—'}</td>
-                      <td className="org-emp-email">{emp.email || '—'}</td>
-                    </tr>
-                  ))}
-                {employees.length === 0 && (
-                  <tr><td colSpan={5} className="org-emp-empty">No employees found</td></tr>
+                {listRows.map(p => (
+                  <tr key={p.id} {...rowOpen(() => openPerson(p))}>
+                    <td>
+                      <span className="org-cell-person">
+                        <Avatar person={p} color={colorFor(p.department, depts)} size={26} />
+                        <span>
+                          <span className="org-link">{p.name}</span>
+                          {p.heads_departments?.length > 0 && <span className="org-chip org-chip--head"><Crown size={10} /> Head</span>}
+                          {!p.show_in_chart && <span className="org-chip">Hidden</span>}
+                          <span className="org-sub">{p.employee_code}</span>
+                        </span>
+                      </span>
+                    </td>
+                    <td>{p.designation || '—'}</td>
+                    <td>{p.department || '—'}</td>
+                    <td>{p.manager_name || <span className="org-muted">None</span>}</td>
+                    <td className="num">{p.direct || '—'}</td>
+                    <td className="org-muted">{p.email || '—'}</td>
+                  </tr>
+                ))}
+                {!listRows.length && (
+                  <tr><td colSpan={6} className="org-empty">{loading ? 'Loading…' : 'Nobody matches these filters.'}</td></tr>
                 )}
               </tbody>
             </table>
           </div>
-        )}
-      </div>
+          <div className="org-foot">{listRows.length === people.length ? `${people.length} people` : `${listRows.length} of ${people.length} people`}</div>
+        </div>
+      ) : (
+        <Suspense fallback={<div className="org-card org-state-center">Loading…</div>}>
+          <OrganizationSetup embedded onSaved={load} />
+        </Suspense>
+      )}
 
-      {/* Tree */}
-      <div className="org-tree-wrap">
-        {loading && !tree.length ? (
-          <div className="org-state-center">
-            <RefreshCw size={28} className="org-spin" style={{ color: '#6366f1' }} />
-            <p>Building hierarchy…</p>
+      {opened && (
+        <RecordDialog
+          title={opened.name}
+          subtitle={[opened.designation, opened.department].filter(Boolean).join(' · ')}
+          badge={opened.heads_departments?.length ? <span className="org-chip org-chip--head"><Crown size={10} /> Head</span> : null}
+          onClose={() => setOpenId(null)}
+          fields={[
+            ['Employee ID', opened.employee_code],
+            ['Status', opened.status],
+            ['Email', opened.email],
+            ['Sub department', opened.sub_department],
+            ['Heads', opened.heads_departments?.length ? opened.heads_departments.join(', ') : null],
+            ['Team (all levels)', teamSize.get(opened.id) || null],
+          ]}
+          actions={<>
+            <button type="button" className="pulse-btn-secondary" onClick={() => showInChart(opened)}>Show in chart</button>
+            {canOpenProfile && (
+              <button type="button" className="pulse-btn-primary" onClick={() => goProfile(opened)}>
+                <ExternalLink size={13} /> Open full profile
+              </button>
+            )}
+          </>}
+        >
+          <div className="org-dlg-section">
+            <div className="org-dlg-label">Reports to</div>
+            {opened.manager_id != null && byId.get(String(opened.manager_id)) ? (
+              <PersonLine p={byId.get(String(opened.manager_id))} depts={depts} onOpen={openPerson} />
+            ) : <div className="org-muted">Nobody — top of the chart</div>}
           </div>
-        ) : error ? (
-          <div className="org-state-center">
-            <AlertCircle size={28} style={{ color: '#dc2626' }} />
-            <p style={{ color: '#dc2626' }}>{error}</p>
-            <button className="org-btn-primary" onClick={load}>Retry</button>
+          <div className="org-dlg-section">
+            <div className="org-dlg-label">Direct reports ({(directOf.get(String(opened.id)) || []).length})</div>
+            {(directOf.get(String(opened.id)) || []).length
+              ? (directOf.get(String(opened.id)) || []).map(r => <PersonLine key={r.id} p={r} depts={depts} onOpen={openPerson} />)
+              : <div className="org-muted">None</div>}
           </div>
-        ) : visibleTree.length === 0 ? (
-          <div className="org-state-center">
-            <Users size={40} style={{ color: '#d1d5db' }} />
-            <p style={{ color: '#9ca3af' }}>
-              No hierarchy found. Set a <strong>Reporting Manager</strong> on employee profiles or use the panel above.
-            </p>
-          </div>
-        ) : (
-          <ul className="org-root">
-            {visibleTree.map(node => (
-              <OrgNode
-                key={node.id}
-                node={node}
-                depth={0}
-                departments={departments}
-                expanded={expanded}
-                toggleNode={toggleNode}
-                onNodeClick={handleNodeClick}
-              />
-            ))}
-          </ul>
-        )}
-      </div>
+        </RecordDialog>
+      )}
     </PageShell>
+  );
+}
+
+function PersonLine({ p, depts, onOpen }) {
+  return (
+    <button type="button" className="org-person-line" onClick={() => onOpen(p)}>
+      <Avatar person={p} color={colorFor(p.department, depts)} size={26} />
+      <span className="org-person-line__txt">
+        <strong>{p.name}</strong>
+        <span>{[p.designation, p.department].filter(Boolean).join(' · ') || '—'}</span>
+      </span>
+      <ChevronRight size={14} />
+    </button>
   );
 }

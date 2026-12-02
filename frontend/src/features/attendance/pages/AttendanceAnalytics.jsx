@@ -18,6 +18,7 @@ const STATUS_COLORS = {
   half_day: '#7c5cf0',
   holiday:  '#8b5cf6',
   leave:    '#6366f1',
+  on_duty:  '#0ea5e9',
 };
 
 const MONTH_NAMES = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];

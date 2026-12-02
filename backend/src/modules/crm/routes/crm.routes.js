@@ -31,6 +31,7 @@ import { validate as validateRules } from '../../../services/ValidationEngineSer
 import { timelineFor, customerTimeline, TIMELINE_KEYS } from '../services/activityTimeline.service.js';
 import { captureBefore } from '../../../middlewares/captureBefore.js';
 import { toCsv } from '../../../shared/csv.js';
+import { openTravelForOpportunity } from '../../travel/travel.routes.js';
 
 const router = express.Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
@@ -2009,6 +2010,14 @@ router.post('/opportunities/:id/close', requirePermission('crm', 'edit'), closeU
       [req.params.id, cid]);
     if (!exists.rows[0]) return res.status(404).json({ error: 'Opportunity not found' });
 
+    // Open travel on the bid (27 Nov 26): not a block — the closer sees the
+    // trips / claims still open and confirms with ack_open_travel=true.
+    const openTravel = await openTravelForOpportunity(cid, req.params.id);
+    if (openTravel.count && String(b.ack_open_travel) !== 'true') {
+      return res.status(409).json({ code: 'OPEN_TRAVEL', open_travel: openTravel,
+        error: `This bid still has ${openTravel.trips.length} open trip(s) and ${openTravel.claims.length} unsettled expense claim(s). Confirm to close it anyway — the trips stay as they are; cancel them in Travel Desk if they are no longer needed.` });
+    }
+
     const fileUrl = await uploadFile(req.file.buffer, req.file.originalname, req.file.mimetype);
     const who = await callerIdentity(req, pool, cid);
     const customerName = await opportunityCustomerName(req.params.id, cid);
@@ -2020,6 +2029,18 @@ router.post('/opportunities/:id/close', requirePermission('crm', 'edit'), closeU
   } catch (error) {
     respondError(res, error);
   }
+});
+
+// GET /crm/opportunities/:id/open-travel — what the close dialog lists.
+router.get('/opportunities/:id/open-travel', requirePermission('crm', 'view'), async (req, res) => {
+  try {
+    const cid = companyOf(req);
+    const { rows: [o] } = await pool.query(
+      `SELECT id FROM opportunities WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2)`,
+      [req.params.id, cid]);
+    if (!o) return res.status(404).json({ error: 'Opportunity not found' });
+    res.json(await openTravelForOpportunity(cid, o.id));
+  } catch (error) { respondError(res, error); }
 });
 
 /**

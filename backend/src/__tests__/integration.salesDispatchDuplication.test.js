@@ -110,7 +110,7 @@ async function sweep() {
     await del(`DELETE FROM packages WHERE company_id = ANY($1)`);
     await del(`DELETE FROM pick_list_lines WHERE pick_list_id IN (SELECT id FROM pick_lists WHERE company_id = ANY($1))`);
     await del(`DELETE FROM pick_lists WHERE company_id = ANY($1)`);
-    await del(`DELETE FROM journal_entry_lines WHERE journal_entry_id IN (SELECT id FROM journal_entries WHERE company_id = ANY($1))`);
+    await del(`DELETE FROM journal_lines WHERE entry_id IN (SELECT id FROM journal_entries WHERE company_id = ANY($1))`);
     await del(`DELETE FROM journal_entries WHERE company_id = ANY($1)`);
     await del(`DELETE FROM invoice_items WHERE invoice_id IN (SELECT id FROM invoices WHERE company_id = ANY($1))`);
     await del(`DELETE FROM invoices WHERE company_id = ANY($1)`);

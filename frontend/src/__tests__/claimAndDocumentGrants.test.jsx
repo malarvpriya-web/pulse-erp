@@ -44,7 +44,9 @@ describe('Travel → Payment', () => {
     auth.grants = new Set(['expense_payments:approve']);
     render(<TravelPayment />);
     expect(await screen.findByText('EC-1')).toBeTruthy();
-    const pay = screen.getAllByRole('button', { name: /Pay$/ });
+    // Rows are clickable (role=button, 26 Nov) and their accessible name includes
+    // the text of the buttons inside them — count real <button>s only.
+    const pay = screen.getAllByRole('button', { name: /Pay$/ }).filter(b => b.tagName === 'BUTTON');
     expect(pay).toHaveLength(1);
     expect(pay[0].closest('tr').textContent).toContain('EC-1');
   });

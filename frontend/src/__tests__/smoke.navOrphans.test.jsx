@@ -56,7 +56,6 @@ vi.mock('recharts', async () => {
 import CalibrationCenter    from '../features/performance/pages/CalibrationCenter';
 import IncrementPlanning    from '../features/performance/pages/IncrementPlanning';
 import KRAManagement        from '../features/performance/pages/KRAManagement';
-import OKRManagement        from '../features/performance/pages/OKRManagement';
 import PerformanceDashboard from '../features/performance/pages/PerformanceDashboard';
 import PerformanceReports   from '../features/performance/pages/PerformanceReports';
 import PromotionPlanning    from '../features/performance/pages/PromotionPlanning';
@@ -88,7 +87,6 @@ const PAGES = [
   ['CalibrationCenter',     CalibrationCenter],
   ['IncrementPlanning',     IncrementPlanning],
   ['KRAManagement',         KRAManagement],
-  ['OKRManagement',         OKRManagement],
   ['PerformanceDashboard',  PerformanceDashboard],
   ['PerformanceReports',    PerformanceReports],
   ['PromotionPlanning',     PromotionPlanning],

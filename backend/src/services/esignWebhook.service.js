@@ -20,6 +20,17 @@ function sign(secret, body) {
 }
 
 async function deliver(webhook, event, signingId, payload) {
+  // Re-checked at delivery: the host may have been re-pointed at a private
+  // address after the hook was saved (DNS rebinding / SSRF).
+  try {
+    const { assertPublicUrl } = await import('../modules/documents/esignCore.js');
+    await assertPublicUrl(webhook.url);
+  } catch (e) {
+    await pool.query(
+      `INSERT INTO esign_webhook_deliveries (webhook_id, event, signing_id, response_status, success, error)
+       VALUES ($1,$2,$3,NULL,FALSE,$4)`, [webhook.id, event, signingId, `blocked: ${e.message}`]).catch(() => {});
+    return;
+  }
   const body = JSON.stringify(payload);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
@@ -33,6 +44,7 @@ async function deliver(webhook, event, signingId, payload) {
         'X-Pulse-Signature': sign(webhook.secret, body),
       },
       body,
+      redirect: 'manual',
       signal: controller.signal,
     });
     status = res.status;
@@ -76,7 +88,9 @@ export async function emitEsignEvent(signingId, event, extra = {}) {
     const { rows: hooks } = await pool.query(
       `SELECT * FROM esign_webhooks
         WHERE active = TRUE
-          AND (company_id = $1 OR company_id IS NULL)
+          -- Only the request's own company. A NULL-company hook used to receive
+          -- every tenant's events (audit 26 Nov 26).
+          AND company_id IS NOT DISTINCT FROM $1
           AND (events @> '["all"]'::jsonb OR events @> $2::jsonb)`,
       [signing.company_id, JSON.stringify([event])]
     );

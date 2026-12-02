@@ -106,3 +106,14 @@ td.mts-weekend { background: #f5f6f8 !important; }
 .mts-cell:focus { outline: none; border-color: var(--color-primary, #6B3FDB); box-shadow: 0 0 0 2px rgba(107, 63, 219, .15); }
 .mts-empty { background: #fff; border: 1px solid #f0f0f4; border-radius: 12px; padding: 40px 16px; text-align: center; color: var(--color-text-secondary, #6b7280); font-size: 14px; }
 .mts-note { font-size: 12px; color: var(--color-text-tertiary, #9ca3af); margin: 0; }
+
+/* Week summary strip (audit 2026-11-25) */
+.mts-summary { display: flex; flex-wrap: wrap; gap: 10px; align-items: stretch; margin: 12px 0; }
+.mts-summary-item { display: flex; flex-direction: column; gap: 2px; min-width: 130px; padding: 10px 14px;
+  background: var(--color-bg-card, #fff); border: 1px solid var(--color-border, #e5e7eb); border-radius: 10px; }
+.mts-summary-item strong { font-size: 18px; color: var(--color-text-primary, #111827); }
+.mts-summary-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .02em; color: var(--color-text-tertiary, #6b7280); }
+.mts-summary-pct { font-size: 12px; color: var(--color-primary, #6B3FDB); }
+.mts-refill { align-self: center; margin-left: auto; display: inline-flex; align-items: center; gap: 6px; padding: 7px 12px;
+  border: 1px solid var(--color-border, #e5e7eb); border-radius: 8px; background: var(--color-bg-card, #fff);
+  color: var(--color-text-secondary, #374151); font-size: 12px; font-weight: 600; cursor: pointer; }

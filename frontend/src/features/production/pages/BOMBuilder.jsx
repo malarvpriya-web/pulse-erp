@@ -5,6 +5,7 @@ import api from '@/services/api/client';
 import { useToast } from '@/context/ToastContext';
 import ConfirmDialog from '@/components/core/ConfirmDialog';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import LinkedSignatures from '@/features/documents/components/LinkedSignatures';
 
 function formatINR(n) {
   const num = parseFloat(n);
@@ -708,6 +709,11 @@ export default function BOMBuilder() {
             </div>
           ) : (
             <>
+              {/* Customer / design authority signs the BOM (owner 26 Nov 26). */}
+              <div style={{ marginBottom: 14 }}>
+                <LinkedSignatures entityType="bom" entityId={selectedBOM.id} recordLabel={`BOM ${selectedBOM.bom_number || selectedBOM.product_code || selectedBOM.id} — ${selectedBOM.product_name} v${selectedBOM.version}`}
+                  docType="BOM Approval" title="BOM sign-off (e-signature)" compact />
+              </div>
               <div style={{ background: '#fff', border: '1px solid #e9e4ff', borderRadius: 12, padding: '14px 18px', marginBottom: 14 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 10 }}>
                   <div>

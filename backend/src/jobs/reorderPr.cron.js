@@ -176,6 +176,11 @@ async function runReorderPrCheck() {
 
   for (const [companyId, suggestions] of byCompany) {
     counters.suggestions += suggestions.length;
+    // Procurement Settings → "Auto-draft purchase requests at reorder point"
+    // (migration 20261130000002). Off = suggestions wait for a human's Convert.
+    const { rows: [sw] } = await pool.query(
+      `SELECT auto_draft_reorder_prs FROM procurement_settings WHERE company_id = $1`, [companyId]).catch(() => ({ rows: [] }));
+    if (sw && sw.auto_draft_reorder_prs === false) { counters.skipped += suggestions.length; continue; }
     const requesterEmployeeId = await getRequesterEmployeeId(companyId);
     if (!requesterEmployeeId) {
       console.warn(
@@ -188,6 +193,14 @@ async function runReorderPrCheck() {
     let drafted = 0;
     for (const suggestion of suggestions) {
       try {
+        // 30 Nov 26: never draft a second requisition for an item that already
+        // has one open (draft / pending / approved). See stockAlerts.js.
+        const { rows: open } = await pool.query(
+          `SELECT 1 FROM purchase_request_items pri JOIN purchase_requests pr ON pr.id = pri.pr_id
+            WHERE pri.item_id = $1 AND pr.deleted_at IS NULL
+              AND pr.status IN ('draft','pending_approval','approved') LIMIT 1`,
+          [suggestion.item_id]);
+        if (open.length) { counters.skipped++; continue; }
         const pr = await draftPrFromSuggestion(suggestion, requesterEmployeeId, companyId || null);
         // null = already converted between this run's SELECT and now (a human
         // clicked Convert). Counted as skipped, not drafted: the notification

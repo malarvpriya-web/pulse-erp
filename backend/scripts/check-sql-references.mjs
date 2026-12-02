@@ -351,7 +351,10 @@ for (const rel of FILES) {
   // walk). The list cannot contain nested parentheses, so a non-greedy match up
   // to the first `)` is exact rather than approximate.
   const ctes = new Set([...src.matchAll(
-    /(?:WITH|,)\s+(?:RECURSIVE\s+)?([a-z_][a-z0-9_]*)\s*(?:\([^()]*\)\s*)?AS\s*\(/gi,
+    // A backtick also opens a CTE: a shared CTE kept in a constant
+    // (const HEADS_CTE = a template literal starting "heads AS (") is spliced in
+    // as WITH ${HEADS_CTE}, so WITH and the name never sit together (1 Dec 26).
+    /(?:WITH|,|`)\s+(?:RECURSIVE\s+)?([a-z_][a-z0-9_]*)\s*(?:\([^()]*\)\s*)?AS\s*\(/gi,
   )].map(m => m[1].toLowerCase()));
 
   // ── tables ──────────────────────────────────────────────────────────────
@@ -383,6 +386,8 @@ for (const rel of FILES) {
       // `IS DISTINCT FROM next.state` — a qualified COLUMN, not a relation. A
       // relation is never immediately followed by a dot.
       if (/^\./.test(after)) continue;
+      // `x IS [NOT] DISTINCT FROM employee_id` — an unqualified column (1 Dec 26).
+      if (/\bIS\s+(?:NOT\s+)?DISTINCT\s*$/i.test(before)) continue;
       // A SQL keyword can never be a relation here. This matters because
       // stripSqlNoise() blanks string literals, so `IS DISTINCT FROM 'Left'
       // LIMIT 1` collapses to `FROM      LIMIT 1` and the next token read as a

@@ -39,7 +39,7 @@ if (!process.env.DATABASE_URL) {
 const { default: pool }          = await import('../config/db.js');
 const { verifyToken }            = await import('../middlewares/auth.middleware.js');
 const { buildApp }               = await import('./helpers/testApp.js');
-const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser } = await import('./helpers/isolatedCompany.js');
+const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser, paymentApprovalOff } = await import('./helpers/isolatedCompany.js');
 const { default: claimRoutes }   = await import('../modules/travel/travel-reimbursement.routes.js');
 const { default: financeRoutes } = await import('../modules/finance/routes/finance.routes.js');
 
@@ -102,7 +102,9 @@ async function toMgmtApproved(id, claimantUser = claimant) {
 beforeAll(async () => {
   for (const id of await leftoverCompanies(pool, PREFIX)) { await sweep(id); await dropIsolatedCompany(pool, id); }
   co = await createIsolatedCompany(pool, PREFIX);
+  await paymentApprovalOff(pool, co.companyId);   // Daily Payment Request gate is tested in its own suite
   other = await createIsolatedCompany(pool, `${PREFIX}X`);
+  await paymentApprovalOff(pool, other.companyId);   // Daily Payment Request gate is tested in its own suite
   E.M = await addEmployee(co, 'EMP010');
   E.A = await addEmployee(co, 'EMP011', { manager: E.M });            // no bank details yet
   E.P = await addEmployee(co, 'EMP012', { manager: E.M, account: '123456789012', ifsc: 'HDFC0001234' });

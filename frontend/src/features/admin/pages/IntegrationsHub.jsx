@@ -3,7 +3,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   MessageCircle, Mail, Cloud, CreditCard, BookOpen, PenLine, Truck,
   Landmark, Check, AlertTriangle, Clock, X, Server, Calculator, Wallet,
-  FileCheck, Shield, Zap, LayoutDashboard,
+  Shield, Zap, LayoutDashboard,
 } from 'lucide-react';
 import api from '@/services/api/client';
 import { useToast } from '@/context/ToastContext';
@@ -138,33 +138,6 @@ const INTEGRATIONS = [
     ],
   },
 
-  // ── Documents ─────────────────────────────────────────────────────────────────
-  {
-    id: 'zoho-sign',
-    name: 'Zoho Sign',
-    Icon: FileCheck,
-    description: 'Send documents for e-signature via Zoho Sign. Track signing status, send reminders, and sync signed docs back to Pulse.',
-    category: 'Documents',
-    fields: [
-      { key: 'ZOHO_SIGN_CLIENT_ID',     label: 'Client ID',     type: 'text',     placeholder: '1000.XXXXXX' },
-      { key: 'ZOHO_SIGN_CLIENT_SECRET', label: 'Client Secret', type: 'password', placeholder: '••••••••' },
-      { key: 'ZOHO_SIGN_ACCESS_TOKEN',  label: 'Access Token',  type: 'password', placeholder: '1000.xxxxxx.yyyyyy' },
-      { key: 'ZOHO_SIGN_REFRESH_TOKEN', label: 'Refresh Token', type: 'password', placeholder: '1000.xxxxxx.zzzzzz' },
-      {
-        key: 'ZOHO_SIGN_DC',
-        label: 'Data Center',
-        type: 'select',
-        options: [
-          { value: 'IN', label: 'India (IN)' },
-          { value: 'US', label: 'United States (US)' },
-          { value: 'EU', label: 'Europe (EU)' },
-          { value: 'AU', label: 'Australia (AU)' },
-        ],
-        placeholder: 'India (IN)',
-      },
-    ],
-    managePage: 'ZohoSignIntegration',
-  },
 
   // ── Logistics ─────────────────────────────────────────────────────────────────
   {
@@ -431,10 +404,9 @@ export default function IntegrationsHub({ setPage }) {
     } catch {
       // Fallback to individual env-based endpoints
       try {
-        const [waRes, tallyRes, zohoSignRes, zohoBooksRes, sgRes, sesRes, smtpRes] = await Promise.all([
+        const [waRes, tallyRes, zohoBooksRes, sgRes, sesRes, smtpRes] = await Promise.all([
           api.get('/integrations/whatsapp/status').catch(() => null),
           api.get('/integrations/tally/sync-status').catch(() => null),
-          api.get('/integrations/zoho-sign/status').catch(() => null),
           api.get('/integrations/zoho-books/status').catch(() => null),
           api.get('/integrations/sendgrid/status').catch(() => null),
           api.get('/integrations/aws-ses/status').catch(() => null),
@@ -443,7 +415,6 @@ export default function IntegrationsHub({ setPage }) {
         setStatusMap({
           whatsapp:    { status: waRes?.data?.configured       ? 'Connected' : 'Not Configured' },
           tally:       { status: tallyRes?.data?.connected     ? 'Connected' : 'Not Configured' },
-          'zoho-sign': { status: zohoSignRes?.data?.connected  ? 'Connected' : 'Not Configured' },
           'zoho-books':{ status: zohoBooksRes?.data?.connected ? 'Connected' : 'Not Configured' },
           sendgrid:    { status: sgRes?.data?.connected        ? 'Connected' : 'Not Configured' },
           'aws-ses':   { status: sesRes?.data?.connected       ? 'Connected' : 'Not Configured' },
@@ -451,7 +422,7 @@ export default function IntegrationsHub({ setPage }) {
           razorpay:    { status: 'Not Configured' },
         });
       } catch {
-        const keys = ['whatsapp', 'razorpay', 'tally', 'zoho-sign', 'zoho-books', 'sendgrid', 'aws-ses', 'smtp'];
+        const keys = ['whatsapp', 'razorpay', 'tally', 'zoho-books', 'sendgrid', 'aws-ses', 'smtp'];
         setStatusMap(Object.fromEntries(keys.map(k => [k, { status: 'Not Configured' }])));
       }
     } finally {
@@ -484,13 +455,6 @@ export default function IntegrationsHub({ setPage }) {
       return res.data?.simulated
         ? '⚠ Running in demo mode — set RAZORPAY_KEY_ID to go live'
         : '✓ Razorpay connected';
-    }
-    if (id === 'zoho-sign') {
-      const res = await api.get('/integrations/zoho-sign/status');
-      const d = res.data;
-      return d.connected
-        ? `✓ Zoho Sign connected (${d.dc} data center) — ${d.total_requests ?? 0} requests`
-        : '✗ Zoho Sign authentication failed';
     }
     if (id === 'zoho-books') {
       const res = await api.get('/integrations/zoho-books/status');

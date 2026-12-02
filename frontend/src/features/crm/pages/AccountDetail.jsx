@@ -435,7 +435,7 @@ function TravelPanel({ accountId }) {
     <div>
       <div className="ad-panel-hd">
         <span className="ad-panel-count">
-          {d.visits.length} visit report{d.visits.length !== 1 ? 's' : ''} · {d.travel_requests.length} trip{d.travel_requests.length !== 1 ? 's' : ''} · travel cost paid {fmtRs(d.total_travel_cost)}
+          {d.visits.length} visit report{d.visits.length !== 1 ? 's' : ''} · {d.travel_requests.length} trip{d.travel_requests.length !== 1 ? 's' : ''} · actual travel cost {fmtRs(d.total_travel_cost)} (paid claims + confirmed bookings){d.estimated ? ` · ${fmtRs(d.estimated)} estimated on approved trips` : ''}
         </span>
       </div>
       {d.visits.length === 0 && d.travel_requests.length === 0 ? (
@@ -453,10 +453,10 @@ function TravelPanel({ accountId }) {
           )}
           {d.travel_requests.length > 0 && (
             <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-              <thead><tr>{['Trip', 'Type', 'Destination', 'Dates', 'Traveller', 'Estimate', 'Status'].map(h => <th key={h} style={{ ...cell, fontWeight: 600, fontSize: 12 }}>{h}</th>)}</tr></thead>
+              <thead><tr>{['Trip', 'Type', 'Destination', 'Dates', 'Traveller', 'Estimate', 'Actual', 'Status'].map(h => <th key={h} style={{ ...cell, fontWeight: 600, fontSize: 12 }}>{h}</th>)}</tr></thead>
               <tbody>{d.travel_requests.map(t => (
                 <tr key={t.id}><td style={cell}>{t.request_number}</td><td style={cell}>{t.travel_type || '—'}</td><td style={cell}>{t.destination}</td>
-                  <td style={cell}>{fmtDate(t.from_date)} → {fmtDate(t.to_date)}</td><td style={cell}>{t.employee_name}</td><td style={cell}>{fmtRs(t.budget)}</td><td style={cell}>{t.status}</td></tr>))}
+                  <td style={cell}>{fmtDate(t.from_date)} → {fmtDate(t.to_date)}</td><td style={cell}>{t.employee_name}</td><td style={cell}>{fmtRs(t.budget)}</td><td style={cell}>{fmtRs(t.actual)}</td><td style={cell}>{t.status}</td></tr>))}
               </tbody>
             </table>
           )}

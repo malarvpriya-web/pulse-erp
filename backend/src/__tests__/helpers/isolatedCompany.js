@@ -64,6 +64,9 @@ export async function dropIsolatedCompany(pool, companyId) {
   if (companyId == null) return;
   const users = `(SELECT id FROM users WHERE company_id = $1)`;
   const soft = (sql) => pool.query(sql, [companyId]).catch(() => {});
+  await soft(`DELETE FROM daily_payment_request_lines WHERE company_id = $1`);
+  await soft(`DELETE FROM daily_payment_requests WHERE company_id = $1`);
+  await soft(`DELETE FROM company_settings WHERE company_id = $1 AND module = 'daily_payment_approval'`);
   await soft(`DELETE FROM workflow_instance_steps WHERE instance_id IN (SELECT id FROM workflow_instances WHERE initiated_by IN ${users})`);
   await soft(`DELETE FROM workflow_instances WHERE initiated_by IN ${users}`);
   await soft(`DELETE FROM notifications WHERE user_id IN ${users}`);
@@ -82,4 +85,15 @@ export async function dropIsolatedCompany(pool, companyId) {
 export async function leftoverCompanies(pool, prefix) {
   const { rows } = await pool.query(`SELECT id FROM companies WHERE code LIKE $1`, [`${prefix}%`]);
   return rows.map(r => Number(r.id));
+}
+
+/**
+ * Daily Payment Request (2 Dec 26): every payment needs a super-admin-approved
+ * line unless the company switches the rule off. Suites that test OTHER payment
+ * rules (ledger, batches, payroll, travel…) call this so they keep testing
+ * those rules; integration.dailyPaymentRequest20261202.test.js tests the gate.
+ */
+export async function paymentApprovalOff(pool, companyId) {
+  await pool.query(`DELETE FROM company_settings WHERE company_id = $1 AND module = 'daily_payment_approval'`, [companyId]);
+  await pool.query(`INSERT INTO company_settings (company_id, module, settings, updated_at) VALUES ($1, 'daily_payment_approval', '{"required": false}'::jsonb, NOW())`, [companyId]);
 }

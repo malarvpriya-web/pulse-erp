@@ -9,6 +9,7 @@ import { notifyWorkflowEvent } from '../../../services/WorkflowNotificationServi
 import { requirePermission, permissionFor, rolesOf } from '../../../middlewares/auth.middleware.js';
 import { getWeek, saveWeek, onAProject, TimesheetError } from '../autoTimesheet.service.js';
 import { todayIST } from '../../payroll/payroll.service.js';
+import { utilization, weeklyReport as buildWeeklyReport, remindWeek } from '../teamReports.service.js';
 
 /*
  * Access control (LEGACY_MIS_TO_PULSE_AUDIT.md, P0 Task 3). Before this, no
@@ -220,10 +221,12 @@ router.get('/timesheets/my-timesheet', requireTenant, async (req, res) => {
 router.get('/timesheets/all', requireTenant, async (req, res) => {
   try {
     const a = await accessOf(req);
-    const { start_date, end_date, status, employee_id: qEid } = req.query;
+    const { start_date, end_date, status, employee_id: qEid, project_id, department } = req.query;
 
     const filters = { company_id: cid(req), start_date, end_date };
     if (status) filters.status = status;
+    if (toId(project_id)) filters.project_id = toId(project_id);
+    if (department) filters.department = String(department);
 
     if (a.reviewer) {
       if (qEid) filters.employee_id = qEid;
@@ -241,7 +244,11 @@ router.get('/timesheets/all', requireTenant, async (req, res) => {
 
 // Approvals — submitted entries: the whole company for admin/HR, the
 // approver's team (reporting line or project manager) for everyone else.
-router.get('/timesheets/approvals', requireTenant, requirePermission('timesheets', 'approve'), async (req, res) => {
+// Gate = requireTimesheetReviewer (defined below; hoisted): a reporting or
+// project manager without the timesheets:approve grant could already approve
+// their team's weeks (POST /approve) but this list refused them, so the
+// Approvals page was empty for exactly the people meant to use it (11-25).
+router.get('/timesheets/approvals', requireTenant, (req, res, next) => requireTimesheetReviewer(req, res, next), async (req, res) => {
   try {
     const a = await accessOf(req);
     const company_id = cid(req);
@@ -249,10 +256,10 @@ router.get('/timesheets/approvals', requireTenant, requirePermission('timesheets
     if (!a.companyWide) {
       if (!a.me) return res.json([]);
       const { rows } = await pool.query(
-        `SELECT te.*,
+        `SELECT te.*, to_char(te.work_date, 'YYYY-MM-DD') AS work_date,
             e.first_name || ' ' || COALESCE(e.last_name,'') AS employee_name,
-            e.department,
-            p.project_name
+            e.office_id, e.department,
+            p.project_name, p.project_code
          FROM timesheet_entries te
          JOIN employees e ON te.employee_id = e.id
          LEFT JOIN projects p ON te.project_id = p.id
@@ -614,7 +621,10 @@ router.post('/timesheets/approve', requireTenant, requireTimesheetReviewer, asyn
 router.post('/timesheets/reject', requireTenant, requireTimesheetReviewer, async (req, res) => {
   try {
     const a = await accessOf(req);
-    const { reason } = req.body;
+    // A reason is required: it is the only thing telling the employee what to
+    // fix (the old Approvals page sent '' — 11-25).
+    const reason = typeof req.body.reason === 'string' ? req.body.reason.trim().slice(0, 500) : '';
+    if (!reason) return res.status(400).json({ error: 'Say why the week is sent back', code: 'REASON_REQUIRED' });
     const t = await reviewTargets(req, a);
     if (t.error) return res.status(t.status).json({ error: t.error, ...(t.code ? { code: t.code } : {}) });
 
@@ -669,170 +679,36 @@ router.get('/timesheets/pending-approvals/:manager_id', requireTenant, requirePe
   }
 });
 
+// ── Utilization, Weekly Report, reminders (teamReports.service.js, 11-25) ──
+// Admin / HR see the company; any other reporter only their team (owner, 11-25).
+const reportScope = async (req) => {
+  const a = await accessOf(req);
+  return { managerId: a.companyWide ? null : (a.me ?? 0) };
+};
 router.get('/utilization', requireTenant, requireReporter, async (req, res) => {
   try {
-    const { period = 'month' } = req.query;
-    const company_id = cid(req);
-
-    const now = new Date();
-    const end_date = now.toISOString().split('T')[0];
-    let start_date;
-    if (period === 'week') {
-      const d = new Date(now); d.setDate(d.getDate() - 7);
-      start_date = d.toISOString().split('T')[0];
-    } else if (period === 'quarter') {
-      const d = new Date(now); d.setMonth(d.getMonth() - 3);
-      start_date = d.toISOString().split('T')[0];
-    } else {
-      const d = new Date(now); d.setMonth(d.getMonth() - 1);
-      start_date = d.toISOString().split('T')[0];
-    }
-
-    const { rows } = await pool.query(
-      `SELECT e.id,
-              TRIM(e.first_name || ' ' || COALESCE(e.last_name,'')) AS name,
-              COALESCE(SUM(te.hours_worked), 0)::float  AS logged_hours,
-              160                                        AS total_hours,
-              ROUND(COALESCE(SUM(te.hours_worked),0)::numeric / 160 * 100, 1)::float AS utilization_pct
-       FROM employees e
-       LEFT JOIN timesheet_entries te
-         ON te.employee_id = e.id
-         AND te.work_date BETWEEN $2 AND $3
-         AND te.deleted_at IS NULL
-       WHERE ($1::int IS NULL OR e.company_id = $1)
-         -- Employees are stored 'Active' / 'Probation' / 'Notice'; the old
-         -- case-sensitive IN matched none of them, so the report left out every
-         -- real employee (a lowercase test fixture hid it). Same three states.
-         AND LOWER(e.status) IN ('active','probation','notice')
-       GROUP BY e.id, e.first_name, e.last_name
-       ORDER BY utilization_pct DESC`,
-      [company_id ?? null, start_date, end_date]
-    ).catch(() => ({ rows: [] }));
-
-    res.json(rows.map(r => ({
-      name:            r.name || `Employee ${r.id}`,
-      logged_hours:    parseFloat(r.logged_hours)    || 0,
-      total_hours:     parseFloat(r.total_hours)     || 160,
-      utilization_pct: parseFloat(r.utilization_pct) || 0,
-    })));
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
+    const { period, from, to } = req.query;
+    res.json(await utilization(cid(req), { period, from, to, ...(await reportScope(req)) }));
+  } catch (e) { sendTsError(res, e); }
 });
 
-// ── Weekly production report (mounted at /api/timesheets/weekly-report and
-// /timesheets/weekly-report) — company-scoped ──
+// Mounted at /api/timesheets/weekly-report and /timesheets/weekly-report.
 async function weeklyReport(req, res) {
   try {
-    const { week_start } = req.query;
-    const company_id = cid(req);
-    if (!week_start) return res.status(422).json({ error: 'week_start is required (YYYY-MM-DD)' });
-
-    const weekEnd = new Date(week_start);
-    weekEnd.setDate(weekEnd.getDate() + 6);
-    const week_end = weekEnd.toISOString().split('T')[0];
-
-    const empRows = await timesheetRepository.findAll({
-      start_date: week_start,
-      end_date:   week_end,
-      ...(company_id ? { company_id } : {}),
-    });
-
-    const byEmp = {};
-    for (const row of empRows) {
-      const id = row.employee_id;
-      if (!byEmp[id]) {
-        byEmp[id] = {
-          id,
-          name:      row.employee_name || `Employee ${id}`,
-          dept:      row.department    || '—',
-          mon: 0, tue: 0, wed: 0, thu: 0, fri: 0,
-          total: 0, billable: 0,
-          submitted: null,
-          status: 'Pending',
-        };
-      }
-      const e   = byEmp[id];
-      const dow = new Date(row.work_date).getDay();
-      const hrs = parseFloat(row.hours_worked) || 0;
-      if      (dow === 1) e.mon += hrs;
-      else if (dow === 2) e.tue += hrs;
-      else if (dow === 3) e.wed += hrs;
-      else if (dow === 4) e.thu += hrs;
-      else if (dow === 5) e.fri += hrs;
-      e.total   += hrs;
-      if (row.is_billable) e.billable += hrs;
-      if (row.submitted_at && (!e.submitted || row.submitted_at > e.submitted)) {
-        e.submitted = row.submitted_at?.toISOString?.()?.split('T')[0] ?? row.submitted_at;
-      }
-      if      (row.status === 'approved') e.status = 'Approved';
-      else if (row.status === 'rejected') e.status = 'Rejected';
-    }
-
-    const employees = Object.values(byEmp).map(e => ({
-      ...e,
-      mon: +e.mon.toFixed(1), tue: +e.tue.toFixed(1), wed: +e.wed.toFixed(1),
-      thu: +e.thu.toFixed(1), fri: +e.fri.toFixed(1),
-      total: +e.total.toFixed(1), billable: +e.billable.toFixed(1),
-    }));
-
-    // Query employees table directly for missing-submission list
-    const submittedIds = [...new Set(Object.keys(byEmp).map(Number))];
-    const { rows: missingRows } = await pool.query(
-      `SELECT id,
-              TRIM(first_name || ' ' || COALESCE(last_name,'')) AS name,
-              department
-       FROM employees
-       WHERE ($1::int IS NULL OR company_id = $1)
-         AND status IN ('active','probation','notice')
-         AND id != ALL($2::int[])`,
-      [company_id ?? null, submittedIds.length ? submittedIds : [0]]
-    ).catch(() => ({ rows: [] }));
-
-    const missing = missingRows.map(r => ({
-      name: r.name || `Employee ${r.id}`,
-      dept: r.department || '—',
-      due:  week_end,
-    }));
-
-    // Project distribution
-    const byProject = {};
-    for (const r of empRows) {
-      if (!r.project_name) continue;
-      byProject[r.project_name] = (byProject[r.project_name] || 0) + (parseFloat(r.hours_worked) || 0);
-    }
-    const totalProjectHrs = Object.values(byProject).reduce((s, v) => s + v, 0);
-    const project_distribution = Object.entries(byProject)
-      .sort((a, b) => b[1] - a[1])
-      .map(([name, value]) => ({
-        name,
-        value: +value.toFixed(1),
-        pct:   totalProjectHrs > 0 ? +(value / totalProjectHrs * 100).toFixed(1) : 0,
-      }));
-
-    // Daily hours by department (Mon–Fri)
-    const DAYS       = ['mon', 'tue', 'wed', 'thu', 'fri'];
-    const DAY_LABELS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
-    const byDept     = {};
-    for (const e of employees) {
-      const dept = e.dept || 'Other';
-      if (!byDept[dept]) byDept[dept] = { mon: 0, tue: 0, wed: 0, thu: 0, fri: 0 };
-      for (const d of DAYS) byDept[dept][d] += e[d];
-    }
-    const daily_by_dept = DAY_LABELS.map((label, i) => ({
-      day: label,
-      ...Object.fromEntries(
-        Object.entries(byDept).map(([dept, v]) => [dept, +v[DAYS[i]].toFixed(1)])
-      ),
-    }));
-
-    res.json({ employees, missing, project_distribution, daily_by_dept });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
+    if (!req.query.week_start) return res.status(422).json({ error: 'week_start is required (YYYY-MM-DD)' });
+    res.json(await buildWeeklyReport(cid(req), req.query.week_start, await reportScope(req)));
+  } catch (e) { sendTsError(res, e); }
 }
 
 router.get('/weekly-report', requireTenant, requireReporter, (req, res) => weeklyReport(req, res));
+
+router.post('/timesheets/remind', requireTenant, requireReporter, async (req, res) => {
+  try {
+    const { employee_ids, week_start } = req.body || {};
+    res.json(await remindWeek(cid(req), employee_ids, week_start, await reportScope(req)));
+  } catch (e) { sendTsError(res, e); }
+});
+
 
 // ── Marketing-facing timesheet views ─────────────────────────────────────────
 // tasks has no company_id: a task belongs to the company of its project, or of

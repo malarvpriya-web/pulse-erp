@@ -41,6 +41,19 @@ const { loginUser } = await import('../auth/auth.service.js');
 const { syncPrimaryRole } = await import('../services/userRoles.js');
 const { default: router } = await import('../probation/probationReviews.routes.js');
 
+// Probation dates are relative to today (1 Dec 26). They were fixed to Nov/Dec
+// 2026, and the suite broke the day the first end date passed: an end date in
+// the past makes the reviewer due date "today + 7" instead of the end date.
+const isoDay = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const _today = new Date(); _today.setHours(0, 0, 0, 0);
+const daysAhead = (n) => { const d = new Date(_today); d.setDate(d.getDate() + n); return isoDay(d); };
+const monthEndAhead = (n) => isoDay(new Date(_today.getFullYear(), _today.getMonth() + n + 1, 0));
+const END_SOON   = daysAhead(14);     // was 2026-11-30
+const END_LATER  = daysAhead(29);     // was 2026-12-15
+const END_MONTH  = monthEndAhead(2);  // was 2026-12-31 — a month end, so +3 months is one too
+const END_EXTENDED = monthEndAhead(5);           // END_MONTH + 3 months (was 2027-03-31)
+const NEXT_CYCLE_START = (() => { const d = new Date(`${END_MONTH}T00:00:00`); d.setDate(d.getDate() + 1); return isoDay(d); })(); // was 2027-01-01
+
 const A = 999971;
 const B = 999972;
 const PW = 'Zz-PRev-Test-9!';
@@ -123,14 +136,14 @@ beforeAll(async () => {
   // Company A
   await login('head', 'department_head', A, await emp('head', A, 'mapped'));
   await mapHead(A, 'mapped', 'head');
-  await emp('prob', A, 'mapped', { status: 'Probation', end: '2026-11-30' });
-  await emp('prob2', A, 'mapped', { status: 'Probation', end: '2026-12-15' });
+  await emp('prob', A, 'mapped', { status: 'Probation', end: END_SOON });
+  await emp('prob2', A, 'mapped', { status: 'Probation', end: END_LATER });
   await emp('probNoEnd', A, 'mapped', { status: 'Probation' });
-  await emp('active', A, 'mapped', { status: 'Active', end: '2026-11-30' });
-  await emp('probUnmapped', A, 'unmapped', { status: 'Probation', end: '2026-11-30' });
-  await emp('probNoDept', A, null, { status: 'Probation', end: '2026-11-30' });
+  await emp('active', A, 'mapped', { status: 'Active', end: END_SOON });
+  await emp('probUnmapped', A, 'unmapped', { status: 'Probation', end: END_SOON });
+  await emp('probNoDept', A, null, { status: 'Probation', end: END_SOON });
   // A probationer who heads their own department
-  await login('selfHead', 'employee', A, await emp('selfHead', A, 'selfHead', { status: 'Probation', end: '2026-11-30' }));
+  await login('selfHead', 'employee', A, await emp('selfHead', A, 'selfHead', { status: 'Probation', end: END_SOON }));
   await mapHead(A, 'selfHead', 'selfHead');
   await login('other', 'employee', A, await emp('other', A, 'mapped'));
   await login('hr', 'hr', A);
@@ -140,7 +153,7 @@ beforeAll(async () => {
   // Company B
   await login('bHead', 'department_head', B, await emp('bHead', B, 'mapped'));
   await mapHead(B, 'mapped', 'bHead');
-  await emp('bProb', B, 'mapped', { status: 'Probation', end: '2026-11-30' });
+  await emp('bProb', B, 'mapped', { status: 'Probation', end: END_SOON });
   await login('hrB', 'hr', B);
   await login('noCompanyHr', 'hr', null);
 }, 90000);
@@ -199,9 +212,9 @@ describe('requesting a review', () => {
     expect(res.body).toMatchObject({ created: true, notified: 1 });
     const r = res.body.review;
     expect(r).toMatchObject({
-      employee_id: fx.emp.prob, cycle_no: 1, period_start: '2026-05-01', original_end_date: '2026-11-30',
+      employee_id: fx.emp.prob, cycle_no: 1, period_start: '2026-05-01', original_end_date: END_SOON,
       status: 'requested', reviewer_employee_id: fx.emp.head,   // resolved — the body's reviewer is ignored
-      reviewer_due_date: '2026-11-30', requested_by: 'Zz hr',
+      reviewer_due_date: END_SOON, requested_by: 'Zz hr',
     });
     fx.review = r.id;
     const notes = await notesFor('head', r.id);
@@ -380,7 +393,7 @@ describe('reviewer summary (drives the My Probation Reviews menu entry)', () => 
 describe('HR decision on a submitted review', () => {
   let today;
   const isoPlus = async (n) => (await pool.query(`SELECT (CURRENT_DATE + $1::int)::text AS d`, [n])).rows[0].d;
-  async function submitted(key, { recommendation = 'confirm', end = '2026-12-31' } = {}) {
+  async function submitted(key, { recommendation = 'confirm', end = END_MONTH } = {}) {
     await emp(key, A, 'mapped', { status: 'Probation', end, joining: '2026-07-01' });
     const req = await api.request('hr', { employee_id: fx.emp[key] });
     expect(req.status, JSON.stringify(req.body)).toBe(200);
@@ -410,7 +423,7 @@ describe('HR decision on a submitted review', () => {
   });
 
   it('refuses a review the head has not submitted yet, and bad input, changing nothing', async () => {
-    await emp('dOpen', A, 'mapped', { status: 'Probation', end: '2026-12-31' });
+    await emp('dOpen', A, 'mapped', { status: 'Probation', end: END_MONTH });
     const req = await api.request('hr', { employee_id: fx.emp.dOpen });
     const notYet = await api.decide('hr', req.body.review.id, { decision: 'confirmed' });
     expect(notYet.status).toBe(409);
@@ -447,16 +460,16 @@ describe('HR decision on a submitted review', () => {
   });
 
   it('extended → a new end date by the calendar rule; status stays Probation; the next cycle follows it', async () => {
-    const id = await submitted('dExtend', { recommendation: 'extend', end: '2026-12-31' });
+    const id = await submitted('dExtend', { recommendation: 'extend', end: END_MONTH });
     const res = await api.decide('hr', id, { decision: 'extended', extension_months: 3, notes: 'Needs more time on reporting' });
     expect(res.status, JSON.stringify(res.body)).toBe(200);
-    expect(res.body.new_end_date).toBe('2027-03-31');
-    expect(res.body.review).toMatchObject({ decision: 'extended', extension_months: 3, new_end_date: '2027-03-31' });
-    expect(await empRow(fx.emp.dExtend)).toMatchObject({ status: 'Probation', end: '2027-03-31' });
+    expect(res.body.new_end_date).toBe(END_EXTENDED);
+    expect(res.body.review).toMatchObject({ decision: 'extended', extension_months: 3, new_end_date: END_EXTENDED });
+    expect(await empRow(fx.emp.dExtend)).toMatchObject({ status: 'Probation', end: END_EXTENDED });
 
     const next = await api.request('hr', { employee_id: fx.emp.dExtend });
     expect(next.status).toBe(200);
-    expect(next.body.review).toMatchObject({ cycle_no: 2, period_start: '2027-01-01', original_end_date: '2027-03-31' });
+    expect(next.body.review).toMatchObject({ cycle_no: 2, period_start: NEXT_CYCLE_START, original_end_date: END_EXTENDED });
   });
 
   it('not confirmed → a termination exit request, clearance row and status Notice', async () => {
@@ -498,7 +511,7 @@ describe('HR cancels an open review', () => {
   const cancel = (who, id, body) => request(app).post(`/api/probation-reviews/${id}/cancel`).set(as(who)).send(body);
 
   it('needs hr:edit in the company and a reason', async () => {
-    await emp('cAuth', A, 'mapped', { status: 'Probation', end: '2026-12-31' });
+    await emp('cAuth', A, 'mapped', { status: 'Probation', end: END_MONTH });
     const id = (await api.request('hr', { employee_id: fx.emp.cAuth })).body.review.id;
     for (const who of ['head', 'manager', 'other']) expect((await cancel(who, id, { reason: 'x' })).status, who).toBe(403);
     expect((await cancel('noCompanyHr', id, { reason: 'x' })).status).toBe(403);
@@ -508,7 +521,7 @@ describe('HR cancels an open review', () => {
   });
 
   it('a waiting review: cancelled with who/why, the head told, the employee untouched, a new request allowed', async () => {
-    await emp('cReq', A, 'mapped', { status: 'Probation', end: '2026-12-31' });
+    await emp('cReq', A, 'mapped', { status: 'Probation', end: END_MONTH });
     const before = await empRow(fx.emp.cReq);
     const id = (await api.request('hr', { employee_id: fx.emp.cReq })).body.review.id;
     const res = await cancel('hr', id, { reason: 'Employee resigned' });
@@ -526,7 +539,7 @@ describe('HR cancels an open review', () => {
   });
 
   it('a submitted review can be cancelled; a decided one cannot', async () => {
-    await emp('cSub', A, 'mapped', { status: 'Probation', end: '2026-12-31' });
+    await emp('cSub', A, 'mapped', { status: 'Probation', end: END_MONTH });
     const id = (await api.request('hr', { employee_id: fx.emp.cSub })).body.review.id;
     await api.submit('head', id, GOOD);
     expect((await cancel('hr', id, { reason: 'Moved to another department' })).status).toBe(200);
@@ -539,7 +552,7 @@ describe('confirmation and extension letters', () => {
   const letter = (who, id) => request(app).get(`/api/probation-reviews/${id}/letter`).set(as(who))
     .buffer(true).parse((res, cb) => { const b = []; res.on('data', (c) => b.push(c)); res.on('end', () => cb(null, Buffer.concat(b))); });
   async function decided(key, decision, extra = {}) {
-    await emp(key, A, 'mapped', { status: 'Probation', end: '2026-12-31', joining: '2026-07-01' });
+    await emp(key, A, 'mapped', { status: 'Probation', end: END_MONTH, joining: '2026-07-01' });
     const id = (await api.request('hr', { employee_id: fx.emp[key] })).body.review.id;
     await api.submit('head', id, GOOD);
     if (decision) {
@@ -578,7 +591,7 @@ describe('Approval Center: HR decisions waiting', () => {
     const { SOURCE_BY_TYPE } = await import('../modules/approvals/approvals.sources.js');
     const src = SOURCE_BY_TYPE.probd ?? SOURCE_BY_TYPE.get?.('probd');
     expect(src).toBeTruthy();
-    await emp('aSub', A, 'mapped', { status: 'Probation', end: '2026-12-31' });
+    await emp('aSub', A, 'mapped', { status: 'Probation', end: END_MONTH });
     const id = (await api.request('hr', { employee_id: fx.emp.aSub })).body.review.id;
     const rowOf = async () => (await src.pending(A)).find((r) => r.id === `probd:${id}`);
     expect(await rowOf()).toBeUndefined();           // still with the head

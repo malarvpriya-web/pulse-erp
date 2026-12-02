@@ -96,6 +96,8 @@ beforeAll(async () => {
     const id = (await pool.query(`INSERT INTO companies (name, code) VALUES ($1, $1) RETURNING id`, [c])).rows[0].id;
     // rule changes apply at once here; the second-person review has its own tests
     await pool.query(`INSERT INTO company_settings (company_id, module, settings) VALUES ($1, 'payroll', '{"rules_two_person": false}'::jsonb)`, [id]);
+    // the Daily Payment Request gate has its own suite; here it would refuse every F&F payment
+    await pool.query(`INSERT INTO company_settings (company_id, module, settings) VALUES ($1, 'daily_payment_approval', '{"required": false}'::jsonb)`, [id]);
     return id;
   };
   company = await mk(`ZZFNFP${STAMP}`);
@@ -123,7 +125,7 @@ afterAll(async () => {
   await pool.query(`DELETE FROM tds_transactions WHERE employee_id = ANY($1::int[])`, [employees]);
   await pool.query(`DELETE FROM tds_deductees WHERE employee_id = ANY($1::int[])`, [employees]);
   await pool.query(`DELETE FROM journal_lines WHERE entry_id IN (SELECT id FROM journal_entries WHERE company_id = ANY($1::int[]))`, [ids]).catch(() => {});
-  await pool.query(`DELETE FROM journal_entry_lines WHERE journal_entry_id IN (SELECT id FROM journal_entries WHERE company_id = ANY($1::int[]))`, [ids]).catch(() => {});
+  await pool.query(`DELETE FROM journal_lines WHERE entry_id IN (SELECT id FROM journal_entries WHERE company_id = ANY($1::int[]))`, [ids]).catch(() => {});
   await pool.query(`DELETE FROM journal_entries WHERE company_id = ANY($1::int[])`, [ids]).catch(() => {});
   await pool.query(`DELETE FROM fnf_settlement_events WHERE company_id = ANY($1::int[])`, [ids]);
   await pool.query(`DELETE FROM fnf_settlements WHERE company_id = ANY($1::int[])`, [ids]);
@@ -140,6 +142,7 @@ afterAll(async () => {
   await pool.query(`DELETE FROM audit_logs WHERE user_id IN (SELECT id FROM users WHERE email LIKE $1)`, [`zz.fnfpay.%.${STAMP}@example.com`]);
   await pool.query(`DELETE FROM access_denials WHERE user_id IN (SELECT id FROM users WHERE email LIKE $1)`, [`zz.fnfpay.%.${STAMP}@example.com`]);
   await pool.query(`DELETE FROM users WHERE email LIKE $1`, [`zz.fnfpay.%.${STAMP}@example.com`]);
+  await pool.query(`DELETE FROM company_settings WHERE company_id = ANY($1::int[])`, [ids]);
   await pool.query(`DELETE FROM companies WHERE id = ANY($1::int[])`, [ids]);
 }, 60000);
 

@@ -857,16 +857,6 @@ const INTEGRATIONS = [
     ],
   },
   {
-    key: 'zoho_sign',
-    emoji: '✍️',
-    name: 'ZohoSign',
-    desc: 'Digital signatures for offer letters, contracts, and NDAs.',
-    fields: [
-      { key: 'client_id',     label: 'Client ID',     type: 'text',     placeholder: 'Zoho OAuth client ID' },
-      { key: 'client_secret', label: 'Client Secret', type: 'password', placeholder: 'Client secret' },
-    ],
-  },
-  {
     key: 'aws_s3',
     emoji: '☁️',
     name: 'AWS S3',
@@ -1099,7 +1089,6 @@ function defaultStepData() {
       sendgrid:  { api_key: '',     from_email: '',                    configured: false },
       razorpay:  { key_id: '',      key_secret: '',                    configured: false },
       tally:     { host: '',        port: '', company: '',             configured: false },
-      zoho_sign: { client_id: '',   client_secret: '',                 configured: false },
       aws_s3:    { access_key: '',  secret_key: '', bucket: '', region: '', configured: false },
     },
   };
@@ -1147,7 +1136,6 @@ export default function SetupWizard({ setPage: setPageProp, embedded = false }) 
             sendgrid:  { ...prev.integrations.sendgrid,  ...(data.sendgrid  || {}), configured: !!(data.sendgrid?.api_key)  },
             razorpay:  { ...prev.integrations.razorpay,  ...(data.razorpay  || {}), configured: !!(data.razorpay?.key_id)   },
             tally:     { ...prev.integrations.tally,     ...(data.tally     || {}), configured: !!(data.tally?.host)        },
-            zoho_sign: { ...prev.integrations.zoho_sign, ...(data.zoho_sign || {}), configured: !!(data.zoho_sign?.client_id) },
             aws_s3:    { ...prev.integrations.aws_s3,    ...(data.aws_s3    || {}), configured: !!(data.aws_s3?.access_key) },
           },
         }));

@@ -55,7 +55,27 @@ export async function checkAndCreateAlerts(itemId, warehouseId) {
        LIMIT 1`,
       [itemId, warehouseId]
     );
-    if (!existingSuggestion.rows.length) {
+    // 30 Nov 26 audit: the check above only stops a second PENDING suggestion.
+    // Once the reorder cron converted one into a draft requisition, the next
+    // stock movement saw no pending suggestion, raised a new one, and the cron
+    // drafted ANOTHER requisition — 26 open drafts for ITM-001 alone. Stock
+    // that is already on order (an open requisition or an undelivered order
+    // line) is not a new shortage.
+    const onOrder = existingSuggestion.rows.length ? { rows: [] } : await pool.query(
+      `SELECT 1 FROM purchase_request_items pri
+         JOIN purchase_requests pr ON pr.id = pri.pr_id
+        WHERE pri.item_id = $1 AND pr.deleted_at IS NULL
+          AND pr.status IN ('draft','pending_approval','approved')
+       UNION ALL
+       SELECT 1 FROM purchase_order_items poi
+         JOIN purchase_orders po ON po.id = poi.po_id
+        WHERE poi.item_id = $1 AND po.deleted_at IS NULL
+          AND po.status IN ('draft','approved','sent','partial')
+          AND COALESCE(poi.received_quantity, poi.received_qty, 0) < poi.quantity
+       LIMIT 1`,
+      [itemId]
+    );
+    if (!existingSuggestion.rows.length && !onOrder.rows.length) {
       // Was `max(reorderLevel*2 - stock, minOrderQty, reorderLevel)` — a third
       // independent reinvention of the order quantity, owing nothing to demand,
       // ordering cost or holding cost while inventory_items.eoq sat unread.

@@ -128,12 +128,12 @@ describe('GSTModule — JSON button', () => {
   });
 
   it('renders the JSON button', async () => {
-    render(<GSTModule />);
+    render(<MemoryRouter><GSTModule /></MemoryRouter>);
     await waitFor(() => expect(screen.getByText('JSON')).toBeDefined());
   });
 
   it('JSON button is enabled after data loads', async () => {
-    render(<GSTModule />);
+    render(<MemoryRouter><GSTModule /></MemoryRouter>);
     await waitFor(() => {
       const btn = screen.getByText('JSON').closest('button');
       expect(btn.disabled).toBe(false);
@@ -153,7 +153,7 @@ describe('GSTModule — JSON button', () => {
       return el;
     });
 
-    render(<GSTModule />);
+    render(<MemoryRouter><GSTModule /></MemoryRouter>);
     await waitFor(() => screen.getByText('JSON'));
     fireEvent.click(screen.getByText('JSON'));
 

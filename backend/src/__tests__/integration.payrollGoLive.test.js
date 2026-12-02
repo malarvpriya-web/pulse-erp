@@ -21,7 +21,7 @@ if (!process.env.DATABASE_URL) {
 const { default: pool }           = await import('../config/db.js');
 const { verifyToken }             = await import('../middlewares/auth.middleware.js');
 const { buildApp }                = await import('./helpers/testApp.js');
-const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser } = await import('./helpers/isolatedCompany.js');
+const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser, paymentApprovalOff } = await import('./helpers/isolatedCompany.js');
 const { default: payrollRoutes }  = await import('../modules/payroll/payroll.routes.js');
 const { default: settingsRoutes } = await import('../modules/admin/settings-status.routes.js');
 const { default: tdsRoutes }      = await import('../modules/finance/tds.routes.js');
@@ -78,6 +78,7 @@ const runOf = async (id, m) => (await pool.query('SELECT * FROM payroll_runs WHE
 beforeAll(async () => {
   for (const id of await leftoverCompanies(pool, PREFIX)) { await sweep(id); await dropIsolatedCompany(pool, id); }
   co = await createIsolatedCompany(pool, PREFIX);
+  await paymentApprovalOff(pool, co.companyId);   // Daily Payment Request gate is tested in its own suite
   checker = await addUser(pool, co);
   payer = await addUser(pool, co, { label: 'payer', roleCode: 'finance_manager' });
   hr = await addUser(pool, co, { label: 'hr', roleCode: 'hr_manager' });

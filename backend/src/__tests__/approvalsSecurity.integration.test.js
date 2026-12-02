@@ -81,6 +81,7 @@ async function cleanup() {
                       WHERE (module = 'travel' AND entity_id IN (${travel})) OR (module = 'leaves' AND entity_id IN (${leaves})))`, [c]);
   await pool.query(`DELETE FROM workflow_instances WHERE (module = 'travel' AND entity_id IN (${travel}))
                       OR (module = 'leaves' AND entity_id IN (${leaves}))`, [c]);
+  await pool.query(`DELETE FROM travel_budgets WHERE company_id = ANY($1::int[])`, [c]);
   await pool.query(`DELETE FROM travel_bookings WHERE company_id = ANY($1::int[])`, [c]);
   await pool.query(`DELETE FROM travel_requests WHERE company_id = ANY($1::int[])`, [c]);
   await pool.query(`DELETE FROM engineering_change_events WHERE engineering_change_id IN (${ecns})`, [c]);
@@ -129,7 +130,29 @@ async function person(key, role, cid, managerKey = null) {
 
 let leaveType;
 let leaveSeq = 0;
-const LEAVE_DATES = ['2026-12-14', '2026-12-15', '2026-12-16', '2026-12-17', '2026-12-18', '2026-12-21', '2026-12-22', '2026-12-23'];
+// Dates are relative to today (1 Dec 26): they used to be fixed to Dec 2026,
+// and the suite started failing the day the trip's start date arrived (a trip
+// that has started cannot be cancelled; back-dated leave is refused).
+const isoDay = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const NATIONAL_HOLIDAYS = new Set(['01-01', '01-26', '08-15', '10-02', '12-25']);
+/** `count` weekdays from the first Monday at least `minDaysAhead` days out, skipping national holidays. */
+function futureWeekdays(minDaysAhead, count) {
+  const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() + minDaysAhead);
+  while (d.getDay() !== 1) d.setDate(d.getDate() + 1);
+  const out = [];
+  while (out.length < count) {
+    const md = isoDay(d).slice(5);
+    if (d.getDay() >= 1 && d.getDay() <= 5 && !NATIONAL_HOLIDAYS.has(md)) out.push(isoDay(d));
+    d.setDate(d.getDate() + 1);
+  }
+  return out;
+}
+const LEAVE_DATES = futureWeekdays(21, 8);
+// A two-day trip on a Tuesday–Wednesday at least a week ahead, and the
+// financial year it falls in (travel budgets are set per FY).
+const [, TRIP_FROM, TRIP_TO] = futureWeekdays(7, 3);
+const TRIP_FY_START = Number(TRIP_FROM.slice(5, 7)) >= 4 ? Number(TRIP_FROM.slice(0, 4)) : Number(TRIP_FROM.slice(0, 4)) - 1;
+const FY_FROM = `${TRIP_FY_START}-04-01`, FY_TO = `${TRIP_FY_START + 1}-03-31`;
 async function applyLeave() {
   const date = LEAVE_DATES[leaveSeq++];
   const res = await api('req', 'post', '/leaves/apply', {
@@ -276,7 +299,7 @@ describe('Leave — delegation and cancellation', () => {
 // ── Travel ───────────────────────────────────────────────────────────────────
 const raiseTravel = async (dest) => {
   const r = await api('req', 'post', '/travel/requests', {
-    destination: dest, purpose: 'Zz', travel_type: 'Sales Visit', from_date: '2026-12-01', to_date: '2026-12-02', budget: 4500.5, mode: 'Train',
+    destination: dest, purpose: 'Zz', travel_type: 'Internal Meeting', trip_for: 'internal', from_date: TRIP_FROM, to_date: TRIP_TO, budget: 4500.5, mode: 'Train',
   });
   expect(r.status).toBe(201);
   return r.body.id;
@@ -346,6 +369,56 @@ describe('Travel — status route', () => {
     expect(Number(sla.sla_hours)).toBe(72);
     const row = (await api('mgr', 'get', '/approvals/pending')).body.find((r) => r.id === `travel:${id4}`);
     expect(row).toMatchObject({ sla_hours: 72, sla_source: 'configured', can_act: true });
+  });
+});
+
+// 27 Nov 26: tour days reach attendance; travel budgets warn / block approval.
+describe('Travel — tour attendance and budgets', () => {
+  it('approving a trip marks its working days On Duty (tour); cancelling removes only those rows', async () => {
+    const id = await raiseTravel('Hosur');
+    const r = await api('mgr', 'put', `/travel/requests/${id}/status`, { status: 'Approved' });
+    expect(r.status).toBe(200);
+    const marked = await pool.query(
+      `SELECT attendance_date::text d, status, work_mode, source FROM attendance_records
+        WHERE employee_id = $1 AND source = 'travel_sync' AND attendance_date BETWEEN $2::date AND $3::date`, [fx.emp.req, TRIP_FROM, TRIP_TO]);
+    expect(marked.rows.length).toBe(r.body.tour_days_marked);
+    for (const row of marked.rows) expect(row).toMatchObject({ status: 'on_duty', work_mode: 'tour' });
+    expect((await api('req', 'post', `/travel/requests/${id}/cancel`, { reason: 'Plans changed' })).status).toBe(200);
+    // Earlier tests approved other trips on the same dates: those days stay
+    // On Duty under THAT trip — none may still name the cancelled one.
+    const trip = await one('SELECT request_number FROM travel_requests WHERE id = $1', [id]);
+    const left = await pool.query(`SELECT remarks FROM attendance_records WHERE employee_id = $1 AND source = 'travel_sync'
+                                     AND attendance_date BETWEEN $2::date AND $3::date`, [fx.emp.req, TRIP_FROM, TRIP_TO]);
+    for (const row of left.rows) expect(row.remarks).not.toContain(trip.request_number);
+    const others = await one(`SELECT COUNT(*)::int n FROM travel_requests WHERE employee_id = $1 AND id <> $2 AND status = 'Approved'
+                               AND from_date <= $4::date AND to_date >= $3::date`, [fx.emp.req, id, TRIP_FROM, TRIP_TO]);
+    if (!others.n) expect(left.rows.length).toBe(0);
+  });
+
+  it('a blocking budget refuses an approval that would take it over 100 %; budget-impact explains why', async () => {
+    const { rows: [b] } = await pool.query(
+      `INSERT INTO travel_budgets (company_id, scope_type, period_from, period_to, amount, alert_pct, block_over)
+       VALUES ($1, 'company', $2::date, $3::date, 1000, 80, TRUE) RETURNING id`, [A, FY_FROM, FY_TO]);
+    const id = await raiseTravel('Salem');
+    const impact = await api('mgr', 'get', `/travel/requests/${id}/budget-impact`);
+    expect(impact.status).toBe(200);
+    expect(impact.body.find((x) => x.budget_id === b.id)).toMatchObject({ over: true, block_over: true });
+    const r = await api('mgr', 'put', `/travel/requests/${id}/status`, { status: 'Approved' });
+    expect(r.status).toBe(409);
+    expect(r.body.code).toBe('TRAVEL_BUDGET_EXCEEDED');
+    expect(await travelStatus(id)).toBe('Pending');
+    // Another company's budget never applies.
+    expect((await api('mgrB', 'get', `/travel/requests/${id}/budget-impact`)).status).toBe(404);
+    // Not blocking any more → approves, with the warning in the response.
+    await pool.query('UPDATE travel_budgets SET block_over = FALSE WHERE id = $1', [b.id]);
+    const ok = await api('mgr', 'put', `/travel/requests/${id}/status`, { status: 'Approved' });
+    expect(ok.status).toBe(200);
+    expect(ok.body.budget_impact.find((x) => x.budget_id === b.id)).toMatchObject({ over: true });
+    await pool.query('DELETE FROM travel_budgets WHERE id = $1', [b.id]);
+  });
+
+  it('only Finance / admin edit budgets', async () => {
+    expect((await api('mgr', 'post', '/travel/budgets', { scope_type: 'company', period_from: FY_FROM, period_to: FY_TO, amount: 5000 })).status).toBe(403);
   });
 });
 

@@ -33,16 +33,25 @@ function ensureDir() {
 /** Resolve a DB-relative path ("esign/xyz.pdf") to an absolute disk path. */
 export function absPath(relPath) {
   if (!relPath) return null;
-  // Stored relative to backend/uploads
-  return path.resolve(ESIGN_DIR, '..', relPath);
+  // Stored relative to backend/uploads — and must stay inside it.
+  const root = path.resolve(ESIGN_DIR, '..');
+  const abs = path.resolve(root, relPath);
+  return abs.startsWith(root + path.sep) ? abs : null;
 }
 
-/** Persist a buffer to backend/uploads/esign and return { relPath, absPath }. */
-export function saveBuffer(buffer, ext = 'pdf') {
-  ensureDir();
-  const name    = `${crypto.randomBytes(16).toString('hex')}.${ext}`;
-  const rel     = path.posix.join('esign', name);
-  const abs     = path.join(ESIGN_DIR, name);
+/**
+ * Persist a buffer under backend/uploads/<dir> (default esign; the Document
+ * Vault uses 'vault') and return { relPath, absPath }. These folders are not
+ * served statically — files are streamed through authorised routes only.
+ */
+export function saveBuffer(buffer, ext = 'pdf', dir = 'esign') {
+  const safeDir = /^[a-z0-9_-]+$/i.test(dir) ? dir : 'esign';
+  const base = path.resolve(ESIGN_DIR, '..', safeDir);
+  if (!fs.existsSync(base)) fs.mkdirSync(base, { recursive: true });
+  const cleanExt = String(ext || 'bin').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8) || 'bin';
+  const name    = `${crypto.randomBytes(16).toString('hex')}.${cleanExt}`;
+  const rel     = path.posix.join(safeDir, name);
+  const abs     = path.join(base, name);
   fs.writeFileSync(abs, buffer);
   return { relPath: rel, absPath: abs };
 }

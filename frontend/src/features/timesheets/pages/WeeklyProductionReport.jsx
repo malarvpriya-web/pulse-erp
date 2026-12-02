@@ -1,383 +1,217 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
-import {
-  ChevronLeft, ChevronRight, Download, FileText, Bell, Clock, Users,
-  TrendingUp, CheckSquare, BarChart3,
-} from 'lucide-react';
-import {
-  BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Legend,
-  PieChart, Pie, Cell,
-} from 'recharts';
-import api from '@/services/api/client';
-import './WeeklyProductionReport.css';
-import { PageHero, PageShell } from '@/components/pulse-ui';
-
-// Chart data is loaded from the API — no hardcoded fallbacks.
-// Empty arrays produce "No data" states in the charts below.
-
-const PIE_COLORS = ['#6366f1', '#10b981', '#7c5cf0', '#3b82f6', '#8b5cf6'];
-
-const DEPT_COLORS = {
-  Engineering: '#6366f1',
-  HR:          '#7c5cf0',
-  Finance:     '#10b981',
-  Sales:       '#3b82f6',
-  Product:     '#8b5cf6',
-  Marketing:   '#ef4444',
-};
-
-const STATUS_STYLE = {
-  Approved: { bg:'#dcfce7', color:'#15803d' },
-  Pending:  { bg:'#ede9fe', color:'#5b21b6' },
-  Rejected: { bg:'#fee2e2', color:'#dc2626' },
-};
-
-function hrsColor(h) {
-  if (!h) return { background: '#f3f4f6', color: '#d1d5db' };
-  if (h > 9)  return { background: '#dbeafe', color: '#1e40af' };
-  if (h >= 8) return { background: '#dcfce7', color: '#15803d' };
-  if (h >= 5) return { background: '#d1fae5', color: '#065f46' };
-  if (h >= 1) return { background: '#ede9fe', color: '#5b21b6' };
-  return { background: '#f3f4f6', color: '#d1d5db' };
-}
-
-const getWeekDates = (offset = 0) => {
-  const today = new Date();
-  const day   = today.getDay();
-  const mon   = new Date(today);
-  mon.setDate(today.getDate() - (day === 0 ? 6 : day - 1) + offset * 7);
-  return Array.from({ length: 7 }, (_, i) => {
-    const d = new Date(mon);
-    d.setDate(mon.getDate() + i);
-    return d;
-  });
-};
-
-const fmtWeekLabel = (dates) => {
-  const s = dates[0].toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' });
-  const e = dates[6].toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' });
-  return `${s} – ${e}`;
-};
-
 /**
- * @param {Function} setPage - navigate to another page key
+ * Weekly Report — one week, everyone who should book time (audit 2026-11-25;
+ * server: teamReports.service.js).
+ *
+ * Fixed: the "not submitted" list was always empty (a case-sensitive status
+ * filter), Saturday/Sunday hours were dropped from the day columns, drafts and
+ * submitted weeks both read "Pending", the department chart only knew six
+ * hard-coded names, "Send Reminder" sent nothing (a timer and a toast), and the
+ * week began on the UTC date (a day early in IST before 05:30).
  */
-export default function WeeklyProductionReport({ setPage: _setPage }) {
-  const [weekOffset, setWeekOffset] = useState(0);
-  const [employees,  setEmployees]  = useState([]);
-  const [missing,    setMissing]    = useState([]);
-  const [projDist,   setProjDist]   = useState([]);
-  const [dailyDept,  setDailyDept]  = useState([]);
-  const [loading,    setLoading]    = useState(false);
-  const [error,      setError]      = useState(null);
-  const [toast,      setToast]      = useState(null);
-  const [reminding,  setReminding]  = useState({});
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { ChevronLeft, ChevronRight, Download, Printer, Bell, Clock, Users, CheckSquare, Wallet, RefreshCw } from 'lucide-react';
+import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Legend, PieChart, Pie, Cell } from 'recharts';
+import api from '@/services/api/client';
+import { useToast } from '@/context/ToastContext';
+import { PageHero, PageShell, StatBand, Stat } from '@/components/pulse-ui';
+import { fmtDate, formatDateTime } from '@/utils/dateFormatter';
+import { StatusBadge, fmtHrs, addDays, mondayOf, weekLabel, downloadCsv, HowItWorks } from '../tsShared';
 
-  const isMounted = useRef(true);
-  useEffect(() => {
-    isMounted.current = true;
-    return () => { isMounted.current = false; };
-  }, []);
+const PALETTE = ['#6B3FDB', '#10b981', '#f59e0b', '#3b82f6', '#ef4444', '#8b5cf6', '#14b8a6', '#ec4899'];
+const DAYS = [['mon', 'Mon'], ['tue', 'Tue'], ['wed', 'Wed'], ['thu', 'Thu'], ['fri', 'Fri'], ['sat', 'Sat'], ['sun', 'Sun']];
 
-  const weekDates = getWeekDates(weekOffset);
-  const weekStart = weekDates[0].toISOString().split('T')[0];
-
-  const showToast = (msg, type = 'success') => {
-    setToast({ msg, type });
-    setTimeout(() => setToast(null), 3000);
-  };
+export default function WeeklyProductionReport() {
+  const toast = useToast();
+  const thisMonday = mondayOf();
+  const [week, setWeek] = useState(thisMonday);
+  const [dept, setDept] = useState('');
+  const [status, setStatus] = useState('');
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+  const [sending, setSending] = useState({});
 
   const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    const [res] = await Promise.allSettled([
-      api.get('/timesheets/weekly-report', { params: { week_start: weekStart } }),
-    ]);
-    if (!isMounted.current) return;
-
-    if (res.status === 'rejected') {
-      setError(true);
-      setEmployees([]);
-      setMissing([]);
-      setProjDist([]);
-      setDailyDept([]);
-    } else {
-      const d = res.value.data || {};
-      // Always use real API data — even empty arrays are valid states
-      setEmployees(Array.isArray(d.employees) ? d.employees : []);
-      setMissing(Array.isArray(d.missing) ? d.missing : []);
-      // Charts: use API data only — never fall back to hardcoded static arrays
-      setProjDist(Array.isArray(d.project_distribution) ? d.project_distribution : []);
-      setDailyDept(Array.isArray(d.daily_by_dept) ? d.daily_by_dept : []);
-    }
-    setLoading(false);
-  }, [weekStart]);
-
+    setLoading(true); setError(null);
+    try {
+      const r = await api.get('/timesheets/weekly-report', { params: { week_start: week } });
+      setData(r.data || null);
+    } catch (e) {
+      setData(null); setError(e.response?.data?.error || 'Could not load the weekly report');
+    } finally { setLoading(false); }
+  }, [week]);
   useEffect(() => { load(); }, [load]);
 
-  // KPIs
-  const totalHrs    = employees.reduce((s, e) => s + (e.total || 0), 0);
-  const billableHrs = employees.reduce((s, e) => s + (e.billable || 0), 0);
-  const billPct     = totalHrs > 0 ? ((billableHrs / totalHrs) * 100).toFixed(1) : 0;
-  const avgHrs      = employees.length ? (totalHrs / employees.length).toFixed(1) : 0;
-  const onTime      = employees.filter(e => e.submitted).length;
+  const employees = useMemo(() => (data?.employees || [])
+    .filter(e => (!dept || e.dept === dept) && (!status || e.status_code === status)), [data, dept, status]);
+  const missing = (data?.missing || []).filter(m => !dept || m.dept === dept);
+  const counted = employees.filter(e => e.status_code !== 'rejected');
+  const total = counted.reduce((s, e) => s + e.total, 0);
+  const billable = counted.reduce((s, e) => s + e.billable, 0);
+  const done = (data?.employees || []).filter(e => ['submitted', 'approved', 'part_approved'].includes(e.status_code)).length;
+  const showWeekend = employees.some(e => e.sat || e.sun);
+  const days = showWeekend ? DAYS : DAYS.slice(0, 6);
 
-  // Column totals
-  const DAYS_SHORT = ['mon','tue','wed','thu','fri'];
-  const colTotals  = DAYS_SHORT.reduce((acc, d) => ({
-    ...acc,
-    [d]: employees.reduce((s, e) => s + (e[d] || 0), 0),
-  }), {});
-
-  const depts = Object.keys(DEPT_COLORS);
-
-  const exportCSV = () => {
-    const headers = ['Employee','Dept','Mon','Tue','Wed','Thu','Fri','Total','Billable','Submitted','Status'];
-    const rows = employees.map(e =>
-      [e.name, e.dept, e.mon, e.tue, e.wed, e.thu, e.fri, e.total, e.billable, e.submitted, e.status].join(',')
-    );
-    const csv = [headers.join(','), ...rows].join('\n');
-    const blob = new Blob([csv], { type: 'text/csv' });
-    const url  = URL.createObjectURL(blob);
-    const a    = document.createElement('a');
-    a.href = url; a.download = `weekly-report-${weekStart}.csv`; a.click();
-    URL.revokeObjectURL(url);
-    showToast('Report exported as CSV');
+  const remind = async (list) => {
+    const ids = list.map(m => m.id);
+    setSending(s => ({ ...s, ...Object.fromEntries(ids.map(i => [i, true])) }));
+    try {
+      const r = await api.post('/timesheets/timesheets/remind', { employee_ids: ids, week_start: week });
+      const { sent, no_login } = r.data || {};
+      toast.success(`Reminder sent to ${sent} ${sent === 1 ? 'person' : 'people'}${no_login ? ` · ${no_login} without a login` : ''}`);
+    } catch (e) {
+      toast.error(e.response?.data?.error || 'Could not send the reminder');
+    } finally {
+      setSending(s => ({ ...s, ...Object.fromEntries(ids.map(i => [i, false])) }));
+    }
   };
 
-  const sendReminder = (name) => {
-    setReminding(prev => ({ ...prev, [name]: true }));
-    setTimeout(() => {
-      setReminding(prev => ({ ...prev, [name]: false }));
-      showToast(`Reminder sent to ${name}`);
-    }, 800);
-  };
+  const exportCsv = () => downloadCsv(`weekly-report-${week}.csv`,
+    ['Employee', 'Emp ID', 'Department', ...days.map(d => d[1]), 'Total', 'Billable', 'Status', 'Submitted'],
+    employees.map(e => [e.name, e.office_id, e.dept, ...days.map(([k]) => e[k]), e.total, e.billable, e.status, e.submitted || '']));
 
   return (
     <PageShell dock={
-      <PageHero
-        icon={BarChart3}
-        eyebrow="Timesheets"
-        title="Weekly Production Report"
+      <PageHero icon={Clock} eyebrow="Timesheets" title="Weekly Report" subtitle={`Week of ${weekLabel(week)}`}
         actions={<>
-          <button className="plh-cta plh-cta--ghost" onClick={() => setWeekOffset(o => o - 1)}>
-              <ChevronLeft size={14} />
-            </button>
-          <button className="plh-cta plh-cta--ghost" disabled={weekOffset>= 0}
-              onClick={() => setWeekOffset(o => o + 1)}>
-              <ChevronRight size={14} />
-            </button>
-          <button className="plh-cta plh-cta--ghost" onClick={exportCSV}>
-            <Download size={14} /> Export CSV
-          </button>
-          <button className="plh-cta" onClick={() => window.print()}>
-            <FileText size={14} /> Download PDF
-          </button>
-        </>}
-      />
+          <span className="plh-group">
+            <button className="plh-cta plh-cta--icon" title="Previous week" onClick={() => setWeek(w => addDays(w, -7))}><ChevronLeft size={14} /></button>
+            <button className="plh-cta" onClick={() => setWeek(thisMonday)} disabled={week === thisMonday}>This week</button>
+            <button className="plh-cta plh-cta--icon" title="Next week" disabled={week >= thisMonday} onClick={() => setWeek(w => addDays(w, 7))}><ChevronRight size={14} /></button>
+          </span>
+          <button className="plh-cta plh-cta--ghost plh-cta--icon" onClick={load} title="Refresh"><RefreshCw size={14} /></button>
+          <button className="plh-cta plh-cta--ghost" onClick={exportCsv} disabled={!employees.length}><Download size={13} /> CSV</button>
+          <button className="plh-cta plh-cta--ghost" onClick={() => window.print()}><Printer size={13} /> Print</button>
+        </>} />
     }>
-      {toast && (
-        <div style={{ position:'fixed', bottom:24, right:24, zIndex:9999, background: toast.type==='error'?'#ef4444':'#10b981', color:'#fff', padding:'10px 18px', borderRadius:8, fontSize:14, boxShadow:'0 4px 12px rgba(0,0,0,.15)' }}>
-          {toast.msg}
-        </div>
-      )}
-      {error && (
-        <div style={{ background: 'var(--color-background-danger, #fee2e2)', color: 'var(--color-text-danger, #dc2626)', borderRadius: 'var(--border-radius-md, 8px)', padding: '10px 14px', marginBottom: '16px', fontSize: '13px', display: 'flex', alignItems: 'center', gap: 12 }}>
-          Failed to load weekly report. Please try again.
-          <button onClick={load} style={{ background: 'none', border: '1px solid currentColor', borderRadius: 5, padding: '3px 10px', cursor: 'pointer', color: 'inherit', fontSize: 12 }}>Retry</button>
-        </div>
-      )}
-      {loading && (
-        <div style={{ background: '#f3f4f6', borderRadius: '8px', padding: '20px', textAlign: 'center', color: '#6b7280', fontSize: '13px', marginBottom: '16px' }}>Loading…</div>
-      )}
+      <HowItWorks>
+        Everyone on a project this week and what they booked, day by day. A week nobody submits is
+        submitted automatically on {data?.due_on ? fmtDate(data.due_on) : 'the next Monday'} (unless switched off in Settings).
+        Use <strong>Remind</strong> to nudge people whose week is not in yet.
+        Managers see their own team; admin and HR see everyone.
+      </HowItWorks>
 
-
-      {/* KPI Row */}
-      <div className="wpr-kpi-row">
-        <div className="wpr-kpi-card">
-          <div className="wpr-kpi-icon" style={{ background:'#ede9fe', color:'#6B3FDB' }}><Clock size={18} /></div>
-          <div>
-            <div className="wpr-kpi-num">{totalHrs.toFixed(1)} hrs</div>
-            <div className="wpr-kpi-lbl">Total Hours Logged</div>
-          </div>
-        </div>
-        <div className="wpr-kpi-card">
-          <div className="wpr-kpi-icon" style={{ background:'#dcfce7', color:'#15803d' }}><TrendingUp size={18} /></div>
-          <div>
-            <div className="wpr-kpi-num">{billableHrs.toFixed(1)} hrs <span style={{ fontSize:13, fontWeight:500, color:'#6b7280' }}>({billPct}%)</span></div>
-            <div className="wpr-kpi-lbl">Billable Hours</div>
-          </div>
-        </div>
-        <div className="wpr-kpi-card">
-          <div className="wpr-kpi-icon" style={{ background:'#dbeafe', color:'#1d4ed8' }}><Users size={18} /></div>
-          <div>
-            <div className="wpr-kpi-num">{avgHrs} hrs</div>
-            <div className="wpr-kpi-lbl">Avg Hours / Person</div>
-          </div>
-        </div>
-        <div className="wpr-kpi-card">
-          <div className="wpr-kpi-icon" style={{ background:'#ede9fe', color:'#5b21b6' }}><CheckSquare size={18} /></div>
-          <div>
-            <div className="wpr-kpi-num">{onTime}/{employees.length + missing.length} employees</div>
-            <div className="wpr-kpi-lbl">On-Time Submissions</div>
-          </div>
-        </div>
+      <div className="ts-filters">
+        <label>Department
+          <select value={dept} onChange={e => setDept(e.target.value)}>
+            <option value="">All departments</option>
+            {(data?.departments || []).map(d => <option key={d} value={d}>{d}</option>)}
+          </select>
+        </label>
+        <label>Status
+          <select value={status} onChange={e => setStatus(e.target.value)}>
+            <option value="">All statuses</option>
+            <option value="not_started">Not started</option>
+            <option value="draft">Draft</option>
+            <option value="submitted">Submitted</option>
+            <option value="approved">Approved</option>
+            <option value="rejected">Sent back</option>
+          </select>
+        </label>
       </div>
 
-      {/* Missing submissions alert */}
-      {missing.length > 0 && (
-        <div className="wpr-alert">
-          <div className="wpr-alert-title">
-            <Bell size={16} style={{ color:'#6d28d9' }} />
-            {missing.length} employee{missing.length > 1 ? 's have' : ' has'} not submitted timesheet for this week
+      <StatBand cols={4}>
+        <Stat icon={Clock} label="Hours booked" value={fmtHrs(total)} loading={loading} />
+        <Stat icon={Wallet} label="Billable" value={fmtHrs(billable)} sub={total ? `${Math.round(billable / total * 100)}%` : undefined} loading={loading} />
+        <Stat icon={Users} label="Avg per person" value={fmtHrs(counted.length ? total / counted.length : 0)} loading={loading} />
+        <Stat icon={CheckSquare} label="Weeks in" tone={missing.length ? 'warning' : 'success'}
+          value={`${done} / ${(data?.employees || []).length}`} loading={loading} />
+      </StatBand>
+
+      {error && <div className="ts-card"><div className="ts-empty" role="alert">{error}</div></div>}
+
+      {!loading && missing.length > 0 && (
+        <div className="ts-card">
+          <div className="ts-card-head">
+            <span><Bell size={14} style={{ verticalAlign: -2 }} /> {missing.length} not submitted yet</span>
+            <button className="ts-btn ts-btn--primary" onClick={() => remind(missing)} disabled={missing.some(m => sending[m.id])}>Remind all</button>
           </div>
-          <div className="wpr-alert-list">
+          <table className="ts-table"><tbody>
             {missing.map(m => (
-              <div key={m.name} className="wpr-alert-row">
-                <span>{m.name} <span className="wpr-alert-dept">({m.dept})</span> — Due: {m.due}</span>
-                <button
-                  className="wpr-remind-btn"
-                  disabled={reminding[m.name]}
-                  onClick={() => sendReminder(m.name)}
-                >
-                  {reminding[m.name] ? 'Sending…' : 'Send Reminder'}
-                </button>
-              </div>
+              <tr key={m.id}>
+                <td><strong>{m.name}</strong></td><td>{m.dept}</td>
+                <td><StatusBadge status={(data.employees.find(e => e.id === m.id) || {}).status_code} /></td>
+                <td className="num"><button className="ts-btn ts-btn--ghost" disabled={!!sending[m.id]} onClick={() => remind([m])}>
+                  {sending[m.id] ? 'Sending…' : 'Remind'}</button></td>
+              </tr>
             ))}
-          </div>
+          </tbody></table>
         </div>
       )}
 
-      {/* Employee breakdown table */}
-      <div className="wpr-section">
-        <div className="wpr-section-title">Employee Breakdown</div>
-        {loading ? (
-          <div className="wpr-loading"><div className="wpr-spinner" /></div>
+      <div className="ts-card">
+        <div className="ts-card-head">People</div>
+        {loading ? <div className="ts-empty">Loading…</div> : !employees.length ? (
+          <div className="ts-empty">Nobody was on a project this week. People appear once they are added to a project team (Projects → Resource Management).</div>
         ) : (
-          <div className="wpr-table-wrap">
-            <table className="wpr-table">
-              <thead>
-                <tr>
-                  <th>#</th>
-                  <th>Employee</th>
-                  <th>Dept</th>
-                  <th>Mon</th><th>Tue</th><th>Wed</th><th>Thu</th><th>Fri</th>
-                  <th>Total</th>
-                  <th>Billable</th>
-                  <th>Submitted</th>
-                  <th>Status</th>
-                </tr>
-              </thead>
+          <div className="ts-table-wrap">
+            <table className="ts-table">
+              <thead><tr>
+                <th>Employee</th><th>Department</th>
+                {days.map(([k, n], i) => <th key={k} className="num">{n}<div className="ts-muted">{fmtDate(addDays(week, i))}</div></th>)}
+                <th className="num">Total</th><th className="num">Billable</th><th>Status</th><th>Submitted</th>
+              </tr></thead>
               <tbody>
-                {employees.map((e, idx) => {
-                  const ss = STATUS_STYLE[e?.status] || STATUS_STYLE.Pending;
-                  return (
-                    <tr key={e?.id ?? idx} className="wpr-row">
-                      <td style={{ textAlign:'center', fontSize:12, color:'#9ca3af' }}>{idx + 1}</td>
-                      <td>
-                        <div className="wpr-emp">
-                          <div className="wpr-avatar">{(e?.name ?? '?').split(' ').map(w=>w[0]).join('').slice(0,2)}</div>
-                          <span>{e?.name ?? '—'}</span>
-                        </div>
-                      </td>
-                      <td><span className="wpr-dept">{e?.dept ?? 'Unassigned'}</span></td>
-                      {DAYS_SHORT.map(d => (
-                        <td key={d}>
-                          <span className="wpr-day-cell" style={hrsColor(e?.[d])}>
-                            {e?.[d] || '—'}
-                          </span>
-                        </td>
-                      ))}
-                      <td><strong>{e?.total ?? 0}h</strong></td>
-                      <td style={{ fontSize:13, color:'#374151' }}>{e?.billable ?? 0}h</td>
-                      <td style={{ fontSize:12, color:'#6b7280' }}>{e?.submitted ?? '—'}</td>
-                      <td>
-                        <span className="wpr-status" style={{ background: ss.bg, color: ss.color }}>
-                          {e?.status ?? 'Not Submitted'}
-                        </span>
-                      </td>
-                    </tr>
-                  );
-                })}
+                {employees.map(e => (
+                  <tr key={e.id}>
+                    <td><strong>{e.name}</strong> <span className="ts-muted">{e.office_id}</span></td>
+                    <td>{e.dept}</td>
+                    {days.map(([k]) => <td key={k} className="num">{fmtHrs(e[k])}</td>)}
+                    <td className="num"><strong>{fmtHrs(e.total)}</strong></td>
+                    <td className="num">{fmtHrs(e.billable)}</td>
+                    <td><StatusBadge status={e.status_code} />
+                      {e.rejection_reason && <div className="ts-muted" style={{ maxWidth: 220 }}>{e.rejection_reason}</div>}</td>
+                    <td className="ts-muted">{e.submitted ? formatDateTime(e.submitted) : '—'}</td>
+                  </tr>
+                ))}
               </tbody>
-              <tfoot>
-                <tr className="wpr-foot">
-                  <td colSpan={3}><strong>Totals</strong></td>
-                  {DAYS_SHORT.map(d => (
-                    <td key={d}><strong>{colTotals[d].toFixed(1)}</strong></td>
-                  ))}
-                  <td><strong>{totalHrs.toFixed(1)}h</strong></td>
-                  <td><strong>{billableHrs.toFixed(1)}h</strong></td>
-                  <td colSpan={2}></td>
-                </tr>
-              </tfoot>
+              <tfoot><tr>
+                <td colSpan={2}>Total (sent-back weeks not counted)</td>
+                {days.map(([k]) => <td key={k} className="num">{fmtHrs(counted.reduce((s, e) => s + e[k], 0))}</td>)}
+                <td className="num">{fmtHrs(total)}</td><td className="num">{fmtHrs(billable)}</td><td colSpan={2} />
+              </tr></tfoot>
             </table>
           </div>
         )}
       </div>
 
-      {/* Charts row */}
-      <div className="wpr-charts-row">
-        {/* Project distribution pie chart */}
-        <div className="wpr-chart-card">
-          <div className="wpr-chart-title">Project Distribution <span className="wpr-chart-sub">hours by project</span></div>
-          <div style={{ display:'flex', alignItems:'center', gap:16 }}>
-            <ResponsiveContainer width={160} height={160}>
-              <PieChart>
-                <Pie
-                  data={projDist}
-                  dataKey="value"
-                  cx="50%"
-                  cy="50%"
-                  outerRadius={70}
-                  innerRadius={35}
-                >
-                  {projDist.map((_, i) => <Cell key={i} fill={PIE_COLORS[i % PIE_COLORS.length]} />)}
-                </Pie>
-                <Tooltip formatter={(v, name) => [`${v}h`, name]} />
-              </PieChart>
-            </ResponsiveContainer>
-            <div className="wpr-pie-legend">
-              {projDist.map((p, i) => (
-                <div key={p.name} className="wpr-pie-row">
-                  <span className="wpr-pie-dot" style={{ background: PIE_COLORS[i % PIE_COLORS.length] }} />
-                  <span className="wpr-pie-name">{p.name}</span>
-                  <span className="wpr-pie-val">{p.value}h ({p.pct}%)</span>
-                </div>
-              ))}
+      {!loading && (data?.project_distribution || []).length > 0 && (
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 16 }}>
+          <div className="ts-card" style={{ padding: 16 }}>
+            <div style={{ fontWeight: 600, marginBottom: 8 }}>Hours by project</div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
+              <ResponsiveContainer width={160} height={160}>
+                <PieChart>
+                  <Pie data={data.project_distribution} dataKey="value" nameKey="name" outerRadius={70} innerRadius={38}>
+                    {data.project_distribution.map((p, i) => <Cell key={p.name} fill={PALETTE[i % PALETTE.length]} />)}
+                  </Pie>
+                  <Tooltip formatter={(v, n) => [`${v}h`, n]} />
+                </PieChart>
+              </ResponsiveContainer>
+              <div style={{ flex: 1, minWidth: 140, fontSize: 13 }}>
+                {data.project_distribution.map((p, i) => (
+                  <div key={p.name} style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6 }}>
+                    <span style={{ width: 10, height: 10, borderRadius: 2, background: PALETTE[i % PALETTE.length] }} />
+                    <span style={{ flex: 1 }}>{p.name}</span><strong>{p.value}h</strong><span className="ts-muted">{p.pct}%</span>
+                  </div>
+                ))}
+              </div>
             </div>
           </div>
+          <div className="ts-card" style={{ padding: 16 }}>
+            <div style={{ fontWeight: 600, marginBottom: 8 }}>Daily hours by department</div>
+            <ResponsiveContainer width="100%" height={200}>
+              <BarChart data={(data.daily_by_dept || []).filter(d => showWeekend || d.day !== 'Sun')}>
+                <XAxis dataKey="day" tick={{ fontSize: 12 }} axisLine={false} tickLine={false} />
+                <YAxis tick={{ fontSize: 10 }} axisLine={false} tickLine={false} width={30} />
+                <Tooltip />
+                <Legend wrapperStyle={{ fontSize: 12 }} />
+                {(data.departments || []).map((d, i) => <Bar key={d} dataKey={d} stackId="a" fill={PALETTE[i % PALETTE.length]} />)}
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
         </div>
-
-        {/* Daily hours trend by dept */}
-        <div className="wpr-chart-card" style={{ flex: 2 }}>
-          <div className="wpr-chart-title">Daily Hours by Department <span className="wpr-chart-sub">Mon–Fri</span></div>
-          <ResponsiveContainer width="100%" height={200}>
-            <BarChart data={dailyDept} margin={{ top: 5, right: 20, left: 0, bottom: 5 }}>
-              <XAxis dataKey="day" tick={{ fontSize: 12 }} axisLine={false} tickLine={false} />
-              <YAxis tick={{ fontSize: 10 }} axisLine={false} tickLine={false} width={30} />
-              <Tooltip />
-              <Legend wrapperStyle={{ fontSize: 12 }} />
-              {depts.map(dept => (
-                <Bar key={dept} dataKey={dept} stackId="a" fill={DEPT_COLORS[dept]} />
-              ))}
-            </BarChart>
-          </ResponsiveContainer>
-        </div>
-      </div>
-
-      {/* Hours color legend */}
-      <div className="wpr-legend-row">
-        <span className="wpr-legend-title">Hours Color Key:</span>
-        {[
-          { label:'No entry',    style: hrsColor(0) },
-          { label:'Partial (1-4h)', style: hrsColor(3) },
-          { label:'Good (5-7h)',    style: hrsColor(6) },
-          { label:'Full (8h)',      style: hrsColor(8) },
-          { label:'Overtime (9h+)', style: hrsColor(10) },
-        ].map(({ label, style }) => (
-          <span key={label} className="wpr-legend-item" style={style}>{label}</span>
-        ))}
-      </div>
+      )}
     </PageShell>
   );
 }

@@ -38,13 +38,13 @@ describe('PerformanceSettings load', () => {
     render(<PerformanceSettings />);
     expect(screen.getByText('Loading settings…')).toBeTruthy();
     expect(save()).toBeNull();
-    expect(screen.queryByText('Review Cycle')).toBeNull();
+    expect(screen.queryByText('System marks (50 of 100)')).toBeNull();
   });
 
   it('an empty configuration (200 {}) shows the form and can be saved', async () => {
     stub(() => Promise.resolve({ data: {} }));
     render(<PerformanceSettings />);
-    expect(await screen.findByText('Review Cycle')).toBeTruthy();
+    expect(await screen.findByText('System marks (50 of 100)')).toBeTruthy();
     expect(screen.queryByRole('alert')).toBeNull();
     fireEvent.click(save());
     await waitFor(() => expect(api.post).toHaveBeenCalledWith('/settings/performance', {}));
@@ -55,7 +55,7 @@ describe('PerformanceSettings load', () => {
     render(<PerformanceSettings />);
     expect((await screen.findByRole('alert')).textContent).toMatch(/Could not load the saved Performance settings \(Saved settings could not be read\)/);
     expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
-    expect(screen.queryByText('Review Cycle')).toBeNull();
+    expect(screen.queryByText('System marks (50 of 100)')).toBeNull();
     expect(save()).toBeNull();
     expect(api.post).not.toHaveBeenCalled();
   });
@@ -68,31 +68,42 @@ describe('PerformanceSettings load', () => {
     render(<PerformanceSettings />);
     expect((await screen.findByRole('alert')).textContent).toMatch(/not a settings object/);
     expect(save()).toBeNull();
-    expect(screen.queryByText('Review Cycle')).toBeNull();
+    expect(screen.queryByText('System marks (50 of 100)')).toBeNull();
   });
 
   it('Retry loads the saved settings and only then offers Save', async () => {
     let calls = 0;
-    stub(() => (++calls === 1 ? fail(500, 'boom') : Promise.resolve({ data: { cycle_frequency: 'Quarterly' } })));
+    stub(() => (++calls === 1 ? fail(500, 'boom') : Promise.resolve({ data: { marks_goals: '25', marks_tasks: '5' } })));
     render(<PerformanceSettings />);
     fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
-    expect(await screen.findByText('Review Cycle')).toBeTruthy();
+    expect(await screen.findByText('System marks (50 of 100)')).toBeTruthy();
     expect(screen.queryByRole('alert')).toBeNull();
-    expect(screen.getByDisplayValue('Quarterly')).toBeTruthy();
+    expect(screen.getByDisplayValue('25')).toBeTruthy();
     expect(save()).toBeTruthy();
   });
 });
 
 describe('PerformanceSettings save', () => {
   it('keeps every loaded key — including ones this screen does not show — and adds the edit', async () => {
-    stub(() => Promise.resolve({ data: { cycle_frequency: 'Annual', pip_trigger_rating: '2', legacy_flag: true, other_screen_key: 'x' } }));
+    stub(() => Promise.resolve({ data: { marks_goals: '20', marks_training: '5', cycle_frequency: 'Annual', pip_trigger_rating: '2', legacy_flag: true, other_screen_key: 'x' } }));
     render(<PerformanceSettings />);
-    fireEvent.change(await screen.findByDisplayValue('Annual'), { target: { value: 'Quarterly' } });
+    // Move 5 marks from goals to training: still 50.
+    fireEvent.change(await screen.findByDisplayValue('20'), { target: { value: '15' } });
+    fireEvent.change(screen.getByDisplayValue('5'), { target: { value: '10' } });
     fireEvent.click(save());
     await waitFor(() => expect(api.post).toHaveBeenCalledWith('/settings/performance', {
-      cycle_frequency: 'Quarterly', pip_trigger_rating: '2', legacy_flag: true, other_screen_key: 'x',
+      marks_goals: '15', marks_training: '10', cycle_frequency: 'Annual', pip_trigger_rating: '2', legacy_flag: true, other_screen_key: 'x',
     }));
     expect(toast.success).toHaveBeenCalledWith('Performance settings saved');
+  });
+
+  it('marks that do not add up to 50 are not saved', async () => {
+    stub(() => Promise.resolve({ data: { marks_goals: '20' } }));
+    render(<PerformanceSettings />);
+    fireEvent.change(await screen.findByDisplayValue('20'), { target: { value: '30' } });
+    fireEvent.click(save());
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith('System marks add up to 60 — they must add up to 50'));
+    expect(api.post).not.toHaveBeenCalled();
   });
 
   it('after a failed read nothing can be saved: no Save control and no POST', async () => {

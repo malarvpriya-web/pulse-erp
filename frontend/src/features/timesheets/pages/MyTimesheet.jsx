@@ -11,7 +11,7 @@
  * Entry" drawer is gone: attendance is the clock.
  */
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
-import { ChevronLeft, ChevronRight, RefreshCw, Send, Save, CalendarClock, Clock, Info } from 'lucide-react';
+import { ChevronLeft, ChevronRight, RefreshCw, Send, Save, CalendarClock, Clock, Info, RotateCcw } from 'lucide-react';
 import api from '@/services/api/client';
 import './MyTimesheet.css';
 import { PageHero, PageShell } from '@/components/pulse-ui';
@@ -52,6 +52,13 @@ const fmtDay = (ymd) => {
 };
 const fmtHrs = (h) => (h > 0 ? `${Number.isInteger(h) ? h : h.toFixed(2).replace(/0$/, '')}h` : '—');
 const EDITABLE = new Set(['not_started', 'draft', 'rejected']);
+
+/** hours[date][projectId] straight from the attendance split (the pre-fill). */
+function prefillHours(week) {
+  const out = {};
+  for (const d of week.days) out[d.date] = { ...(d.split || {}) };
+  return out;
+}
 
 /** hours[date][projectId] from saved entries, else from the attendance split. */
 function initialHours(week) {
@@ -187,8 +194,36 @@ export default function MyTimesheet() {
           <span>
             {banner.text}
             {week.status === 'rejected' && week.rejection_reason ? ` Reason: ${week.rejection_reason}` : ''}
-            {EDITABLE.has(week.status) && week.status !== 'rejected' ? ` If you don't, it is submitted automatically on ${fmtDay(week.auto_submit_on)}.` : ''}
+            {EDITABLE.has(week.status) && week.status !== 'rejected' && week.auto_submit_on ? ` If you don't, it is submitted automatically on ${fmtDay(week.auto_submit_on)}.` : ''}
           </span>
+        </div>
+
+        {/* Where the week's time went — worked out from the figures below (11-25). */}
+        <div className="mts-summary">
+          <div className="mts-summary-item">
+            <span className="mts-summary-label">Attendance</span>
+            <strong>{fmtHrs(attendanceTotal)}</strong>
+          </div>
+          <div className="mts-summary-item">
+            <span className="mts-summary-label">Booked to projects</span>
+            <strong>{fmtHrs(weekTotal)}</strong>
+          </div>
+          {projects.map(p => {
+            const h = projTotal(p.id);
+            return (
+              <div key={p.id} className="mts-summary-item" title={`Your allocation: ${p.allocation_pct || 0}%`}>
+                <span className="mts-summary-label">{p.project_name}</span>
+                <strong>{fmtHrs(h)}</strong>
+                <span className="mts-summary-pct">{weekTotal > 0 ? `${Math.round((h / weekTotal) * 100)}% of the week` : `allocation ${p.allocation_pct || 0}%`}</span>
+              </div>
+            );
+          })}
+          {editable && (
+            <button className="mts-refill" type="button" onClick={() => setHours(prefillHours(week))}
+              title="Put back the hours worked out from your attendance and allocation">
+              <RotateCcw size={13} /> Refill from attendance
+            </button>
+          )}
         </div>
 
         <div className="mts-table-wrap">
@@ -249,6 +284,7 @@ export default function MyTimesheet() {
           </table>
         </div>
         <p className="mts-note">
+          You don&apos;t need to type anything if the figures are right — just press Submit week.
           * the day&apos;s total differs from attendance. Standard day = a working day with no punch, counted
           as {week.full_day_hours}h. Hours are split across your projects by your allocation; change any figure before submitting.
         </p>

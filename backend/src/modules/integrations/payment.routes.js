@@ -4,11 +4,67 @@ import crypto  from 'crypto';
 import pool    from '../../config/db.js';
 import { companyOf } from '../../shared/scope.js';
 import { resolveConfig } from './integrationConfig.js';
-import { postInvoicePaymentJournal } from '../finance/services/invoicePaymentJournal.service.js';
+import { settleGatewayPayment } from './gatewaySettlement.js';
+import { requirePermission } from '../../middlewares/auth.middleware.js';
 
 const router = express.Router();
 
 const getCompanyId = (req) => req.scope?.company_id ?? null;
+
+// Finance → Payments → Payment Collection (01 Dec 26). None of these handlers
+// checked a permission: any logged-in user, an employee included, could list
+// every unpaid invoice with its customer's e-mail, open a checkout for it, or
+// mark it paid and post a journal. Reads take finance:view; anything that
+// creates an order, a link or a payment takes finance:edit.
+const canView = requirePermission('finance', 'view');
+const canEdit = requirePermission('finance', 'edit');
+
+// An invoice still open for collection: not paid, cancelled or a draft, with a
+// balance left. Part-paid invoices keep status 'sent' (invoiceRepo.updatePayment
+// never writes 'partial') and nothing writes 'overdue', so "partial" / "overdue"
+// are derived from the amounts and the due date, not read from the status.
+const OPEN_INVOICE_SQL = `lower(COALESCE(i.status, '')) NOT IN ('paid', 'cancelled', 'void', 'draft')
+        AND i.deleted_at IS NULL
+        AND i.total_amount > COALESCE(i.paid_amount, 0)`;
+
+// Every customer receipt, whichever screen recorded it: gateway and mark-paid
+// rows in payment_transactions, and Receivables receipts (receipts + their
+// invoice allocations). $1 = company (null = global super admin). The History
+// tab and the "Collected This Month" KPI both read this, so they agree.
+const RECEIVED_SQL = `
+  SELECT 'txn-' || pt.id                         AS key,
+         i.invoice_number,
+         COALESCE(p.name, i.party_name, '')      AS party_name,
+         pt.amount,
+         pt.payment_mode,
+         COALESCE(pt.transaction_id, pt.razorpay_payment_id) AS transaction_id,
+         pt.paid_at,
+         pt.status,
+         CASE WHEN pt.payment_mode LIKE 'razorpay%' THEN 'Gateway' ELSE 'Invoices' END AS source
+    FROM payment_transactions pt
+    JOIN invoices i ON i.id = pt.invoice_id
+    LEFT JOIN parties p ON p.id = i.customer_id
+   WHERE ($1::int IS NULL OR pt.company_id = $1)
+  UNION ALL
+  SELECT 'rcpt-' || r.id,
+         (SELECT string_agg(inv.invoice_number, ', ' ORDER BY inv.invoice_number)
+            FROM receipt_allocations ra JOIN invoices inv ON inv.id = ra.invoice_id
+           WHERE ra.receipt_id = r.id),
+         COALESCE(p.name, ''),
+         r.amount,
+         r.payment_method,
+         COALESCE(r.reference_number, r.receipt_number),
+         r.receipt_date::timestamptz,
+         'captured',
+         'Receivables'
+    FROM receipts r
+    LEFT JOIN parties p ON p.id = r.customer_id
+   WHERE r.deleted_at IS NULL AND ($1::int IS NULL OR r.company_id = $1)`;
+
+const localMonthStart = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`;
+};
 
 /**
  * This tenant's Razorpay credentials.
@@ -30,7 +86,7 @@ async function razorpayKeys(req) {
    GET /api/payments/config-status
    Returns gateway mode without exposing env var names.
 ───────────────────────────────────────────────────────────────────────────── */
-router.get('/config-status', async (req, res) => {
+router.get('/config-status', canView, async (req, res) => {
   const { keyId, keySecret } = await razorpayKeys(req);
 
   if (!keyId || !keySecret) {
@@ -44,7 +100,7 @@ router.get('/config-status', async (req, res) => {
    GET /api/payments/unpaid-invoices
    Lists unpaid invoices scoped to the caller's company.
 ───────────────────────────────────────────────────────────────────────────── */
-router.get('/unpaid-invoices', async (req, res) => {
+router.get('/unpaid-invoices', canView, async (req, res) => {
   const companyId = getCompanyId(req);
   try {
     const { rows } = await pool.query(`
@@ -55,8 +111,12 @@ router.get('/unpaid-invoices', async (req, res) => {
         p.email                            AS client_email,
         i.total_amount,
         COALESCE(i.paid_amount, 0)         AS paid_amount,
+        i.total_amount - COALESCE(i.paid_amount, 0) AS amount_due,
         i.due_date,
         i.status,
+        CASE WHEN i.due_date < CURRENT_DATE THEN 'overdue'
+             WHEN COALESCE(i.paid_amount, 0) > 0 THEN 'partial'
+             ELSE 'open' END               AS collection_status,
         COALESCE(i.currency, 'INR')        AS currency,
         pgo.payment_link_url,
         pgo.payment_link_status,
@@ -69,9 +129,7 @@ router.get('/unpaid-invoices', async (req, res) => {
       LEFT JOIN parties   p   ON p.id  = i.customer_id
       LEFT JOIN payment_gateway_orders pgo ON pgo.invoice_id = i.id
       WHERE ($1::int IS NULL OR i.company_id = $1)
-        AND lower(i.status) IN ('sent', 'overdue', 'partial')
-        AND i.deleted_at IS NULL
-        AND i.total_amount > COALESCE(i.paid_amount, 0)
+        AND ${OPEN_INVOICE_SQL}
       ORDER BY i.due_date ASC NULLS LAST
     `, [companyId]);
 
@@ -85,34 +143,33 @@ router.get('/unpaid-invoices', async (req, res) => {
    GET /api/payments/kpis
    Returns the 4 KPI card values for the payment gateway dashboard.
 ───────────────────────────────────────────────────────────────────────────── */
-router.get('/kpis', async (req, res) => {
+router.get('/kpis', canView, async (req, res) => {
   const companyId  = getCompanyId(req);
-  const monthStart = new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString();
+  const monthStart = localMonthStart();
 
   try {
     const [outstandingRes, collectedRes, overdueRes, linksRes] = await Promise.all([
       pool.query(`
-        SELECT COALESCE(SUM(total_amount - COALESCE(paid_amount, 0)), 0) AS total
-        FROM invoices
-        WHERE ($1::int IS NULL OR company_id = $1)
-          AND lower(status) IN ('sent', 'overdue', 'partial')
-          AND deleted_at IS NULL
+        SELECT COALESCE(SUM(i.total_amount - COALESCE(i.paid_amount, 0)), 0) AS total
+        FROM invoices i
+        WHERE ($1::int IS NULL OR i.company_id = $1)
+          AND ${OPEN_INVOICE_SQL}
       `, [companyId]),
 
+      // Every route money comes in by, not only gateway rows — the same set the
+      // History tab lists.
       pool.query(`
-        SELECT COALESCE(SUM(pt.amount), 0) AS total
-        FROM payment_transactions pt
-        WHERE ($1::int IS NULL OR pt.company_id = $1)
-          AND pt.paid_at >= $2
+        SELECT COALESCE(SUM(x.amount), 0) AS total FROM (${RECEIVED_SQL}) x
+        WHERE x.paid_at >= $2::date
       `, [companyId, monthStart]),
 
+      // Open and past due. Used to count drafts too, and nothing writes 'overdue'.
       pool.query(`
         SELECT COUNT(*) AS count
-        FROM invoices
-        WHERE ($1::int IS NULL OR company_id = $1)
-          AND (lower(status) = 'overdue'
-               OR (due_date < CURRENT_DATE AND lower(status) NOT IN ('paid','cancelled')))
-          AND deleted_at IS NULL
+        FROM invoices i
+        WHERE ($1::int IS NULL OR i.company_id = $1)
+          AND ${OPEN_INVOICE_SQL}
+          AND i.due_date < CURRENT_DATE
       `, [companyId]),
 
       pool.query(`
@@ -146,11 +203,24 @@ router.get('/kpis', async (req, res) => {
 /* ─────────────────────────────────────────────────────────────────────────────
    POST /api/payments/create-order  (Razorpay checkout modal)
 ───────────────────────────────────────────────────────────────────────────── */
-router.post('/create-order', async (req, res) => {
-  const { amount, currency = 'INR', invoice_id, description = '' } = req.body;
-  if (!amount) return res.status(400).json({ success: false, message: 'amount is required' });
-
+router.post('/create-order', canEdit, async (req, res) => {
+  const { invoice_id, description = '' } = req.body || {};
   const companyId = getCompanyId(req);
+
+  // The amount is the invoice's balance, read here — never the client's figure.
+  // The screen sent total_amount, so a part-paid invoice was charged in full
+  // again; and the invoice was never checked to be this company's.
+  const { rows: [inv] } = await pool.query(
+    `SELECT i.id, i.invoice_number, i.total_amount - COALESCE(i.paid_amount, 0) AS amount_due,
+            COALESCE(i.currency, 'INR') AS currency
+       FROM invoices i
+      WHERE i.id = $1 AND ($2::int IS NULL OR i.company_id = $2) AND ${OPEN_INVOICE_SQL}`,
+    [/^\d+$/.test(String(invoice_id ?? '')) ? invoice_id : null, companyId]
+  );
+  if (!inv) return res.status(404).json({ success: false, message: 'Open invoice not found' });
+  const amount   = parseFloat(inv.amount_due);
+  const currency = inv.currency;
+
   const { keyId, keySecret } = await razorpayKeys(req);
 
   if (!keyId || !keySecret) {
@@ -161,15 +231,9 @@ router.post('/create-order', async (req, res) => {
         message: 'Payment gateway is in test mode. Contact your administrator to enable live payments.',
       });
     }
-    // Dev: return a clearly labelled simulation
+    // Dev: a clearly labelled simulation. Nothing is written — a simulated
+    // order is not money and must not show up as a collection.
     const simId = `order_sim_${Date.now()}`;
-    await pool.query(
-      `INSERT INTO payment_gateway_orders
-         (invoice_id, company_id, razorpay_order_id, amount, currency, status, description)
-       VALUES ($1, $2, $3, $4, $5, 'simulated', $6)
-       ON CONFLICT DO NOTHING`,
-      [invoice_id || null, companyId, simId, amount, currency, description]
-    ).catch(() => {});
     return res.json({
       success:   true,
       simulated: true,
@@ -183,19 +247,27 @@ router.post('/create-order', async (req, res) => {
   try {
     const Razorpay = (await import('razorpay')).default;
     const rzp   = new Razorpay({ key_id: keyId, key_secret: keySecret });
+    const desc  = description || `Invoice ${inv.invoice_number}`;
     const order = await rzp.orders.create({
-      amount:  Math.round(parseFloat(amount) * 100),
+      amount:  Math.round(amount * 100),
       currency,
-      receipt: `INV-${invoice_id || Date.now()}`,
-      notes:   { invoice_id: String(invoice_id || ''), description },
+      receipt: `INV-${inv.id}`,
+      notes:   { invoice_id: String(inv.id), description: desc },
     });
 
+    // One gateway row per invoice (the table is unique on invoice_id, which the
+    // plain INSERT broke on a second attempt — swallowed by .catch, so /verify
+    // then found no order and the payment never reached the invoice).
     await pool.query(
       `INSERT INTO payment_gateway_orders
          (invoice_id, company_id, razorpay_order_id, amount, currency, status, description, gateway_response)
-       VALUES ($1, $2, $3, $4, $5, 'created', $6, $7)`,
-      [invoice_id || null, companyId, order.id, amount, currency, description, JSON.stringify(order)]
-    ).catch(() => {});
+       VALUES ($1, $2, $3, $4, $5, 'created', $6, $7)
+       ON CONFLICT (invoice_id) DO UPDATE
+         SET razorpay_order_id = EXCLUDED.razorpay_order_id, amount = EXCLUDED.amount,
+             currency = EXCLUDED.currency, status = 'created', description = EXCLUDED.description,
+             gateway_response = EXCLUDED.gateway_response, updated_at = NOW()`,
+      [inv.id, companyId, order.id, amount, currency, desc, JSON.stringify(order)]
+    );
 
     res.json({ success: true, order_id: order.id, amount: order.amount, currency: order.currency, key_id: keyId });
   } catch (err) {
@@ -206,7 +278,7 @@ router.post('/create-order', async (req, res) => {
 /* ─────────────────────────────────────────────────────────────────────────────
    POST /api/payments/create-link  (Razorpay Payment Link — send to client)
 ───────────────────────────────────────────────────────────────────────────── */
-router.post('/create-link', async (req, res) => {
+router.post('/create-link', canEdit, async (req, res) => {
   const { invoice_id } = req.body;
   if (!invoice_id) return res.status(400).json({ success: false, message: 'invoice_id is required' });
 
@@ -224,9 +296,10 @@ router.post('/create-link', async (req, res) => {
       LEFT JOIN parties p ON p.id = i.customer_id
       WHERE i.id = $1
         AND ($2::int IS NULL OR i.company_id = $2)
-    `, [invoice_id, companyId]);
+        AND ${OPEN_INVOICE_SQL}
+    `, [/^\d+$/.test(String(invoice_id)) ? invoice_id : null, companyId]);
 
-    if (!inv) return res.status(404).json({ success: false, message: 'Invoice not found' });
+    if (!inv) return res.status(404).json({ success: false, message: 'Open invoice not found' });
 
     const amountDue = parseFloat(inv.total_amount) - parseFloat(inv.paid_amount || 0);
 
@@ -305,7 +378,7 @@ router.post('/create-link', async (req, res) => {
 /* ─────────────────────────────────────────────────────────────────────────────
    POST /api/payments/verify  (HMAC signature verification after checkout)
 ───────────────────────────────────────────────────────────────────────────── */
-router.post('/verify', async (req, res) => {
+router.post('/verify', canEdit, async (req, res) => {
   const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
   if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
     return res.status(400).json({ success: false, message: 'order_id, payment_id, and signature are required' });
@@ -337,55 +410,16 @@ router.post('/verify', async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    // Lock and check the prior status first — /verify can be called more than
-    // once for the same order (client retry, double-click), and this is what
-    // stops a repeat call from inserting a second payment_transactions row
-    // and posting a second, duplicate journal entry for one real payment.
-    const { rows: [prior] } = await client.query(
-      `SELECT status FROM payment_gateway_orders WHERE razorpay_order_id = $1 FOR UPDATE`,
-      [razorpay_order_id]
-    );
-    const alreadyPaid = prior?.status === 'paid';
-
-    const { rows: [pgo] } = await client.query(
-      `UPDATE payment_gateway_orders
-       SET razorpay_payment_id = $1, status = 'paid', paid_at = NOW(),
-           gateway_response = COALESCE(gateway_response, '{}'::jsonb) || $2::jsonb,
-           updated_at = NOW()
-       WHERE razorpay_order_id = $3
-       RETURNING invoice_id, company_id, amount`,
-      [razorpay_payment_id, JSON.stringify({ payment_id: razorpay_payment_id }), razorpay_order_id]
-    );
-
-    if (pgo?.invoice_id && !alreadyPaid) {
-      const cid = pgo.company_id ?? companyId;
-
-      const { rows: [inv] } = await client.query(
-        `UPDATE invoices SET status = 'paid', paid_amount = total_amount, updated_at = NOW()
-         WHERE id = $1 RETURNING invoice_number`,
-        [pgo.invoice_id]
-      );
-
-      const { rows: [tx] } = await client.query(
-        `INSERT INTO payment_transactions
-           (invoice_id, company_id, amount, payment_mode, transaction_id, razorpay_payment_id, paid_at, status)
-         VALUES ($1, $2, $3, 'razorpay', $4, $4, NOW(), 'captured') RETURNING id`,
-        [pgo.invoice_id, cid, pgo.amount, razorpay_payment_id]
-      );
-
-      // Was a status flip + payment_transactions row with no journal entry —
-      // Razorpay-collected cash never reached the GL. Same helper the
-      // Receipts screen posts through.
-      await postInvoicePaymentJournal(client, {
-        paymentTransactionId: tx.id,
-        invoiceId: pgo.invoice_id,
-        invoiceNumber: inv?.invoice_number,
-        amount: pgo.amount,
-        paymentMode: 'razorpay',
-        companyId: cid,
-      });
+    // One rule for checkout and webhook: the row is locked, a payment already
+    // settled (a retry, a double-click, or the webhook having got there first)
+    // writes nothing again, the invoice gets what was collected, and the
+    // transaction and its journal are written here (gatewaySettlement.js).
+    const r = await settleGatewayPayment(client, { orderId: razorpay_order_id },
+      { id: razorpay_payment_id, mode: 'razorpay' }, companyId);
+    if (r.status === 'not_found') {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ success: false, message: 'Payment order not found' });
     }
-
     await client.query('COMMIT');
     res.json({ success: true, payment_id: razorpay_payment_id });
   } catch (err) {
@@ -397,103 +431,42 @@ router.post('/verify', async (req, res) => {
 });
 
 /* ─────────────────────────────────────────────────────────────────────────────
-   PATCH /api/payments/mark-paid  (manual cash/cheque override)
+   PATCH /api/payments/mark-paid — RETIRED 01 Dec 26
+   A third way to record a customer receipt (beside Receivables → Invoices
+   "Mark Paid" and Customer Outstanding "Record Payment"), always for the full
+   balance, with no permission check and no company check on the invoice id:
+   a user could mark another company's invoice paid and post the journal into
+   their own books. Manual receipts are recorded in Receivables.
 ───────────────────────────────────────────────────────────────────────────── */
-router.patch('/mark-paid', async (req, res) => {
-  const { invoice_id, payment_mode = 'cash', reference_number = '', paid_date } = req.body;
-  if (!invoice_id) return res.status(400).json({ success: false, message: 'invoice_id is required' });
-
-  const companyId = getCompanyId(req);
-  const client = await pool.connect();
-
-  try {
-    await client.query('BEGIN');
-    const { rows: [inv] } = await client.query(
-      `SELECT id, invoice_number, total_amount, paid_amount, company_id, status FROM invoices WHERE id = $1 FOR UPDATE`,
-      [invoice_id]
-    );
-    if (!inv) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ success: false, message: 'Invoice not found' });
-    }
-    if (inv.status === 'paid') {
-      await client.query('ROLLBACK');
-      return res.json({ success: true, message: 'Invoice already marked as paid' });
-    }
-
-    const amount = parseFloat(inv.total_amount) - parseFloat(inv.paid_amount || 0);
-    const paidAt = paid_date ? new Date(paid_date).toISOString() : new Date().toISOString();
-
-    await client.query(
-      `UPDATE invoices SET status = 'paid', paid_amount = total_amount, updated_at = NOW() WHERE id = $1`,
-      [invoice_id]
-    );
-
-    const { rows: [tx] } = await client.query(
-      `INSERT INTO payment_transactions
-         (invoice_id, company_id, amount, payment_mode, transaction_id, paid_at, status, notes)
-       VALUES ($1, $2, $3, $4, $5, $6, 'captured', $7) RETURNING id`,
-      [invoice_id, companyId ?? inv.company_id, amount, payment_mode, reference_number || null, paidAt, `Manual: ${payment_mode}`]
-    );
-
-    // Was a status flip + payment_transactions row with no journal entry —
-    // the cash/cheque this represents never reached Cash/Bank or cleared AR
-    // in the GL. Same helper the Receipts screen posts through.
-    if (amount > 0) {
-      await postInvoicePaymentJournal(client, {
-        paymentTransactionId: tx.id,
-        invoiceId: inv.id,
-        invoiceNumber: inv.invoice_number,
-        amount,
-        paymentDate: paid_date || null,
-        paymentMode: payment_mode,
-        companyId: companyId ?? inv.company_id,
-      });
-    }
-
-    await client.query('COMMIT');
-    res.json({ success: true, message: 'Invoice marked as paid' });
-  } catch (err) {
-    await client.query('ROLLBACK');
-    res.status(500).json({ success: false, message: err.message });
-  } finally {
-    client.release();
-  }
-});
+router.patch('/mark-paid', canEdit, (req, res) => res.status(410).json({
+  success: false,
+  code:    'RECEIPT_MOVED',
+  message: 'Record a manual receipt in Finance → Receivables → Customer Outstanding (Record Payment).',
+}));
 
 /* ─────────────────────────────────────────────────────────────────────────────
    GET /api/payments/history
-   Payment transaction history scoped to company, with optional date range.
+   Every receipt in the company (gateway, Invoices mark-paid, Receivables
+   receipts) between `from` and `to`, both inclusive (YYYY-MM-DD).
 ───────────────────────────────────────────────────────────────────────────── */
-router.get('/history', async (req, res) => {
+router.get('/history', canView, async (req, res) => {
   const companyId = getCompanyId(req);
+  const isDate = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || ''));
   const { from, to } = req.query;
+  if ((from && !isDate(from)) || (to && !isDate(to))) {
+    return res.status(400).json({ success: false, message: 'from / to must be YYYY-MM-DD' });
+  }
 
-  // Default: current month
-  const monthStart = new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString();
-  const fromDate   = from || monthStart;
-  const toDate     = to   || new Date().toISOString();
-
+  // `to` used to be compared as midnight, so everything paid ON that day was
+  // left out — including today, with the default range.
   try {
     const { rows } = await pool.query(`
-      SELECT
-        i.invoice_number,
-        COALESCE(p.name, i.party_name, '') AS party_name,
-        pt.amount,
-        pt.payment_mode,
-        pt.transaction_id,
-        pt.razorpay_payment_id,
-        pt.paid_at,
-        pt.status
-      FROM payment_transactions pt
-      JOIN invoices i ON i.id  = pt.invoice_id
-      LEFT JOIN parties p ON p.id = i.customer_id
-      WHERE ($1::int IS NULL OR pt.company_id = $1)
-        AND pt.paid_at >= $2
-        AND pt.paid_at <= $3
-      ORDER BY pt.paid_at DESC
-      LIMIT 200
-    `, [companyId, fromDate, toDate]);
+      SELECT * FROM (${RECEIVED_SQL}) x
+       WHERE x.paid_at >= $2::date
+         AND ($3::date IS NULL OR x.paid_at < $3::date + 1)
+       ORDER BY x.paid_at DESC
+       LIMIT 500
+    `, [companyId, from || localMonthStart(), to || null]);
 
     res.json({ success: true, data: rows });
   } catch (err) {

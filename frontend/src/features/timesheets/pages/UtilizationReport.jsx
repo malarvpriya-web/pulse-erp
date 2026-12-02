@@ -1,145 +1,150 @@
-import { useState, useEffect, useRef } from 'react';
+/**
+ * Utilization Report — booked project hours against each person's real
+ * capacity (audit 2026-11-25; server: teamReports.service.js).
+ *
+ * Capacity = working days in the period (weekend rule, holidays of the
+ * person's zone and approved leave taken out) × the standard day from
+ * Attendance settings. It used to be a fixed 160 h for every period, so a
+ * full week read as 25 %, and it listed every employee in the company.
+ */
+import { useEffect, useMemo, useState, useCallback } from 'react';
+import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell, ReferenceLine } from 'recharts';
+import { BarChart3, TrendingUp, Users, AlertTriangle, Download, RefreshCw, Clock } from 'lucide-react';
 import api from '@/services/api/client';
-import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell } from 'recharts';
-import { Clock, TrendingUp, Users, BarChart3 } from 'lucide-react';
-import { PageHero, PageShell } from '@/components/pulse-ui';
+import { PageHero, PageShell, StatBand, Stat } from '@/components/pulse-ui';
+import { fmtDate, localDay } from '@/utils/dateFormatter';
+import { fmtHrs, addDays, downloadCsv, HowItWorks } from '../tsShared';
 
-const barColor = pct => pct >= 80 ? '#10b981' : pct >= 60 ? '#7c5cf0' : '#ef4444';
+const TONE = (pct) => (pct >= 80 ? 'var(--color-success, #059669)' : pct >= 60 ? 'var(--color-primary, #6B3FDB)' : 'var(--color-danger, #dc2626)');
+const BAND = (pct) => (pct > 110 ? 'Over-booked' : pct >= 80 ? 'On track' : pct >= 60 ? 'Moderate' : 'Under-utilised');
 
 export default function UtilizationReport() {
-  const [data,    setData]    = useState([]);
+  const [period, setPeriod] = useState('month');
+  const [custom, setCustom] = useState({ from: addDays(localDay(), -30), to: localDay() });
+  const [dept, setDept] = useState('');
+  const [data, setData] = useState({ rows: [] });
   const [loading, setLoading] = useState(true);
-  const [period,  setPeriod]  = useState('month');
+  const [error, setError] = useState(null);
 
-  const isMounted = useRef(true);
-  useEffect(() => {
-    isMounted.current = true;
-    return () => { isMounted.current = false; };
-  }, []);
+  const load = useCallback(async () => {
+    setLoading(true); setError(null);
+    try {
+      const params = period === 'custom' ? { period, from: custom.from, to: custom.to } : { period };
+      const r = await api.get('/timesheets/utilization', { params });
+      setData(r.data && Array.isArray(r.data.rows) ? r.data : { rows: [] });
+    } catch (e) {
+      setData({ rows: [] }); setError(e.response?.data?.error || 'Could not load the report');
+    } finally { setLoading(false); }
+  }, [period, custom.from, custom.to]);
+  useEffect(() => { load(); }, [load]);
 
-  useEffect(() => {
-    if (!isMounted.current) return;
-    setLoading(true);
-    api.get('/timesheets/utilization', { params: { period } })
-      .then(r => {
-        if (!isMounted.current) return;
-        setData(Array.isArray(r.data) ? r.data : []);
-      })
-      .catch(() => {
-        if (!isMounted.current) return;
-        setData([]);
-      })
-      .finally(() => { if (!isMounted.current) return; setLoading(false); });
-  }, [period]);
+  const depts = useMemo(() => [...new Set(data.rows.map(r => r.department).filter(Boolean))].sort(), [data.rows]);
+  const rows = data.rows.filter(r => !dept || r.department === dept);
+  const logged = rows.reduce((s, r) => s + r.logged_hours, 0);
+  const capacity = rows.reduce((s, r) => s + r.total_hours, 0);
+  const avg = capacity > 0 ? Math.round((logged / capacity) * 100) : 0;
+  const under = rows.filter(r => r.utilization_pct < 60).length;
 
-  const avg  = data.length ? Math.round(data.reduce((s,d) => s + Number(d.utilization_pct || 0), 0) / data.length) : 0;
-  const high = data.filter(d => Number(d.utilization_pct || 0) >= 80).length;
-
-  // Neutral colour when there is no data yet — avoid alarming red for an empty state
-  const avgColor = data.length === 0
-    ? '#9ca3af'
-    : barColor(avg);
+  const exportCsv = () => downloadCsv(`utilization-${data.from}-to-${data.to}.csv`,
+    ['Employee', 'Emp ID', 'Department', 'Working days', 'Capacity h', 'Booked h', 'Approved h', 'Billable h', 'Utilization %', 'Billable %'],
+    rows.map(r => [r.name, r.office_id, r.department, r.working_days, r.total_hours, r.logged_hours, r.approved_hours, r.billable_hours, r.utilization_pct, r.billable_pct]));
 
   return (
     <PageShell dock={
-      <PageHero
-        icon={BarChart3}
-        eyebrow="Timesheets"
-        title="Utilization Report"
-        subtitle="Billable hours vs capacity by employee"
-      />
+      <PageHero icon={BarChart3} eyebrow="Timesheets" title="Utilization Report"
+        subtitle={data.from ? `${fmtDate(data.from)} – ${fmtDate(data.to)}` : 'Booked hours against working capacity'}
+        actions={<>
+          <button className="plh-cta plh-cta--ghost plh-cta--icon" onClick={load} title="Refresh"><RefreshCw size={14} /></button>
+          <button className="plh-cta" onClick={exportCsv} disabled={!rows.length}><Download size={13} /> Export CSV</button>
+        </>} />
     }>
-      <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:20 }}>
-        <div>
+      <HowItWorks>
+        How much of each person&apos;s available time went to projects. <strong>Capacity</strong> = their working days in the
+        period (weekends, holidays and approved leave removed) × {data.full_day_hours || 8} h.
+        <strong> Booked</strong> = hours in their timesheet (sent-back weeks not counted). Only people on a project, or who booked hours, are listed.
+        Managers see their own team (people reporting to them and on projects they manage); admin and HR see everyone.
+      </HowItWorks>
 
-
-        </div>
-        <select value={period} onChange={e => setPeriod(e.target.value)}
-          style={{ padding:'8px 12px', border:'1px solid #e5e7eb', borderRadius:8, fontSize:13, outline:'none' }}>
-          {['week','month','quarter'].map(p => <option key={p} value={p}>{p.charAt(0).toUpperCase()+p.slice(1)}</option>)}
-        </select>
+      <div className="ts-filters">
+        <label>Period
+          <select value={period} onChange={e => setPeriod(e.target.value)}>
+            <option value="week">This week</option>
+            <option value="month">This month</option>
+            <option value="last_month">Last month</option>
+            <option value="quarter">This quarter</option>
+            <option value="custom">Custom…</option>
+          </select>
+        </label>
+        {period === 'custom' && <>
+          <label>From<input type="date" value={custom.from} max={custom.to} onChange={e => setCustom(c => ({ ...c, from: e.target.value }))} /></label>
+          <label>To<input type="date" value={custom.to} min={custom.from} onChange={e => setCustom(c => ({ ...c, to: e.target.value }))} /></label>
+        </>}
+        <label>Department
+          <select value={dept} onChange={e => setDept(e.target.value)}>
+            <option value="">All departments</option>
+            {depts.map(d => <option key={d} value={d}>{d}</option>)}
+          </select>
+        </label>
       </div>
 
-      <div style={{ display:'grid', gridTemplateColumns:'repeat(3,1fr)', gap:16, marginBottom:24 }}>
-        {[
-          { label:'Avg Utilization',  value:`${avg}%`,   icon:TrendingUp, color:avgColor  },
-          { label:'High Utilization', value:high,         icon:Clock,      color:'#10b981' },
-          { label:'Employees Tracked',value:data.length,  icon:Users,      color:'#6366f1' },
-        ].map(k => (
-          <div key={k.label} style={{ background:'#fff', borderRadius:12, padding:20, border:'1px solid #f0f0f4' }}>
-            <div style={{ display:'flex', justifyContent:'space-between' }}>
-              <div>
-                <p style={{ fontSize:11, color:'#9ca3af', margin:'0 0 8px', fontWeight:500, textTransform:'uppercase' }}>{k.label}</p>
-                <p style={{ fontSize:28, fontWeight:700, color:k.color, margin:0 }}>{loading?'..':k.value}</p>
-              </div>
-              <div style={{ background:k.color+'18', borderRadius:10, padding:10, height:'fit-content' }}>
-                <k.icon size={20} color={k.color}/>
-              </div>
-            </div>
-          </div>
-        ))}
-      </div>
+      <StatBand cols={4}>
+        <Stat icon={TrendingUp} label="Average utilization" value={`${avg}%`} loading={loading} />
+        <Stat icon={Clock} label="Booked / capacity" value={`${fmtHrs(logged)} / ${fmtHrs(capacity)}`} loading={loading} />
+        <Stat icon={Users} label="People" value={rows.length} loading={loading} />
+        <Stat icon={AlertTriangle} label="Under 60 %" tone={under ? 'danger' : 'success'} value={under} loading={loading} />
+      </StatBand>
 
-      {loading ? <div style={{ textAlign:'center', padding:40, color:'#9ca3af' }}>Loading...</div> :
-       data.length === 0 ? (
-        <div style={{ background:'#fff', borderRadius:12, padding:60, textAlign:'center', border:'1px solid #f0f0f4' }}>
-          <Clock size={40} color="#d1d5db" style={{ marginBottom:12 }}/>
-          <p style={{ color:'#9ca3af' }}>No timesheet data available for this period</p>
-        </div>
-      ) : (
-        <>
-          <div style={{ background:'#fff', borderRadius:12, border:'1px solid #f0f0f4', padding:24, marginBottom:20 }}>
-            <h2 style={{ fontSize:15, fontWeight:600, color:'#1f2937', margin:'0 0 20px' }}>Utilization by Employee</h2>
+      {loading ? <div className="ts-card"><div className="ts-empty">Loading…</div></div>
+        : error ? <div className="ts-card"><div className="ts-empty" role="alert">{error}</div></div>
+        : !rows.length ? (
+          <div className="ts-card"><div className="ts-empty"><Clock size={30} style={{ opacity: .4 }} />
+            <p>Nobody was on a project in this period. People appear here once they are added to a project team (Projects → Resource Management).</p></div></div>
+        ) : (<>
+          <div className="ts-card" style={{ padding: 16 }}>
+            <div style={{ fontWeight: 600, marginBottom: 12 }}>Utilization by person</div>
             <ResponsiveContainer width="100%" height={260}>
-              <BarChart data={data} margin={{ bottom:30 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#f0f0f4"/>
-                <XAxis dataKey="name" tick={{ fontSize:10 }} angle={-30} textAnchor="end" interval={0}/>
-                <YAxis domain={[0,100]} tickFormatter={v=>`${v}%`} tick={{ fontSize:11 }}/>
-                <Tooltip formatter={v=>[`${v}%`,'Utilization']}/>
-                <Bar dataKey="utilization_pct" radius={[4,4,0,0]} name="Utilization %">
-                  {data.map((d,i) => <Cell key={i} fill={barColor(d.utilization_pct||0)}/>)}
+              <BarChart data={rows} margin={{ bottom: 40 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#f0f0f4" />
+                <XAxis dataKey="name" tick={{ fontSize: 10 }} angle={-25} textAnchor="end" interval={0} />
+                <YAxis tickFormatter={v => `${v}%`} tick={{ fontSize: 11 }} domain={[0, (max) => Math.max(100, Math.ceil(max / 10) * 10)]} />
+                <Tooltip formatter={v => [`${v}%`, 'Utilization']} />
+                <ReferenceLine y={80} stroke="#9ca3af" strokeDasharray="4 4" />
+                <Bar dataKey="utilization_pct" radius={[4, 4, 0, 0]}>
+                  {rows.map(r => <Cell key={r.employee_id} fill={TONE(r.utilization_pct)} />)}
                 </Bar>
               </BarChart>
             </ResponsiveContainer>
           </div>
-          <div style={{ background:'#fff', borderRadius:12, border:'1px solid #f0f0f4', overflow:'hidden' }}>
-            <table style={{ width:'100%', borderCollapse:'collapse', fontSize:13 }}>
-              <thead>
-                <tr style={{ background:'#f9fafb' }}>
-                  {['Employee','Logged Hours','Available Hours','Utilization','Status'].map(h => (
-                    <th key={h} style={{ padding:'10px 16px', textAlign:'left', fontWeight:600, color:'#374151', borderBottom:'1px solid #f0f0f4' }}>{h}</th>
-                  ))}
-                </tr>
-              </thead>
+          <div className="ts-card ts-table-wrap">
+            <table className="ts-table">
+              <thead><tr>
+                <th>Employee</th><th>Department</th><th className="num">Working days</th><th className="num">Capacity</th>
+                <th className="num">Booked</th><th className="num">Approved</th><th className="num">Billable</th>
+                <th style={{ minWidth: 180 }}>Utilization</th><th>Status</th>
+              </tr></thead>
               <tbody>
-                {[...data].sort((a,b)=>Number(b.utilization_pct||0)-Number(a.utilization_pct||0)).map((d,i) => {
-                  const pct = Number(d.utilization_pct||0);
-                  return (
-                    <tr key={i} style={{ borderBottom:'1px solid #f9fafb' }}>
-                      <td style={{ padding:'10px 16px', fontWeight:500, color:'#1f2937' }}>{d.name||d.employee_name||'—'}</td>
-                      <td style={{ padding:'10px 16px', color:'#374151' }}>{d.logged_hours||0}h</td>
-                      <td style={{ padding:'10px 16px', color:'#374151' }}>{d.total_hours||160}h</td>
-                      <td style={{ padding:'10px 16px' }}>
-                        <div style={{ display:'flex', alignItems:'center', gap:10 }}>
-                          <div style={{ flex:1, background:'#f3f4f6', borderRadius:4, height:8 }}>
-                            <div style={{ width:`${Math.min(100,pct)}%`, height:'100%', background:barColor(pct), borderRadius:4 }}/>
-                          </div>
-                          <span style={{ fontSize:12, fontWeight:700, color:barColor(pct), minWidth:38 }}>{pct}%</span>
-                        </div>
-                      </td>
-                      <td style={{ padding:'10px 16px' }}>
-                        <span style={{ background:pct>=80?'#d1fae5':pct>=60?'#ede9fe':'#fee2e2', color:pct>=80?'#065f46':pct>=60?'#5b21b6':'#991b1b', padding:'3px 10px', borderRadius:20, fontSize:11, fontWeight:600 }}>
-                          {pct>=80?'On Track':pct>=60?'Moderate':'Under-utilized'}
-                        </span>
-                      </td>
-                    </tr>
-                  );
-                })}
+                {rows.map(r => (
+                  <tr key={r.employee_id}>
+                    <td><strong>{r.name}</strong> <span className="ts-muted">{r.office_id}</span></td>
+                    <td>{r.department}</td>
+                    <td className="num">{r.working_days}</td>
+                    <td className="num">{fmtHrs(r.total_hours)}</td>
+                    <td className="num">{fmtHrs(r.logged_hours)}</td>
+                    <td className="num">{fmtHrs(r.approved_hours)}</td>
+                    <td className="num">{fmtHrs(r.billable_hours)} <span className="ts-muted">{r.logged_hours ? `${r.billable_pct}%` : ''}</span></td>
+                    <td>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <div className="ts-bar" style={{ flex: 1 }}><span style={{ width: `${Math.min(100, r.utilization_pct)}%`, background: TONE(r.utilization_pct) }} /></div>
+                        <strong style={{ color: TONE(r.utilization_pct), minWidth: 44, textAlign: 'right' }}>{r.utilization_pct}%</strong>
+                      </div>
+                    </td>
+                    <td><span className="ts-muted">{BAND(r.utilization_pct)}</span></td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>
-        </>
-      )}
+        </>)}
     </PageShell>
   );
 }

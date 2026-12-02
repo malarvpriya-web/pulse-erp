@@ -319,6 +319,9 @@ export default function Sidebar() {
       const submenu = item.submenu.filter(
         sub => sub.separator || allowedPages.has(sub.page)
       );
+      // Finance's only page here (CFO Dashboard) moved into the Finance
+      // Dashboard's Executive tab (30 Nov 26) — a menu of bare separators is hidden.
+      if (!submenu.some(sub => !sub.separator)) return acc;
       if (submenu.length !== item.submenu.length) item = { ...item, submenu };
     }
 

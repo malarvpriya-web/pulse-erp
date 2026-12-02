@@ -133,8 +133,8 @@ export const EMPLOYEE_SELF_SERVICE_PAGES = new Set([
   // Timesheets — MyAnalytics removed: hours/leave/travel charts that repeat
   //   My Timesheet and My Dashboard.
   'MyTimesheet',
-  // Performance ('TeamPerformance'/'PerformanceSettings'/'OKRManagement'/
-  // 'KRAManagement'/'ReviewCycleManager'/'CalibrationCenter'/'IncrementPlanning'/
+  // Performance ('TeamPerformance'/'PerformanceSettings'/
+  // 'KRAManagement'/'ReviewCycleManager'/'CalibrationCenter'/'FinalApproval'/'IncrementPlanning'/
   // 'PromotionPlanning'/'PerformanceReports' intentionally excluded — manager/HR-only)
   'PerformanceReviews', 'Goals', 'Feedback360',
 ]);
@@ -180,7 +180,8 @@ export const FINANCE_SELF_SERVICE_PAGES = new Set([
   'AttendanceDashboard',
   // Timesheets ('All Timesheets'/'Approvals'/'Utilization Report'/
   // 'Weekly Report'/'Settings' intentionally excluded)
-  'MyTimesheet', 'MyAnalytics',
+  // (MyAnalytics removed from the Timesheets menu 2026-11-25.)
+  'MyTimesheet',
 ]);
 
 // True if the finance role (or a granular finance_manager/accounts_exec
@@ -780,6 +781,10 @@ export const PERSONAL_PAGES = new Set([
   // Announcements card is where people see them; this page is where the bell
   // opens one in full and records the read.
   'MyAnnouncements',
+  // My Signature (27 Nov 26): every login saves its own signature and signs
+  // what is addressed to it — any role. /signatures/my-* only ever touch the
+  // caller's own signature and the requests addressed to the caller.
+  'MySignature',
 ]);
 
 // Route-level guard for allowlisted roles: a page whose section is NOT in the

@@ -1,5 +1,5 @@
 import { lazy } from 'react';
-import { HeartPulse as IcHeartPulse, LineChart as IcLineChart, RefreshCw as IcRefreshCw, SlidersHorizontal as IcSlidersHorizontal, TrendingUp as IcTrendingUp } from 'lucide-react';
+import { HeartPulse as IcHeartPulse, LineChart as IcLineChart, RefreshCw as IcRefreshCw, SlidersHorizontal as IcSlidersHorizontal, TrendingUp as IcTrendingUp, Calculator as IcCalculator } from 'lucide-react';
 import { TabHub } from '@/components/pulse-ui';
 
 /**
@@ -15,12 +15,14 @@ const DemandPlanning = lazy(() => import('./DemandPlanning'));
 const InventoryPlanningParameters = lazy(() => import('./InventoryPlanningParameters'));
 const InventoryHealth = lazy(() => import('./InventoryHealth'));
 const KanbanLoops = lazy(() => import('./KanbanLoops'));
+const EoqCalculator = lazy(() => import('./EoqCalculator'));
 
 export const TABS = [
   { id: 'demand', label: 'Demand Planning', icon: IcTrendingUp, page: 'DemandPlanning', Component: DemandPlanning },
   { id: 'parameters', label: 'Planning Parameters', icon: IcSlidersHorizontal, page: 'InventoryPlanningParameters', Component: InventoryPlanningParameters },
   { id: 'health', label: 'Inventory Health', icon: IcHeartPulse, page: 'InventoryHealth', Component: InventoryHealth },
   { id: 'kanban', label: 'Kanban Loops', icon: IcRefreshCw, page: 'KanbanLoops', Component: KanbanLoops },
+  { id: 'eoq', label: 'EOQ Calculator', icon: IcCalculator, page: 'EoqCalculator', Component: EoqCalculator },
 ];
 
 export default function InventoryPlanning({ setPage }) {

@@ -18,6 +18,7 @@ const STATUS_CONFIG = {
   'On Leave': { bg: '#dbeafe', color: '#1e40af', icon: Users },
   'Half Day': { bg: '#ede9fe', color: '#5b21b6', icon: Clock },
   WFH:        { bg: '#e0f2fe', color: '#075985', icon: Clock },
+  'On Tour':  { bg: '#e0f2fe', color: '#0369a1', icon: Calendar },
   Weekend:    { bg: '#f3f4f6', color: '#6b7280', icon: Clock },
   Pending:    { bg: '#f5f3ff', color: '#6B3FDB', icon: Clock },
   Unknown:    { bg: '#f3f4f6', color: '#374151', icon: Clock },
@@ -25,7 +26,7 @@ const STATUS_CONFIG = {
 
 // WFH removed 2026-11-19 (owner: office staff punch on the machine, field staff in the app; no record was ever WFH).
 const ALL_STATUSES    = ['Present', 'Absent', 'Late', 'On Leave', 'Half Day'];
-const FILTER_STATUSES = ['All', 'Present', 'Absent', 'Late', 'On Leave', 'Half Day', 'Weekend', 'Pending'];
+const FILTER_STATUSES = ['All', 'Present', 'Absent', 'Late', 'On Leave', 'On Tour', 'Half Day', 'Weekend', 'Pending'];
 const DAY_LABELS      = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
 
 function getWeekDates(dateStr) {
@@ -56,6 +57,7 @@ const STATUS_NORM_MAP = {
   half_day: 'Half Day', 'half day': 'Half Day',
   wfh: 'WFH', weekend: 'Weekend', pending: 'Pending',
   holiday: 'Holiday',
+  on_duty: 'On Tour', 'on duty': 'On Tour',
 };
 
 function normalizeStatus(s) {

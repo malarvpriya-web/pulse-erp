@@ -291,13 +291,6 @@ export const INTEGRATION_FIELDS = Object.freeze({
     ZOHO_BOOKS_ORG_ID:        F(str(64)),
     ZOHO_BOOKS_DC:            F(oneOf('IN', 'US', 'EU', 'AU')),
   },
-  'zoho-sign': {
-    ZOHO_SIGN_CLIENT_ID:     F(str(128)),
-    ZOHO_SIGN_CLIENT_SECRET: F(str(256), true),
-    ZOHO_SIGN_ACCESS_TOKEN:  F(str(2048), true),
-    ZOHO_SIGN_REFRESH_TOKEN: F(str(2048), true),
-    ZOHO_SIGN_DC:            F(oneOf('IN', 'US', 'EU', 'AU')),
-  },
 });
 
 /**
@@ -340,7 +333,6 @@ export const INTEGRATION_REQUIRED = Object.freeze({
   razorpay:     ['RAZORPAY_KEY_ID', 'RAZORPAY_KEY_SECRET'],
   tally:        ['TALLY_GATEWAY_URL'],
   'zoho-books': ['ZOHO_BOOKS_CLIENT_ID', 'ZOHO_BOOKS_ACCESS_TOKEN'],
-  'zoho-sign':  ['ZOHO_SIGN_CLIENT_ID', 'ZOHO_SIGN_ACCESS_TOKEN'],
 });
 
 export const INTEGRATION_KEYS = Object.freeze(Object.keys(INTEGRATION_FIELDS));

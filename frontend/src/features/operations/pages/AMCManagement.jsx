@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import ConfirmDialog from '@/components/core/ConfirmDialog';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import LinkedSignatures from '@/features/documents/components/LinkedSignatures';
 
 const STATUS_COLOR = {
   active:    { bg: '#d1fae5', color: '#065f46' },
@@ -395,6 +396,13 @@ export default function AMCManagement() {
               <h2 style={{ fontSize: 17, fontWeight: 700, color: '#1f2937', margin: 0 }}>{editingId ? 'Edit AMC Contract' : 'New AMC Contract'}</h2>
               <button onClick={() => { setShowForm(false); setEditingId(null); }} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#9ca3af' }}><X size={20} /></button>
             </div>
+
+            {/* Customer signs the AMC contract (owner 26 Nov 26). */}
+            {editingId && (
+              <div style={{ marginBottom: 16 }}>
+                <LinkedSignatures entityType="amc_contract" entityId={editingId} recordLabel={`AMC ${form.contract_number || editingId}`} docType="AMC Contract" title="Customer e-signature" />
+              </div>
+            )}
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, marginBottom: 16 }}>
               <div>

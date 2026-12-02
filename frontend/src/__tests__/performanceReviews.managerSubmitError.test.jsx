@@ -9,6 +9,9 @@
  *
  * 2026-11-11: the manager review is submitted from the My Team tab (a report's
  * review), never from one's own review page, which used to offer it.
+ *
+ * 2026-11-26: the manager rates each behaviour parameter 1–5 (50 marks); the
+ * system marks are the other 50.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
@@ -28,12 +31,21 @@ const axiosError = (status, data) => Object.assign(new Error(`Request failed wit
 // The api client wraps 403 and 5xx into an Error carrying `status`.
 const wrapped = (status, message, data) => Object.assign(new Error(message), { status, response: { status, data } });
 
+const CARD = {
+  from: '2026-04-01', to: '2026-11-26', marks: {}, system_marks: 40, system_total: 50,
+  parts: { goals: { label: 'Goals', max: 25, earned: 20 }, attendance: { label: 'Attendance & punctuality', max: 25, earned: 20 } },
+  goals: { goals: 2, achieved: 1, pct: 80 }, tasks: { tasks: 0 }, training: { enrolled: 0 }, attendance: { punctuality_pct: 90, present_days: 100, late_upto_15: 1, late_15_30: 0, late_over_30: 0 },
+  behaviour_params: [{ key: 'communication', label: 'Communication', max: 25 }, { key: 'team_coordination', label: 'Team coordination', max: 25 }],
+  behaviour_total: 50,
+};
+
 beforeEach(() => {
   api.get.mockReset();
   api.post.mockReset();
   api.get.mockImplementation(async (url) => {
     if (url === '/performance/review/current') return { data: { id: 5, status: 'self_submitted', employee_name: 'Mgr', cycle_name: 'FY26' } };
     if (url === '/performance/team-reviews') return { data: [{ id: 77, status: 'self_submitted', employee_name: 'Divya', cycle_name: 'FY26', self_rating: 4, achievements: 'Shipped it' }] };
+    if (url === '/performance/reviews/77/scorecard') return { data: CARD };
     return { data: [] };
   });
 });
@@ -45,13 +57,16 @@ async function submitWith(error) {
   fireEvent.click(await screen.findByRole('button', { name: /^Review$/ }));
   // The manager sees what the employee wrote before rating them.
   expect(container.querySelector('.prf-self-summary').textContent).toContain('Shipped it');
-  const stars = container.querySelectorAll('.prf-mgr-modal .prf-star');
-  expect(stars).toHaveLength(10);
-  fireEvent.click(stars[3]);        // manager rating 4
-  fireEvent.click(stars[5 + 3]);    // final rating 4
+  // One 1–5 rating per behaviour parameter (2 here) — 10 stars.
+  await screen.findByRole('radiogroup', { name: 'Communication' });
+  expect(container.querySelectorAll('.prf-mgr-modal .prf-star')).toHaveLength(10);
+  fireEvent.click(screen.getByRole('radio', { name: 'Communication 4' }));
+  fireEvent.click(screen.getByRole('radio', { name: 'Team coordination 5' }));
+  // 20 + 25 = 45 / 50 manager + 40 / 50 system = 85 / 100 → 4.3
+  expect(container.querySelector('[data-testid="appraisal-total"]').textContent).toMatch(/Total 85 \/ 100.*4\.3 \/ 5/);
   fireEvent.click(screen.getByRole('button', { name: 'Submit review' }));
   await waitFor(() => expect(api.post).toHaveBeenCalledWith('/performance/reviews/77/manager-review',
-    expect.objectContaining({ manager_rating: 4, final_rating: 4 })));
+    expect.objectContaining({ behaviour_stars: { communication: 4, team_coordination: 5 }, final_rating: null })));
   return container;
 }
 
@@ -95,7 +110,7 @@ describe('self-assessment submit', () => {
       : { data: [] }));
     const { container } = render(<MemoryRouter><PerformanceReviews /></MemoryRouter>);
     fireEvent.click(await screen.findByRole('button', { name: /Start Self Assessment/ }));
-    const stars = container.querySelectorAll('.prf-drawer .prf-star');
+    const stars = container.querySelectorAll('[aria-label="Self assessment"] .prf-star');
     expect(stars).toHaveLength(5);
     fireEvent.click(stars[3]);
     fireEvent.click(screen.getByRole('button', { name: 'Submit Self Assessment' }));
@@ -122,7 +137,7 @@ describe('self-assessment submit', () => {
     api.post.mockRejectedValueOnce(error);
     const container = await openDrawerAndSubmit();
     await waitFor(() => expect(drawerToast.error).toHaveBeenCalledWith(expected));
-    expect(container.querySelector('.prf-drawer')).not.toBeNull();
+    expect(container.querySelector('[aria-label="Self assessment"]')).not.toBeNull();
     expect(container.textContent).not.toContain('Self assessment submitted successfully');
   });
 
@@ -130,7 +145,7 @@ describe('self-assessment submit', () => {
     api.post.mockResolvedValueOnce({ data: {} });
     const container = await openDrawerAndSubmit();
     await waitFor(() => expect(container.textContent).toContain('Self assessment submitted'));
-    expect(container.querySelector('.prf-drawer')).toBeNull();
+    expect(container.querySelector('[aria-label="Self assessment"]')).toBeNull();
     expect(drawerToast.error).not.toHaveBeenCalled();
   });
 });

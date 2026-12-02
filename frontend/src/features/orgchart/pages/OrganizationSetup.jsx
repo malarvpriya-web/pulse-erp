@@ -1,548 +1,288 @@
+/**
+ * Organization Setup — where HR places people on the Org Chart (2026-11-26).
+ *
+ * Lists EVERY current employee (there is no separate org "membership": the
+ * old Add / Remove Member flow only toggled a row that the chart ignored for
+ * non-members). Click a row to edit, all three fields editable:
+ *   • Reporting manager — employees.reporting_manager_id, the same field as
+ *     Edit Employee and the one approvals follow (validated server-side:
+ *     not self, no loops, same company, still employed).
+ *   • Display order     — order among people with the same manager.
+ *   • Show in chart     — hide someone; their reports move up a level.
+ * Name, ID, department and designation come from the employee record.
+ * "Head" is read from HR › Department Heads (the old hand-typed Head/Member
+ * role here was a second, unconnected copy and is gone).
+ *
+ * Rendered standalone (Company Setup › Org Setup, super admin) and as the
+ * Org Chart › Manage tab (HR) — `embedded` skips the page hero.
+ */
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { Network } from 'lucide-react';
+import { Network, Crown, Search } from 'lucide-react';
 import api from '@/services/api/client';
-import { PageHero, PageShell } from '@/components/pulse-ui';
+import { PageHero, PageShell, RecordDialog, rowOpen } from '@/components/pulse-ui';
+import './OrgChart.css';
 
-const ROLE_OPTIONS = ['head', 'member'];
+const fullName = (p) => p?.name || '';
 
-const th = {
-  padding: '10px 14px', textAlign: 'left', fontWeight: 600,
-  color: '#374151', borderBottom: '1px solid #e5e7eb', whiteSpace: 'nowrap',
-  cursor: 'pointer', userSelect: 'none',
-};
-const td = { padding: '10px 14px', verticalAlign: 'middle' };
-
-const fullName = (m) => `${m.first_name || ''} ${m.last_name || ''}`.trim();
-
-export default function OrganizationSetup() {
-  const [members, setMembers]       = useState([]);
-  const [candidates, setCandidates] = useState([]);
-  const [loading, setLoading]       = useState(false);
-  const [saving,  setSaving]        = useState(false);
-  const [search,  setSearch]        = useState('');
-  const [deptFilter, setDeptFilter] = useState('');
-  const [sort, setSort]             = useState({ key: 'display_order', dir: 'asc' });
-  const [selected, setSelected]     = useState(null);   // employee id of selected row
-  const [drawer, setDrawer]         = useState(null);   // { mode: 'add'|'edit', ... }
-  const [confirm, setConfirm]       = useState(null);   // member pending removal
-  const [msg, setMsg]               = useState(null);
-  const isMounted = useRef(true);
+export default function OrganizationSetup({ embedded = false, onSaved }) {
+  const [people, setPeople]   = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError]     = useState(null);
+  const [search, setSearch]   = useState('');
+  const [dept, setDept]       = useState('');
+  const [issue, setIssue]     = useState('');
+  const [sort, setSort]       = useState({ key: 'department', dir: 'asc' });
+  const [editing, setEditing] = useState(null);
+  const [msg, setMsg]         = useState(null);
+  const mounted = useRef(true);
 
   const toast = useCallback((text, type = 'ok') => {
     setMsg({ text, type });
-    setTimeout(() => { if (isMounted.current) setMsg(null); }, 3500);
+    setTimeout(() => { if (mounted.current) setMsg(null); }, 3500);
   }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
+    setError(null);
     try {
-      const [mRes, cRes] = await Promise.allSettled([
-        api.get('/orgchart/members'),
-        api.get('/orgchart/member-candidates'),
-      ]);
-      if (!isMounted.current) return;
-      setMembers(mRes.status === 'fulfilled' && Array.isArray(mRes.value.data) ? mRes.value.data : []);
-      setCandidates(cRes.status === 'fulfilled' && Array.isArray(cRes.value.data) ? cRes.value.data : []);
-    } catch {
-      if (isMounted.current) { setMembers([]); setCandidates([]); }
+      const { data } = await api.get('/orgchart/members');
+      if (mounted.current) setPeople(Array.isArray(data) ? data : []);
+    } catch (e) {
+      if (mounted.current) { setPeople([]); setError(e?.response?.data?.error || 'Could not load employees'); }
     } finally {
-      if (isMounted.current) setLoading(false);
+      if (mounted.current) setLoading(false);
     }
   }, []);
 
-  useEffect(() => {
-    isMounted.current = true;
-    load();
-    return () => { isMounted.current = false; };
-  }, [load]);
+  useEffect(() => { mounted.current = true; load(); return () => { mounted.current = false; }; }, [load]);
 
-  const departments = useMemo(
-    () => [...new Set(members.map(m => m.department).filter(Boolean))].sort(),
-    [members]
-  );
+  const depts = useMemo(() => [...new Set(people.map(p => p.department).filter(Boolean))].sort(), [people]);
+  const directCount = useMemo(() => {
+    const m = new Map();
+    people.forEach(p => { if (p.manager_id != null) m.set(String(p.manager_id), (m.get(String(p.manager_id)) || 0) + 1); });
+    return m;
+  }, [people]);
+  const noMgr = people.filter(p => p.manager_id == null).length;
+  const hidden = people.filter(p => !p.show_in_chart).length;
 
-  const filtered = useMemo(() => {
+  const rows = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const rows = members.filter(m => {
-      const matchSearch = !q ||
-        fullName(m).toLowerCase().includes(q) ||
-        (m.employee_id || '').toLowerCase().includes(q) ||
-        (m.department || '').toLowerCase().includes(q) ||
-        (m.sub_department || '').toLowerCase().includes(q) ||
-        (m.designation || '').toLowerCase().includes(q);
-      const matchDept = !deptFilter || m.department === deptFilter;
-      return matchSearch && matchDept;
-    });
-
+    const list = people.filter(p =>
+      (!q || [p.name, p.employee_code, p.department, p.sub_department, p.designation, p.manager_name]
+        .some(v => String(v || '').toLowerCase().includes(q))) &&
+      (!dept || p.department === dept) &&
+      (issue !== 'nomgr' || p.manager_id == null) &&
+      (issue !== 'hidden' || !p.show_in_chart));
     const { key, dir } = sort;
     const mul = dir === 'asc' ? 1 : -1;
-    return [...rows].sort((a, b) => {
-      let av, bv;
-      if (key === 'name')            { av = fullName(a); bv = fullName(b); }
-      else if (key === 'is_active')  { av = a.is_active ? 1 : 0; bv = b.is_active ? 1 : 0; }
-      else if (key === 'display_order') { av = a.display_order ?? 0; bv = b.display_order ?? 0; }
-      else                           { av = a[key] ?? ''; bv = b[key] ?? ''; }
-      if (typeof av === 'number' && typeof bv === 'number') return (av - bv) * mul;
-      return String(av).localeCompare(String(bv)) * mul;
+    return [...list].sort((a, b) => {
+      const av = key === 'display_order' ? Number(a.display_order) : String(a[key] ?? '');
+      const bv = key === 'display_order' ? Number(b.display_order) : String(b[key] ?? '');
+      const c = typeof av === 'number' ? av - bv : av.localeCompare(bv);
+      return (c || String(a.name).localeCompare(String(b.name))) * mul;
     });
-  }, [members, search, deptFilter, sort]);
+  }, [people, search, dept, issue, sort]);
 
-  const toggleSort = (key) => setSort(s => ({
-    key,
-    dir: s.key === key && s.dir === 'asc' ? 'desc' : 'asc',
-  }));
+  const toggleSort = key => setSort(s => ({ key, dir: s.key === key && s.dir === 'asc' ? 'desc' : 'asc' }));
+  const arrow = key => (sort.key !== key ? '' : sort.dir === 'asc' ? ' ▲' : ' ▼');
+  const Th = ({ k, children, className }) => (
+    <th className={className} aria-sort={sort.key === k ? (sort.dir === 'asc' ? 'ascending' : 'descending') : undefined}>
+      <button type="button" className="org-th-btn" onClick={() => toggleSort(k)}>{children}{arrow(k)}</button>
+    </th>
+  );
 
-  const sortArrow = (key) => sort.key !== key ? '' : sort.dir === 'asc' ? ' ▲' : ' ▼';
-
-  const selectedMember = members.find(m => String(m.id) === String(selected)) || null;
-
-  const saveMember = async (form) => {
-    setSaving(true);
-    try {
-      if (drawer.mode === 'add') {
-        await api.post('/orgchart/members', {
-          employee_id: form.employee_id,
-          role: form.role,
-          display_order: Number(form.display_order) || 0,
-          is_active: form.is_active,
-        });
-        toast('Member added to organization');
-      } else {
-        await api.put(`/orgchart/members/${form.employee_id}`, {
-          role: form.role,
-          display_order: Number(form.display_order) || 0,
-          is_active: form.is_active,
-        });
-        toast('Member updated');
-      }
-      await load();
-      if (isMounted.current) setDrawer(null);
-    } catch (e) {
-      if (isMounted.current) toast(e.response?.data?.error || 'Save failed', 'err');
-    } finally {
-      if (isMounted.current) setSaving(false);
-    }
+  const save = async (form) => {
+    const res = await api.put(`/orgchart/members/${form.id}`, {
+      manager_id: form.manager_id === '' ? null : Number(form.manager_id),
+      display_order: Number(form.display_order),
+      is_active: form.show_in_chart,
+    });
+    if (res?.data?.success === false) throw new Error(res.data.error || 'Save failed');
+    toast(`${form.name} updated`);
+    setEditing(null);
+    await load();
+    onSaved?.();
   };
 
-  const removeMember = async () => {
-    if (!confirm) return;
-    setSaving(true);
-    try {
-      await api.delete(`/orgchart/members/${confirm.id}`);
-      await load();
-      if (isMounted.current) {
-        setConfirm(null);
-        setSelected(null);
-        toast('Member removed from organization');
-      }
-    } catch (e) {
-      if (isMounted.current) toast(e.response?.data?.error || 'Remove failed', 'err');
-    } finally {
-      if (isMounted.current) setSaving(false);
-    }
-  };
+  const body = (
+    <>
+      {msg && <div className={`org-toast org-toast--${msg.type}`} role="status">{msg.text}</div>}
 
-  return (
-    <PageShell dock={
-      <PageHero
-        icon={Network}
-        eyebrow="Organisation"
-        title="Organization Setup"
-        subtitle="Build the organization structure that drives the Org Chart."
-      />
-    }>
-      {msg && (
-        <div style={{
-          position: 'fixed', top: 20, right: 24, zIndex: 9999,
-          background: msg.type === 'err' ? '#fef2f2' : '#f0fdf4',
-          border: `1px solid ${msg.type === 'err' ? '#fca5a5' : '#86efac'}`,
-          color: msg.type === 'err' ? '#dc2626' : '#16a34a',
-          padding: '10px 18px', borderRadius: 8, fontWeight: 500, fontSize: 13,
-          boxShadow: '0 2px 8px rgba(0,0,0,.12)',
-        }}>{msg.text}</div>
-      )}
-
-
-      {/* Workflow helper text */}
-      <div style={{
-        background: '#f5f3ff', border: '1px solid #ddd6fe', borderRadius: 8,
-        padding: '12px 16px', marginBottom: 16, fontSize: 13, color: '#4c1d95', lineHeight: 1.6,
-      }}>
-        <strong>How this works:</strong> Choose an employee by name in <em>Add Member</em> — their
-        Employee ID, Department, Sub Department, Designation and Photo are pulled automatically from
-        the employee master and cannot be edited here. You only set <strong>Role</strong>,{' '}
-        <strong>Active</strong> and <strong>Display Order</strong>. To correct any auto-filled detail,
-        edit the employee in the Employee master.
+      <div className="org-note">
+        Every current employee is on the chart. Click a row to set their <strong>reporting manager</strong>,{' '}
+        <strong>display order</strong> (order among people with the same manager) or <strong>hide</strong> them.
+        Name, department and designation come from the employee record; department heads come from{' '}
+        <strong>HR › Department Heads</strong>.
       </div>
 
-      {/* Toolbar */}
-      <div style={{ display: 'flex', gap: 10, marginBottom: 16, flexWrap: 'wrap', alignItems: 'center' }}>
-        <button
-          onClick={() => setDrawer({ mode: 'add' })}
-          disabled={candidates.length === 0}
-          title={candidates.length === 0 ? 'All employees are already members' : 'Add a member'}
-          style={{
-            background: candidates.length ? '#6B3FDB' : '#e5e7eb',
-            color: candidates.length ? '#fff' : '#9ca3af',
-            border: 'none', borderRadius: 8, padding: '8px 16px',
-            fontWeight: 600, fontSize: 13, cursor: candidates.length ? 'pointer' : 'not-allowed',
-          }}
-        >
-          + Add Member
-        </button>
-        <button
-          onClick={() => selectedMember && setDrawer({ mode: 'edit', member: selectedMember })}
-          disabled={!selectedMember}
-          style={{
-            background: '#fff', color: selectedMember ? '#374151' : '#9ca3af',
-            border: '1px solid #d1d5db', borderRadius: 8, padding: '8px 16px',
-            fontWeight: 500, fontSize: 13, cursor: selectedMember ? 'pointer' : 'not-allowed',
-          }}
-        >
-          Edit Member
-        </button>
-        <button
-          onClick={() => selectedMember && setConfirm(selectedMember)}
-          disabled={!selectedMember}
-          style={{
-            background: '#fff', color: selectedMember ? '#dc2626' : '#9ca3af',
-            border: `1px solid ${selectedMember ? '#fca5a5' : '#d1d5db'}`, borderRadius: 8,
-            padding: '8px 16px', fontWeight: 500, fontSize: 13,
-            cursor: selectedMember ? 'pointer' : 'not-allowed',
-          }}
-        >
-          Remove Member
-        </button>
-
-        <input
-          type="text"
-          placeholder="Search by name, ID, department or designation…"
-          value={search}
-          onChange={e => setSearch(e.target.value)}
-          style={{
-            flex: '1 1 260px', maxWidth: 380, padding: '8px 14px',
-            border: '1px solid #d1d5db', borderRadius: 8, fontSize: 13, outline: 'none',
-          }}
-        />
-        {departments.length > 0 && (
-          <select
-            value={deptFilter}
-            onChange={e => setDeptFilter(e.target.value)}
-            style={{
-              padding: '8px 12px', border: '1px solid #d1d5db', borderRadius: 8,
-              fontSize: 13, background: '#fff', outline: 'none',
-            }}
-          >
-            <option value="">All Departments</option>
-            {departments.map(d => <option key={d} value={d}>{d}</option>)}
-          </select>
-        )}
+      <div className="org-toolbar">
+        <label className="org-search">
+          <Search size={14} aria-hidden />
+          <input type="search" placeholder="Search name, ID, department, designation, manager…" value={search}
+            onChange={e => setSearch(e.target.value)} aria-label="Search employees" />
+        </label>
+        <select className="org-select" value={dept} onChange={e => setDept(e.target.value)} aria-label="Department">
+          <option value="">All departments</option>
+          {depts.map(d => <option key={d} value={d}>{d}</option>)}
+        </select>
+        <select className="org-select" value={issue} onChange={e => setIssue(e.target.value)} aria-label="Show">
+          <option value="">Everyone</option>
+          <option value="nomgr">No reporting manager ({noMgr})</option>
+          <option value="hidden">Hidden from chart ({hidden})</option>
+        </select>
       </div>
 
-      {loading && (
-        <div style={{ textAlign: 'center', padding: 60, color: '#9ca3af' }}>Loading members…</div>
-      )}
-
-      {!loading && members.length === 0 && (
-        <div style={{
-          background: '#fff', borderRadius: 12, padding: 60, textAlign: 'center',
-          color: '#9ca3af', boxShadow: '0 1px 4px rgba(0,0,0,.08)',
-        }}>
-          <div style={{ fontSize: 42, marginBottom: 12 }}>🏢</div>
-          <div style={{ fontWeight: 600, color: '#374151', fontSize: 16, marginBottom: 6 }}>
-            No org structure configured yet
-          </div>
-          <div style={{ fontSize: 13 }}>Use <strong>Add Member</strong> to place employees into the structure.</div>
+      {error ? (
+        <div className="org-card org-state-center">
+          <p className="org-error">{error}</p>
+          <button type="button" className="pulse-btn-primary" onClick={load}>Retry</button>
         </div>
-      )}
-
-      {!loading && members.length > 0 && (
-        <div style={{ background: '#fff', borderRadius: 12, boxShadow: '0 1px 4px rgba(0,0,0,.08)', overflow: 'hidden' }}>
-          <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+      ) : (
+        <div className="org-card org-list">
+          <div className="org-table-scroll">
+            <table className="org-table">
               <thead>
-                <tr style={{ background: '#f9fafb' }}>
-                  <th style={{ ...th, width: 36 }} />
-                  <th style={th} onClick={() => toggleSort('name')}>Name{sortArrow('name')}</th>
-                  <th style={th} onClick={() => toggleSort('employee_id')}>Employee ID{sortArrow('employee_id')}</th>
-                  <th style={th} onClick={() => toggleSort('department')}>Department{sortArrow('department')}</th>
-                  <th style={th} onClick={() => toggleSort('sub_department')}>Sub Department{sortArrow('sub_department')}</th>
-                  <th style={th} onClick={() => toggleSort('designation')}>Designation{sortArrow('designation')}</th>
-                  <th style={th} onClick={() => toggleSort('role')}>Role{sortArrow('role')}</th>
-                  <th style={th}>Photo</th>
-                  <th style={th} onClick={() => toggleSort('is_active')}>Active{sortArrow('is_active')}</th>
-                  <th style={th} onClick={() => toggleSort('display_order')}>Display Order{sortArrow('display_order')}</th>
+                <tr>
+                  <Th k="name">Name</Th>
+                  <Th k="employee_code">Employee ID</Th>
+                  <Th k="department">Department</Th>
+                  <Th k="designation">Designation</Th>
+                  <Th k="manager_name">Reporting manager</Th>
+                  <th className="num">Direct reports</th>
+                  <Th k="display_order" className="num">Order</Th>
+                  <th>On chart</th>
                 </tr>
               </thead>
               <tbody>
-                {filtered.map(m => {
-                  const isSel = String(selected) === String(m.id);
-                  return (
-                    <tr
-                      key={m.id}
-                      onClick={() => setSelected(isSel ? null : m.id)}
-                      style={{
-                        borderBottom: '1px solid #f3f4f6',
-                        background: isSel ? '#f5f3ff' : 'transparent',
-                        cursor: 'pointer',
-                      }}
-                    >
-                      <td style={td}>
-                        <input type="radio" readOnly checked={isSel} style={{ cursor: 'pointer' }} />
-                      </td>
-                      <td style={td}>
-                        {m.unresolved ? (
-                          <span
-                            style={{ color: '#5b21b6', fontStyle: 'italic' }}
-                            title="This member has no matching record in the employee master yet — not a data error."
-                          >
-                            Not yet resolved to employee master
-                          </span>
-                        ) : (
-                          <span style={{ fontWeight: 600, color: '#6B3FDB' }}>{fullName(m)}</span>
-                        )}
-                      </td>
-                      <td style={{ ...td, color: '#374151', fontFamily: 'monospace' }}>{m.employee_id || '—'}</td>
-                      <td style={{ ...td, color: '#374151' }}>{m.department || '—'}</td>
-                      <td style={{ ...td, color: '#374151' }}>{m.sub_department || '—'}</td>
-                      <td style={{ ...td, color: '#374151' }}>{m.designation || '—'}</td>
-                      <td style={td}>
-                        <span style={{
-                          background: m.role === 'head' ? '#ede9fe' : '#f3f4f6',
-                          color: m.role === 'head' ? '#6B3FDB' : '#6b7280',
-                          padding: '2px 8px', borderRadius: 12, fontSize: 11, fontWeight: 600,
-                          textTransform: 'capitalize',
-                        }}>
-                          {m.role || 'member'}
-                        </span>
-                      </td>
-                      <td style={td}>
-                        {m.profile_photo ? (
-                          <img
-                            src={m.profile_photo}
-                            alt={fullName(m)}
-                            style={{ width: 30, height: 30, borderRadius: '50%', objectFit: 'cover' }}
-                          />
-                        ) : (
-                          <span style={{ color: '#9ca3af', fontSize: 11 }}>No photo in master DB</span>
-                        )}
-                      </td>
-                      <td style={td}>
-                        <span style={{
-                          background: m.is_active ? '#dcfce7' : '#fee2e2',
-                          color: m.is_active ? '#16a34a' : '#dc2626',
-                          padding: '2px 8px', borderRadius: 12, fontSize: 11, fontWeight: 600,
-                        }}>
-                          {m.is_active ? 'Active' : 'Inactive'}
-                        </span>
-                      </td>
-                      <td style={{ ...td, color: '#374151' }}>{m.display_order ?? 0}</td>
-                    </tr>
-                  );
-                })}
+                {rows.map(p => (
+                  <tr key={p.id} {...rowOpen(() => setEditing(p))} title="Edit">
+                    <td>
+                      <span className="org-link">{fullName(p)}</span>
+                      {p.heads_departments?.length > 0 && (
+                        <span className="org-chip org-chip--head" title={`Head of ${p.heads_departments.join(', ')}`}><Crown size={10} /> Head</span>
+                      )}
+                    </td>
+                    <td className="org-mono">{p.employee_code || '—'}</td>
+                    <td>{p.department || '—'}{p.sub_department ? <span className="org-sub">{p.sub_department}</span> : null}</td>
+                    <td>{p.designation || '—'}</td>
+                    <td>{p.manager_name || <span className="org-warn-text">None</span>}</td>
+                    <td className="num">{directCount.get(String(p.id)) || '—'}</td>
+                    <td className="num">{p.display_order ?? 0}</td>
+                    <td>
+                      <span className={`org-pill ${p.show_in_chart ? 'org-pill--ok' : 'org-pill--off'}`}>
+                        {p.show_in_chart ? 'Shown' : 'Hidden'}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+                {!rows.length && (
+                  <tr><td colSpan={8} className="org-empty">{loading ? 'Loading…' : people.length ? 'Nobody matches these filters.' : 'No current employees.'}</td></tr>
+                )}
               </tbody>
             </table>
           </div>
-          {filtered.length === 0 && (search || deptFilter) && (
-            <div style={{ padding: 28, textAlign: 'center', color: '#9ca3af', fontSize: 13 }}>
-              No members match your filter.
-            </div>
-          )}
-          <div style={{
-            padding: '10px 14px', borderTop: '1px solid #f3f4f6',
-            color: '#9ca3af', fontSize: 12,
-          }}>
-            {filtered.length === members.length
-              ? `${members.length} member${members.length !== 1 ? 's' : ''}`
-              : `${filtered.length} of ${members.length} members`}
-          </div>
+          <div className="org-foot">{rows.length === people.length ? `${people.length} people` : `${rows.length} of ${people.length} people`}</div>
         </div>
       )}
 
-      {drawer && (
-        <MemberDrawer
-          mode={drawer.mode}
-          member={drawer.member}
-          candidates={candidates}
-          saving={saving}
-          onCancel={() => setDrawer(null)}
-          onSave={saveMember}
-        />
+      {editing && (
+        <EditDialog person={editing} people={people} onCancel={() => setEditing(null)} onSave={save} />
       )}
+    </>
+  );
 
-      {confirm && (
-        <Modal onClose={() => setConfirm(null)}>
-          <h2 style={{ fontSize: 16, fontWeight: 700, margin: '0 0 8px', color: '#111827' }}>
-            Remove member?
-          </h2>
-          <p style={{ fontSize: 13, color: '#6b7280', margin: '0 0 18px', lineHeight: 1.6 }}>
-            This removes <strong>{fullName(confirm) || confirm.employee_id}</strong> from the
-            organization structure only. The employee record in the master is not deleted.
-          </p>
-          <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
-            <button onClick={() => setConfirm(null)} style={btnSecondary}>Cancel</button>
-            <button onClick={removeMember} disabled={saving}
-              style={{ ...btnPrimary, background: '#dc2626' }}>
-              {saving ? 'Removing…' : 'Remove'}
-            </button>
-          </div>
-        </Modal>
-      )}
+  if (embedded) return <div className="org-embedded">{body}</div>;
+  return (
+    <PageShell dock={
+      <PageHero icon={Network} eyebrow="Organisation" title="Organization Setup"
+        subtitle="Reporting lines, order and visibility on the Org Chart" />
+    }>
+      {body}
     </PageShell>
   );
 }
 
-const btnPrimary = {
-  background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8,
-  padding: '9px 18px', fontWeight: 600, fontSize: 13, cursor: 'pointer',
-};
-const btnSecondary = {
-  background: '#fff', color: '#374151', border: '1px solid #d1d5db', borderRadius: 8,
-  padding: '9px 18px', fontWeight: 500, fontSize: 13, cursor: 'pointer',
-};
-const label = { display: 'block', fontSize: 12, fontWeight: 600, color: '#374151', marginBottom: 5 };
-const input = {
-  width: '100%', padding: '8px 12px', border: '1px solid #d1d5db',
-  borderRadius: 8, fontSize: 13, outline: 'none',
-};
-const readOnlyBox = { ...input, background: '#f9fafb', color: '#6b7280' };
+function EditDialog({ person, people, onCancel, onSave }) {
+  const [managerId, setManagerId] = useState(person.manager_id == null ? '' : String(person.manager_id));
+  const [order, setOrder] = useState(String(person.display_order ?? 0));
+  const [show, setShow] = useState(!!person.show_in_chart);
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState(null);
 
-function Modal({ children, onClose }) {
-  return (
-    <div
-      onClick={onClose}
-      style={{
-        position: 'fixed', inset: 0, background: 'rgba(17,24,39,.45)',
-        display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9998, padding: 20,
-      }}
-    >
-      <div
-        onClick={e => e.stopPropagation()}
-        style={{
-          background: '#fff', borderRadius: 12, padding: 24,
-          width: '100%', maxWidth: 460, boxShadow: '0 10px 40px rgba(0,0,0,.2)',
-        }}
-      >
-        {children}
-      </div>
-    </div>
-  );
-}
+  // Anyone below this person cannot become their manager (that is a loop).
+  // The server checks too; this just keeps the list honest.
+  const below = useMemo(() => {
+    const kids = new Map();
+    people.forEach(p => { if (p.manager_id != null) kids.set(String(p.manager_id), [...(kids.get(String(p.manager_id)) || []), String(p.id)]); });
+    const out = new Set();
+    const walk = id => (kids.get(id) || []).forEach(k => { if (!out.has(k)) { out.add(k); walk(k); } });
+    walk(String(person.id));
+    return out;
+  }, [people, person.id]);
 
-function MemberDrawer({ mode, member, candidates, saving, onCancel, onSave }) {
-  const isEdit = mode === 'edit';
-  const [empId, setEmpId] = useState(isEdit ? String(member.id) : '');
-  const [role, setRole] = useState(isEdit ? (member.role || 'member') : 'member');
-  const [order, setOrder] = useState(isEdit ? String(member.display_order ?? 0) : '0');
-  const [active, setActive] = useState(isEdit ? !!member.is_active : true);
+  const options = useMemo(() => people
+    .filter(p => String(p.id) !== String(person.id) && !below.has(String(p.id)))
+    .sort((a, b) => String(a.name).localeCompare(String(b.name))), [people, person.id, below]);
 
-  // The auto-populate contract: details always mirror the master record for the
-  // selected employee. Nothing here is typed by hand.
-  const picked = isEdit ? member : candidates.find(c => String(c.id) === String(empId));
+  const orderNum = Number(order);
+  const orderOk = order !== '' && Number.isInteger(orderNum) && orderNum >= 0 && orderNum <= 9999;
+  const dirty = managerId !== (person.manager_id == null ? '' : String(person.manager_id)) ||
+    String(orderNum) !== String(person.display_order ?? 0) || show !== !!person.show_in_chart;
+
+  const submit = async () => {
+    if (!orderOk) { setErr('Display order must be a whole number from 0 to 9999.'); return; }
+    setSaving(true); setErr(null);
+    try {
+      await onSave({ id: person.id, name: person.name, manager_id: managerId, display_order: orderNum, show_in_chart: show });
+    } catch (e) {
+      setErr(e?.response?.data?.error || e.message || 'Save failed');
+      setSaving(false);
+    }
+  };
 
   return (
-    <Modal onClose={onCancel}>
-      <h2 style={{ fontSize: 16, fontWeight: 700, margin: '0 0 4px', color: '#111827' }}>
-        {isEdit ? 'Edit Member' : 'Add Member'}
-      </h2>
-      <p style={{ fontSize: 12, color: '#6b7280', margin: '0 0 18px' }}>
-        {isEdit
-          ? 'Details come from the employee master. Only Role, Active and Display Order are editable.'
-          : 'Pick an employee — their details fill in automatically from the employee master.'}
-      </p>
-
-      <div style={{ marginBottom: 14 }}>
-        <label style={label}>Employee {!isEdit && <span style={{ color: '#dc2626' }}>*</span>}</label>
-        {isEdit ? (
-          <div style={readOnlyBox}>{fullName(member) || member.employee_id}</div>
-        ) : (
-          <select value={empId} onChange={e => setEmpId(e.target.value)} style={input}>
-            <option value="">Select an employee…</option>
-            {candidates.map(c => (
-              <option key={c.id} value={c.id}>
-                {`${c.first_name || ''} ${c.last_name || ''}`.trim()} — {c.employee_id}
-              </option>
-            ))}
-          </select>
-        )}
-      </div>
-
-      {/* Auto-populated, read-only mirror of the master record */}
-      {picked && (
-        <div style={{
-          background: '#f9fafb', border: '1px solid #e5e7eb', borderRadius: 8,
-          padding: 12, marginBottom: 14,
-        }}>
-          <div style={{ fontSize: 11, fontWeight: 700, color: '#6b7280', marginBottom: 8, textTransform: 'uppercase' }}>
-            From employee master
-          </div>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, fontSize: 12 }}>
-            <Detail label="Employee ID" value={picked.employee_id} mono />
-            <Detail label="Department" value={picked.department} />
-            <Detail label="Sub Department" value={picked.sub_department} />
-            <Detail label="Designation" value={picked.designation} />
-          </div>
-          <div style={{ marginTop: 10, display: 'flex', alignItems: 'center', gap: 10 }}>
-            {picked.profile_photo ? (
-              <img src={picked.profile_photo} alt="" style={{ width: 36, height: 36, borderRadius: '50%', objectFit: 'cover' }} />
-            ) : (
-              <span style={{ fontSize: 11, color: '#9ca3af' }}>No photo in master DB</span>
-            )}
-          </div>
-        </div>
-      )}
-
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 14 }}>
-        <div>
-          <label style={label}>Role</label>
-          <select value={role} onChange={e => setRole(e.target.value)} style={input}>
-            {ROLE_OPTIONS.map(r => (
-              <option key={r} value={r}>{r === 'head' ? 'Head' : 'Member'}</option>
-            ))}
-          </select>
-        </div>
-        <div>
-          <label style={label}>Display Order</label>
-          <input
-            type="number" min="0" value={order}
-            onChange={e => setOrder(e.target.value)} style={input}
-          />
-        </div>
-      </div>
-
-      <div style={{ marginBottom: 20 }}>
-        <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: '#374151', cursor: 'pointer' }}>
-          <input type="checkbox" checked={active} onChange={e => setActive(e.target.checked)} />
-          Active in org chart
-        </label>
-      </div>
-
-      <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
-        <button onClick={onCancel} style={btnSecondary}>Cancel</button>
-        <button
-          onClick={() => onSave({ employee_id: isEdit ? member.id : empId, role, display_order: order, is_active: active })}
-          disabled={saving || (!isEdit && !empId)}
-          style={{
-            ...btnPrimary,
-            ...((!isEdit && !empId) || saving
-              ? { background: '#e5e7eb', color: '#9ca3af', cursor: 'not-allowed' }
-              : {}),
-          }}
-        >
-          {saving ? 'Saving…' : isEdit ? 'Save Changes' : 'Add Member'}
+    <RecordDialog
+      title={`Edit ${person.name}`}
+      subtitle={[person.employee_code, person.designation, person.department].filter(Boolean).join(' · ')}
+      onClose={onCancel}
+      width={560}
+      fields={[
+        ['Employee ID', person.employee_code],
+        ['Department', person.department],
+        ['Designation', person.designation],
+        ['Heads', person.heads_departments?.length ? person.heads_departments.join(', ') : null],
+      ]}
+      actions={<>
+        <button type="button" className="pulse-btn-secondary" onClick={onCancel} disabled={saving}>Cancel</button>
+        <button type="button" className="pulse-btn-primary" onClick={submit} disabled={saving || !dirty || !orderOk}>
+          {saving ? 'Saving…' : 'Save changes'}
         </button>
+      </>}
+    >
+      <div className="org-form">
+        <label className="org-field org-field--wide">
+          <span>Reporting manager</span>
+          <select className="org-select" value={managerId} onChange={e => setManagerId(e.target.value)}>
+            <option value="">None — top of the chart</option>
+            {options.map(p => (
+              <option key={p.id} value={p.id}>{p.name}{p.designation ? ` — ${p.designation}` : ''}{p.department ? ` (${p.department})` : ''}</option>
+            ))}
+          </select>
+          <small>Same field as Edit Employee. Leave, attendance and timesheet approvals go to this person.</small>
+        </label>
+        <label className="org-field">
+          <span>Display order</span>
+          <input type="number" min="0" max="9999" step="1" className="org-input" value={order}
+            onChange={e => setOrder(e.target.value)} aria-invalid={!orderOk} />
+          <small>Lower comes first among people with the same manager.</small>
+        </label>
+        <label className="org-field org-field--check">
+          <input type="checkbox" checked={show} onChange={e => setShow(e.target.checked)} />
+          <span>Show on the org chart</span>
+          <small>Hidden people's reports move up to the next manager shown.</small>
+        </label>
+        {err && <div className="org-error org-field--wide" role="alert">{err}</div>}
       </div>
-    </Modal>
-  );
-}
-
-function Detail({ label: l, value, mono }) {
-  return (
-    <div>
-      <div style={{ color: '#9ca3af', fontSize: 10, marginBottom: 2 }}>{l}</div>
-      <div style={{ color: '#374151', fontWeight: 500, fontFamily: mono ? 'monospace' : 'inherit' }}>
-        {value || '—'}
-      </div>
-    </div>
+    </RecordDialog>
   );
 }

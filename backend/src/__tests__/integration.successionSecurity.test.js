@@ -22,6 +22,14 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import request from 'supertest';
+// 2026-11-26: a manager review rates every behaviour parameter 1–5 (the
+// default list in shared/performanceScorecard.js — not imported here: it
+// loads the db pool before this file points it at the test database).
+const BEHAVIOUR_STARS = Object.fromEntries(['job_knowledge', 'quality', 'communication', 'team_coordination',
+  'ownership', 'customer_focus', 'discipline_safety'].map((k) => [k, 4]));
+// The test company has no goals / tasks / attendance / training: every system
+// part has no data, so the manager marks each one (here: not applicable).
+const SYSTEM_NA = { goals: 'na', tasks: 'na', attendance: 'na', leave: 'na', training: 'na' };
 import jwt from 'jsonwebtoken';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -139,6 +147,7 @@ async function sweep(companyId) {
   await soft(`DELETE FROM talent_assessments WHERE company_id = $1`);
   await soft(`DELETE FROM calibration_adjustments WHERE company_id = $1 OR session_id IN (SELECT id FROM calibration_sessions WHERE company_id = $1)`);
   await soft(`DELETE FROM calibration_sessions WHERE company_id = $1`);
+  await soft(`DELETE FROM increment_recommendations WHERE company_id = $1`);   // hikes from final approval (2026-11-26)
   await soft(`DELETE FROM performance_reviews WHERE company_id = $1`);
   await pool.query(`UPDATE users SET employee_id = NULL WHERE employee_id IN (SELECT id FROM employees WHERE company_id = $1)`, c);
   await pool.query(`DELETE FROM employees WHERE company_id = $1`, c);
@@ -333,14 +342,16 @@ describe('assessment history keeps every previous version, with who and how', ()
       `INSERT INTO talent_assessments (employee_id, performance_score, potential_score, notes, company_id)
        VALUES ($1, 2, 4, 'before review', $2)`, [E.A1, A.companyId]);
     const rev = await one(
-      `INSERT INTO performance_reviews (employee_id, company_id, status) VALUES ($1, $2, 'hr_review') RETURNING id`,
+      `INSERT INTO performance_reviews (employee_id, company_id, status) VALUES ($1, $2, 'manager_submitted') RETURNING id`,
       [E.A1, A.companyId]);
+    // The final approval is the super admin's (2026-11-25).
+    const sa = await addUser(pool, A, { label: 'sasync', roleCode: 'super_admin' });
     const r = await request(app).post(`/api/performance/reviews/${rev.id}/finalize`)
-      .set('Authorization', `Bearer ${U.hr.token()}`).send({ calibrated_rating: 4 });
+      .set('Authorization', `Bearer ${sa.token()}`).send({ calibrated_rating: 4 });
     expect(r.status).toBe(200);
     expect(await assessmentOf(E.A1)).toMatchObject({ performance_score: '4.00', potential_score: 4, notes: 'before review' });
     expect((await historyOf(E.A1)).at(-1)).toMatchObject({
-      change_action: 'performance_review', changed_by_user_id: U.hr.userId, performance_score: '2.00', notes: 'before review',
+      change_action: 'performance_review', changed_by_user_id: sa.userId, performance_score: '2.00', notes: 'before review',
     });
   });
 });
@@ -348,15 +359,17 @@ describe('assessment history keeps every previous version, with who and how', ()
 // hr_reviewer_id references employees(id). Finalize used to write the caller's
 // users.id there, so it failed the FK (500) unless an employees row happened to
 // carry that number — and then named the wrong person as reviewer.
+// Since 2026-11-25 the final approval is the SUPER ADMIN's, and only of a
+// review the manager has submitted; the reviewer is still stored by employee id.
 describe('performance-review finalize records the HR reviewer as an employee', () => {
   const finalize = (who, id) => request(app).post(`/api/performance/reviews/${id}/finalize`)
     .set('Authorization', `Bearer ${who.token()}`);
   const newReview = async (employeeId) => (await one(
-    `INSERT INTO performance_reviews (employee_id, company_id, status) VALUES ($1, $2, 'hr_review') RETURNING id`,
+    `INSERT INTO performance_reviews (employee_id, company_id, status) VALUES ($1, $2, 'manager_submitted') RETURNING id`,
     [employeeId, A.companyId])).id;
 
   it('a linked HR login is stored by its employee id, not its user id', async () => {
-    const hr = await addUser(pool, A, { label: 'hrlinked', roleCode: 'hr' });
+    const hr = await addUser(pool, A, { label: 'hrlinked', roleCode: 'super_admin' });
     let reviewer = await addEmployee(A, 'Revathi');
     if (reviewer === hr.userId) reviewer = await addEmployee(A, 'Revathi2');
     expect(reviewer).not.toBe(hr.userId);
@@ -373,7 +386,7 @@ describe('performance-review finalize records the HR reviewer as an employee', (
   });
 
   it('an HR login with no employee record finalizes with hr_reviewer_id NULL', async () => {
-    const hr = await addUser(pool, A, { label: 'hrnoemp', roleCode: 'hr' });
+    const hr = await addUser(pool, A, { label: 'hrnoemp', roleCode: 'super_admin' });
     const id = await newReview(await addEmployee(A, 'Meena'));
     const r = await finalize(hr, id).send({ hr_comments: 'no rating' });
     expect(r.status).toBe(200);
@@ -383,17 +396,18 @@ describe('performance-review finalize records the HR reviewer as an employee', (
 
   it('another company\'s review is not finalized', async () => {
     const id = (await one(
-      `INSERT INTO performance_reviews (employee_id, company_id, status) VALUES ($1, $2, 'hr_review') RETURNING id`,
+      `INSERT INTO performance_reviews (employee_id, company_id, status) VALUES ($1, $2, 'manager_submitted') RETURNING id`,
       [E.B1, B.companyId])).id;
-    expect((await finalize(U.hr, id).send({ calibrated_rating: 5 })).status).toBe(404);
+    const sa = await addUser(pool, A, { label: 'sacross', roleCode: 'super_admin' });
+    expect((await finalize(sa, id).send({ calibrated_rating: 5 })).status).toBe(404);
     expect(await one(`SELECT hr_reviewer_id, status FROM performance_reviews WHERE id = $1`, [id]))
-      .toEqual({ hr_reviewer_id: null, status: 'hr_review' });
+      .toEqual({ hr_reviewer_id: null, status: 'manager_submitted' });
   });
 
   describe('calibrated rating: kept exactly, refused rather than rounded, one transaction', () => {
     let hr, hrEmployee;
     beforeAll(async () => {
-      hr = await addUser(pool, A, { label: 'hrcalib', roleCode: 'hr' });
+      hr = await addUser(pool, A, { label: 'hrcalib', roleCode: 'super_admin' });
       hrEmployee = await addEmployee(A, 'Charu');
       if (hrEmployee === hr.userId) hrEmployee = await addEmployee(A, 'Charu2');
       await pool.query(`UPDATE users SET employee_id = $1 WHERE id = $2`, [hrEmployee, hr.userId]);
@@ -463,6 +477,100 @@ describe('performance-review finalize records the HR reviewer as an employee', (
       expect(JSON.stringify(await assessmentOf(reviewee))).toBe(heldBefore);
       expect(await historyOf(reviewee)).toEqual([]);
     });
+  });
+  it('HR may no longer finalize; the super admin does (2026-11-25)', async () => {
+    const id = await newReview(await addEmployee(A, 'Hari'));
+    const r = await finalize(U.hr, id).send({ hr_comments: 'hr tries' });
+    expect(r.status).toBe(403);
+    expect(await one(`SELECT status FROM performance_reviews WHERE id = $1`, [id])).toEqual({ status: 'manager_submitted' });
+  });
+
+  describe('the hike decided at final approval goes to Finance (2026-11-26)', () => {
+    let sa;
+    beforeAll(async () => { sa = await addUser(pool, A, { label: 'sahike', roleCode: 'super_admin' }); });
+    const incOf = (employeeId) => pool.query(
+      `SELECT status, final_increment_pct::float AS pct, effective_date::text AS eff, review_id
+         FROM increment_recommendations WHERE employee_id = $1`, [employeeId]).then((r) => r.rows);
+
+    it('a hike becomes an approved increment linked to the review', async () => {
+      const emp = await addEmployee(A, 'Gopal');
+      const id = await newReview(emp);
+      const r = await finalize(sa, id).send({ hr_comments: 'good year', hike_pct: 8.5, hike_effective_date: '2027-04-01' });
+      expect(r.status, JSON.stringify(r.body)).toBe(200);
+      expect(r.body.approved_hike_pct).toBe(8.5);
+      expect(await incOf(emp)).toEqual([{ status: 'approved', pct: 8.5, eff: '2027-04-01', review_id: id }]);
+      const rev = await one(`SELECT approved_hike_pct::float AS p, hike_effective_date::text AS d, increment_id FROM performance_reviews WHERE id = $1`, [id]);
+      expect(rev).toMatchObject({ p: 8.5, d: '2027-04-01' });
+      expect(rev.increment_id).not.toBeNull();
+      // The salary proposal is raised for Finance when it can be; here the
+      // employee has no salary on record, so the reason comes back instead and
+      // the increment stays approved.
+      expect(r.body.proposal_id).toBeNull();
+      expect(r.body.proposal_error).toBeTruthy();
+    });
+
+    it('0 % = no hike: nothing is sent to Finance', async () => {
+      const emp = await addEmployee(A, 'Selvi');
+      const id = await newReview(emp);
+      const r = await finalize(sa, id).send({ hike_pct: 0 });
+      expect(r.status, JSON.stringify(r.body)).toBe(200);
+      expect(await incOf(emp)).toEqual([]);
+      expect(await one(`SELECT approved_hike_pct::float AS p FROM performance_reviews WHERE id = $1`, [id])).toEqual({ p: 0 });
+    });
+
+    it.each([
+      [{ hike_pct: 5 }, 'HIKE_DATE_REQUIRED'],
+      [{ hike_pct: 120, hike_effective_date: '2027-04-01' }, 'INVALID_HIKE'],
+      [{ hike_pct: 'lots', hike_effective_date: '2027-04-01' }, 'INVALID_HIKE'],
+      [{ hike_pct: 5.555, hike_effective_date: '2027-04-01' }, 'INVALID_HIKE'],
+    ])('%j is refused and nothing is written', async (body, code) => {
+      const emp = await addEmployee(A, 'Tara');
+      const id = await newReview(emp);
+      const before = await rowOf(id);
+      const r = await finalize(sa, id).send(body);
+      expect(r.status).toBe(400);
+      expect(r.body.code).toBe(code);
+      expect(await rowOf(id)).toBe(before);
+      expect(await incOf(emp)).toEqual([]);
+    });
+  });
+
+  it.each(['self_review_pending', 'self_submitted', 'completed'])(
+    'a %s review cannot be approved before the manager review (409)', async (status) => {
+      const sa = await addUser(pool, A, { label: `sast${status.length}`, roleCode: 'super_admin' });
+      const id = (await one(
+        `INSERT INTO performance_reviews (employee_id, company_id, status) VALUES ($1, $2, $3) RETURNING id`,
+        [await addEmployee(A, 'Ira'), A.companyId, status])).id;
+      const r = await finalize(sa, id).send({ hr_comments: 'too early' });
+      expect(r.status).toBe(409);
+      expect(r.body.code).toBe('NOT_MANAGER_REVIEWED');
+      expect(await one(`SELECT status FROM performance_reviews WHERE id = $1`, [id])).toEqual({ status });
+    });
+
+  it('the super admin sends a review back to the manager with a reason', async () => {
+    const sa = await addUser(pool, A, { label: 'saret', roleCode: 'super_admin' });
+    const id = await newReview(await addEmployee(A, 'Jaya'));
+    const back = (body) => request(app).post(`/api/performance/reviews/${id}/return`).set('Authorization', `Bearer ${sa.token()}`).send(body);
+    expect((await back({})).status).toBe(400);
+    expect((await request(app).post(`/api/performance/reviews/${id}/return`).set('Authorization', `Bearer ${U.hr.token()}`)
+      .send({ note: 'hr' })).status).toBe(403);
+    const r = await back({ note: 'Attendance was poor; look again' });
+    expect(r.status).toBe(200);
+    expect(await one(`SELECT status, return_note, returned_at IS NOT NULL AS returned FROM performance_reviews WHERE id = $1`, [id]))
+      .toEqual({ status: 'self_submitted', return_note: 'Attendance was poor; look again', returned: true });
+    expect((await back({ note: 'again' })).status).toBe(409);
+  });
+
+  it('HR sees the approval queue but cannot decide; the super admin can', async () => {
+    const sa = await addUser(pool, A, { label: 'saq', roleCode: 'super_admin' });
+    const id = await newReview(await addEmployee(A, 'Kala'));
+    const q = (who) => request(app).get('/api/performance/approval-queue').set('Authorization', `Bearer ${who.token()}`);
+    const hr = await q(U.hr);
+    expect(hr.status).toBe(200);
+    expect(hr.body.can_decide).toBe(false);
+    expect(hr.body.rows.map(r => r.id)).toContain(id);
+    expect((await q(sa)).body.can_decide).toBe(true);
+    expect((await q(U.employee)).status).toBe(403);
   });
 });
 
@@ -652,11 +760,11 @@ describe('performance review HR checks span every role held', () => {
     ['hr_manager as primary role',   () => hrManager],
     ['hr as a secondary role',        () => empPlusHr],
     ['hr_manager as a secondary role', () => empPlusHrManager],
-  ])('%s may edit and finalize', async (_n, who) => {
+  ])('%s may edit; the final approval is the super admin only (403)', async (_n, who) => {
     const a = await openReview(A, await addEmployee(A, 'Kiran'));
     expect((await putAs(who(), a)).status).toBe(200);
     const b = await openReview(A, await addEmployee(A, 'Kiran2'));
-    expect((await finalizeAs(who(), b)).status).toBe(200);
+    expect((await finalizeAs(who(), b)).status).toBe(403);
   });
 
   it.each([
@@ -677,7 +785,7 @@ describe('performance review HR checks span every role held', () => {
     const id = await openReview(B, E.B1);
     const before = await rowOf(id);
     expect((await putAs(empPlusHrManager, id)).status).toBe(404);
-    expect((await finalizeAs(empPlusHr, id)).status).toBe(404);
+    expect((await finalizeAs(empPlusHr, id)).status).toBe(403);   // not a super admin
     expect(await rowOf(id)).toBe(before);
   });
 });
@@ -1069,7 +1177,7 @@ describe('performance review edit (PUT /reviews/:id)', () => {
 // manager_id references employees(id) and is read as the reviewing manager
 // (joined to employees for manager_name). The submit used to write users.id.
 describe('performance-review manager submit records the manager as an employee', () => {
-  const submit = (who, id, body = { manager_rating: 4, final_rating: 4, manager_comments: 'solid year' }) =>
+  const submit = (who, id, body = { system_manual: SYSTEM_NA, behaviour_stars: BEHAVIOUR_STARS, manager_comments: 'solid year' }) =>
     request(app).post(`/api/performance/reviews/${id}/manager-review`)
       .set('Authorization', `Bearer ${who.token()}`).send(body);
   // The review names `mgr` as its manager: since 2026-11-11 only the
@@ -1107,10 +1215,11 @@ describe('performance-review manager submit records the manager as an employee',
       `INSERT INTO talent_assessments (employee_id, performance_score, potential_score, notes, company_id)
        VALUES ($1, 2, 4, 'before manager review', $2) RETURNING id`, [reviewee, A.companyId]);
     const id = await reviewIn(A, reviewee);
-    const r = await submit(mgr, id, { manager_rating: 3.5, final_rating: 3.5 });
+    // All 4 stars = 40 / 50 → manager rating 4.0; the final rating is changed to 3.5 with a reason.
+    const r = await submit(mgr, id, { system_manual: SYSTEM_NA, behaviour_stars: BEHAVIOUR_STARS, final_rating: 3.5, manager_comments: 'calibrated down' });
     expect(r.status, JSON.stringify(r.body)).toBe(200);
-    expect(await one(`SELECT manager_rating, final_rating FROM performance_reviews WHERE id = $1`, [id]))
-      .toEqual({ manager_rating: '3.5', final_rating: '3.5' });
+    expect(await one(`SELECT manager_rating, final_rating, manager_marks_total FROM performance_reviews WHERE id = $1`, [id]))
+      .toEqual({ manager_rating: '4.0', final_rating: '3.5', manager_marks_total: '40.0' });
     expect(await assessmentOf(reviewee)).toMatchObject({
       id: prev.id, performance_score: '3.50', potential_score: 4, notes: 'before manager review', company_id: A.companyId,
     });
@@ -1123,10 +1232,9 @@ describe('performance-review manager submit records the manager as an employee',
   });
 
   it.each([
-    [{ manager_rating: 4, final_rating: 3.55 }, 'final_rating', 'Final rating can have at most 1 decimal place'],
-    [{ manager_rating: 4, final_rating: 6 },    'final_rating', 'Final rating must be from 1 to 5'],
-    [{ manager_rating: 0, final_rating: 4 },    'manager_rating', 'Manager rating must be from 1 to 5'],
-    [{ manager_rating: 4, final_rating: 'x' },  'final_rating', 'Final rating must be a number from 1 to 5'],
+    [{ system_manual: SYSTEM_NA, behaviour_stars: BEHAVIOUR_STARS, final_rating: 3.55, manager_comments: 'why' }, 'final_rating', 'Final rating can have at most 1 decimal place'],
+    [{ system_manual: SYSTEM_NA, behaviour_stars: BEHAVIOUR_STARS, final_rating: 6, manager_comments: 'why' },    'final_rating', 'Final rating must be from 1 to 5'],
+    [{ system_manual: SYSTEM_NA, behaviour_stars: BEHAVIOUR_STARS, final_rating: 'x', manager_comments: 'why' },  'final_rating', 'Final rating must be a number from 1 to 5'],
   ])('an unsupported rating %j is refused (never rounded) and nothing is written', async (body, field, error) => {
     const reviewee = await addEmployee(A, 'Ravi');
     const id = await reviewIn(A, reviewee);
@@ -1136,6 +1244,51 @@ describe('performance-review manager submit records the manager as an employee',
     expect(r.body).toEqual({ error, code: 'INVALID_RATING', field });
     expect(await rowOf(id)).toBe(before);
     expect(await assessmentOf(reviewee)).toBeUndefined();
+  });
+
+  it('every behaviour parameter must be rated, and a changed final rating needs a reason', async () => {
+    const reviewee = await addEmployee(A, 'Kavin');
+    const id = await reviewIn(A, reviewee);
+    const before = await rowOf(id);
+    const { communication, ...rest } = BEHAVIOUR_STARS;
+    const missing = await submit(mgr, id, { system_manual: SYSTEM_NA, behaviour_stars: rest });
+    expect(missing.status).toBe(400);
+    expect(missing.body.code).toBe('BEHAVIOUR_MARKS_REQUIRED');
+    const noReason = await submit(mgr, id, { system_manual: SYSTEM_NA, behaviour_stars: BEHAVIOUR_STARS, final_rating: 2 });
+    expect(noReason.status).toBe(400);
+    expect(noReason.body.code).toBe('OVERRIDE_REASON_REQUIRED');
+    expect(await rowOf(id)).toBe(before);
+    expect(communication).toBe(4);
+  });
+
+  it('a part with no data must be marked by the manager (1–5) or marked not applicable', async () => {
+    const reviewee = await addEmployee(A, 'Rekha');
+    const id = await reviewIn(A, reviewee);
+    const before = await rowOf(id);
+    const none = await submit(mgr, id, { behaviour_stars: BEHAVIOUR_STARS });
+    expect(none.status).toBe(400);
+    expect(none.body.code).toBe('NO_DATA_MARKS_REQUIRED');
+    expect(await rowOf(id)).toBe(before);
+    // Goals 4/5 of 20 = 16, tasks 3/5 of 10 = 6; the rest not applicable → 22 / 30 × 50 = 36.7
+    const r = await submit(mgr, id, { behaviour_stars: BEHAVIOUR_STARS, system_manual: { ...SYSTEM_NA, goals: 4, tasks: 3 } });
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    const row = await one(`SELECT system_marks_total, manager_marks_total, total_marks, scorecard FROM performance_reviews WHERE id = $1`, [id]);
+    expect(row).toMatchObject({ system_marks_total: '36.7', manager_marks_total: '40.0', total_marks: '76.7' });
+    expect(row.scorecard.parts.goals).toMatchObject({ manual: 4, earned: 16 });
+    expect(row.scorecard.parts.training.manual).toBe('na');
+  });
+
+  it('the marks are saved: per parameter, out of 50, and the total out of 100', async () => {
+    const reviewee = await addEmployee(A, 'Meena');
+    const id = await reviewIn(A, reviewee);
+    const r = await submit(mgr, id, { system_manual: SYSTEM_NA, behaviour_stars: { ...BEHAVIOUR_STARS, communication: 5 } });
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    const row = await one(`SELECT manager_marks, manager_marks_total, total_marks, behavioral_score FROM performance_reviews WHERE id = $1`, [id]);
+    // communication 7 marks × 5/5 = 7; the rest 4/5 of 43 = 34.4 → 41.4 / 50
+    expect(row.manager_marks.find((m) => m.key === 'communication')).toMatchObject({ stars: 5, marks: 7, max: 7 });
+    expect(row.manager_marks_total).toBe('41.4');
+    expect(Number(row.behavioral_score)).toBe(82.8);
+    expect(row.total_marks).not.toBeNull();
   });
 
   it('a failing assessment sync rolls the review back (no saved review behind an error)', async () => {

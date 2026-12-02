@@ -204,7 +204,9 @@ afterAll(async () => {
 // ── 1. Role × endpoint matrix ───────────────────────────────────────────────
 const PAYROLL_VIEW = ['super_admin', 'admin', 'payroll_admin', 'hr_manager', 'hr', 'finance_manager'];
 // Company-wide increments: performance:approve or payroll:edit — not finance_manager (closure decision 2).
-const INCREMENTS_ALL = ['super_admin', 'admin', 'payroll_admin', 'hr_manager', 'hr'];
+// finance_manager reads increments since 2026-11-26: the owner reversed PC-01
+// decision 2 — approved appraisal hikes are "shared to the finance team".
+const INCREMENTS_ALL = ['super_admin', 'admin', 'payroll_admin', 'hr_manager', 'hr', 'finance_manager'];
 // A payment needs a bank reference and value date (PC-02a PD-1); PAYV is a draft and is never paid.
 const PAY = { month: M, year: Y, reference: 'PC01TESTUTR0001', value_date: new Date().toISOString().slice(0, 10) };
 const PAYROLL_WRITE = ['super_admin', 'admin', 'payroll_admin', 'hr_manager', 'hr'];

@@ -56,13 +56,20 @@ export default function ResourceManagement({ setPage } = {}) {
   const [showAssign, setShowAssign] = useState(false);
   const [showAddMs, setShowAddMs] = useState(false);
   const [showAddRisk, setShowAddRisk] = useState(false);
-  const [assignForm, setAssignForm] = useState({ project_id: 1, employee_id: '', role: '', allocation_pct: 100, start_date: '', end_date: '', billing_rate: 0 });
+  // project_id used to be a typed number defaulting to 1 (a test project) and
+  // a failed assign closed the form silently. This form is how people get onto
+  // a project — and so how their timesheet starts filling itself (11-25).
+  const [assignForm, setAssignForm] = useState({ project_id: '', employee_id: '', role: '', allocation_pct: 100, start_date: '', end_date: '', billing_rate: 0 });
+  const [activeProjects, setActiveProjects] = useState([]);
   const [msForm, setMsForm] = useState({ name: '', due_date: '', billing_milestone: false, amount: 0, owner_id: '' });
   const [riskForm, setRiskForm] = useState({ title: '', category: 'technical', probability: 'medium', impact: 'medium', mitigation_plan: '', owner_id: '' });
   const [pendingInvoiceNav, setPendingInvoiceNav] = useState(null);
 
   useEffect(() => {
     api.get('/projects/employees').then(r => setEmployees(r.data || [])).catch(() => {});
+    api.get('/projects/projects', { params: { status: 'active' } })
+      .then(r => { const raw = r.data?.projects ?? r.data; setActiveProjects(Array.isArray(raw) ? raw : []); })
+      .catch(() => setActiveProjects([]));
     api.get('/settings/projects')
       .then(r => { if (r.data?.utilization_target_pct) setUtilizationTarget(Number(r.data.utilization_target_pct)); })
       .catch(() => {});
@@ -105,7 +112,14 @@ export default function ResourceManagement({ setPage } = {}) {
   };
 
   const addResource = async () => {
-    try { await api.post(`/projects/projects/${assignForm.project_id}/resources`, assignForm); setShowAssign(false); load(); } catch (_) { setShowAssign(false); }
+    if (!assignForm.project_id || !assignForm.employee_id) { toast.error('Choose a project and an employee'); return; }
+    const pct = Number(assignForm.allocation_pct);
+    if (!(pct > 0 && pct <= 100)) { toast.error('Allocation must be between 1 and 100 %'); return; }
+    try {
+      await api.post(`/projects/projects/${assignForm.project_id}/resources`, { ...assignForm, allocation_pct: pct });
+      toast.success('Added to the project team — their timesheet now fills itself from attendance');
+      setShowAssign(false); load();
+    } catch (e) { toast.error(e.response?.data?.error || 'Could not assign'); }
   };
 
   // One entry per week. Keyed on the full week-start date — slicing to 'YYYY-MM'
@@ -166,9 +180,14 @@ export default function ResourceManagement({ setPage } = {}) {
               <h3 style={{ margin: '0 0 16px', fontSize: 15 }}>Assign Resource to Project</h3>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 12 }}>
                 <div>
-                  <label style={{ fontSize: 12, color: '#6b7280', display: 'block', marginBottom: 4 }}>Project ID</label>
-                  <input type="number" value={assignForm.project_id} onChange={e => setAssignForm(p => ({ ...p, project_id: e.target.value }))}
-                    style={{ width: '100%', padding: '8px 12px', border: '1px solid #e9e4ff', borderRadius: 8, fontSize: 13, boxSizing: 'border-box' }} />
+                  <label style={{ fontSize: 12, color: '#6b7280', display: 'block', marginBottom: 4 }}>Project</label>
+                  <select value={assignForm.project_id} onChange={e => setAssignForm(p => ({ ...p, project_id: e.target.value }))}
+                    style={{ width: '100%', padding: '8px 12px', border: '1px solid #e9e4ff', borderRadius: 8, fontSize: 13, boxSizing: 'border-box' }}>
+                    <option value="">— select an active project —</option>
+                    {activeProjects.map(p => (
+                      <option key={p.id} value={p.id}>{p.project_code ? `${p.project_code} · ` : ''}{p.project_name}</option>
+                    ))}
+                  </select>
                 </div>
                 <div>
                   <label style={{ fontSize: 12, color: '#6b7280', display: 'block', marginBottom: 4 }}>Employee</label>

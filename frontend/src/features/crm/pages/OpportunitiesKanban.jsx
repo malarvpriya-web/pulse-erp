@@ -103,6 +103,8 @@ export default function OpportunitiesKanban({ setPage } = {}) {
   const [closeFile,    setCloseFile]    = useState(null);
   const [rdPoints,     setRdPoints]     = useState([emptyPoint()]);
   const [closeError,   setCloseError]   = useState(null);
+  const [openTravel,   setOpenTravel]   = useState(null);   // trips / claims still open on the bid
+  const [ackTravel,    setAckTravel]    = useState(false);
   const [closing,      setClosing]      = useState(false);
   // Evidence on an already-closed deal (backlog, or a wrong file).
   const [evidenceFile,    setEvidenceFile]    = useState(null);
@@ -335,6 +337,8 @@ export default function OpportunitiesKanban({ setPage } = {}) {
       setCloseFile(null);
       setRdPoints([emptyPoint()]);
       setCloseError(null);
+      setOpenTravel(null); setAckTravel(false);
+      api.get(`/crm/opportunities/${opp.id}/open-travel`).then(r => setOpenTravel(r.data)).catch(() => setOpenTravel(null));
       setPendingMove({ opp, newStage });
     } else {
       executeMove(opp, newStage);
@@ -351,6 +355,7 @@ export default function OpportunitiesKanban({ setPage } = {}) {
       !closeFile && 'file',
       !filledPoints(rdPoints).length && 'at least one R&D point',
     ].filter(Boolean);
+    if (openTravel?.count && !ackTravel) missing.push('confirmation about the open travel');
     if (missing.length) {
       const list = missing.length > 1 ? `${missing.slice(0, -1).join(', ')} and ${missing[missing.length - 1]}` : missing[0];
       setCloseError(`To close this bid, add the ${list}.`);
@@ -363,6 +368,7 @@ export default function OpportunitiesKanban({ setPage } = {}) {
     if (selectedCompetitor.trim()) fd.append('competitor', selectedCompetitor.trim());
     fd.append('rd_points', JSON.stringify(filledPoints(rdPoints)));
     fd.append('file', closeFile);
+    if (ackTravel) fd.append('ack_open_travel', 'true');
     setClosing(true); setCloseError(null);
     try {
       const { data } = await api.post(`/crm/opportunities/${pendingMove.opp.id}/close`, fd);
@@ -371,6 +377,7 @@ export default function OpportunitiesKanban({ setPage } = {}) {
       setPendingMove(null);
       load();
     } catch (err) {
+      if (err.response?.data?.code === 'OPEN_TRAVEL') setOpenTravel(err.response.data.open_travel);
       setCloseError(err.response?.data?.error || 'Could not close the bid');
     } finally { setClosing(false); }
   };
@@ -794,6 +801,19 @@ export default function OpportunitiesKanban({ setPage } = {}) {
               </p>
               {closeError && (
                 <div style={{ background: '#fee2e2', color: '#b91c1c', padding: '8px 10px', borderRadius: 8, fontSize: 13, marginBottom: 12 }}>{closeError}</div>
+              )}
+              {openTravel?.count > 0 && (
+                <div style={{ background: '#fff7ed', border: '1px solid #fed7aa', borderRadius: 8, padding: '10px 12px', fontSize: 12, color: '#9a3412', marginBottom: 12 }}>
+                  <b>Travel still open on this bid</b>
+                  <ul style={{ margin: '6px 0 8px', paddingLeft: 18, lineHeight: 1.6 }}>
+                    {openTravel.trips.map(t => <li key={`t${t.id}`}>{t.request_number} · {t.employee_name} · {t.destination || ''} · {t.status}</li>)}
+                    {openTravel.claims.map(c => <li key={`c${c.id}`}>Claim {c.claim_number} · {c.employee_name} · ₹{Number(c.total_amount || 0).toLocaleString('en-IN')} · {c.status}</li>)}
+                  </ul>
+                  <label style={{ display: 'flex', gap: 6, alignItems: 'flex-start', color: '#7c2d12' }}>
+                    <input type="checkbox" checked={ackTravel} onChange={e => setAckTravel(e.target.checked)} style={{ marginTop: 2 }} />
+                    I have seen these. Close the bid anyway — I will cancel any trip that is no longer needed in Travel Desk.
+                  </label>
+                </div>
               )}
               <div className="ok-field">
                 <label>{isWonStage(pendingMove.newStage) ? 'Win' : 'Loss'} Reason *</label>

@@ -29,7 +29,7 @@ if (!process.env.DATABASE_URL) {
 const { default: pool }            = await import('../config/db.js');
 const { verifyToken }              = await import('../middlewares/auth.middleware.js');
 const { buildApp }                 = await import('./helpers/testApp.js');
-const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser } = await import('./helpers/isolatedCompany.js');
+const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser, paymentApprovalOff } = await import('./helpers/isolatedCompany.js');
 const { default: payrollRoutes }   = await import('../modules/payroll/payroll.routes.js');
 const { default: salaryRoutes }    = await import('../modules/payroll/salaryStructure.routes.js');
 const { default: settingsRoutes }  = await import('../modules/admin/settings-status.routes.js');
@@ -122,7 +122,9 @@ async function confirmForDate(who, date, keys) {
 beforeAll(async () => {
   for (const id of await leftoverCompanies(pool, PREFIX)) { await sweep(id); await dropIsolatedCompany(pool, id); }
   co = await createIsolatedCompany(pool, PREFIX);
+  await paymentApprovalOff(pool, co.companyId);   // Daily Payment Request gate is tested in its own suite
   other = await createIsolatedCompany(pool, `${PREFIX}X`);
+  await paymentApprovalOff(pool, other.companyId);   // Daily Payment Request gate is tested in its own suite
   await pool.query(`UPDATE companies SET state = 'Karnataka', tan = 'BLRZ12345A' WHERE id = ANY($1)`, [[co.companyId, other.companyId]]);
   // a second authorised user in `co` for maker-checker
   const { rows: [u] } = await pool.query(

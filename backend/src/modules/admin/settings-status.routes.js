@@ -132,6 +132,10 @@ const SETTINGS_KEY_ALIAS = {
   // Settings keys that are NOT themselves permission modules.
   company:          'company_profile',
   'setup-progress': 'settings',
+  // Finance → Tax & Compliance → Settings (GST/TDS due days, alerts). It used
+  // to save under 'compliance' — the QC/ISO module the Finance role holds no
+  // grant on — so Finance could neither load nor save its own tax settings.
+  tax_compliance:   'finance',
   // Integration credentials are admin-level, exactly as the real integration
   // config API treats them. See the handlers below — this key does not reach
   // company_settings at all any more.
@@ -195,7 +199,6 @@ const WIZARD_TO_INTEGRATION = {
   whatsapp:  { key: 'whatsapp',   fields: { api_key: 'WHATSAPP_TOKEN', phone_number_id: 'WHATSAPP_PHONE_ID' } },
   sendgrid:  { key: 'sendgrid',   fields: { api_key: 'SENDGRID_API_KEY', from_email: 'SENDGRID_FROM_EMAIL' } },
   razorpay:  { key: 'razorpay',   fields: { key_id: 'RAZORPAY_KEY_ID', key_secret: 'RAZORPAY_KEY_SECRET' } },
-  zoho_sign: { key: 'zoho-sign',  fields: { client_id: 'ZOHO_SIGN_CLIENT_ID', client_secret: 'ZOHO_SIGN_CLIENT_SECRET' } },
   // host + port compose one URL; handled specially below.
   tally:     { key: 'tally',      fields: { company: 'TALLY_COMPANY' }, composeUrl: true },
 };
@@ -615,6 +618,38 @@ router.post('/:module', settingsGate('edit'), async (req, res) => {
     // other. Write both key families with ONE value, and refuse a pay cycle
     // whose attendance cutoff falls on or after the pay day.
     let toSave = req.body;
+    // Finance: lock_date belongs to Period Closing (periodClose.service.js
+    // syncLockDate) — it is the end of the run of closed periods. The settings
+    // form can no longer move it, so the two locks cannot disagree (1 Dec 26).
+    if (module === 'finance' && toSave && typeof toSave === 'object') {
+      toSave = { ...toSave, lock_date: oldSettings?.lock_date ?? '' };
+    }
+    // Tax & Compliance settings: only the keys the page offers, validated.
+    // The due days drive the compliance calendar and the due-date alerts.
+    if (module === 'tax_compliance') {
+      const b = toSave || {};
+      const day = (k, dflt) => {
+        if (b[k] === undefined || b[k] === '' || b[k] === null) return dflt;
+        const n = Number(b[k]);
+        if (!Number.isInteger(n) || n < 1 || n > 28) throw Object.assign(new Error(`${k.replace(/_/g, ' ')} must be a day of the month from 1 to 28`), { status: 422 });
+        return n;
+      };
+      try {
+        const freq = b.gst_filing_frequency || 'Monthly';
+        if (!['Monthly', 'Quarterly'].includes(freq)) return res.status(422).json({ error: 'Filing frequency must be Monthly or Quarterly' });
+        toSave = {
+          gst_filing_frequency: freq,
+          gstr1_due_day:        day('gstr1_due_day', 11),
+          gstr3b_due_day:       day('gstr3b_due_day', 20),
+          tds_payment_due_day:  day('tds_payment_due_day', 7),
+          einvoice_enabled:     !!b.einvoice_enabled,
+          alert_gst_due:        !!b.alert_gst_due,
+          alert_tds_due:        !!b.alert_tds_due,
+        };
+      } catch (e) {
+        return res.status(e.status || 400).json({ error: e.message });
+      }
+    }
     if (module === 'payroll') {
       toSave = normalizeForSave(req.body, oldSettings || {});
       // PC-01 Q3 (04 Nov 26): the CTC switch and the statutory switches need

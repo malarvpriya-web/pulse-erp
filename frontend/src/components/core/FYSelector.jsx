@@ -8,7 +8,8 @@
  * <FYSelector showProgress />
  * <FYSelector compact />
  */
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useLayoutEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { ChevronDown, CalendarDays, TrendingUp } from 'lucide-react';
 import { useFY } from '@/context/FYContext';
 
@@ -16,19 +17,51 @@ export default function FYSelector({ showProgress = false, compact = false }) {
   const { selectedFY, setSelectedFY, fyLabel, fyProgress, fyStart, fyEnd, availableFYs, isCurrentFY } = useFY();
   const [open, setOpen] = useState(false);
   const ref = useRef(null);
+  const btnRef = useRef(null);
+  const menuRef = useRef(null);
+  const [pos, setPos] = useState(null);
+
+  // The list is drawn in a portal on <body> with fixed positioning (1 Dec 26).
+  // Inside a page hero (Finance Dashboard) it sat in the frozen dock, which
+  // clips and stacks below the page content, so the list opened BEHIND the grid.
+  const MENU_W = 200;
+  const place = () => {
+    const r = btnRef.current?.getBoundingClientRect();
+    if (!r) return;
+    const left = Math.max(8, Math.min(r.left, window.innerWidth - MENU_W - 8));
+    setPos({ top: r.bottom + 6, left });
+  };
+  useLayoutEffect(() => { if (open) place(); }, [open]);
 
   useEffect(() => {
     if (!open) return;
-    const handler = (e) => { if (ref.current && !ref.current.contains(e.target)) setOpen(false); };
+    const handler = (e) => {
+      if (ref.current?.contains(e.target) || menuRef.current?.contains(e.target)) return;
+      setOpen(false);
+    };
+    const onKey = (e) => { if (e.key === 'Escape') setOpen(false); };
+    // Follow the button if the page scrolls or resizes while open.
+    const onMove = () => place();
     document.addEventListener('mousedown', handler);
-    return () => document.removeEventListener('mousedown', handler);
+    document.addEventListener('keydown', onKey);
+    window.addEventListener('resize', onMove);
+    window.addEventListener('scroll', onMove, true);
+    return () => {
+      document.removeEventListener('mousedown', handler);
+      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', onMove);
+      window.removeEventListener('scroll', onMove, true);
+    };
   }, [open]);
 
   return (
     <div ref={ref} style={{ position: 'relative', display: 'inline-flex', flexDirection: 'column', gap: 4 }}>
       {/* Pill trigger */}
       <button
+        ref={btnRef}
         onClick={() => setOpen(p => !p)}
+        aria-haspopup="listbox"
+        aria-expanded={open}
         title="Select Financial Year"
         style={{
           display:      'flex',
@@ -90,18 +123,18 @@ export default function FYSelector({ showProgress = false, compact = false }) {
       })()}
 
       {/* Dropdown */}
-      {open && (
-        <div style={{
-          position:   'absolute',
-          top:        '100%',
-          left:       0,
-          zIndex:     300,
-          marginTop:  6,
+      {open && pos && createPortal(
+        <div ref={menuRef} role="listbox" aria-label="Financial year" style={{
+          position:   'fixed',
+          top:        pos.top,
+          left:       pos.left,
+          zIndex:     10000,
           background: '#fff',
           border:     '1px solid #e9e4ff',
           borderRadius: 10,
           boxShadow:  '0 8px 24px rgba(124,58,237,0.13)',
           minWidth:   180,
+          width:      MENU_W,
           padding:    '6px 0',
           maxHeight:  260,
           overflowY:  'auto',
@@ -120,6 +153,8 @@ export default function FYSelector({ showProgress = false, compact = false }) {
             return (
               <button
                 key={f.fy}
+                role="option"
+                aria-selected={isSel}
                 onClick={() => { setSelectedFY(f.fy); setOpen(false); }}
                 style={{
                   display:    'flex',
@@ -152,7 +187,8 @@ export default function FYSelector({ showProgress = false, compact = false }) {
               </button>
             );
           })}
-        </div>
+        </div>,
+        document.body
       )}
     </div>
   );

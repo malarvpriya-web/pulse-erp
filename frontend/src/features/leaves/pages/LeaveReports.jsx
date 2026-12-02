@@ -4,7 +4,7 @@ import {
   Award, FileSpreadsheet, BarChart3, PlusCircle, CalendarClock,
 } from 'lucide-react';
 import api from '@/services/api/client';
-import { PageHero, PageShell } from '@/components/pulse-ui';
+import { PageHero, PageShell, RecordDialog, rowOpen } from '@/components/pulse-ui';
 import { downloadCsv } from '../components/leaveShared';
 
 const YEAR  = new Date().getFullYear();
@@ -168,6 +168,7 @@ const label = { fontSize:11, fontWeight:600, color:'#6b7280', display:'block', m
 const select = { padding:'7px 10px', border:'1px solid #e5e7eb', borderRadius:7, fontSize:13, background:'#fff' };
 
 export default function LeaveReports() {
+  const [openRow, setOpenRow] = useState(null);
   const [activeReport, setActiveReport] = useState('summary');
   const [filters, setFilters] = useState({ year:String(YEAR), month:'', department:'', employee_id:'', leave_type_id:'' });
   const [rawData,    setData]       = useState([]);
@@ -401,7 +402,7 @@ export default function LeaveReports() {
               </thead>
               <tbody>
                 {data.map((row, i) => (
-                  <tr key={i} style={{ borderBottom:'1px solid #f9fafb', background:i%2===0?'#fff':'#fafafa' }}>
+                  <tr key={i} {...rowOpen(() => setOpenRow(row), { borderBottom:'1px solid #f9fafb', background:i%2===0?'#fff':'#fafafa' })}>
                     {cols.map(c => {
                       const t = textOf(c, row);
                       return (
@@ -418,6 +419,7 @@ export default function LeaveReports() {
           </>
         )}
       </div>
+      {openRow && <RecordDialog title={activeConfig.label} subtitle={openRow.employee_name} fields={cols.map(c => [c.label, textOf(c, openRow)])} onClose={() => setOpenRow(null)} />}
     </PageShell>
   );
 }

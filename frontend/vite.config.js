@@ -37,6 +37,10 @@ export default defineConfig({
       jsdom: { url: 'http://localhost' },
     },
     globals: true,
+    // 1 Dec 26: the 5 s default failed a different 4–5 interaction-heavy tests on
+    // every full run (5–9 s each with 127 files across 8 workers) while each
+    // passed alone. A hung test still fails — at 20 s instead of 5.
+    testTimeout: 20000,
     setupFiles: ['./src/__tests__/setup.js'],
     alias: {
       '@': path.resolve(__dirname, './src'),

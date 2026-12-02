@@ -1,5 +1,5 @@
 import { lazy } from 'react';
-import { BookMarked as IcBookMarked, Code2 as IcCode2, Database as IcDatabase, FileSignature as IcFileSignature, Plug as IcPlug, Settings2 as IcSettings2 } from 'lucide-react';
+import { BookMarked as IcBookMarked, Code2 as IcCode2, Database as IcDatabase, Plug as IcPlug, Settings2 as IcSettings2 } from 'lucide-react';
 import { TabHub } from '@/components/pulse-ui';
 
 /**
@@ -14,7 +14,6 @@ import { TabHub } from '@/components/pulse-ui';
 const SystemSettings = lazy(() => import('./SystemSettings'));
 const IntegrationsHub = lazy(() => import('./IntegrationsHub'));
 const TallyIntegration = lazy(() => import('./TallyIntegration'));
-const ZohoSignIntegration = lazy(() => import('./ZohoSignIntegration'));
 const APIDocumentation = lazy(() => import('./APIDocumentation'));
 const DatabaseTest = lazy(() => import('./DatabaseTest'));
 
@@ -22,7 +21,6 @@ export const TABS = [
   { id: 'system', label: 'System Settings', icon: IcSettings2, page: 'SystemSettings', Component: SystemSettings },
   { id: 'integrations', label: 'Integrations', icon: IcPlug, page: 'IntegrationsHub', Component: IntegrationsHub },
   { id: 'tally', label: 'Tally', icon: IcBookMarked, page: 'TallyIntegration', Component: TallyIntegration },
-  { id: 'zoho', label: 'Zoho Sign', icon: IcFileSignature, page: 'ZohoSignIntegration', Component: ZohoSignIntegration },
   { id: 'api', label: 'API Documentation', icon: IcCode2, page: 'APIDocumentation', Component: APIDocumentation },
   { id: 'db', label: 'Database Test', icon: IcDatabase, page: 'DatabaseTest', Component: DatabaseTest },
 ];

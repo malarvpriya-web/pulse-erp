@@ -159,25 +159,18 @@ const NOT_IN_MENU = {
 
   // The menu points at a ROUTES key that loads a DIFFERENT file, so this file
   // is a legacy re-export kept only so old links and bookmarks resolve.
-  NativeSignature:         'route key loads DocumentSigning.jsx',
   FieldService:            'route key loads FieldVisitScheduler.jsx',
   MasterConfig:            'merged into MasterSetup; file is a re-export',
-  ReportPDC:               're-export of PDCOutstanding',
-  PDCOutstanding:          'subset of PDCManagement, live as PaymentBatch → PDC Management',
 
   // Superseded by a page that covers them; the old URL redirects there
   // (App.jsx). Each target was checked to actually carry the feature — a
   // redirect to a page that does NOT cover the source is how gate passes and
   // visitor management went missing, see the /BiometricAccess note in App.jsx.
-  BudgetVsActuals:         'redirects to BudgetManagement, which calls the same /budgets/report/vs-actuals',
-  DebitNotes:              "redirects to PayablesPage, which has the 'Debit Notes' tab",
-  JournalEntry:            "redirects to AccountingEngine, which has the 'Journal Entries' tab",
   PaymentGateway:          "redirects to PaymentBatch, whose 'Payment Collection' tab renders it",
-  PurchaseDashboard:       'redirects to PayablesPage — Supplier Outstanding ages the same bills in more buckets',
-  Tickets:                 'redirects to SupportDashboard — same support_tickets table, and it already reads /finance/ticket-categories; SLA policy CRUD is its own menu row',
 
   // Superseded in place, documented at its ROUTES entry.
   EmployeeDocuments:       'retired 11 Nov 26 (owner): documents are collected on Add Employee, HR uploads only; the URL redirects to EmployeeRecords (routes.jsx)',
+  MyAnalytics:             'retired 25 Nov 26 (Timesheet audit): repeated My Timesheet / My Dashboard; the URL redirects to EmployeeDashboard (routes.jsx)',
 
   // (MyAnnouncements has no menu row but IS reachable: Home's Announcements card
   // opens it — setPage('MyAnnouncements', { ref }) — as does the bell.)

@@ -28,7 +28,7 @@ if (!process.env.DATABASE_URL) {
 const { default: pool }             = await import('../config/db.js');
 const { verifyToken }               = await import('../middlewares/auth.middleware.js');
 const { buildApp }                  = await import('./helpers/testApp.js');
-const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser } = await import('./helpers/isolatedCompany.js');
+const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser, paymentApprovalOff } = await import('./helpers/isolatedCompany.js');
 const { default: financeRoutes }    = await import('../modules/finance/routes/extended.routes.js');
 const { default: accountingRoutes } = await import('../modules/finance/accounting.routes.js');
 const { default: settingsRoutes }   = await import('../modules/admin/settings-status.routes.js');
@@ -48,16 +48,18 @@ const call = (who, method, path) => request(app)[method](path).set('Authorizatio
 
 async function sweep(companyId) {
   const q = (sql) => pool.query(sql, [companyId]);
-  await dropBeneficiaryFixtures(pool, [companyId]);
   await q(`DELETE FROM payment_allocations WHERE payment_id IN (SELECT id FROM payments WHERE company_id = $1)`);
-  await q(`UPDATE payment_batch_items SET payment_id = NULL WHERE batch_id IN (SELECT id FROM payment_batches WHERE company_id = $1)`);
+  await q(`UPDATE payment_batch_items SET payment_id = NULL, bill_id = NULL WHERE batch_id IN (SELECT id FROM payment_batches WHERE company_id = $1)`);
+  // Bills go before the fixture vendors (they reference the vendor's party),
+  // and the fixtures — released files included — before the batches.
+  await q(`DELETE FROM bills WHERE company_id = $1`);
+  await dropBeneficiaryFixtures(pool, [companyId]);
   await q(`DELETE FROM bank_transactions WHERE bank_account_id IN (SELECT id FROM bank_accounts WHERE company_id = $1)`);
   await q(`DELETE FROM payments WHERE company_id = $1`);
   await q(`DELETE FROM journal_lines WHERE entry_id IN (SELECT id FROM journal_entries WHERE company_id = $1)`);
   await q(`DELETE FROM journal_entries WHERE company_id = $1`);
   await q(`DELETE FROM payment_batch_items WHERE batch_id IN (SELECT id FROM payment_batches WHERE company_id = $1)`);
   await q(`DELETE FROM payment_batches WHERE company_id = $1`);
-  await q(`DELETE FROM bills WHERE company_id = $1`);
   await q(`DELETE FROM bank_accounts WHERE company_id = $1`);
   await q(`DELETE FROM company_settings WHERE company_id = $1`);
 }
@@ -74,9 +76,13 @@ async function bankAccount(company, { active = true } = {}) {
 async function bill(total) {
   seq += 1;
   const { rows: [r] } = await pool.query(
-    `INSERT INTO bills (bill_number, party_name, bill_date, amount, subtotal, total_amount, paid_amount, balance, status, company_id)
-     VALUES ($1, 'ZZ Supplier', CURRENT_DATE, $2, $2, $2, 0, $2, 'pending', $3) RETURNING id`,
-    [`ZZB02-${stamp}-${seq}`, total, co.companyId]);
+    // A bill of the batch's vendor (bills.supplier_id = vendors.party_id), as
+    // the bill service and three-way match write it — a batch line may only
+    // pay an open bill of its own vendor (01 Dec 26).
+    `INSERT INTO bills (bill_number, party_name, bill_date, amount, subtotal, total_amount, paid_amount, balance, status, company_id, supplier_id)
+     VALUES ($1, 'ZZ Supplier', CURRENT_DATE, $2, $2, $2, 0, $2, 'approved', $3,   -- an approved bill: a pending one (awaiting approval) cannot be batched (2 Dec 26)
+             (SELECT party_id FROM vendors WHERE id = $4)) RETURNING id`,
+    [`ZZB02-${stamp}-${seq}`, total, co.companyId, A.vendor]);
   return r.id;
 }
 /**
@@ -122,7 +128,9 @@ const unlock = () => pool.query(`DELETE FROM company_settings WHERE company_id =
 beforeAll(async () => {
   for (const id of await leftoverCompanies(pool, PREFIX)) { await sweep(id); await dropIsolatedCompany(pool, id); }
   co = await createIsolatedCompany(pool, PREFIX);
+  await paymentApprovalOff(pool, co.companyId);   // Daily Payment Request gate is tested in its own suite
   other = await createIsolatedCompany(pool, `${PREFIX}X`);
+  await paymentApprovalOff(pool, other.companyId);   // Daily Payment Request gate is tested in its own suite
   ({ rows: [{ d: today }] } = await pool.query(`SELECT CURRENT_DATE::text AS d`));
   U.maker = await addUser(pool, co, { label: 'maker', roleCode: 'accounts_exec' });
   U.checker = await addUser(pool, co, { label: 'checker', roleCode: 'finance_manager' });
@@ -196,8 +204,19 @@ describe('B-02 a refused processing writes nothing', () => {
 
   it('a batch paid from another company\'s or an inactive bank account is refused', async () => {
     expect((await setMapping({ [A.bank]: '1002', [A.bank2]: '1003' })).status).toBe(200);
-    const foreign = await approvedBatch(B.bank, [{ supplier_name: 'ZZ Supplier', amount: 100 }]);
-    const inactive = await approvedBatch(A.inactive, [{ supplier_name: 'ZZ Supplier', amount: 100 }]);
+    // Saving such a batch is refused outright now (01 Dec 26)…
+    for (const bankId of [B.bank, A.inactive]) {
+      const c = await call(U.maker, 'post', '/api/finance/payment-batches')
+        .send({ batch_date: today, bank_account_id: bankId, items: [{ supplier_id: A.vendor, amount: 100 }] });
+      expect(c.status, JSON.stringify(c.body)).toBe(422);
+      expect(c.body.code).toBe('BATCH_INVALID');
+    }
+    // …and processing still refuses one whose account stopped being usable
+    // after it was saved (retargeted here past the API).
+    const foreign = await approvedBatch(A.bank, [{ supplier_name: 'ZZ Supplier', amount: 100 }]);
+    const inactive = await approvedBatch(A.bank, [{ supplier_name: 'ZZ Supplier', amount: 100 }]);
+    await pool.query(`UPDATE payment_batches SET bank_account_id = $1 WHERE id = $2`, [B.bank, foreign]);
+    await pool.query(`UPDATE payment_batches SET bank_account_id = $1 WHERE id = $2`, [A.inactive, inactive]);
     const before = await writes();
     for (const id of [foreign, inactive]) {
       const res = await process_(U.processor, id);

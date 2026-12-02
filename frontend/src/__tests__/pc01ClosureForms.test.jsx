@@ -147,7 +147,9 @@ describe('Leave Encashment — claims and amounts (decision 3)', () => {
     withRecords(pendingFor(8));
     const { unmount } = render(<LeaveEncashmentPage />);
     await screen.findByRole('table');
-    expect(within(screen.getByRole('table')).getByRole('button', { name: /Approve/ })).toBeTruthy();
+    // Rows are clickable (role=button, 26 Nov) and their accessible name includes
+    // the text of the buttons inside them — count real <button>s only.
+    expect(within(screen.getByRole('table')).getAllByRole('button', { name: /Approve/ }).filter(b => b.tagName === 'BUTTON')).toHaveLength(1);
     unmount();
     withRecords(pendingFor(7));
     render(<LeaveEncashmentPage />);

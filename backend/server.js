@@ -36,6 +36,8 @@ import statementsRoutes       from "./src/modules/finance/statements.routes.js";
 import creditNotesRoutes      from "./src/modules/finance/creditNotes.routes.js";
 import debitNotesRoutes       from "./src/modules/finance/debitNotes.routes.js";
 import costCentersRoutes      from "./src/modules/finance/costCenters.routes.js";
+import financeGrowthRoutes    from "./src/modules/finance/growth.routes.js";
+import dailyPaymentRoutes     from "./src/modules/finance/dailyPaymentRequest.routes.js";
 
 // ── Procurement & Inventory ──────────────────────────────────────────────────
 import procurementRoutes      from "./src/modules/procurement/routes/procurement.routes.js";
@@ -215,7 +217,6 @@ import vocRoutes              from "./src/modules/servicedesk/routes/voc.routes.
 import tallyRoutes            from "./src/modules/integrations/tally.routes.js";
 import whatsappRoutes         from "./src/modules/integrations/whatsapp.routes.js";
 import paymentGWRoutes        from "./src/modules/integrations/payment.routes.js";
-import zohoSignRoutes         from "./src/modules/integrations/zoho-sign.routes.js";
 import zohoBooksRoutes        from "./src/modules/integrations/zoho-books.routes.js";
 import emailIntegrationRoutes from "./src/modules/integrations/email.routes.js";
 import integrationsConfigRoutes from "./src/modules/integrations/integrations-config.routes.js";
@@ -278,6 +279,7 @@ import { startIotPartitionCron } from "./src/jobs/iotPartitions.cron.js";
 import { startAmcRenewalCron } from "./src/jobs/amcRenewal.cron.js";
 import { startSubscriptionRenewalCron } from "./src/jobs/subscriptionRenewal.cron.js";
 import { startWarrantyExpiryCron } from "./src/jobs/warrantyExpiry.cron.js";
+import { startBudgetAlertsCron } from "./src/jobs/budgetAlerts.cron.js";
 import { registerEventReactions } from "./src/shared/eventReactions.js";
 import { startOverdueRemindersCron } from "./src/jobs/overdueReminders.cron.js";
 import { startScurveSnapshotCron } from "./src/jobs/scurveSnapshot.cron.js";
@@ -296,6 +298,7 @@ import { startExitStatusSyncCron } from "./src/jobs/exitStatusSync.cron.js";
 import { startVendorDocExpiryCron } from "./src/jobs/vendorDocExpiry.cron.js";
 import { startInterviewReminderCron } from "./src/jobs/interviewReminder.cron.js";
 import { startComplianceRemindersCron } from "./src/jobs/complianceReminders.cron.js";
+import { startTaxDueRemindersCron } from "./src/jobs/taxDueReminders.cron.js";
 import { startPayrollRemindersCron } from "./src/jobs/payrollReminders.cron.js";
 import { startTimesheetAutoSubmitCron } from "./src/jobs/timesheetAutoSubmit.cron.js";
 import { startCalibrationDueAlertsCron } from "./src/jobs/calibrationDueAlerts.cron.js";
@@ -647,19 +650,22 @@ v1Router.use("/leave-encashment", verifyToken, auditMutations('leaves'), encashm
 v1Router.use("/leave-accrual",   verifyToken, auditMutations('leaves'), accrualRoutes);
 
 // FINANCE
+// Growth & Performance (27 Nov 26) — before /finance so no /finance/:id route can shadow it.
+v1Router.use("/finance/growth",  verifyToken, requireCompanyScope, auditMutations('finance'), financeGrowthRoutes);
+v1Router.use("/finance/daily-payments", verifyToken, requireCompanyScope, auditMutations('finance'), dailyPaymentRoutes);
 v1Router.use("/finance",         verifyToken, requireCompanyScope, applyFieldPermissions('finance'), auditMutations('finance'), financeRoutes);
 v1Router.use("/finance",         verifyToken, requireCompanyScope, applyFieldPermissions('finance'), auditMutations('finance'), extendedFinanceRoutes);
 v1Router.use("/statements",      verifyToken, statementsRoutes);
-v1Router.use("/accounting",      verifyToken, auditMutations('finance'), accountingRoutes);
-v1Router.use("/gst",             verifyToken, auditMutations('finance'), gstRoutes);
-v1Router.use("/tds",             verifyToken, auditMutations('finance'), tdsRoutes);
-v1Router.use("/tcs",             verifyToken, auditMutations('finance'), tcsRoutes);
-v1Router.use("/budgets",         verifyToken, auditMutations('finance'), budgetRoutes);
-v1Router.use("/fixed-assets",    verifyToken, auditMutations('finance'), assetsRoutes);
-v1Router.use("/forex",           verifyToken, auditMutations('finance'), forexRoutes);
-v1Router.use("/finance/credit-notes", verifyToken, auditMutations('finance'), creditNotesRoutes);
-v1Router.use("/finance/debit-notes",  verifyToken, auditMutations('finance'), debitNotesRoutes);
-v1Router.use("/finance/cost-centers", verifyToken, auditMutations('finance'), costCentersRoutes);
+v1Router.use("/accounting",      verifyToken, requireCompanyScope, auditMutations('finance'), accountingRoutes);
+v1Router.use("/gst",             verifyToken, requireCompanyScope, auditMutations('finance'), gstRoutes);
+v1Router.use("/tds",             verifyToken, requireCompanyScope, auditMutations('finance'), tdsRoutes);
+v1Router.use("/tcs",             verifyToken, requireCompanyScope, auditMutations('finance'), tcsRoutes);
+v1Router.use("/budgets",         verifyToken, requireCompanyScope, auditMutations('finance'), budgetRoutes);
+v1Router.use("/fixed-assets",    verifyToken, requireCompanyScope, auditMutations('finance'), assetsRoutes);
+v1Router.use("/forex",           verifyToken, requireCompanyScope, auditMutations('finance'), forexRoutes);
+v1Router.use("/finance/credit-notes", verifyToken, requireCompanyScope, auditMutations('finance'), creditNotesRoutes);
+v1Router.use("/finance/debit-notes",  verifyToken, requireCompanyScope, auditMutations('finance'), debitNotesRoutes);
+v1Router.use("/finance/cost-centers", verifyToken, requireCompanyScope, auditMutations('finance'), costCentersRoutes);
 
 // PROCUREMENT & INVENTORY
 v1Router.use("/procurement",     verifyToken, auditMutations('procurement'), procurementRoutes);
@@ -924,9 +930,9 @@ v1Router.use("/rd-inputs",          verifyToken, requireCompanyScope, auditMutat
 v1Router.use("/tenders",            verifyToken, auditMutations('crm'), tenderRoutes); // Government tender workspace over opportunities
 
 // INTEGRATIONS
-v1Router.use("/integrations/tally",    verifyToken, auditMutations('finance'), tallyRoutes);
+v1Router.use("/integrations/tally",    verifyToken, requireCompanyScope, auditMutations('finance'), tallyRoutes);
 v1Router.use("/integrations/whatsapp", verifyToken, auditMutations('admin'), whatsappRoutes);
-v1Router.use("/payments",              verifyToken, auditMutations('finance'), paymentGWRoutes);
+v1Router.use("/payments",              verifyToken, requireCompanyScope, auditMutations('finance'), paymentGWRoutes);
 
 // GLOBAL SEARCH (Phase 35F)
 v1Router.use("/global-search",   verifyToken, globalSearchRoutes);
@@ -969,7 +975,7 @@ v1Router.use("/manager",         verifyToken, managerRoutes);
 v1Router.use("/meetings",        verifyToken, auditMutations('hr'), meetingsRoutes);
 
 // INTEGRATIONS (additions)
-v1Router.use("/integrations/zoho-sign",  verifyToken, auditMutations('documents'), zohoSignRoutes);
+// Zoho Sign removed 26 Nov 26 (owner) — e-signing is native only (/signatures).
 v1Router.use("/integrations/zoho-books", verifyToken, zohoBooksRoutes);
 v1Router.use("/integrations/config",     verifyToken, auditMutations('admin'), integrationsConfigRoutes);
 v1Router.use("/integrations",            verifyToken, emailIntegrationRoutes);
@@ -983,7 +989,7 @@ v1Router.use("/salary-structures/salary-structures", verifyToken, auditMutations
 v1Router.use("/payroll",                         verifyToken, applyFieldPermissions('payroll'), auditMutations('payroll'), selfServiceRoutes);  // /payroll/it-declarations, etc.
 v1Router.use("/employees/self-service",          verifyToken, auditMutations('employees'), selfServiceRoutes);
 v1Router.use("/self-service/self-service",       verifyToken, auditMutations('employees'), selfServiceRoutes);  // /self-service/self-service/it-declarations
-v1Router.use("/finance/accounting",        verifyToken, auditMutations('finance'), accountingRoutes);
+v1Router.use("/finance/accounting",        verifyToken, requireCompanyScope, auditMutations('finance'), accountingRoutes);
 v1Router.use("/projects",                  verifyToken, auditMutations('projects'), timesheetRoutes); // /projects/timesheets alias
 
 // ── HEALTH / METRICS — registered BEFORE v1Router so v1Router's "/" catch-all
@@ -1192,6 +1198,7 @@ startCandidateRecontactCron();
     startAmcRenewalCron();
     startSubscriptionRenewalCron();
     startWarrantyExpiryCron();
+    startBudgetAlertsCron();
     startOverdueRemindersCron();
     startScurveSnapshotCron();
     startKpiDigestCron();
@@ -1215,6 +1222,8 @@ startCandidateRecontactCron();
     startVendorDocExpiryCron();
     startInterviewReminderCron();
     startComplianceRemindersCron();
+    // Tax & Compliance → Settings alerts: GSTR-1/3B and TDS deposit due dates.
+    startTaxDueRemindersCron();
     // §262: attendance cutoff, approval / payment by the pay date, statutory dues; payslip email after payment.
     startPayrollRemindersCron();
     // Mondays: submit last week's timesheet, pre-filled from attendance, for anyone on a project who did not.

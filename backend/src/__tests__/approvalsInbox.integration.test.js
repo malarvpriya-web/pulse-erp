@@ -105,7 +105,9 @@ async function login(key, role, cid, employeeId) {
 
 const raiseTravel = async (key, destination) => {
   const res = await api(key, 'post', '/travel/requests', {
-    destination, purpose: 'Customer visit', travel_type: 'Customer Meeting', from_date: '2026-11-20', to_date: '2026-11-21', budget: 12500.5, mode: 'Train',
+    // An internal trip: since 26 Nov 26 a customer/sales trip must name its
+    // customer or opportunity (travelPurpose.js), and this fixture has none.
+    destination, purpose: 'Team review', trip_for: 'internal', travel_type: 'Internal Meeting', from_date: '2026-11-20', to_date: '2026-11-21', budget: 12500.5, mode: 'Train',
   });
   expect(res.status).toBe(201);
   return res.body.id;

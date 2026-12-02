@@ -30,7 +30,7 @@ if (!process.env.DATABASE_URL) {
 const { default: pool }             = await import('../config/db.js');
 const { verifyToken }               = await import('../middlewares/auth.middleware.js');
 const { buildApp }                  = await import('./helpers/testApp.js');
-const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser } = await import('./helpers/isolatedCompany.js');
+const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser, paymentApprovalOff } = await import('./helpers/isolatedCompany.js');
 const { verifiedVendorFixture, dropBeneficiaryFixtures } = await import('./helpers/paymentGlFixture.js');
 const { default: financeRoutes }    = await import('../modules/finance/routes/extended.routes.js');
 const { default: accountingRoutes } = await import('../modules/finance/accounting.routes.js');
@@ -90,7 +90,9 @@ const setMapping = (who, bankLedgers) => call(who, 'put', '/api/accounting/payme
 beforeAll(async () => {
   for (const id of await leftoverCompanies(pool, PREFIX)) { await sweep(id); await dropIsolatedCompany(pool, id); }
   co = await createIsolatedCompany(pool, PREFIX);
+  await paymentApprovalOff(pool, co.companyId);   // Daily Payment Request gate is tested in its own suite
   other = await createIsolatedCompany(pool, `${PREFIX}X`);
+  await paymentApprovalOff(pool, other.companyId);   // Daily Payment Request gate is tested in its own suite
   ({ rows: [{ d: today }] } = await pool.query(`SELECT CURRENT_DATE::text AS d`));
   ACCT = Object.fromEntries((await pool.query(
     `SELECT code, id FROM chart_of_accounts WHERE code IN ('1002','1003','2001') AND company_id IS NULL`)).rows.map(r => [r.code, r.id]));

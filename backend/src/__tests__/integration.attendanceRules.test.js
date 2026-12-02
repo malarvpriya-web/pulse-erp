@@ -312,6 +312,13 @@ describe('Punch reminders', () => {
 describe('Punctuality rating for a performance review (the company table)', () => {
   it('always on time = 5; the rating follows the % bands, and the table is editable', async () => {
     const wd = weekdaysOfPrev();
+    // Start the month clean: earlier tests in this file write "recent" days for
+    // this employee (a late weekend punch), and on the 1st of a month those land
+    // in the previous month and spoil "always on time" (1 Dec 26: 22 days, 1 late).
+    await pool.query(
+      `DELETE FROM attendance_records WHERE employee_id = $1
+          AND attendance_date >= date_trunc('month', $2::date) AND attendance_date < date_trunc('month', $2::date) + INTERVAL '1 month'`,
+      [ids.other, wd[0]]);
     for (const date of wd) await att(ids.other, date, 'present');
     const perfect = await punctualityFor(ids.other, wd[0], wd[wd.length - 1], CO);
     expect(perfect.score).toBe(5);

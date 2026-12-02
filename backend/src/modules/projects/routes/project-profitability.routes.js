@@ -6,6 +6,7 @@ import { companyOf } from '../../../shared/scope.js';
 import { sqlPoCommitted } from '../../../shared/statusSets.js';
 import { poSpendInr } from '../../procurement/services/spendAnalytics.service.js';
 import { captureBefore } from '../../../middlewares/captureBefore.js';
+import { projectTravelActual } from '../../travel/travelSpend.service.js';
 
 const router = express.Router();
 const cid = req => companyOf(req);
@@ -90,12 +91,10 @@ router.get('/summary/:project_id', requirePermission('projects', 'view'), async 
       // the project plus confirmed travel-desk bookings for its trips. This
       // used to sum the ESTIMATED budget typed on approved trips — and no trip
       // carried a project_id, so it was always 0.
-      pool.query(`
-        SELECT COALESCE((SELECT SUM(total_amount) FROM expense_claims
-                          WHERE project_id=$1 AND status='Paid' AND borne_by='company' AND deleted_at IS NULL), 0)
-             + COALESCE((SELECT SUM(tb.amount) FROM travel_bookings tb JOIN travel_requests tr ON tr.id = tb.travel_request_id
-                          WHERE tr.project_id=$1 AND tb.status='Confirmed'), 0) AS travel_cost
-      `, [pid]).catch(() => ({ rows: [{ travel_cost: 0 }] })),
+      // Now the shared figure (travelSpend.service.js), which also counts the
+      // pre-sales trips made on the project's opportunity.
+      projectTravelActual(pid, cid(req)).then(v => ({ rows: [{ travel_cost: v }] }))
+        .catch(() => ({ rows: [{ travel_cost: 0 }] })),
       // Three defects in one line, all of which INFLATED a project's cost:
       //
       //  1. `status NOT IN ('Cancelled','Rejected')` — Capitalised, while
