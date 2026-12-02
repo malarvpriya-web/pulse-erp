@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { LayoutDashboard, Building2, CheckCircle2, AlertTriangle, Eye, Globe, Star, Tag, BarChart2 } from 'lucide-react';
+import { LayoutDashboard, Building2, CheckCircle2, AlertTriangle, Eye, Globe, Star, Tag, BarChart2, ShieldCheck } from 'lucide-react';
 import VendorDashboard from './VendorDashboard';
 import VendorManagement from './VendorManagement';
 import VendorApprovalQueue from './VendorApprovalQueue';
@@ -10,12 +10,16 @@ import VendorPortal from './VendorPortal';
 import VendorScorecard from './VendorScorecard';
 import PriceHistory from './PriceHistory';
 import VendorComparison from './VendorComparison';
+import ApprovedVendorList from './ApprovedVendorList';
 import { PageHero, PageShell } from '@/components/pulse-ui';
 
-const TABS = [
+// Exported so the nav tests can confirm the Approved Vendors tab (page
+// ApprovedVendorList) really is drawn here. Only that tab is a page of its own.
+export const TABS = [
   { id: 'overview',    label: 'Overview',    icon: LayoutDashboard },
   { id: 'master',      label: 'Master',      icon: Building2       },
   { id: 'approvals',   label: 'Approvals',   icon: CheckCircle2    },
+  { id: 'avl',         label: 'Approved Vendors', icon: ShieldCheck, page: 'ApprovedVendorList' },
   { id: 'risk',        label: 'Risk Engine', icon: AlertTriangle   },
   { id: '360',         label: 'Vendor 360°', icon: Eye             },
   { id: 'portal',      label: 'Portal',      icon: Globe           },
@@ -42,7 +46,7 @@ export default function VendorCenter({ setPage }) {
         icon={Building2}
         eyebrow="Procurement"
         title="Vendor Intelligence Center"
-        subtitle="Manage vendor lifecycle — onboarding, approvals, risk, 360° insights, scorecard and pricing"
+        subtitle="Manage vendor lifecycle — onboarding, approvals, approved-vendor list, risk, 360° insights, scorecard and pricing"
         actions={TABS.map(({ id, label, icon: Icon }) => {
             const on = active === id;
             return (
@@ -56,7 +60,8 @@ export default function VendorCenter({ setPage }) {
 
       <div>
         {active === 'overview'  && <VendorDashboard setPage={setPage} />}
-        {active === 'master'    && <VendorManagement />}
+        {active === 'master'    && <VendorManagement embedded />}
+        {active === 'avl'       && <ApprovedVendorList embedded />}
         {active === 'approvals' && <VendorApprovalQueue />}
         {active === 'risk'      && <VendorRiskDashboard />}
         {active === '360'       && <Vendor360 />}

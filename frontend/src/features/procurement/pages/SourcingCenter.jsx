@@ -1,5 +1,5 @@
 import { lazy } from 'react';
-import { ClipboardList as IcClipboardList, Compass as IcCompass, Gauge as IcGauge, Sprout as IcSprout, TrendingUp as IcTrendingUp } from 'lucide-react';
+import { FileText as IcFileText, ClipboardList as IcClipboardList, Compass as IcCompass, Gauge as IcGauge, Sprout as IcSprout, TrendingUp as IcTrendingUp } from 'lucide-react';
 import { TabHub } from '@/components/pulse-ui';
 
 /**
@@ -11,6 +11,7 @@ import { TabHub } from '@/components/pulse-ui';
  * resolves it and every role gate behaves exactly as it did when each was its
  * own row. TabHub re-checks each tab with canRoleOpenPage() before drawing it.
  */
+const RfqWorkspace = lazy(() => import('./RfqWorkspace'));
 const SourcingStrategy = lazy(() => import('./SourcingStrategy'));
 const RfxEvaluation = lazy(() => import('./RfxEvaluation'));
 const SupplierCapacity = lazy(() => import('./SupplierCapacity'));
@@ -18,6 +19,8 @@ const SupplierPerformanceIndex = lazy(() => import('./SupplierPerformanceIndex')
 const SupplierDevelopment = lazy(() => import('./SupplierDevelopment'));
 
 export const TABS = [
+  // 30 Nov 26: RFQs, quotes and award moved here from Vendor Center → Master.
+  { id: 'quotes', label: 'RFQs & Quotes', icon: IcFileText, page: 'RfqWorkspace', Component: RfqWorkspace },
   { id: 'strategy', label: 'Sourcing Strategy', icon: IcCompass, page: 'SourcingStrategy', Component: SourcingStrategy },
   { id: 'rfx', label: 'RFx Evaluation', icon: IcClipboardList, page: 'RfxEvaluation', Component: RfxEvaluation },
   { id: 'capacity', label: 'Supplier Capacity', icon: IcGauge, page: 'SupplierCapacity', Component: SupplierCapacity },
@@ -31,7 +34,7 @@ export default function SourcingCenter({ setPage }) {
       icon={IcCompass}
       eyebrow="Procurement"
       title="Sourcing & Supplier Strategy"
-      subtitle="Category strategy, RFx scoring, supplier capacity, performance index and development plans"
+      subtitle="RFQs and quotes, category strategy, RFx scoring, supplier capacity, performance index and development plans"
       tabs={TABS}
       setPage={setPage}
     />

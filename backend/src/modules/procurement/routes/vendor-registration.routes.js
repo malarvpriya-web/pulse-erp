@@ -15,6 +15,27 @@ import { generateOtp } from '../../../utils/otp.js';
 import { dbRateLimit } from '../../../middlewares/rateLimit.js';
 import { requireProcurement } from '../procurement.authz.js';
 import { sendSignerOtp } from '../../../utils/mailer.js';
+import { sendSms, isSmsConfigured } from '../../../utils/sms.js';
+
+/*
+ * 30 Nov 26 audit: the mobile code was generated and stored but never SENT —
+ * nothing called an SMS gateway — while /finalize refused any registration
+ * whose mobile was unverified. No vendor could ever complete self-registration
+ * (the form even told them mobile was "optional"). Now the code goes out by SMS
+ * when an SMS provider is configured (utils/sms.js), and mobile verification is
+ * required only then: a check nobody can pass is not a check.
+ */
+const mobileRequired = () => isSmsConfigured() && String(process.env.ALLOW_UNVERIFIED_MOBILE).toLowerCase() !== 'true';
+async function sendMobileOtp(phone, otp, vendorName) {
+  if (!isSmsConfigured() || !phone) return false;
+  try {
+    await sendSms(phone, `${otp} is your verification code for vendor registration (${vendorName}). Valid 15 minutes.`);
+    return true;
+  } catch (e) {
+    console.error('[vendor-registration] mobile OTP SMS failed:', e.message);
+    return false;
+  }
+}
 
 /**
  * How many wrong codes before the record locks, and for how long.
@@ -242,6 +263,8 @@ router.post('/submit', submitLimit, async (req, res) => {
       // sequential integer an index of every registration in the system.
       access_token: reg.access_token,
       email_otp_sent: delivered,
+      mobile_otp_sent: await sendMobileOtp(reg.phone, mobileOtp, reg.vendor_name),
+      mobile_verification_required: mobileRequired(),
     });
   } catch (err) {
     console.error('[POST /vendor-registration/submit]', err.message);
@@ -324,7 +347,7 @@ router.post('/:id/resend-otp', resendLimit, async (req, res) => {
     const { rows: [reg] } = await pool.query(
       `UPDATE vendor_registrations
           SET ${col}_otp=$1, ${col}_otp_expires=$2, ${col}_otp_attempts=0, otp_locked_until=NULL, updated_at=NOW()
-        WHERE id=$3 RETURNING id, email, vendor_name`,
+        WHERE id=$3 RETURNING id, email, phone, vendor_name`,
       [newOtp, expiry, req.params.id]
     );
     if (!reg) return res.status(404).json({ error: 'Registration not found' });
@@ -338,6 +361,8 @@ router.post('/:id/resend-otp', resendLimit, async (req, res) => {
         resent = false;
         console.error(`[vendor-registration] OTP resend to registration ${reg.id} failed:`, mailErr.message);
       }
+    } else {
+      resent = await sendMobileOtp(reg.phone, newOtp, reg.vendor_name);
     }
     res.json({
       message: resent ? `A new code has been sent to your ${col}.`
@@ -363,7 +388,7 @@ router.post('/:id/finalize', async (req, res) => {
     // never required, so it was decorative. If a channel is worth verifying it is
     // worth checking; ALLOW_UNVERIFIED_MOBILE exists for a deployment with no SMS
     // provider, and says so out loud rather than silently skipping the check.
-    if (!reg.mobile_verified && String(process.env.ALLOW_UNVERIFIED_MOBILE).toLowerCase() !== 'true') {
+    if (!reg.mobile_verified && mobileRequired()) {
       return res.status(400).json({ error: 'Mobile not verified. Please verify the code sent to your phone first.' });
     }
     const { rows: [updated] } = await pool.query(

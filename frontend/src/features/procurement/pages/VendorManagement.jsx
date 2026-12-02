@@ -130,168 +130,8 @@ function EmptyChart({ message }) {
 const CHART_COLORS = ['#6B3FDB', '#0ea5e9', '#10b981', '#7c5cf0', '#ef4444', '#8b5cf6'];
 const INR_TT = { formatter: (v, n) => [formatINR(v), n], contentStyle: { fontSize: 12, borderRadius: 8 } };
 
-function pivotItemPrices(rows, vendorNames) {
-  const byItem = {};
-  for (const r of rows) {
-    if (!r.item_name || !r.last_price) continue;
-    if (!byItem[r.item_name]) byItem[r.item_name] = { item_name: r.item_name };
-    byItem[r.item_name][r.vendor_name] = parseFloat(r.last_price);
-  }
-  return Object.values(byItem).filter(d => vendorNames.some(v => d[v] != null)).slice(0, 8);
-}
-
-function pivotHistory(rows, vendorNames) {
-  const byMonth = {};
-  for (const r of rows) {
-    if (!byMonth[r.month]) byMonth[r.month] = { month: r.month };
-    byMonth[r.month][r.vendor_name] = parseFloat(r.avg_price);
-  }
-  return Object.values(byMonth).sort((a, b) => a.month.localeCompare(b.month)).slice(-18);
-}
-
-/* ── Price Compare tab ─────────────────────────────────────────────────────── */
-function VendorPriceComparison({ vendors }) {
-  const [selectedIds, setSelectedIds] = useState([]);
-  const [itemRows,    setItemRows]    = useState([]);
-  const [histRows,    setHistRows]    = useState([]);
-  const [loading,     setLoading]     = useState(false);
-  const [error,       setError]       = useState('');
-  const [itemFilter,  setItemFilter]  = useState('');
-  const isMounted = useRef(true);
-  useEffect(() => { isMounted.current = true; return () => { isMounted.current = false; }; }, []);
-
-  const toggle = id => setSelectedIds(prev =>
-    prev.includes(id) ? prev.filter(x => x !== id) : prev.length < 5 ? [...prev, id] : prev
-  );
-
-  const load = useCallback(async () => {
-    if (!selectedIds.length) { setItemRows([]); setHistRows([]); return; }
-    setLoading(true); setError('');
-    const q = selectedIds.join(',');
-    const [iRes, hRes] = await Promise.allSettled([
-      api.get(`/vendors/compare/items?ids=${q}`),
-      api.get(`/vendors/price-history?ids=${q}`),
-    ]);
-    if (!isMounted.current) return;
-    if (iRes.status === 'fulfilled') setItemRows(iRes.value.data || []);
-    else setError('Item comparison failed.');
-    if (hRes.status === 'fulfilled') setHistRows(hRes.value.data || []);
-    setLoading(false);
-  }, [selectedIds]);
-
-  useEffect(() => { load(); }, [load]);
-
-  const selectedVendors  = vendors.filter(v => selectedIds.includes(v.id));
-  const vendorNames      = selectedVendors.map(v => v.vendor_name);
-  const filteredItemRows = useMemo(() =>
-    itemFilter ? itemRows.filter(r => r.item_name?.toLowerCase().includes(itemFilter.toLowerCase())) : itemRows
-  , [itemRows, itemFilter]);
-  const barData  = useMemo(() => pivotItemPrices(filteredItemRows, vendorNames), [filteredItemRows, vendorNames]);
-  const lineData = useMemo(() => pivotHistory(histRows, vendorNames), [histRows, vendorNames]);
-
-  return (
-    <div>
-      <div style={{ background: '#fff', border: '1px solid #f0f0f4', borderRadius: 12, padding: 20, marginBottom: 16 }}>
-        <div style={{ fontSize: 13, fontWeight: 700, color: '#1f2937', marginBottom: 10 }}>
-          Select vendors to compare <span style={{ fontWeight: 400, color: '#6b7280' }}>(up to 5)</span>
-        </div>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-          {vendors.map(v => {
-            const active = selectedIds.includes(v.id);
-            const color  = active ? CHART_COLORS[selectedIds.indexOf(v.id) % CHART_COLORS.length] : '#6b7280';
-            return (
-              <button key={v.id} onClick={() => toggle(v.id)} style={{
-                padding: '6px 14px', borderRadius: 20, fontSize: 13, fontWeight: 600, cursor: 'pointer',
-                border: `2px solid ${active ? color : '#e5e7eb'}`,
-                background: active ? color + '18' : '#fafafa', color: active ? color : '#374151',
-                opacity: !active && selectedIds.length >= 5 ? 0.45 : 1,
-              }}>
-                {active && <span style={{ marginRight: 5 }}>●</span>}{v.vendor_name}
-              </button>
-            );
-          })}
-        </div>
-        {!selectedIds.length && <p style={{ margin: '12px 0 0', fontSize: 12, color: '#9ca3af' }}>Select a vendor above to load price comparison.</p>}
-      </div>
-      {error && <TabError message={error} />}
-      {loading && <div style={{ textAlign: 'center', padding: '48px 0', color: '#6B3FDB', fontWeight: 600 }}>Loading comparison data…</div>}
-      {!loading && selectedIds.length > 0 && (
-        <>
-          {itemRows.length > 0 && (
-            <div style={{ marginBottom: 12 }}>
-              <input placeholder="Filter by item name…" value={itemFilter} onChange={e => setItemFilter(e.target.value)}
-                style={{ padding: '7px 12px', border: '1px solid #e9e4ff', borderRadius: 8, fontSize: 13, width: 280 }} />
-            </div>
-          )}
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
-            <div style={{ background: '#fff', border: '1px solid #f0f0f4', borderRadius: 12, padding: 20 }}>
-              <div style={{ fontSize: 14, fontWeight: 700, color: '#1f2937', marginBottom: 14 }}>Cross-Vendor Price Comparison</div>
-              {barData.length ? (
-                <ResponsiveContainer width="100%" height={260}>
-                  <BarChart data={barData} barCategoryGap="25%">
-                    <CartesianGrid strokeDasharray="3 3" stroke="#f0f0f4" />
-                    <XAxis dataKey="item_name" tick={{ fontSize: 10 }} interval={0} angle={-20} textAnchor="end" height={48} />
-                    <YAxis tick={{ fontSize: 11 }} tickFormatter={v => `₹${v >= 1000 ? (v / 1000).toFixed(1) + 'k' : v}`} />
-                    <Tooltip {...INR_TT} /><Legend wrapperStyle={{ fontSize: 12 }} />
-                    {vendorNames.map((name, i) => <Bar key={name} dataKey={name} fill={CHART_COLORS[i % CHART_COLORS.length]} radius={[4, 4, 0, 0]} />)}
-                  </BarChart>
-                </ResponsiveContainer>
-              ) : <EmptyChart message="No item price data. Prices populate from PO lines and RFQ quotes." />}
-            </div>
-            <div style={{ background: '#fff', border: '1px solid #f0f0f4', borderRadius: 12, padding: 20 }}>
-              <div style={{ fontSize: 14, fontWeight: 700, color: '#1f2937', marginBottom: 14 }}>Price History Timeline</div>
-              {lineData.length ? (
-                <ResponsiveContainer width="100%" height={260}>
-                  <LineChart data={lineData}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#f0f0f4" />
-                    <XAxis dataKey="month" tick={{ fontSize: 10 }} />
-                    <YAxis tick={{ fontSize: 11 }} tickFormatter={v => `₹${v >= 1000 ? (v / 1000).toFixed(1) + 'k' : v}`} />
-                    <Tooltip {...INR_TT} /><Legend wrapperStyle={{ fontSize: 12 }} />
-                    {vendorNames.map((name, i) => (
-                      <Line key={name} type="monotone" dataKey={name} stroke={CHART_COLORS[i % CHART_COLORS.length]} strokeWidth={2} dot={{ r: 3 }} connectNulls />
-                    ))}
-                  </LineChart>
-                </ResponsiveContainer>
-              ) : <EmptyChart message="No price history. History builds from RFQ quotes and PO orders." />}
-            </div>
-          </div>
-          {filteredItemRows.length > 0 && (
-            <div style={{ background: '#fff', border: '1px solid #f0f0f4', borderRadius: 12, padding: 20, marginTop: 16, overflowX: 'auto' }}>
-              <div style={{ fontSize: 14, fontWeight: 700, color: '#1f2937', marginBottom: 14 }}>Detailed Price Breakdown</div>
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
-                <thead>
-                  <tr style={{ background: '#fafafa' }}>
-                    {['Item', 'UOM', 'Vendor', 'Avg Price', 'Min', 'Max', 'Last Price', 'Quotes', 'Last Date'].map(h => (
-                      <th key={h} style={{ padding: '9px 12px', textAlign: 'left', fontSize: 11, color: '#6b7280', fontWeight: 600, borderBottom: '1px solid #f0f0f4', whiteSpace: 'nowrap' }}>{h}</th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredItemRows.map((r, i) => {
-                    const isLowest = filteredItemRows.filter(x => x.item_name === r.item_name).every(x => (+r.last_price || +r.avg_price) <= (+x.last_price || +x.avg_price));
-                    return (
-                      <tr key={i} style={{ background: isLowest ? '#f0fdf4' : '#fff', borderBottom: '1px solid #f9f9fb' }}>
-                        <td style={{ padding: '9px 12px', fontWeight: 600 }}>{r.item_name}</td>
-                        <td style={{ padding: '9px 12px', color: '#6b7280' }}>{r.uom || '—'}</td>
-                        <td style={{ padding: '9px 12px', color: '#6B3FDB', fontWeight: 600 }}>{r.vendor_name}</td>
-                        <td style={{ padding: '9px 12px' }}>{formatINR(r.avg_price)}</td>
-                        <td style={{ padding: '9px 12px', color: '#16a34a', fontWeight: 600 }}>{formatINR(r.min_price)}</td>
-                        <td style={{ padding: '9px 12px', color: '#dc2626' }}>{formatINR(r.max_price)}</td>
-                        <td style={{ padding: '9px 12px', fontWeight: 700 }}>{formatINR(r.last_price)}</td>
-                        <td style={{ padding: '9px 12px' }}>{r.quote_count}</td>
-                        <td style={{ padding: '9px 12px', color: '#6b7280' }}>{r.last_date ? new Date(r.last_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—'}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </>
-      )}
-    </div>
-  );
-}
+// The "Price Compare" tab that stood here duplicated Vendor Center → Compare and
+// Inventory → Component Pricing; removed 30 Nov 26.
 
 /* ── constants ─────────────────────────────────────────────────────────────── */
 const INDIAN_STATES = [
@@ -332,7 +172,7 @@ const EMPTY_VENDOR = {
 
 const VENDOR_TYPES = ['Manufacturer', 'Distributor', 'Trader', 'Service Provider', 'Contractor', 'Consultant'];
 const EMPTY_RFQ_ITEM = { item_id: null, item_description: '', quantity: '', unit: 'Nos' };
-const EMPTY_RFQ    = { items: [{ ...EMPTY_RFQ_ITEM }], required_by: '', linked_pr_id: '', vendor_ids: [] };
+const EMPTY_RFQ    = { items: [{ ...EMPTY_RFQ_ITEM }], required_by: '', linked_pr_id: '', linked_pr_label: '', vendor_ids: [], rfx_type: 'RFQ', objective: '' };
 const EMPTY_MATCH  = { po_id: '', grn_id: '', vendor_invoice_no: '', vendor_invoice_date: '', vendor_invoice_amount: '' };
 const EMPTY_RATING = { vendor_id: '', po_id: '', quality_score: 3, delivery_score: 3, price_score: 3, comments: '' };
 
@@ -354,9 +194,25 @@ const RFQ_STATUS_MAP = {
 /* ══════════════════════════════════════════════════════════════════════════════
    Main component
 ══════════════════════════════════════════════════════════════════════════════ */
-export default function VendorManagement() {
+/**
+ * One section per mount (30 Nov 26 audit). This page used to carry five tabs of
+ * its own — Vendors, RFQ, Price Compare, 3-Way Match, Scorecard — and was itself
+ * mounted as a tab of Vendor Center, which repeated Scorecard and Compare, while
+ * Sourcing repeated RFQ creation. Now:
+ *   mode="vendors" — the vendor master (Vendor Center → Master, /VendorManagement);
+ *                    per-order ratings open from a vendor row;
+ *   mode="rfq"     — RFQs, quotes and award (Sourcing → RFQs & Quotes);
+ *   mode="match"   — 3-way match (Procurement → 3-Way Match).
+ */
+const MODE_TITLE = {
+  vendors: ['Vendor Master', 'Supplier records, documents, bank details and per-order ratings'],
+  rfq:     ['RFQs & Quotes', 'Raise requests for quotation, record vendor quotes and award the order'],
+  match:   ['3-Way Match', 'Match purchase order, goods receipt and vendor invoice before payment'],
+};
+
+export default function VendorManagement({ mode = 'vendors', embedded = false } = {}) {
   const navigate = useNavigate();
-  const [tab, setTab] = useState('vendors');
+  const [tab, setTab] = useState(mode === 'rfq' ? 'rfq' : mode === 'match' ? 'match' : 'vendors');
 
   const [vendors,       setVendors]       = useState([]);
   const [rfqs,          setRfqs]          = useState([]);
@@ -464,7 +320,7 @@ export default function VendorManagement() {
       const prItems = r.data?.items || [];
       setRfqForm(f => ({
         ...f,
-        linked_pr_id: pr.request_number || pr.id,
+        linked_pr_id: String(pr.id), linked_pr_label: pr.request_number || `PR-${pr.id}`,
         items: prItems.length
           ? prItems.map(it => ({
               item_id: it.item_id || null,
@@ -479,7 +335,7 @@ export default function VendorManagement() {
       // fails — still better than leaving the picker inert.
       setRfqForm(f => ({
         ...f,
-        linked_pr_id: pr.request_number || pr.id,
+        linked_pr_id: String(pr.id), linked_pr_label: pr.request_number || `PR-${pr.id}`,
         items: [{ item_id: null, item_description: pr.item_name || pr.notes || '', quantity: pr.quantity || '', unit: pr.unit || 'Nos' }],
       }));
     }
@@ -523,7 +379,9 @@ export default function VendorManagement() {
   }
 
   /* ── RFQ actions ── */
-  function openNewRFQ() { setRfqForm({ ...EMPTY_RFQ, items: [{ ...EMPTY_RFQ_ITEM }] }); setSaveError(''); setRfqModal(true); }
+  // One RFQ creator (30 Nov 26): RFx Evaluation's New RFx dialog — it picks items
+  // from the Item Master, links a purchase request and invites vendors in one step.
+  function openNewRFQ() { navigate('/SourcingCenter?tab=rfx&new=1'); }
   function addRfqItem()    { setRfqForm(f => ({ ...f, items: [...f.items, { ...EMPTY_RFQ_ITEM }] })); }
   function removeRfqItem(idx) { setRfqForm(f => ({ ...f, items: f.items.filter((_, i) => i !== idx) })); }
   function updateRfqItem(idx, patch) { setRfqForm(f => ({ ...f, items: f.items.map((it, i) => i === idx ? { ...it, ...patch } : it) })); }
@@ -539,7 +397,8 @@ export default function VendorManagement() {
       return;
     }
     try {
-      await api.post('/procurement/rfqs', rfqForm);
+      const { linked_pr_label: _l, ...rfqPayload } = rfqForm;
+      await api.post('/procurement/rfqs', rfqPayload);
       if (!isMounted.current) return;
       setRfqModal(false);
       fetchRfqs();
@@ -693,21 +552,14 @@ export default function VendorManagement() {
      RENDER
   ════════════════════════════════════════════════════════════════════════ */
   return (
-    <PageShell dock={
+    <PageShell embedded={embedded} dock={embedded ? null : (
       <PageHero
         icon={Building2}
         eyebrow="Procurement"
-        title="Vendor Management"
-        subtitle="Manifest Technologies — Procurement Portal"
+        title={(MODE_TITLE[mode] || MODE_TITLE.vendors)[0]}
+        subtitle={(MODE_TITLE[mode] || MODE_TITLE.vendors)[1]}
       />
-    }>
-
-
-      <div style={{ display: 'flex', gap: 8, marginBottom: 20, flexWrap: 'wrap' }}>
-        {[['vendors', 'Vendors'], ['rfq', 'RFQ'], ['compare', 'Price Compare'], ['match', '3-Way Match'], ['scorecard', 'Scorecard']].map(([id, label]) => (
-          <button key={id} style={tabBtn(tab === id)} onClick={() => setTab(id)}>{label}</button>
-        ))}
-      </div>
+    )}>
 
       {/* ── VENDORS TAB ── */}
       {tab === 'vendors' && (
@@ -781,7 +633,7 @@ export default function VendorManagement() {
                             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                               <button style={{ ...btn('ghost'), fontSize: 12, padding: '3px 8px' }} onClick={() => openEditVendor(v)}>Edit</button>
                               <button style={{ ...btn('ghost'), fontSize: 12, padding: '3px 8px' }} onClick={() => openRateVendor(v)}>Rate</button>
-                              <button style={{ ...btn('ghost'), fontSize: 12, padding: '3px 8px' }} onClick={() => { fetchScorecard(v); setTab('scorecard'); }}>Scorecard</button>
+                              <button style={{ ...btn('ghost'), fontSize: 12, padding: '3px 8px' }} onClick={() => { fetchScorecard(v); setTab('scorecard'); }}>Order Ratings</button>
                             </div>
                           </td>
                         </tr>
@@ -865,7 +717,6 @@ export default function VendorManagement() {
       )}
 
       {/* ── PRICE COMPARE TAB ── */}
-      {tab === 'compare' && <VendorPriceComparison vendors={vendors} />}
 
       {/* ── 3-WAY MATCH TAB ── */}
       {tab === 'match' && (
@@ -925,7 +776,11 @@ export default function VendorManagement() {
       {tab === 'scorecard' && (
         <div>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-            <h2 style={{ margin: 0, fontSize: 16, fontWeight: 700, color: '#1f2937' }}>Vendor Scorecard</h2>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <button style={btn('ghost')} onClick={() => setTab('vendors')}>← Back to vendors</button>
+              <h2 style={{ margin: 0, fontSize: 16, fontWeight: 700, color: '#1f2937' }}>Order Ratings</h2>
+              <span style={{ fontSize: 12, color: '#6b7280' }}>Per-order quality, delivery and price ratings — the PO approval rating check reads these. Quarterly scorecards are in Vendor Center → Scorecard.</span>
+            </div>
             <button style={btn('primary')} onClick={() => { setRatingForm(EMPTY_RATING); setSaveError(''); setRateModal(true); }}>+ Rate Vendor</button>
           </div>
 
@@ -1106,57 +961,6 @@ export default function VendorManagement() {
         </div>
       )}
 
-      {/* New RFQ */}
-      {rfqModal && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.4)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000 }}>
-          <div style={{ background: '#fff', borderRadius: 16, padding: 28, width: 600, maxHeight: '90vh', overflowY: 'auto', boxShadow: '0 20px 60px rgba(0,0,0,0.2)' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 }}>
-              <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700, color: '#1f2937' }}>New RFQ</h2>
-              <button style={{ background: 'none', border: 'none', fontSize: 20, cursor: 'pointer', color: '#6b7280' }} onClick={() => setRfqModal(false)}>×</button>
-            </div>
-            {saveError && <div style={{ marginBottom: 12, padding: '10px 14px', background: '#fee2e2', border: '1px solid #fecaca', borderRadius: 8, fontSize: 13, color: '#991b1b' }}>{saveError}</div>}
-            {fieldRow('Create from Purchase Request (optional)', (
-              <select style={inp} value="" onChange={e => applyPRToRfq(e.target.value)}>
-                <option value="">-- Start from scratch --</option>
-                {openPRs.map(pr => (
-                  <option key={pr.id} value={pr.id}>
-                    {pr.request_number || `PR-${pr.id}`} · {pr.status}
-                  </option>
-                ))}
-              </select>
-            ))}
-            {fieldRow('Items *', (
-              <div>
-                <div style={{ display: 'grid', gridTemplateColumns: '2fr 70px 70px 22px', gap: 6, marginBottom: 4, fontSize: 11, color: '#9ca3af', fontWeight: 600 }}>
-                  <span>Description</span><span>Qty</span><span>Unit</span><span />
-                </div>
-                {rfqForm.items.map((it, idx) => (
-                  <div key={idx} style={{ display: 'grid', gridTemplateColumns: '2fr 70px 70px 22px', gap: 6, marginBottom: 6, alignItems: 'center' }}>
-                    <input style={inp} placeholder="Item description" value={it.item_description}
-                      onChange={e => updateRfqItem(idx, { item_description: e.target.value })} />
-                    <input style={inp} type="number" value={it.quantity}
-                      onChange={e => updateRfqItem(idx, { quantity: e.target.value })} />
-                    <input style={inp} value={it.unit} placeholder="Nos"
-                      onChange={e => updateRfqItem(idx, { unit: e.target.value })} />
-                    <button type="button" title="Remove item" disabled={rfqForm.items.length === 1}
-                      style={{ background: 'none', border: 'none', fontSize: 16, cursor: rfqForm.items.length === 1 ? 'not-allowed' : 'pointer', color: rfqForm.items.length === 1 ? '#d1d5db' : '#ef4444' }}
-                      onClick={() => removeRfqItem(idx)}>×</button>
-                  </div>
-                ))}
-                <button type="button" style={{ ...btn('ghost'), fontSize: 12, padding: '4px 10px', marginTop: 2 }} onClick={addRfqItem}>+ Add Item</button>
-              </div>
-            ))}
-            {fieldRow('Required By', <input style={inp} type="date" value={rfqForm.required_by} onChange={e => setRfqForm(f => ({ ...f, required_by: e.target.value }))} />)}
-            {rfqForm.linked_pr_id && (
-              <p style={{ fontSize: 12, color: '#059669', margin: '2px 0 10px' }}>Linked to {rfqForm.linked_pr_id}</p>
-            )}
-            <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 20 }}>
-              <button style={btn('ghost')} onClick={() => setRfqModal(false)}>Cancel</button>
-              <button style={btn('primary')} onClick={saveRFQ}>Create RFQ</button>
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* Send to Vendors */}
       {sendVendorsRfq && (

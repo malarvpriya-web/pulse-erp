@@ -20,6 +20,7 @@
  *   turning a coin flip into a decision with a number attached.
  */
 import { useState, useEffect, useCallback } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { ClipboardCheck, RefreshCw } from 'lucide-react';
 import api from '@/services/api/client';
 import { PageHero, PageShell, StatBand, Stat } from '@/components/pulse-ui';
@@ -156,7 +157,7 @@ function ScoreEditor({ open, criterion, bid, onClose, onSave }) {
  * criteria are shown as soon as it is picked — a buyer should know what the
  * event will be judged on before they send it, not after the bids arrive.
  */
-function CreateDialog({ open, models, categories, onClose, onCreated }) {
+function CreateDialog({ open, models, categories, onClose, onCreated, prefill = null }) {
   const [rfxType, setRfxType] = useState('RFQ');
   const [objective, setObjective] = useState('');
   const [categoryId, setCategoryId] = useState('');
@@ -169,9 +170,24 @@ function CreateDialog({ open, models, categories, onClose, onCreated }) {
   const [activeRow, setActiveRow] = useState(0);
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState(null);
+  // 30 Nov 26: raised from a purchase request. This is now the only place an
+  // RFQ is created (the Vendor Master's RFQ tab had its own form); the link is
+  // the requisition's id, which Convert-to-PO uses to pick the lowest quote.
+  const [prs, setPrs] = useState([]);
+  const [linkedPr, setLinkedPr] = useState('');
+
+  // Vendor Center → Compare → "Request Quote" opens this pre-filled (30 Nov 26).
+  useEffect(() => {
+    if (!open || !prefill) return;
+    if (prefill.item_name) setItems([{ item_id: prefill.item_id ? Number(prefill.item_id) : null, item_name: prefill.item_name, quantity: 1, unit: prefill.unit || 'Nos' }]);
+    if (prefill.vendor) setVendorIds([Number(prefill.vendor)]);
+  }, [open, prefill]);
 
   useEffect(() => {
     if (!open) return;
+    api.get('/procurement/purchase-requests')
+      .then((r) => { const d = Array.isArray(r.data) ? r.data : (r.data?.purchase_requests || []); setPrs(d.filter((p) => ['approved', 'pending_approval'].includes(p.status))); })
+      .catch(() => setPrs([]));
     api.get('/vendors', { params: { status: 'active' } })
       .then((r) => setVendors(Array.isArray(r.data) ? r.data : (r.data?.vendors || [])))
       .catch(() => setVendors([]));
@@ -201,6 +217,19 @@ function CreateDialog({ open, models, categories, onClose, onCreated }) {
     setItemHits([]);
   };
 
+  const pickPr = async (id) => {
+    setLinkedPr(id);
+    if (!id) return;
+    try {
+      const { data } = await api.get(`/procurement/purchase-requests/${id}`);
+      const lines = (data.items || []).map((it) => ({
+        item_id: it.item_id || null, item_name: it.item_name || '', quantity: Number(it.quantity) || 1, unit: it.unit_of_measure || 'Nos',
+      }));
+      if (lines.length) setItems(lines);
+      if (data.required_date && !requiredBy) setRequiredBy(String(data.required_date).slice(0, 10));
+    } catch { /* keep what was typed */ }
+  };
+
   const toggleVendor = (id) =>
     setVendorIds((ids) => (ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id]));
 
@@ -222,6 +251,7 @@ function CreateDialog({ open, models, categories, onClose, onCreated }) {
           quantity: Number(r.quantity), unit: r.unit || 'Nos',
         })),
         vendor_ids: vendorIds,
+        linked_pr_id: linkedPr || null,
       });
       onClose();
     } catch (e2) {
@@ -255,6 +285,14 @@ function CreateDialog({ open, models, categories, onClose, onCreated }) {
             Scored on: {model.criteria.map((c) => `${c.label} ${c.weight}%`).join(' · ')}
           </p>
         )}
+
+        <label className="rfx-field">
+          <span>From purchase request (optional)</span>
+          <select value={linkedPr} onChange={(e) => pickPr(e.target.value)}>
+            <option value="">Start from scratch</option>
+            {prs.map((p) => <option key={p.id} value={p.id}>{p.request_number} · {String(p.status).replace(/_/g, ' ')}</option>)}
+          </select>
+        </label>
 
         <div className="rfx-form-grid">
           <label className="rfx-field">
@@ -426,6 +464,16 @@ export default function RfxEvaluation() {
   const [editing, setEditing] = useState(null);   // { criterion, bid }
   const [selecting, setSelecting] = useState(null);
   const [creating, setCreating] = useState(false);
+  const [prefill, setPrefill] = useState(null);
+  // RFQs & Quotes → "+ New RFQ" lands here with ?new=1 (one RFQ creator).
+  const [sp, setSp] = useSearchParams();
+  useEffect(() => {
+    if (sp.get('new') === '1') {
+      setPrefill(sp.get('item_name') || sp.get('vendor') ? { item_id: sp.get('item_id'), item_name: sp.get('item_name'), unit: sp.get('unit'), vendor: sp.get('vendor') } : null);
+      setCreating(true);
+      const next = new URLSearchParams(sp); ['new', 'item_id', 'item_name', 'unit', 'vendor'].forEach(k => next.delete(k)); setSp(next, { replace: true });
+    }
+  }, [sp, setSp]);
   const [models, setModels] = useState(null);
   const [categories, setCategories] = useState([]);
 
@@ -729,8 +777,8 @@ export default function RfxEvaluation() {
         onClose={() => setSelecting(null)} onConfirm={confirmSelection}
       />
       <CreateDialog
-        open={creating} models={models} categories={categories}
-        onClose={() => setCreating(false)} onCreated={createEvent}
+        open={creating} models={models} categories={categories} prefill={prefill}
+        onClose={() => { setCreating(false); setPrefill(null); }} onCreated={createEvent}
       />
     </PageShell>
   );

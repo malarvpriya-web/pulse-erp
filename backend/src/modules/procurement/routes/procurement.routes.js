@@ -2,7 +2,7 @@ import express from 'express';
 import multer from 'multer';
 import pool from '../../shared/db.js';
 import { dimension } from '../../../shared/dashboardFilters.js';
-import prRepo from '../repositories/purchaseRequest.repository.js';
+import prRepo, { PR_PRIORITIES } from '../repositories/purchaseRequest.repository.js';
 import poRepo from '../repositories/purchaseOrder.repository.js';
 import grnService from '../services/grn.service.js';
 import { logAudit } from '../../../services/AuditService.js';
@@ -15,6 +15,7 @@ import { companyOf, employeeOf } from '../../../shared/scope.js';
 import { resolveGstRate } from '../../../shared/gstRate.js';
 import { rollupQualityStatus } from '../../quality/services/qualityRollup.service.js';
 import { resolveSourcingAdvisory } from '../services/sourcingAdvisory.service.js';
+import { assertAvl } from '../services/avlGate.service.js';
 import { hasRole, allowRoles, permissionFor } from '../../../middlewares/auth.middleware.js';
 import { requiredBand, assertCanDecideAmount, assertNotSelfApproval, requireProcurement } from '../procurement.authz.js';
 import { rankOptions, parsePaymentTerms, TCO_DEFAULTS, DAY_COUNT_BASES } from '../engines/tcoEngine.js';
@@ -232,6 +233,125 @@ router.get('/purchase-requests/:id', requireProcurement('view'), async (req, res
   }
 });
 
+/*
+ * 30 Nov 26 procurement audit — a requisition could be CREATED and then never
+ * touched again. 28 of the 36 live requisitions were 'draft' (the reorder cron
+ * and MRP raise drafts on purpose, "to review before submitting") and the API
+ * had no route that moves a draft anywhere: no edit, no submit, no cancel. The
+ * state machine allowed draft → pending_approval; nothing called it.
+ *
+ * Editing is allowed only while the requester still owns the document — draft,
+ * or rejected (fix and resubmit). Once it is pending_approval the approver is
+ * deciding on what they see; changing it under them is not an edit, it is a
+ * different request.
+ */
+const PR_EDITABLE = new Set(['draft', 'rejected']);
+
+async function lockPr(client, id, companyId) {
+  await client.query('SELECT id FROM purchase_requests WHERE id=$1 FOR UPDATE', [id]);
+  return prRepo.findById(id, companyId, client);
+}
+
+router.put('/purchase-requests/:id', requireProcurement('edit'), async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const companyId = cid(req);
+    const b = req.body || {};
+    const items = Array.isArray(b.items) ? b.items.filter(i => String(i.item_name || '').trim() || i.item_id) : [];
+    if (!items.length) return res.status(400).json({ error: 'At least one line item is required.' });
+    if (items.some(i => !(parseFloat(i.quantity) > 0))) {
+      return res.status(400).json({ error: 'Every line item needs a quantity greater than zero.' });
+    }
+
+    await client.query('BEGIN');
+    const old = await lockPr(client, req.params.id, companyId);
+    if (!old) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Purchase request not found' }); }
+    if (!PR_EDITABLE.has(old.status)) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: `A ${String(old.status).replace(/_/g, ' ')} request can no longer be edited. Only draft or rejected requests can be changed.`, code: 'PR_NOT_EDITABLE' });
+    }
+
+    const priority = String(b.priority || old.priority || 'medium').toLowerCase();
+    await client.query(
+      `UPDATE purchase_requests
+          SET request_date = COALESCE($2::date, request_date),
+              required_date = $3::date,
+              department = $4,
+              priority = $5,
+              notes = $6,
+              updated_at = CURRENT_TIMESTAMP
+        WHERE id = $1`,
+      [old.id, b.request_date || null, b.required_date || null, b.department ?? old.department ?? null,
+       PR_PRIORITIES.includes(priority) ? priority : 'medium',
+       b.notes ?? null]
+    );
+    await client.query('DELETE FROM purchase_request_items WHERE pr_id = $1', [old.id]);
+    for (const item of items) {
+      await prRepo.createItem(client, {
+        pr_id: old.id,
+        item_id: item.item_id ? Number(item.item_id) : null,
+        item_name: item.item_name || null,
+        quantity: item.quantity,
+        expected_price: item.expected_price || 0,
+        required_date: item.required_date || null,
+        remarks: item.remarks || null,
+      });
+    }
+    await prRepo.recomputeTotal(client, old.id);
+    await client.query('COMMIT');
+
+    const updated = await prRepo.findById(old.id, companyId);
+    updated.items = await prRepo.getItems(old.id, null, companyId);
+    logAudit({
+      userId: req.user?.userId ?? req.user?.id, module: 'procurement', recordId: old.id,
+      recordType: 'purchase_request', action: 'update', oldData: old, newData: updated, req,
+    });
+    res.json(updated);
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    res.status(500).json({ error: error.message });
+  } finally {
+    client.release();
+  }
+});
+
+async function movePr(req, res, to, { requireLines = false } = {}) {
+  const client = await pool.connect();
+  try {
+    const companyId = cid(req);
+    await client.query('BEGIN');
+    const old = await lockPr(client, req.params.id, companyId);
+    if (!old) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Purchase request not found' }); }
+    const move = assertTransition('purchase_request', old.status, to);
+    if (move) { await client.query('ROLLBACK'); return res.status(move.status).json(move.body); }
+    if (requireLines) {
+      const lines = await prRepo.getItems(old.id, client, companyId);
+      if (!lines.length) {
+        await client.query('ROLLBACK');
+        return res.status(422).json({ error: 'This request has no line items. Edit it and add at least one item before submitting.' });
+      }
+    }
+    const pr = await prRepo.updateStatus(client, old.id, to, null, { companyId });
+    await client.query('COMMIT');
+    logAudit({
+      userId: req.user?.userId ?? req.user?.id, module: 'procurement', recordId: old.id,
+      recordType: 'purchase_request', action: 'update', oldData: old, newData: pr, req,
+    });
+    res.json(pr);
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    res.status(500).json({ error: error.message });
+  } finally {
+    client.release();
+  }
+}
+
+router.patch('/purchase-requests/:id/submit', requireProcurement('edit'), (req, res) =>
+  movePr(req, res, 'pending_approval', { requireLines: true }));
+
+router.patch('/purchase-requests/:id/cancel', requireProcurement('edit'), (req, res) =>
+  movePr(req, res, 'cancelled'));
+
 // requiredApprovalLevel / canApprove moved to ../procurement.authz.js as
 // requiredBand / assertCanDecideAmount. The originals read only the caller's
 // PRIMARY role, keyed on three roles that do not exist (`senior_manager`,
@@ -424,6 +544,22 @@ router.patch('/purchase-requests/:id/convert-to-po', requireProcurement('edit'),
       // the header subtotal/total from the lines so the PO is self-consistent.
       const prItems  = await prRepo.getItems(pr.id, client, companyId);
 
+      // The Convert dialog may link free-text lines to Item Master items on the
+      // way through ({ item_links: { <pr line id>: <item id> } }) — an approved
+      // requisition is no longer editable, so this is the only place to do it.
+      // Done before tax so a linked line picks up its item's GST rate.
+      const links = req.body?.item_links && typeof req.body.item_links === 'object' ? req.body.item_links : {};
+      for (const it of prItems) {
+        const target = links[it.id];
+        if (it.item_id != null || !target) continue;
+        const { rows: [ii] } = await client.query(
+          `SELECT id FROM inventory_items WHERE id = $1 AND ($2::int IS NULL OR company_id = $2)`,
+          [target, companyId]);
+        if (!ii) { await client.query('ROLLBACK'); return res.status(404).json({ error: `Item ${target} not found` }); }
+        await client.query('UPDATE purchase_request_items SET item_id = $1 WHERE id = $2', [ii.id, it.id]);
+        it.item_id = ii.id;
+      }
+
       // ── Tax ────────────────────────────────────────────────────────────────
       // This route used to write tax_amount 0 on the header AND tax_rate 0 on
       // every line, while the manual PO drawer computes GST per line from the
@@ -488,15 +624,45 @@ router.patch('/purchase-requests/:id/convert-to-po', requireProcurement('edit'),
           `SELECT rq.vendor_id
            FROM rfqs r
            JOIN rfq_quotes rq ON rq.rfq_id = r.id
-           WHERE r.pr_id = $1::text AND rq.vendor_id IS NOT NULL
+           WHERE (r.pr_id = $1::text OR r.pr_id = $2::text) AND rq.vendor_id IS NOT NULL
            ORDER BY COALESCE(rq.total_amount, rq.unit_price) ASC NULLS LAST
            LIMIT 1`,
-          [String(pr.id)]
+          [String(pr.id), String(pr.request_number ?? pr.id)]
         );
         if (quoteRows[0]) {
           supplierId = quoteRows[0].vendor_id;
           autoSelectedSupplier = true;
         }
+      }
+
+      // 30 Nov 26 audit: with no RFQ behind the requisition (the normal case —
+      // the PR screen's Convert button sent no body) this created an order with
+      // supplier_id NULL. Approval then refused it ("Set the vendor before
+      // approving it") and no screen could set one, so the PO was stuck for
+      // ever. Same for a line typed as free text: an order line with no
+      // item_id can be ordered but never received into stock. Refuse both here,
+      // where the user can still fix the requisition, instead.
+      if (!supplierId) {
+        await client.query('ROLLBACK');
+        return res.status(422).json({ error: 'Choose the supplier for this order.', code: 'SUPPLIER_REQUIRED' });
+      }
+      {
+        const { rows: [own] } = await client.query(
+          `SELECT id FROM vendors WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2)`,
+          [supplierId, companyId]);
+        if (!own) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Supplier not found' }); }
+      }
+      {
+        const avl = await assertAvl(client, { companyId, vendorId: supplierId, itemIds: prItems.map(it => it.item_id), enforce: (await getProcSettings(companyId, client)).enforce_avl });
+        if (avl) { await client.query('ROLLBACK'); return res.status(avl.status).json(avl.body); }
+      }
+      const unlinked = prItems.filter(it => it.item_id == null);
+      if (unlinked.length) {
+        await client.query('ROLLBACK');
+        return res.status(422).json({
+          error: `Link ${unlinked.length === 1 ? 'this line' : 'these lines'} to an Item Master item before converting: ${unlinked.map(u => u.item_name || 'unnamed').join(', ')}.`,
+          code: 'PR_LINES_UNLINKED',
+        });
       }
 
       const poNumber = await poRepo.getNextNumber(client, companyId);
@@ -884,6 +1050,10 @@ router.post('/purchase-orders', requireProcurement('add'), async (req, res) => {
     const taxTotal = lines.reduce((s, l) => s + l.tax_amount, 0);
 
     const companyId = cid(req);
+    {
+      const avl = await assertAvl(pool, { companyId, vendorId: b.supplier_id, itemIds: lines.map(l => l.item_id), enforce: (await getProcSettings(companyId)).enforce_avl });
+      if (avl) return res.status(avl.status).json(avl.body);
+    }
     await client.query('BEGIN');
 
     // Where the spend is charged. Both are optional, and both are checked
@@ -968,6 +1138,106 @@ router.post('/purchase-orders', requireProcurement('add'), async (req, res) => {
   }
 });
 
+/*
+ * PUT /purchase-orders/:id — edit a DRAFT order (30 Nov 26 audit). There was
+ * no edit route at all: a typo in a rate meant cancelling and re-raising, and
+ * an order converted from a requisition without a supplier could never be
+ * given one. Only drafts: once approved, the approver signed off on these
+ * numbers, and a change would need re-approval — cancel and re-raise instead.
+ */
+router.put('/purchase-orders/:id', requireProcurement('edit'), async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const b = req.body || {};
+    const companyId = cid(req);
+    const rawLines = Array.isArray(b.items) ? b.items : Array.isArray(b.lines) ? b.lines : null;
+    if (!rawLines || !rawLines.length) return res.status(400).json({ error: 'At least one line item is required.' });
+    if (!b.supplier_id) return res.status(400).json({ error: 'A supplier is required.' });
+    const lines = rawLines.map(normalisePoLine).filter(l => l.quantity > 0);
+    if (!lines.length) return res.status(400).json({ error: 'Every line item needs a quantity greater than zero.' });
+    if (lines.some(l => !l.item_id)) return res.status(400).json({ error: 'Every line item must reference a component.' });
+
+    await client.query('BEGIN');
+    await client.query('SELECT id FROM purchase_orders WHERE id=$1 FOR UPDATE', [req.params.id]);
+    const old = await poRepo.findById(req.params.id, companyId, client);
+    if (!old) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Purchase order not found' }); }
+    if (old.status !== 'draft') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: `Only a draft order can be edited — this one is ${old.status}. Cancel and raise a new order to change it.`, code: 'PO_NOT_EDITABLE' });
+    }
+
+    const { rows: [vend] } = await client.query(
+      `SELECT id FROM vendors WHERE id=$1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id=$2)`, [b.supplier_id, companyId]);
+    if (!vend) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Supplier not found.' }); }
+    const projectId    = Number.isFinite(parseInt(b.project_id, 10))     ? parseInt(b.project_id, 10)     : null;
+    const costCentreId = Number.isFinite(parseInt(b.cost_center_id, 10)) ? parseInt(b.cost_center_id, 10) : null;
+    if (projectId != null) {
+      const { rows: [p] } = await client.query(
+        `SELECT id FROM projects WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2)`, [projectId, companyId]);
+      if (!p) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Project not found.' }); }
+    }
+    if (costCentreId != null) {
+      const { rows: [c] } = await client.query(
+        `SELECT id FROM cost_centers WHERE id = $1 AND ($2::int IS NULL OR company_id = $2)`, [costCentreId, companyId]);
+      if (!c) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Cost centre not found.' }); }
+    }
+    const { rows: badItem } = await client.query(
+      `SELECT x FROM unnest($1::int[]) x WHERE NOT EXISTS (SELECT 1 FROM inventory_items i WHERE i.id = x AND ($2::int IS NULL OR i.company_id = $2))`,
+      [lines.map(l => l.item_id), companyId]);
+    if (badItem.length) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'A line references an item that does not exist.' }); }
+
+    {
+      const avl = await assertAvl(client, { companyId, vendorId: b.supplier_id, itemIds: lines.map(l => l.item_id), enforce: (await getProcSettings(companyId)).enforce_avl });
+      if (avl) { await client.query('ROLLBACK'); return res.status(avl.status).json(avl.body); }
+    }
+    const advisory = await resolveSourcingAdvisory(client, {
+      companyId, itemIds: lines.map(l => l.item_id), vendorId: b.supplier_id,
+    });
+    const subtotal = lines.reduce((s, l) => s + l.taxable, 0);
+    const taxTotal = lines.reduce((s, l) => s + l.tax_amount, 0);
+    const total = Number((subtotal + taxTotal).toFixed(2));
+    const expected = b.expected_delivery_date || b.expected_date || null;
+    const rate = parseFloat(old.exchange_rate) > 0 ? parseFloat(old.exchange_rate) : 1;
+
+    await client.query(
+      `UPDATE purchase_orders
+          SET supplier_id = $2, order_date = COALESCE($3::date, order_date),
+              expected_delivery_date = $4::date,
+              expected_delivery_basis = CASE WHEN $4::date IS NULL THEN NULL
+                                             WHEN $4::date IS DISTINCT FROM expected_delivery_date THEN 'agreed'
+                                             ELSE expected_delivery_basis END,
+              notes = $5, terms_conditions = COALESCE($6, terms_conditions),
+              project_id = $7, cost_center_id = $8,
+              subtotal = $9::numeric, tax_amount = $10::numeric, total_amount = $11::numeric, total_amount_inr = $11::numeric * $12::numeric,
+              sourcing_strategy_id = $13, followed_sourcing_strategy = $14,
+              updated_at = CURRENT_TIMESTAMP
+        WHERE id = $1`,
+      [old.id, b.supplier_id, b.order_date || null, expected, b.notes ?? null, b.terms_conditions ?? null,
+       projectId, costCentreId, Number(subtotal.toFixed(2)), Number(taxTotal.toFixed(2)), total, rate,
+       advisory.strategy?.id ?? null, advisory.followed === undefined ? null : advisory.followed]);
+    await client.query('DELETE FROM purchase_order_items WHERE po_id = $1', [old.id]);
+    for (const line of lines) {
+      const { taxable, ...item } = line;
+      await poRepo.createItem(client, { po_id: old.id, ...item });
+    }
+    await client.query('COMMIT');
+
+    const updated = await poRepo.findById(old.id, companyId);
+    updated.items = await poRepo.getItems(old.id, companyId);
+    updated.sourcing_advisory = advisory;
+    logAudit({
+      userId: req.user?.userId ?? req.user?.id, module: 'procurement', recordId: old.id,
+      recordType: 'purchase_order', action: 'update', oldData: old, newData: updated, req,
+    });
+    res.json(updated);
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    res.status(500).json({ error: error.message });
+  } finally {
+    client.release();
+  }
+});
+
 router.get('/purchase-orders', requireProcurement('view'), async (req, res) => {
   try {
     const companyId = companyOf(req);
@@ -1040,6 +1310,16 @@ router.put('/purchase-orders/:id/status', requireProcurement('edit', 'store_keep
     const { status } = req.body;
     if (!VALID_PO_STATUSES.has(status)) {
       return res.status(400).json({ error: `Invalid status. Must be one of: ${[...VALID_PO_STATUSES].join(', ')}` });
+    }
+    // 30 Nov 26 audit: both PO screens had a "Receive" button that PUT
+    // status='received' here — the order read received while no GRN existed,
+    // no stock was posted and the 3-way match had nothing to match. Receipt
+    // statuses are written only by the goods-receipt service now.
+    if (status === 'received' || status === 'partial') {
+      return res.status(409).json({
+        error: 'Goods are received through Goods Receipt (GRN), which posts the stock. Create a GRN against this order instead.',
+        code: 'RECEIVE_VIA_GRN',
+      });
     }
     const client = await pool.connect();
     try {
@@ -1156,6 +1436,11 @@ router.patch('/purchase-orders/:id/approve', requireProcurement('approve'), asyn
 
       // Enforce PO approval limits
       const settings = await getProcSettings(cid(req));
+      {
+        const { rows: lineItems } = await client.query('SELECT item_id FROM purchase_order_items WHERE po_id = $1', [req.params.id]);
+        const avl = await assertAvl(client, { companyId: cid(req), vendorId: oldPo.supplier_id, itemIds: lineItems.map(l => l.item_id), enforce: settings.enforce_avl });
+        if (avl) { await client.query('ROLLBACK'); return res.status(avl.status).json(avl.body); }
+      }
       const amount   = parseFloat(oldPo.total_amount || 0);
       const required = requiredBand(amount, settings);
       const decide   = assertCanDecideAmount(req, amount, settings, 'approve');
@@ -1544,7 +1829,7 @@ router.post('/local-purchase', requireProcurement('add'), async (req, res) => {
         String(req.body.description).trim(),
         req.body.vendor_name_text,
         amount,
-        req.body.bill_status,
+        req.body.bill_status || 'pending',
         req.body.notes,
         // The row carried NO company_id at all, so every local purchase in the
         // system was global: invisible to a scoped list and countable in every
@@ -1556,6 +1841,78 @@ router.post('/local-purchase', requireProcurement('add'), async (req, res) => {
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
+});
+
+/*
+ * Local purchases — spend outside the PO process (30 Nov 26 audit: create and
+ * list existed, nothing else, and no screen used either). Pending → approved /
+ * rejected by someone other than the requester; the bill is then marked
+ * received. Editable only while pending.
+ */
+async function lockLocal(client, id, companyId) {
+  const { rows: [lp] } = await client.query(
+    `SELECT * FROM local_purchase_requests WHERE id=$1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id=$2) FOR UPDATE`,
+    [id, companyId]);
+  return lp;
+}
+
+router.put('/local-purchase/:id', requireProcurement('edit'), async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const b = req.body || {};
+    const amount = parseFloat(b.amount);
+    if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ error: 'A local purchase needs an amount greater than zero.' });
+    if (!String(b.description || '').trim()) return res.status(400).json({ error: 'A description is required.' });
+    await client.query('BEGIN');
+    const old = await lockLocal(client, req.params.id, cid(req));
+    if (!old) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Local purchase not found' }); }
+    if (old.status !== 'pending') { await client.query('ROLLBACK'); return res.status(409).json({ error: `A ${old.status} local purchase can no longer be edited.` }); }
+    const { rows: [lp] } = await client.query(
+      `UPDATE local_purchase_requests SET request_date=COALESCE($2::date, request_date), description=$3,
+              vendor_name_text=$4, amount=$5, notes=$6, updated_at=NOW() WHERE id=$1 RETURNING *`,
+      [old.id, b.request_date || null, String(b.description).trim(), b.vendor_name_text || null, amount, b.notes || null]);
+    await client.query('COMMIT');
+    logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'procurement', recordId: old.id, recordType: 'local_purchase', action: 'update', oldData: old, newData: lp, req });
+    res.json(lp);
+  } catch (e) { await client.query('ROLLBACK').catch(() => {}); res.status(500).json({ error: e.message }); }
+  finally { client.release(); }
+});
+
+router.patch('/local-purchase/:id/decision', requireProcurement('approve'), async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const decision = req.body?.decision;
+    if (!['approved', 'rejected'].includes(decision)) return res.status(400).json({ error: "decision must be 'approved' or 'rejected'" });
+    if (decision === 'rejected' && !String(req.body?.reason || '').trim()) return res.status(400).json({ error: 'A reason is required to reject.' });
+    await client.query('BEGIN');
+    const old = await lockLocal(client, req.params.id, cid(req));
+    if (!old) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Local purchase not found' }); }
+    if (old.status !== 'pending') { await client.query('ROLLBACK'); return res.status(409).json({ error: `This local purchase is already ${old.status}.` }); }
+    const settings = await getProcSettings(cid(req), client);
+    const sod = assertNotSelfApproval(req, old.requested_by_employee_id, settings, { amount: parseFloat(old.amount), docType: 'local purchase' });
+    if (sod) { await client.query('ROLLBACK'); return res.status(sod.status).json(sod.body); }
+    const reason = decision === 'rejected' ? String(req.body.reason).trim() : null;
+    const { rows: [lp] } = await client.query(
+      `UPDATE local_purchase_requests SET status=$2,
+              notes = CASE WHEN $3::text IS NULL THEN notes ELSE CONCAT_WS(E'\\n', NULLIF(notes, ''), 'Rejected: ' || $3::text) END,
+              updated_at=NOW() WHERE id=$1 RETURNING *`,
+      [old.id, decision, reason]);
+    await client.query('COMMIT');
+    logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'procurement', recordId: old.id, recordType: 'local_purchase', action: decision === 'approved' ? 'approve' : 'reject', oldData: old, newData: lp, req });
+    res.json(lp);
+  } catch (e) { await client.query('ROLLBACK').catch(() => {}); res.status(500).json({ error: e.message }); }
+  finally { client.release(); }
+});
+
+router.patch('/local-purchase/:id/bill-received', requireProcurement('edit'), async (req, res) => {
+  try {
+    const { rows: [lp] } = await pool.query(
+      `UPDATE local_purchase_requests SET bill_status='received', updated_at=NOW()
+        WHERE id=$1 AND status='approved' AND deleted_at IS NULL AND ($2::int IS NULL OR company_id=$2) RETURNING *`,
+      [req.params.id, cid(req)]);
+    if (!lp) return res.status(409).json({ error: 'Only an approved local purchase can have its bill marked received.' });
+    res.json(lp);
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.get('/local-purchase', requireProcurement('view'), async (req, res) => {
@@ -3875,7 +4232,14 @@ router.get('/settings', requireProcurement('view'), async (req, res) => {
       `SELECT * FROM procurement_settings WHERE company_id = $1 LIMIT 1`,
       [companyId]
     );
-    const data = rows[0] ? { ...PROC_DEFAULTS, ...rows[0] } : PROC_DEFAULTS;
+    const data = rows[0] ? { ...PROC_DEFAULTS, ...rows[0] } : { ...PROC_DEFAULTS };
+    // Mirrors Quality Settings' require_iqc_before_stock (see PUT /settings).
+    const { rows: [qs] } = await pool.query(
+      `SELECT require_iqc_before_stock FROM quality_settings WHERE company_id = $1`, [companyId]);
+    data.require_quality_inspection = qs ? qs.require_iqc_before_stock !== false : true;
+    if (typeof data.vendor_categories === 'string') {
+      try { data.vendor_categories = JSON.parse(data.vendor_categories); } catch { /* leave as stored */ }
+    }
     res.json({ data });
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -4029,6 +4393,43 @@ router.put('/settings', async (req, res) => {
           ...tcoValues,
         ]
       );
+
+      // 30 Nov 26 audit: these four were shown on the Settings screen and never
+      // written here, so every save quietly reset them and no code read them.
+      // enforce_avl / auto_ncr_on_rejection now gate PO approval and GRN
+      // rejection; vendor_categories feeds the vendor master's Category list.
+      const bool = (k) => (b[k] === undefined ? (saved?.[k] ?? false) : b[k] === true || b[k] === 'true');
+      let categories = saved?.vendor_categories ?? null;
+      if (b.vendor_categories !== undefined) {
+        const list = Array.isArray(b.vendor_categories) ? b.vendor_categories
+          : (() => { try { return JSON.parse(b.vendor_categories); } catch { return null; } })();
+        if (!Array.isArray(list) || list.some(x => typeof x !== 'string' || !x.trim())) {
+          await client.query('ROLLBACK');
+          return res.status(422).json({ error: 'vendor_categories must be a list of names' });
+        }
+        categories = JSON.stringify([...new Set(list.map(x => x.trim()))]);
+      }
+      const { rows: [row2] } = await client.query(
+        `UPDATE procurement_settings SET enforce_avl = $2, auto_ncr_on_rejection = $3,
+                vendor_categories = COALESCE($4, vendor_categories),
+                auto_draft_reorder_prs = $5
+          WHERE company_id = $1 RETURNING *`,
+        [companyId, bool('enforce_avl'), bool('auto_ncr_on_rejection'), categories,
+         b.auto_draft_reorder_prs === undefined ? (saved?.auto_draft_reorder_prs ?? true) : (b.auto_draft_reorder_prs === true || b.auto_draft_reorder_prs === 'true')]);
+      Object.assign(row, row2);
+      try { if (typeof row.vendor_categories === 'string') row.vendor_categories = JSON.parse(row.vendor_categories); } catch { /* stored text */ }
+      // "Require quality inspection" IS Quality Settings' require_iqc_before_stock
+      // — the switch the GRN already obeys. One setting, two screens; never two.
+      if (b.require_quality_inspection !== undefined) {
+        await client.query(
+          `INSERT INTO quality_settings (company_id, require_iqc_before_stock) VALUES ($1, $2)
+           ON CONFLICT (company_id) DO UPDATE SET require_iqc_before_stock = EXCLUDED.require_iqc_before_stock`,
+          [companyId, b.require_quality_inspection === true || b.require_quality_inspection === 'true']);
+      }
+      const { rows: [qs] } = await client.query(
+        `SELECT require_iqc_before_stock FROM quality_settings WHERE company_id = $1`, [companyId]);
+      row.require_quality_inspection = qs ? qs.require_iqc_before_stock !== false : true;
+
       await client.query('COMMIT');
       res.json({
         ok: true,
@@ -4110,6 +4511,30 @@ router.get('/rtv/:id', requireProcurement('view', 'store_keeper'), async (req, r
 // =====================================================
 // APPROVED VENDOR LIST (AVL)
 // =====================================================
+// A return was raised and then could never move (30 Nov 26 audit). The stock
+// leaves at creation (grn.service createRTV), so the lifecycle is the paperwork
+// that follows: dispatched to the supplier, then closed once credited.
+const RTV_NEXT = { pending: 'dispatched', dispatched: 'closed' };
+router.patch('/rtv/:id/status', requireProcurement('edit', 'store_keeper'), async (req, res) => {
+  try {
+    const to = req.body?.status;
+    const { rows: [rtv] } = await pool.query(
+      `SELECT id, status FROM return_to_vendor WHERE id=$1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id=$2)`,
+      [req.params.id, cid(req)]);
+    if (!rtv) return res.status(404).json({ error: 'Return not found' });
+    if (RTV_NEXT[rtv.status] !== to) {
+      return res.status(409).json({ error: `A ${rtv.status} return can only move to ${RTV_NEXT[rtv.status] || 'nothing — it is closed'}.` });
+    }
+    const note = String(req.body?.note || '').trim();
+    const { rows: [out] } = await pool.query(
+      `UPDATE return_to_vendor SET status=$2,
+              notes = CASE WHEN $3 = '' THEN notes ELSE CONCAT_WS(E'\\n', NULLIF(notes, ''), $3) END
+        WHERE id=$1 RETURNING *`, [rtv.id, to, note]);
+    logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'procurement', recordId: rtv.id, recordType: 'return_to_vendor', action: 'update', oldData: rtv, newData: out, req });
+    res.json(out);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 router.get('/avl', requireProcurement('view'), async (req, res) => {
   try {
     const companyId = cid(req);
@@ -4165,6 +4590,21 @@ router.patch('/avl/:id/block', requireProcurement('edit', 'qc_manager'), capture
 });
 
 // Removing an approved-vendor-list entry changes who may be bought from at all.
+// Blocking was one-way (30 Nov 26 audit): a vendor blocked in error could only
+// be deleted and re-added, losing its approval history. Re-approve instead.
+router.patch('/avl/:id/approve', requireProcurement('edit', 'qc_manager'), captureBefore('approved_vendor_list'), async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `UPDATE approved_vendor_list SET status='approved', approved_date=CURRENT_DATE,
+              approved_by_name=COALESCE($1, approved_by_name), updated_at=NOW()
+        WHERE id=$2 AND ($3::int IS NULL OR company_id = $3) RETURNING *`,
+      [req.body?.approved_by_name || null, req.params.id, cid(req)]
+    );
+    if (!rows[0]) return res.status(404).json({ error: 'AVL entry not found' });
+    res.json(rows[0]);
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 router.delete('/avl/:id', allowRoles('super_admin','admin','procurement_manager','qc_manager'), captureBefore('approved_vendor_list'), async (req, res) => {
   try {
     // Reports whether anything was actually removed rather than a blanket ok:
@@ -4313,45 +4753,81 @@ router.post('/quality-inspections', requireProcurement('add', 'qc_manager', 'qc_
 });
 
 // ── NCR (Non-Conformance Report) ─────────────────────────────────────────────
+/*
+ * Supplier NCRs — ONE register (30 Nov 26 audit, migration 20261130000001).
+ * These routes used to read and write `non_conformance_reports`, a twin that
+ * Quality → NCR Management, CAPA and the escalation cron never read. They now
+ * use `ncr_reports`, aliasing its columns to the names this screen has always
+ * shown (defect_description, quantity_affected, capa_action, closed_at).
+ */
+const NCR_SELECT = `
+  SELECT ncr.*, ncr.description AS defect_description, ncr.quantity_rejected AS quantity_affected,
+         ncr.resolution AS capa_action, ncr.resolved_at AS closed_at,
+         v.vendor_name, grn.grn_number
+    FROM ncr_reports ncr
+    LEFT JOIN vendors v ON v.id = ncr.vendor_id
+    LEFT JOIN goods_receipt_notes grn ON grn.id = ncr.grn_id`;
+
 router.get('/ncr', requireProcurement('view', 'qc_manager', 'qc_engineer'), async (req, res) => {
   try {
     const companyId = cid(req);
-    const params = companyId ? [companyId] : [];
-    const where = companyId ? 'WHERE ncr.company_id=$1' : '';
-    const { rows } = await pool.query(`
-      SELECT ncr.*, v.vendor_name, grn.grn_number
-      FROM non_conformance_reports ncr
-      LEFT JOIN vendors v ON v.id=ncr.vendor_id
-      LEFT JOIN goods_receipt_notes grn ON grn.id=ncr.grn_id
-      ${where}
-      ORDER BY ncr.created_at DESC
-    `, params);
+    // Supplier-facing NCRs only: raised against a receipt, an order or a vendor.
+    const { rows } = await pool.query(`${NCR_SELECT}
+      WHERE (ncr.grn_id IS NOT NULL OR ncr.vendor_id IS NOT NULL OR ncr.po_id IS NOT NULL)
+        AND ($1::int IS NULL OR ncr.company_id = $1)
+      ORDER BY ncr.created_at DESC`, [companyId]);
     res.json(rows);
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 router.post('/ncr', requireProcurement('add', 'qc_manager', 'qc_engineer'), async (req, res) => {
   try {
-    const { grn_id, vendor_id, defect_description, quantity_affected, severity, disposition } = req.body;
-    const ncrNumber = `NCR-${Date.now()}`;
-    const { rows } = await pool.query(`
-      INSERT INTO non_conformance_reports (ncr_number, company_id, grn_id, vendor_id, defect_description, quantity_affected, severity, disposition, status)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'open') RETURNING *
-    `, [ncrNumber, cid(req), grn_id||null, vendor_id||null, defect_description, quantity_affected||1, severity||'minor', disposition||'return']);
-    res.status(201).json(rows[0]);
+    const { grn_id, vendor_id, defect_description, quantity_affected, severity, disposition } = req.body || {};
+    if (!String(defect_description || '').trim()) return res.status(400).json({ error: 'Describe the defect.' });
+    const companyId = cid(req);
+    let poId = null, vendorId = vendor_id || null;
+    if (grn_id) {
+      const { rows: [g] } = await pool.query(
+        `SELECT g.id, g.po_id, po.supplier_id FROM goods_receipt_notes g
+           LEFT JOIN purchase_orders po ON po.id = g.po_id
+          WHERE g.id = $1 AND g.deleted_at IS NULL AND ($2::int IS NULL OR g.company_id = $2)`, [grn_id, companyId]);
+      if (!g) return res.status(404).json({ error: 'Goods receipt not found' });
+      poId = g.po_id; vendorId = vendorId || g.supplier_id || null;
+    }
+    if (vendorId) {
+      const { rows: [v] } = await pool.query(
+        `SELECT id FROM vendors WHERE id = $1 AND ($2::int IS NULL OR company_id = $2)`, [vendorId, companyId]);
+      if (!v) return res.status(404).json({ error: 'Vendor not found' });
+    }
+    // Same numbering as Quality → NCR Management, so one register reads as one.
+    const settings = await pool.query('SELECT ncr_auto_number_prefix FROM quality_settings WHERE company_id=$1', [companyId]).catch(() => ({ rows: [] }));
+    const prefix = settings.rows[0]?.ncr_auto_number_prefix || 'NCR';
+    const ncrNumber = `${prefix}-${new Date().getFullYear()}-${String(Date.now()).slice(-5)}`;
+    const text = String(defect_description).trim();
+    const { rows: [ncr] } = await pool.query(`
+      INSERT INTO ncr_reports (title, description, ncr_number, severity, status, disposition, grn_id, po_id, vendor_id,
+                               source, type, quantity_rejected, reference_type, reference_id, company_id)
+      VALUES ($1,$2,$3,$4,'open',$5,$6,$7,$8,'procurement','supplier',$9,$10,$6,$11) RETURNING id`,
+      [text.slice(0, 200), text, ncrNumber, severity || 'minor', disposition || 'return', grn_id || null, poId, vendorId,
+       parseFloat(quantity_affected) > 0 ? parseFloat(quantity_affected) : 1, grn_id ? 'grn' : null, companyId]);
+    const { rows: [out] } = await pool.query(`${NCR_SELECT} WHERE ncr.id = $1`, [ncr.id]);
+    logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'procurement', recordId: ncr.id, recordType: 'ncr_report', action: 'create', oldData: null, newData: out, req });
+    res.status(201).json(out);
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // Closing a non-conformance report is a quality sign-off, not a clerical edit.
-router.patch('/ncr/:id/close', allowRoles('super_admin','admin','qc_manager','procurement_manager'), captureBefore('non_conformance_reports'), async (req, res) => {
+router.patch('/ncr/:id/close', allowRoles('super_admin','admin','qc_manager','procurement_manager'), captureBefore('ncr_reports'), async (req, res) => {
   try {
-    const { capa_action, capa_due_date } = req.body;
+    const { capa_action, capa_due_date } = req.body || {};
     const { rows } = await pool.query(`
-      UPDATE non_conformance_reports SET status='closed', capa_action=$1, capa_due_date=$2, closed_at=NOW()
-       WHERE id=$3 AND ($4::int IS NULL OR company_id = $4) RETURNING *
-    `, [capa_action||null, capa_due_date||null, req.params.id, cid(req)]);
+      UPDATE ncr_reports SET status='closed', resolution=COALESCE($1, resolution), capa_due_date=$2,
+                             resolved_at=NOW(), updated_at=NOW()
+       WHERE id=$3 AND ($4::int IS NULL OR company_id = $4) RETURNING id`,
+      [capa_action || null, capa_due_date || null, req.params.id, cid(req)]);
     if (!rows[0]) return res.status(404).json({ error: 'NCR not found' });
-    res.json(rows[0]);
+    const { rows: [out] } = await pool.query(`${NCR_SELECT} WHERE ncr.id = $1`, [rows[0].id]);
+    res.json(out);
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -4359,22 +4835,21 @@ router.patch('/ncr/:id/attachment', requireProcurement('edit', 'qc_manager', 'qc
   try {
     if (!req.file) return res.status(400).json({ error: 'No file provided' });
     // Ownership is checked BEFORE the upload: uploading first and scoping after
-    // would push a file into storage on behalf of a record the caller may not
-    // own, and that file stays there whatever the UPDATE then returns.
+    // would push a file into storage on behalf of a record the caller may not own.
     const { rows: own } = await pool.query(
-      `SELECT id FROM non_conformance_reports WHERE id=$1 AND ($2::int IS NULL OR company_id = $2)`,
+      `SELECT id FROM ncr_reports WHERE id=$1 AND ($2::int IS NULL OR company_id = $2)`,
       [req.params.id, cid(req)]
     );
     if (!own[0]) return res.status(404).json({ error: 'NCR not found' });
     const file_url = await uploadFile(req.file.buffer, req.file.originalname, req.file.mimetype);
     const { rows: [ncr] } = await pool.query(
-      `UPDATE non_conformance_reports SET attachment_url=$1 WHERE id=$2 RETURNING id, attachment_url`,
+      `UPDATE ncr_reports SET attachment_url=$1, updated_at=NOW() WHERE id=$2 RETURNING id, attachment_url`,
       [file_url, req.params.id]
     );
-    if (!ncr) return res.status(404).json({ error: 'NCR not found' });
     res.json(ncr);
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+
 
 // Mounted at '/' so the paths are exactly what they were before the split —
 // /three-way-match, /three-way-match/:id/approve, /three-way-match/:id/resolve.

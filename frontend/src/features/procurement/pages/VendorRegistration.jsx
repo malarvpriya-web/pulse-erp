@@ -77,6 +77,9 @@ export default function VendorRegistration() {
   const [mobileOtp, setMobileOtp] = useState('');
   const [emailVerified, setEmailVerified] = useState(false);
   const [mobileVerified, setMobileVerified] = useState(false);
+  // From POST /submit: mobile is verified only where an SMS gateway can deliver
+  // the code (30 Nov 26 — it used to be demanded and never sent).
+  const [mobileRequired, setMobileRequired] = useState(false);
   const [otpMsg, setOtpMsg] = useState('');
 
   const set = setter => e => setter(p => ({ ...p, [e.target.name]: e.target.type === 'checkbox' ? e.target.checked : e.target.value }));
@@ -115,11 +118,9 @@ export default function VendorRegistration() {
 
       const { data } = await api.post('/vendor-registration/submit', payload);
       setRegistrationId(data.registration_id);
+      setMobileRequired(!!data.mobile_verification_required);
+      setOtpMsg(data.message || '');
       setStep(7);
-
-      // Dev mode: auto-fill OTPs
-      if (data._dev_email_otp)  setEmailOtp(data._dev_email_otp);
-      if (data._dev_mobile_otp) setMobileOtp(data._dev_mobile_otp);
     } catch (err) {
       const errData = err.response?.data;
       if (errData?.isDuplicate) {
@@ -158,8 +159,8 @@ export default function VendorRegistration() {
 
   const resendOtp = async (type) => {
     try {
-      await api.post(`/vendor-registration/${registrationId}/resend-otp`, { type });
-      setOtpMsg(`OTP resent to your ${type}.`);
+      const { data } = await api.post(`/vendor-registration/${registrationId}/resend-otp`, { type });
+      setOtpMsg(data?.message || `OTP resent to your ${type}.`);
     } catch { setOtpMsg('Resend failed.'); }
   };
 
@@ -446,8 +447,8 @@ export default function VendorRegistration() {
               )}
             </div>
 
-            {/* Mobile OTP */}
-            <div style={styles.otpGroup}>
+            {/* Mobile OTP — only where an SMS gateway is configured */}
+            {mobileRequired && <div style={styles.otpGroup}>
               <label style={styles.label}>Mobile OTP</label>
               <div style={{ display: 'flex', gap: 8 }}>
                 <input value={mobileOtp} onChange={e => setMobileOtp(e.target.value)} maxLength={6}
@@ -460,17 +461,17 @@ export default function VendorRegistration() {
               {!mobileVerified && (
                 <button style={styles.linkBtn} onClick={() => resendOtp('mobile')}>Resend mobile OTP</button>
               )}
-            </div>
+            </div>}
 
             <button
-              style={{ ...styles.btnPrimary, width: '100%', marginTop: 24, opacity: emailVerified ? 1 : 0.5 }}
-              disabled={!emailVerified}
+              style={{ ...styles.btnPrimary, width: '100%', marginTop: 24, opacity: emailVerified && (!mobileRequired || mobileVerified) ? 1 : 0.5 }}
+              disabled={!emailVerified || (mobileRequired && !mobileVerified)}
               onClick={finalizeRegistration}
             >
               Complete Registration
             </button>
             <p style={{ fontSize: 12, color: '#9ca3af', marginTop: 12 }}>
-              Mobile OTP is optional but recommended. Email verification is mandatory.
+              {mobileRequired ? 'Verify both your email and mobile number to complete registration.' : 'Verify your email address to complete registration.'}
             </p>
           </div>
         )}

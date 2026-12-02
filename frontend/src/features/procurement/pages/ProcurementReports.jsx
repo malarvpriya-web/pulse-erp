@@ -5,6 +5,7 @@ import {
 } from 'lucide-react';
 import api from '@/services/api/client';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import ProcurementAnalyses from '../components/ProcurementAnalyses';
 
 const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 
@@ -250,6 +251,7 @@ export default function ProcurementReports() {
           )}
         </>
       )}
+      <ProcurementAnalyses from={dateRange.from} to={dateRange.to} />
     </PageShell>
   );
 }

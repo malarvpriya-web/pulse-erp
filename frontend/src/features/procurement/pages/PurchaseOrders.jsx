@@ -1,10 +1,14 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { Search, Plus, RefreshCw, X, ShoppingCart, ChevronDown } from 'lucide-react';
+import { Search, Plus, RefreshCw, X, ShoppingCart, FileText, CheckCircle, Send, Package, XCircle, Truck, AlertTriangle, Download } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
 import api from '@/services/api/client';
+import { Stat } from '@/components/pulse-ui';
 import { usePageAccess } from '@/hooks/usePageAccess';
 import ReadOnlyBanner from '@/components/ReadOnlyBanner';
 import './PurchaseOrders.css';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import LinkedSignatures from '@/features/documents/components/LinkedSignatures';
+import BudgetCheckNotice from '@/features/finance/components/BudgetCheckNotice';
 
 const fmtFull = n =>
   `₹${parseFloat(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -24,6 +28,12 @@ const STATUS_COLOR = {
   cancelled:{ bg: '#fef2f2', color: '#dc2626' },
 };
 const sc = s => STATUS_COLOR[(s || '').toLowerCase()] || STATUS_COLOR.draft;
+const fmtD = d => d ? new Date(d).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—';
+// The API returns expected_delivery_date; this page used to read expected_date,
+// so the Expected column was blank on every order.
+const expectedOf = po => po?.expected_delivery_date || po?.expected_date || null;
+const RECEIVABLE = new Set(['approved', 'sent', 'partial']);
+const STATUS_FILTERS = ['draft', 'approved', 'sent', 'partial', 'received', 'cancelled'];
 
 
 /**
@@ -58,13 +68,18 @@ export default function PurchaseOrders() {
   const [chargeTargets, setChargeTargets] = useState({ projects: [], cost_centres: [] });
   const [invItems,  setInvItems]  = useState([]);
   const [loading,   setLoading]   = useState(false);
-  const [search,    setSearch]    = useState('');
+  // ?q= pre-fills the search (Budget Management links an open PO here, 1 Dec 26).
+  const [search,    setSearch]    = useState(() => { try { return new URLSearchParams(window.location.search).get('q') || ''; } catch { return ''; } });
   const [fStatus,   setFStatus]   = useState('');
-  const [drawer,    setDrawer]    = useState(null);   // null | 'create' | po-obj
+  const [drawer,   setDrawer]    = useState(null);   // null | 'create' | po-obj
   const [detail,    setDetail]    = useState(null);
   const [form,      setForm]      = useState(emptyForm());
   const [submitting,setSubmitting]= useState(false);
   const [toast,     setToast]     = useState(null);
+  const [editingId, setEditingId] = useState(null);   // set while the form edits a draft
+  const [stats,     setStats]     = useState(null);
+  const [busyId,    setBusyId]    = useState(null);
+  const navigate = useNavigate();
 
   const isMounted = useRef(true);
   useEffect(() => {
@@ -82,6 +97,9 @@ export default function PurchaseOrders() {
     const params = {};
     if (fStatus) params.status = fStatus;
     if (search)  params.search = search;
+    api.get('/procurement/purchase-orders/stats')
+      .then(r => { if (isMounted.current) setStats(r.data || null); })
+      .catch(() => {});
     const [posRes, suppRes, itemsRes, chargeRes] = await Promise.allSettled([
       api.get('/procurement/purchase-orders', { params }),
       api.get('/procurement/vendors'),
@@ -178,32 +196,94 @@ export default function PurchaseOrders() {
   }, [adviceKey]);
 
   const handleCreate = async () => {
-    if (!form.supplier_id && !form.supplier_name) return showToast('Select a supplier', 'error');
+    if (!form.supplier_id) return showToast('Select a supplier', 'error');
+    if (form.lines.some(l => !l.item_id)) return showToast('Pick an item on every line', 'error');
     setSubmitting(true);
     try {
-      await api.post('/procurement/purchase-orders', { ...form, total_amount: totals.total });
+      if (editingId) {
+        await api.put(`/procurement/purchase-orders/${editingId}`, { ...form, total_amount: totals.total });
+        showToast('Purchase order updated');
+      } else {
+        await api.post('/procurement/purchase-orders', { ...form, total_amount: totals.total });
+        showToast('Purchase order created as a draft — approve it, then send it to the supplier');
+      }
       if (!isMounted.current) return;
-      showToast('Purchase order created');
       setDrawer(null);
+      setEditingId(null);
       setForm(emptyForm());
       load();
     } catch (e) {
       if (!isMounted.current) return;
-      showToast(e.response?.data?.error || 'Failed to create PO', 'error');
+      showToast(e.response?.data?.error || 'Failed to save PO', 'error');
     } finally { if (isMounted.current) setSubmitting(false); }
   };
 
-  const handleReceive = async po => {
+  // Edit a draft — the form is the create form, pre-filled.
+  const openEdit = po => {
+    setForm({
+      supplier_id: String(po.supplier_id || ''), supplier_name: po.supplier_name || '',
+      order_date: (po.order_date || '').slice(0, 10), expected_date: (expectedOf(po) || '').slice(0, 10),
+      notes: po.notes || '', project_id: po.project_id ? String(po.project_id) : '',
+      cost_center_id: po.cost_center_id ? String(po.cost_center_id) : '',
+      lines: (po.items?.length ? po.items : [emptyLine()]).map(l => calcLine({
+        item_id: l.item_id ? String(l.item_id) : '', item_name: l.item_name || '',
+        quantity: parseFloat(l.quantity) || 1, unit_price: l.rate ?? l.unit_price ?? '',
+        gst_rate: parseFloat(l.tax_rate ?? l.gst_rate ?? 18) || 0,
+      })),
+    });
+    setEditingId(po.id);
+    setDetail(null);
+    setDrawer('create');
+  };
+
+  // Workflow (approve → send) — was split onto the separate PO Management page.
+  const runAction = async (po, endpoint, label) => {
+    if (busyId) return;
+    if (endpoint === 'cancel' && !window.confirm(`Cancel ${po.po_number}? This cannot be undone.`)) return;
+    setBusyId(po.id);
     try {
-      await api.put(`/procurement/purchase-orders/${po.id}/status`, { status: 'received' });
+      await api.patch(`/procurement/purchase-orders/${po.id}/${endpoint}`);
       if (!isMounted.current) return;
-      showToast('PO marked as Received');
-      setDrawer(null);
+      showToast(`${po.po_number} ${label}`);
+      setDrawer(null); setDetail(null);
       load();
     } catch (e) {
       if (!isMounted.current) return;
-      showToast(e.response?.data?.error || 'Failed to update', 'error');
-    }
+      showToast(e.response?.data?.error || 'Update failed', 'error');
+    } finally { if (isMounted.current) setBusyId(null); }
+  };
+
+  // Goods are received only through a GRN, which posts the stock. These
+  // buttons used to set status='received' directly — no GRN, no stock, nothing
+  // for the 3-way match to match.
+  const handleReceive = () => navigate('/GoodsReceipt');
+
+  const exportCSV = async () => {
+    try {
+      const r = await api.get('/procurement/purchase-orders/export', { params: fStatus ? { status: fStatus } : {}, responseType: 'blob' });
+      const url = URL.createObjectURL(new Blob([r.data], { type: 'text/csv' }));
+      const a = Object.assign(document.createElement('a'), { href: url, download: `purchase-orders-${new Date().toISOString().slice(0, 10)}.csv` });
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch { showToast('Export failed', 'error'); }
+  };
+
+  const actionButtons = (po, big = false) => {
+    if (readOnly) return null;
+    const cls = big ? 'po-btn-primary' : 'po-recv-btn';
+    const ghost = big ? 'po-btn-outline' : 'po-recv-btn';
+    const s = (po.status || '').toLowerCase();
+    return (
+      <>
+        {s === 'draft' && big && <button className={ghost} onClick={() => openEdit(po)}>Edit</button>}
+        {s === 'draft' && <button className={cls} disabled={busyId === po.id} onClick={() => runAction(po, 'approve', 'approved')}>Approve</button>}
+        {s === 'approved' && <button className={cls} disabled={busyId === po.id} onClick={() => runAction(po, 'send', 'sent to supplier')}>Send to Supplier</button>}
+        {RECEIVABLE.has(s) && <button className={ghost} onClick={handleReceive}>Receive (GRN)</button>}
+        {(s === 'draft' || s === 'approved' || s === 'sent') && big && (
+          <button className={ghost} disabled={busyId === po.id} onClick={() => runAction(po, 'cancel', 'cancelled')}>Cancel PO</button>
+        )}
+      </>
+    );
   };
 
   const displayed = pos.filter(p => {
@@ -220,8 +300,9 @@ export default function PurchaseOrders() {
         title="Purchase Orders"
         actions={<>
           <button className="plh-cta plh-cta--ghost" onClick={load}><RefreshCw size={14} /></button>
+          <button className="plh-cta plh-cta--ghost" onClick={exportCSV}><Download size={14} /> Export</button>
           {!readOnly && (
-            <button className="plh-cta" onClick={() => { setForm(emptyForm()); setDrawer('create'); }}>
+            <button className="plh-cta" onClick={() => { setForm(emptyForm()); setEditingId(null); setDrawer('create'); }}>
               <Plus size={14} /> New PO
             </button>
           )}
@@ -233,6 +314,19 @@ export default function PurchaseOrders() {
 
       {readOnly && <ReadOnlyBanner />}
 
+      {/* Status strip — moved here from the retired PO Management page. */}
+      {stats && (
+        <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', marginBottom: 16 }}>
+          <Stat icon={ShoppingCart}  label="Total POs" value={stats.total ?? 0}     onClick={() => setFStatus('')} />
+          <Stat icon={FileText}      label="Draft"     value={stats.draft ?? 0}     onClick={() => setFStatus('draft')} />
+          <Stat icon={CheckCircle}   label="Approved"  value={stats.approved ?? 0}  onClick={() => setFStatus('approved')} />
+          <Stat icon={Send}          label="Sent"      value={stats.pending ?? 0}   onClick={() => setFStatus('sent')} />
+          <Stat icon={Truck}         label="Partial"   value={stats.partial ?? 0}   onClick={() => setFStatus('partial')} />
+          <Stat icon={Package}       label="Received"  value={stats.received ?? 0}  onClick={() => setFStatus('received')} />
+          <Stat icon={XCircle}       label="Cancelled" value={stats.cancelled ?? 0} onClick={() => setFStatus('cancelled')} />
+          <Stat icon={AlertTriangle} label="Follow-up (7 days)" value={stats.follow_up ?? 0} />
+        </div>
+      )}
 
       {/* filters */}
       <div className="po-filters">
@@ -242,7 +336,7 @@ export default function PurchaseOrders() {
         </div>
         <select className="po-select" value={fStatus} onChange={e => setFStatus(e.target.value)}>
           <option value="">All Status</option>
-          {['Draft','Sent','Partial','Received','Cancelled'].map(s => <option key={s}>{s}</option>)}
+          {STATUS_FILTERS.map(s => <option key={s} value={s}>{s.charAt(0).toUpperCase() + s.slice(1)}</option>)}
         </select>
         {(search || fStatus) && (
           <button className="po-clear-btn" onClick={() => { setSearch(''); setFStatus(''); }}>
@@ -274,15 +368,13 @@ export default function PurchaseOrders() {
                 return (
                   <tr key={po.id} className="po-row" onClick={() => openDetail(po)}>
                     <td className="po-mono">{po.po_number}</td>
-                    <td className="po-supplier">{po.supplier_name}</td>
-                    <td>{po.order_date ? new Date(po.order_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—'}</td>
-                    <td>{po.expected_date ? new Date(po.expected_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—'}</td>
+                    <td className="po-supplier">{po.supplier_name || <span style={{ color: '#b45309' }}>No supplier</span>}</td>
+                    <td>{fmtD(po.order_date)}</td>
+                    <td>{fmtD(expectedOf(po))}</td>
                     <td className="po-amount">{fmtFull(po.total_amount)}</td>
                     <td><span className="po-badge" style={{ background: c.bg, color: c.color }}>{po.status}</span></td>
-                    <td onClick={e => e.stopPropagation()}>
-                      {!readOnly && (po.status === 'sent' || po.status === 'partial' || po.status === 'approved') && (
-                        <button className="po-recv-btn" onClick={() => handleReceive(po)}>Receive</button>
-                      )}
+                    <td onClick={e => e.stopPropagation()} style={{ whiteSpace: 'nowrap' }}>
+                      <div style={{ display: 'flex', gap: 6 }}>{actionButtons(po)}</div>
                     </td>
                   </tr>
                 );
@@ -297,7 +389,7 @@ export default function PurchaseOrders() {
         <div className="po-overlay" onClick={() => setDrawer(null)}>
           <div className="po-drawer po-drawer-wide" onClick={e => e.stopPropagation()}>
             <div className="po-drawer-hd">
-              <h3>New Purchase Order</h3>
+              <h3>{editingId ? 'Edit Draft Purchase Order' : 'New Purchase Order'}</h3>
               <button className="po-icon-btn" onClick={() => setDrawer(null)}><X size={16} /></button>
             </div>
             <div className="po-drawer-body">
@@ -410,6 +502,10 @@ export default function PurchaseOrders() {
                 <div className="po-total-row"><span>GST</span><span>{fmtFull(totals.gst)}</span></div>
                 <div className="po-total-row po-grand-total"><span>Total</span><span>{fmtFull(totals.total)}</span></div>
               </div>
+              {/* Budget check on the cost centre's department, before GST (GST is
+                  recoverable, not expense). Warn only (owner, 1 Dec 26). */}
+              <BudgetCheckNotice costCenterId={form.cost_center_id || undefined} amount={totals.taxable}
+                date={form.order_date} excludePoId={editingId || undefined} style={{ margin: '10px 0' }} />
 
               {/* ── Total cost of ownership ────────────────────────────────
                   The invoice total above is not the cost. This shows what the
@@ -479,7 +575,7 @@ export default function PurchaseOrders() {
             <div className="po-drawer-ft">
               <button className="po-btn-outline" onClick={() => setDrawer(null)}>Cancel</button>
               <button className="po-btn-primary" onClick={handleCreate} disabled={submitting}>
-                {submitting ? 'Creating…' : 'Create PO'}
+                {submitting ? 'Saving…' : editingId ? 'Save Changes' : 'Create PO'}
               </button>
             </div>
           </div>
@@ -500,8 +596,8 @@ export default function PurchaseOrders() {
             <div className="po-drawer-body">
               <div className="po-detail-meta-row">
                 <span className="po-badge" style={{ background: sc(detail.status).bg, color: sc(detail.status).color }}>{detail.status}</span>
-                <span className="po-meta-item">Order: {detail.order_date ? new Date(detail.order_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—'}</span>
-                <span className="po-meta-item">Expected: {detail.expected_date ? new Date(detail.expected_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—'}</span>
+                <span className="po-meta-item">Order: {fmtD(detail.order_date)}</span>
+                <span className="po-meta-item">Expected: {fmtD(expectedOf(detail))}</span>
               </div>
               {detail.notes && <p className="po-detail-notes">{detail.notes}</p>}
 
@@ -514,10 +610,10 @@ export default function PurchaseOrders() {
                     <tbody>
                       {(detail.lines || detail.items || []).map((l, i) => (
                         <tr key={i}>
-                          <td>{l.item_name || l.name}</td>
-                          <td>{l.quantity}</td>
-                          <td>{fmtFull(l.unit_price)}</td>
-                          <td>{l.gst_rate}%</td>
+                          <td>{[l.item_code, l.item_name || l.name].filter(Boolean).join(' — ') || '—'}</td>
+                          <td>{parseFloat(l.quantity) || 0}{l.received_quantity != null && parseFloat(l.received_quantity) > 0 ? ` (rcvd ${parseFloat(l.received_quantity)})` : ''}</td>
+                          <td>{fmtFull(l.rate ?? l.unit_price)}</td>
+                          <td>{parseFloat(l.tax_rate ?? l.gst_rate ?? 0)}%</td>
                           <td className="po-line-total">{fmtFull(l.amount || l.total_amount)}</td>
                         </tr>
                       ))}
@@ -531,13 +627,17 @@ export default function PurchaseOrders() {
                   <span>Total Amount</span><span>{fmtFull(detail.total_amount)}</span>
                 </div>
               </div>
+
+              {/* Vendor signs the PO (owner 26 Nov 26 — documents go for e-sign from their own page). */}
+              {!['draft', 'cancelled', 'rejected', 'pending_approval'].includes(detail.status) && (
+                <div style={{ marginTop: 14 }}>
+                  <LinkedSignatures entityType="purchase_order" entityId={detail.id} recordLabel={`PO ${detail.po_number || detail.id}`}
+                    recipientName={detail.supplier_name} recipientEmail={detail.supplier_email} title="Vendor e-signature" />
+                </div>
+              )}
             </div>
             <div className="po-drawer-ft">
-              {(detail.status === 'sent' || detail.status === 'partial' || detail.status === 'approved') && (
-                <button className="po-btn-primary" onClick={() => handleReceive(detail)}>
-                  Mark as Received
-                </button>
-              )}
+              {actionButtons(detail, true)}
               <button className="po-btn-outline" onClick={() => { setDrawer(null); setDetail(null); }}>Close</button>
             </div>
           </div>

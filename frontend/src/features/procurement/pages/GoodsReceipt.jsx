@@ -245,7 +245,20 @@ export default function GoodsReceipt() {
         actions={<>
           <button className="plh-cta plh-cta--ghost" onClick={load} title="Refresh"><RefreshCw size={14} /></button>
           <button className="plh-cta plh-cta--ghost" title="Export CSV"
-            onClick={() => window.open('/api/procurement/grn/export', '_blank')}>
+            onClick={async () => {
+              // Was window.open('/api/procurement/grn/export') — a new tab sends
+              // no login token, so it opened a "Session expired" error page
+              // instead of the file (30 Nov 26 audit).
+              try {
+                const r = await api.get('/procurement/grn/export', { responseType: 'blob' });
+                const url = URL.createObjectURL(new Blob([r.data], { type: 'text/csv' }));
+                const a = Object.assign(document.createElement('a'), { href: url, download: `goods-receipts-${new Date().toISOString().slice(0, 10)}.csv` });
+                a.click();
+                URL.revokeObjectURL(url);
+              } catch (e) {
+                showToast(e.response?.status === 403 ? 'You do not have permission to export receipts.' : 'Export failed — try again.', 'error');
+              }
+            }}>
             ↓ Export
           </button>
           {!readOnly && (

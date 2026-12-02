@@ -44,7 +44,12 @@
  * transitions out of 'draft' and 'sent'.
  */
 export const PO_TRANSITIONS = {
-  draft:     ['approved', 'sent', 'cancelled'],
+  // 30 Nov 26: 'sent' removed from draft. PO Management drew Draft → Send →
+  // Approve, but sent → approved was never allowed, so every order sent that
+  // way went to the supplier — and could then be received — with no approval
+  // at all, and its Approve button 409'd for ever. An order is approved, then
+  // sent.
+  draft:     ['approved', 'cancelled'],
   approved:  ['sent', 'partial', 'received', 'cancelled'],
   sent:      ['partial', 'received', 'cancelled'],
   partial:   ['partial', 'received', 'cancelled', 'closed'],

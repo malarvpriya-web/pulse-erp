@@ -47,15 +47,13 @@ const DEFAULT_SETTINGS = {
   alert_vendor_rating_drop:     false,
   alert_overdue_delivery:       false,
   // Vendor categories
-  vendor_categories:            DEFAULT_VENDOR_CATEGORIES,
-  // MRP rules
-  default_safety_stock_days:    7,
-  default_lead_time_days:       14,
-  mrp_auto_suggest_pr:          false,
+
+  // Reorder rules
+  auto_draft_reorder_prs:       true,
   // Quality rules
-  require_quality_inspection:   false,
+  require_quality_inspection:   true,
   auto_ncr_on_rejection:        false,
-  inspection_sample_pct:        100,
+  enforce_avl:                  false,
   // Currency
   default_currency:             'INR',
   // Total cost of ownership — mirrors backend TCO_DEFAULTS in
@@ -89,19 +87,66 @@ const SECTIONS = [
   { id: 'numbering',     label: 'Numbering Series',     icon: Hash,        color: '#7c5cf0' },
   { id: 'notifications', label: 'Notifications',        icon: Bell,        color: '#ef4444' },
   { id: 'vendor_cats',   label: 'Vendor Categories',    icon: Tag,         color: '#8b5cf6' },
-  { id: 'mrp',           label: 'MRP Rules',            icon: BarChart2,   color: '#0284c7' },
+  { id: 'mrp',           label: 'Reorder Rules',        icon: BarChart2,   color: '#0284c7' },
   { id: 'quality',       label: 'Quality Rules',        icon: Shield,      color: '#16a34a' },
   { id: 'tco',           label: 'Total Cost of Ownership', icon: Scale,     color: '#0d9488' },
   { id: 'freight',       label: 'Freight',              icon: Truck,       color: '#0f766e' },
   { id: 'currency',      label: 'Currency',             icon: Globe,       color: '#6d28d9' },
 ];
 
+function VendorCategoryEditor() {
+  const toast = useToast();
+  const [cats, setCats] = useState([]);
+  const [name, setName] = useState('');
+  const [busy, setBusy] = useState(false);
+  const load = () => api.get('/master/v/vendor-categories')
+    .then(r => setCats((Array.isArray(r.data) ? r.data : (r.data?.data || [])).filter(c => c.is_active !== false)))
+    .catch(() => setCats([]));
+  useEffect(() => { load(); }, []);
+  const add = async () => {
+    const v = name.trim();
+    if (!v) return;
+    setBusy(true);
+    try { await api.post('/master/v/vendor-categories', { name: v }); setName(''); toast.success(`Added "${v}"`); load(); }
+    catch (e) { toast.error(e?.response?.data?.error || 'Could not add the category'); }
+    finally { setBusy(false); }
+  };
+  const remove = async (c) => {
+    if (!window.confirm(`Remove "${c.name}"?`)) return;
+    try {
+      const r = await api.delete(`/master/v/vendor-categories/${c.id}`);
+      toast.success(r.data?.deleted === 'deactivated' ? `"${c.name}" is used by vendors, so it was deactivated` : `Removed "${c.name}"`);
+      load();
+    } catch (e) { toast.error(e?.response?.data?.error || e?.response?.data?.message || 'Could not remove the category'); }
+  };
+  return (
+    <div style={{ padding: '0 0 16px 0' }}>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 14 }}>
+        {cats.map(c => (
+          <span key={c.id} style={{ display: 'flex', alignItems: 'center', gap: 4, background: '#ede9fe', color: '#6d28d9', borderRadius: 20, padding: '4px 12px', fontSize: 13, fontWeight: 500 }}>
+            {c.name}
+            <X size={12} style={{ cursor: 'pointer', opacity: 0.7 }} onClick={() => remove(c)} />
+          </span>
+        ))}
+        {!cats.length && <span style={{ fontSize: 13, color: '#9ca3af' }}>No categories yet.</span>}
+      </div>
+      <div style={{ display: 'flex', gap: 8 }}>
+        <input type="text" value={name} onChange={e => setName(e.target.value)} onKeyDown={e => e.key === 'Enter' && add()}
+          placeholder="Add new category…" style={{ ...inputStyle, flex: 1 }} />
+        <button onClick={add} disabled={busy}
+          style={{ padding: '7px 14px', borderRadius: 8, background: '#8b5cf6', border: 'none', color: '#fff', fontWeight: 600, fontSize: 13, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 4 }}>
+          <Plus size={14} /> Add
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export default function ProcurementSettings() {
   const [active,   setActive]   = useState('general');
   const [settings, setSettings] = useState(DEFAULT_SETTINGS);
   const [isDirty,  setIsDirty]  = useState(false);
   const [saving,   setSaving]   = useState(false);
-  const [newCat,   setNewCat]   = useState('');
   const original                = useRef(DEFAULT_SETTINGS);
   const toast                   = useToast();
   const [warehouses, setWarehouses] = useState([]);
@@ -132,7 +177,9 @@ export default function ProcurementSettings() {
   const handleSave = async () => {
     setSaving(true);
     try {
-      const res = await api.put('/procurement/settings', settings);
+      // vendor_categories is edited live in its own section (master vocabulary).
+      const { vendor_categories: _vc, ...payload } = settings;
+      const res = await api.put('/procurement/settings', payload);
       // Show what the server STORED, not what was typed — a field it did not
       // keep must not look saved.
       const stored = { ...settings, ...(res.data?.data || {}) };
@@ -242,6 +289,12 @@ export default function ProcurementSettings() {
             >
               <Toggle checked={!!S.allow_self_approval} onChange={v => update('allow_self_approval', v)} color="#dc2626" />
             </Row>
+            <Row
+              label="Enforce Approved Vendor List"
+              desc="On: a purchase order can only buy an item from a vendor approved for it in Vendor Center → Approved Vendors (checked when the order is raised, edited, converted and approved). Items with no approved-vendor entries yet are not blocked."
+            >
+              <Toggle checked={!!S.enforce_avl} onChange={v => update('enforce_avl', v)} color="#0369a1" />
+            </Row>
             <SaveBar color="#0369a1" />
           </SectionCard>
         );
@@ -300,58 +353,34 @@ export default function ProcurementSettings() {
           </SectionCard>
         );
 
-      case 'vendor_cats': {
-        const cats = Array.isArray(S.vendor_categories) ? S.vendor_categories : DEFAULT_VENDOR_CATEGORIES;
-        const addCat = () => {
-          const v = newCat.trim();
-          if (!v || cats.includes(v)) return;
-          update('vendor_categories', [...cats, v]);
-          setNewCat('');
-        };
-        const removeCat = (c) => update('vendor_categories', cats.filter(x => x !== c));
+      case 'vendor_cats':
+        // 30 Nov 26: this list used to edit procurement_settings.vendor_categories,
+        // which nothing read — the vendor form's Category picker reads the master
+        // vocabulary. It now edits that master directly (each change is live).
         return (
           <SectionCard icon={Tag} color="#8b5cf6" label="Vendor Categories">
-            <Row label="Manage Categories" desc="Define the categories used to classify vendors and purchase items">
+            <Row label="Manage Categories" desc="The categories offered on the vendor form and in vendor filters. Changes apply immediately. A category already used by vendors is deactivated rather than deleted.">
               <div />
             </Row>
-            <div style={{ padding: '0 0 16px 0' }}>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 14 }}>
-                {cats.map(c => (
-                  <span key={c} style={{ display: 'flex', alignItems: 'center', gap: 4, background: '#ede9fe', color: '#6d28d9', borderRadius: 20, padding: '4px 12px', fontSize: 13, fontWeight: 500 }}>
-                    {c}
-                    <X size={12} style={{ cursor: 'pointer', opacity: 0.7 }} onClick={() => removeCat(c)} />
-                  </span>
-                ))}
-              </div>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <input
-                  type="text" value={newCat} onChange={e => setNewCat(e.target.value)}
-                  onKeyDown={e => e.key === 'Enter' && addCat()}
-                  placeholder="Add new category…"
-                  style={{ ...inputStyle, flex: 1 }}
-                />
-                <button onClick={addCat}
-                  style={{ padding: '7px 14px', borderRadius: 8, background: '#8b5cf6', border: 'none', color: '#fff', fontWeight: 600, fontSize: 13, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 4 }}>
-                  <Plus size={14} /> Add
-                </button>
-              </div>
-            </div>
-            <SaveBar color="#8b5cf6" />
+            <VendorCategoryEditor />
           </SectionCard>
         );
-      }
 
       case 'mrp':
         return (
-          <SectionCard icon={BarChart2} color="#0284c7" label="MRP Rules">
-            <Row label="Default Safety Stock (days)" desc="Minimum stock cover to maintain before triggering a reorder">
-              <NumInput field="default_safety_stock_days" />
+          <SectionCard icon={BarChart2} color="#0284c7" label="Reorder Rules">
+            {/* 30 Nov 26: "Default safety stock" and "Default lead time" sat here
+                with no database column behind them — they never saved. Safety
+                stock and reorder points are set per item in Inventory →
+                Planning; lead time per vendor on the vendor record. */}
+            <Row label="Auto-draft purchase requests at reorder point" desc="On: when an item falls to its reorder point, the nightly job drafts a purchase request for review (skipped if the item is already on an open request or order). Off: the suggestion waits in Inventory → Stock Control for someone to convert it.">
+              <Toggle checked={S.auto_draft_reorder_prs !== false} onChange={v => update('auto_draft_reorder_prs', v)} color="#0284c7" />
             </Row>
-            <Row label="Default Lead Time (days)" desc="Default vendor lead time used in purchase suggestions when not set per-vendor">
-              <NumInput field="default_lead_time_days" />
+            <Row label="Safety stock & reorder points" desc="Set per item in Inventory → Planning → Parameters, from demand history and the service level.">
+              <span style={{ fontSize: 12, color: '#6b7280' }}>Inventory → Planning</span>
             </Row>
-            <Row label="Auto-suggest PR from MRP" desc="Automatically create draft Purchase Requests when stock hits reorder level">
-              <Toggle checked={!!S.mrp_auto_suggest_pr} onChange={v => update('mrp_auto_suggest_pr', v)} color="#0284c7" />
+            <Row label="Lead time" desc="Set per vendor on the vendor record (Vendor Center → Master). Requisitions converted to orders use it as the expected delivery date.">
+              <span style={{ fontSize: 12, color: '#6b7280' }}>Vendor record</span>
             </Row>
             <SaveBar color="#0284c7" />
           </SectionCard>
@@ -360,14 +389,14 @@ export default function ProcurementSettings() {
       case 'quality':
         return (
           <SectionCard icon={Shield} color="#16a34a" label="Quality Rules">
-            <Row label="Require Quality Inspection on GRN" desc="All goods receipts must pass a quality inspection before stock is posted">
+            <Row label="Require Quality Inspection on GRN" desc="On: received stock is held until incoming inspection passes. This is the same switch as Quality → Settings → “Require IQC before stock” — changing it here changes it there.">
               <Toggle checked={!!S.require_quality_inspection} onChange={v => update('require_quality_inspection', v)} color="#16a34a" />
             </Row>
-            <Row label="Auto-raise NCR on rejection" desc="Automatically create a Non-Conformance Report when rejected qty exceeds zero">
+            <Row label="Auto-raise NCR on rejection" desc="On: a goods receipt that rejects any quantity raises a supplier NCR automatically, in the same register Quality → NCR Management uses.">
               <Toggle checked={!!S.auto_ncr_on_rejection} onChange={v => update('auto_ncr_on_rejection', v)} color="#16a34a" />
             </Row>
-            <Row label="Inspection Sample (%)" desc="Percentage of received qty to inspect (100 = full inspection)">
-              <NumInput field="inspection_sample_pct" min={1} step={5} />
+            <Row label="Inspection sampling" desc="The sampling plan is set in Quality → Settings (IQC sampling plan).">
+              <span style={{ fontSize: 12, color: '#6b7280' }}>Quality → Settings</span>
             </Row>
             <SaveBar color="#16a34a" />
           </SectionCard>

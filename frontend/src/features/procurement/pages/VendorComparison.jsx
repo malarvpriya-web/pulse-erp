@@ -5,6 +5,7 @@ import {
   Minus, ChevronDown, ChevronRight, ArrowUp, ArrowDown, Tag,
   SendHorizonal, Building2,
 } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
 import api from '@/services/api/client';
 import './VendorComparison.css';
 import { PageHero, PageShell } from '@/components/pulse-ui';
@@ -354,6 +355,7 @@ function ItemVendorSearch({ onToast }) {
   const [vendors,      setVendors]      = useState([]);
   const [loadingVend,  setLoadingVend]  = useState(false);
   const [creatingRfq,  setCreatingRfq]  = useState(null);
+  const navigate = useNavigate();
   const debounceRef = useRef(null);
   const isMounted   = useRef(true);
   useEffect(() => { isMounted.current = true; return () => { isMounted.current = false; }; }, []);
@@ -390,22 +392,18 @@ function ItemVendorSearch({ onToast }) {
     setQuery('');
   };
 
-  const handleRequestQuote = async (vendor) => {
+  // 30 Nov 26: this posted its own RFQ — quantity 1, no Item Master link, never
+  // sent to the vendor — beside the one real RFQ creator. It now opens that
+  // creator (Sourcing → RFx Evaluation → New RFx) pre-filled with this item and
+  // vendor, so the buyer sets the real quantity and the invitation goes out.
+  const handleRequestQuote = (vendor) => {
     if (!selectedItem) return;
     setCreatingRfq(vendor.vendor_id);
-    try {
-      await api.post('/procurement/rfqs', {
-        item_description: selectedItem.item_name,
-        quantity: 1,
-        unit: selectedItem.uom || 'Nos',
-        vendor_ids: vendor.vendor_id ? [vendor.vendor_id] : [],
-      });
-      onToast(`RFQ created for ${vendor.vendor_name}`, 'success');
-    } catch (e) {
-      onToast(e.response?.data?.error || 'Failed to create RFQ', 'error');
-    } finally {
-      if (isMounted.current) setCreatingRfq(null);
-    }
+    const q = new URLSearchParams({ tab: 'rfx', new: '1', item_name: selectedItem.item_name || '' });
+    if (selectedItem.id) q.set('item_id', String(selectedItem.id));
+    if (selectedItem.uom) q.set('unit', selectedItem.uom);
+    if (vendor.vendor_id) q.set('vendor', String(vendor.vendor_id));
+    navigate(`/SourcingCenter?${q.toString()}`);
   };
 
   const cheapestPrice = vendors.length > 0 ? Math.min(...vendors.map(v => v.last_price).filter(p => p != null)) : null;
@@ -539,7 +537,7 @@ function ItemVendorSearch({ onToast }) {
                           title={`Request quote from ${v.vendor_name}`}
                         >
                           <SendHorizonal size={11} />
-                          {creatingRfq === v.vendor_id ? 'Creating…' : 'Request Quote'}
+                          {creatingRfq === v.vendor_id ? 'Opening…' : 'Request Quote'}
                         </button>
                       </td>
                     </tr>

@@ -385,7 +385,55 @@ function ScoreForm({ vendorId, onSaved, onCancel }) {
 }
 
 // ── Main tabs ──────────────────────────────────────────────────────────────────
-const TABS = ['Overview', 'Commercial', 'Purchases', 'Quality', 'Projects', 'Inventory', 'Finance', 'Documents', 'Scorecard', 'Health', 'Health Trend', 'Timeline', 'Risk'];
+const TABS = ['Overview', 'Commercial', 'Purchases', 'Quality', 'Projects', 'Inventory', 'Finance', 'Documents', 'Scorecard', 'Health', 'Health Trend', 'Timeline', 'Risk', 'Visits & Travel'];
+
+// Supplier visits (26 Nov 26): trips raised as "Supplier visit" against this
+// supplier, what each cost, and the visit reports written after them.
+function VendorTravelTab({ vendorId }) {
+  const [data, setData] = useState(null);
+  const [err, setErr] = useState('');
+  useEffect(() => {
+    if (!vendorId) return undefined;
+    let live = true;
+    setData(null); setErr('');
+    api.get(`/travel/vendor-360/${vendorId}`)
+      .then(r => { if (live) setData(r.data); })
+      .catch(e => { if (live) setErr(e?.response?.data?.error || 'Could not load supplier visits'); });
+    return () => { live = false; };
+  }, [vendorId]);
+  if (err) return <EmptyState icon="⚠️" msg={err} />;
+  if (!data) return <EmptyState icon="⏳" msg="Loading…" />;
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 12 }}>
+        <KpiCard label="Supplier visits" value={data.trip_count} />
+        <KpiCard label="Travel cost (actual)" value={fmtINR(data.actual)} sub="Paid claims + confirmed bookings" />
+        <KpiCard label="Estimated (approved)" value={fmtINR(data.estimated)} />
+        <KpiCard label="Last visit" value={fmtDate(data.last_visit)} />
+      </div>
+      <SectionCard title={`Trips to this supplier (${data.trips.length})`}>
+        <Table headers={['Trip #', 'Employee', 'Type', 'Reason', 'For project / PO', 'Dates', 'Estimated', 'Actual', 'Status']}
+          emptyMsg="No trips have been raised as a supplier visit to this supplier"
+          rows={data.trips.map(t => (
+            <tr key={t.id}>
+              <TD primary>{t.request_number}</TD><TD>{t.employee_name}</TD><TD>{t.travel_type}</TD><TD>{t.purpose}</TD>
+              <TD>{[t.project_number, t.supplier_po_number].filter(Boolean).join(' · ') || '—'}</TD>
+              <TD>{fmtDate(t.from_date)} → {fmtDate(t.to_date)}</TD>
+              <TD right>{fmtINR(t.estimated)}</TD><TD right bold>{fmtINR(t.actual)}</TD><TD>{t.status}</TD>
+            </tr>))} />
+      </SectionCard>
+      <SectionCard title={`Visit reports (${data.visit_reports.length})`}>
+        <Table headers={['Report #', 'Date', 'Visited by', 'Type', 'Purpose', 'Outcome', 'Next follow-up', 'Status']}
+          emptyMsg="No visit reports for this supplier yet"
+          rows={data.visit_reports.map(r => (
+            <tr key={r.id}>
+              <TD primary>{r.report_number}</TD><TD>{fmtDate(r.visit_date)}</TD><TD>{r.visited_by_name}</TD><TD>{r.visit_type}</TD>
+              <TD>{r.purpose}</TD><TD>{r.outcome || '—'}</TD><TD>{fmtDate(r.next_followup)}</TD><TD>{r.status}</TD>
+            </tr>))} />
+      </SectionCard>
+    </div>
+  );
+}
 
 export default function Vendor360() {
   const toast = useToast();
@@ -1093,6 +1141,8 @@ export default function Vendor360() {
               )}
 
               {/* ─── RISK ─────────────────────────────────────────────────────── */}
+              {tab === 'Visits & Travel' && <VendorTravelTab vendorId={selectedId} />}
+
               {tab === 'Risk' && (
                 <VendorRiskPanel riskData={riskData} vendorName={v.name} />
               )}

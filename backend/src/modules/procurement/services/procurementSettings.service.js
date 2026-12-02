@@ -37,6 +37,10 @@ export const PROC_DEFAULTS = {
   enforce_3way_match:          false,
   block_payment_on_mismatch:   false,
   allowable_price_variance_pct:3,
+  // 30 Nov 26: real switches now (they used to be unsaved screen-only toggles).
+  enforce_avl:                 false,
+  auto_ncr_on_rejection:       false,
+  auto_draft_reorder_prs:      true,
   pr_prefix:                   'PR',
   po_prefix:                   'PO',
   grn_prefix:                  'GRN',

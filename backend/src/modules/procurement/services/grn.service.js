@@ -302,6 +302,31 @@ class GRNService {
 
       await poRepo.updateStatus(client, data.po_id, allReceived ? 'received' : 'partial', data.company_id ?? null);
 
+      // Procurement Settings → "Auto-raise NCR on rejection" (30 Nov 26: the
+      // toggle existed and nothing read it). One supplier NCR per receipt that
+      // rejected anything, in ncr_reports — the register Quality and CAPA read —
+      // inside this transaction, so a receipt never exists without its NCR.
+      const rejectedLines = (data.items || []).filter(i => (parseFloat(i.quantity_rejected) || 0) > 0);
+      if (rejectedLines.length) {
+        const { rows: [ps] } = await client.query(
+          'SELECT auto_ncr_on_rejection FROM procurement_settings WHERE company_id = $1', [data.company_id ?? null]);
+        if (ps?.auto_ncr_on_rejection) {
+          const { rows: names } = await client.query(
+            `SELECT id, COALESCE(item_code || ' — ', '') || item_name AS label FROM inventory_items WHERE id = ANY($1::int[])`,
+            [rejectedLines.map(i => Number(i.item_id)).filter(Boolean)]);
+          const label = (id) => names.find(n => String(n.id) === String(id))?.label || `Item ${id}`;
+          const totalRejected = rejectedLines.reduce((s, i) => s + (parseFloat(i.quantity_rejected) || 0), 0);
+          const text = `Rejected at receipt ${grnNumber}: ` + rejectedLines.map(i => `${label(i.item_id)} × ${parseFloat(i.quantity_rejected)}`).join(', ');
+          const { rows: [qs] } = await client.query('SELECT ncr_auto_number_prefix FROM quality_settings WHERE company_id = $1', [data.company_id ?? null]);
+          await client.query(
+            `INSERT INTO ncr_reports (title, description, ncr_number, severity, status, disposition, grn_id, po_id, vendor_id,
+                                      source, type, quantity_rejected, reference_type, reference_id, company_id, detected_by)
+             VALUES ($1,$2,$3,'minor','open','return',$4,$5,$6,'procurement','supplier',$7,'grn',$4,$8,'Auto-raised at goods receipt')`,
+            [text.slice(0, 200), text, `${qs?.ncr_auto_number_prefix || 'NCR'}-${new Date().getFullYear()}-${String(Date.now()).slice(-5)}`,
+             grn.id, data.po_id, poLock.supplier_id ?? null, totalRejected, data.company_id ?? null]);
+        }
+      }
+
       await client.query('COMMIT');
 
       // Audit log after commit. This call used a parameter shape
