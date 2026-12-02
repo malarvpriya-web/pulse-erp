@@ -7,9 +7,13 @@ import { dimension, idDimension } from '../../../shared/dashboardFilters.js';
 import { captureBefore } from '../../../middlewares/captureBefore.js';
 import { employeeOf } from '../../../shared/scope.js';
 import { ratingProblem } from '../../../shared/ratings.js';
-import { hasRole } from '../../../middlewares/auth.middleware.js';
+import { hasRole, can } from '../../../middlewares/auth.middleware.js';
 import { punctualityFor } from '../../../shared/attendancePunctuality.js';
 import { assertCanViewEmployee } from '../../attendance/attendance.authz.js';
+import { scorecardFor, performanceSettings, behaviourMarks, totalMarks, withManualMarks } from '../../../shared/performanceScorecard.js';
+import { notifyEmployee, notifySuperAdmins, notifyFinanceTeam } from '../services/appraisalFlow.js';
+import { currentAnnualCtc, createProposal, isCtcModeOn } from '../../payroll/salaryProposals.service.js';
+import { salaryHistoryFor } from '../services/salaryHistory.js';
 
 const router = express.Router();
 
@@ -24,6 +28,12 @@ const HR_REVIEW_ROLES      = ['hr', 'hr_manager', 'admin', 'super_admin'];
 const MANAGER_REVIEW_ROLES = ['manager', ...HR_REVIEW_ROLES];
 const isManagerPlus = req => hasRole(req, MANAGER_REVIEW_ROLES);
 const isHRPlus      = req => hasRole(req, HR_REVIEW_ROLES);
+// The final decision on an appraisal is the super admin's (owner, 2026-11-25:
+// "reviewed by the manager, and then it will come back to the super admin").
+const isSuperAdmin  = req => hasRole(req, 'super_admin', 'superadmin');
+// A review waiting for the employee's self-review. 'pending' is the column
+// default and 'draft' an older spelling; all three mean the same step.
+const SELF_PENDING  = ['self_review_pending', 'pending', 'draft'];
 
 function forbidden(res, msg = 'Forbidden') { return res.status(403).json({ error: msg }); }
 
@@ -91,7 +101,18 @@ router.get('/review/current', async (req, res) => {
        ORDER BY pr.created_at DESC LIMIT 1`,
       params
     );
-    res.json(rows[0] || null);
+    const r = rows[0];
+    if (!r) return res.json(null);
+    // The manager's rating is a recommendation until the super admin approves
+    // it, so the employee sees it only once the review is completed - and not
+    // even then when Performance Settings turns "employee can view rating" off.
+    const settings = await performanceSettings(companyId);
+    if (r.status !== 'completed' || settings.employee_can_view_rating === false) {
+      for (const k of ['manager_rating', 'final_rating', 'calibrated_rating', 'overall_rating', 'salary_revision_percentage',
+        'promotion_recommendation', 'hr_comments', 'kra_score', 'behavioral_score', 'return_note', 'system_rating']) r[k] = null;
+      if (r.status !== 'completed') r.manager_comments = null;
+    }
+    res.json(r);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -115,17 +136,27 @@ router.get('/history', async (req, res) => {
              WHERE pr.deleted_at IS NULL AND pr.status = 'completed'`;
     if (companyId)  { params.push(companyId);  q += ` AND pr.company_id = $${params.length}`; }
 
-    // Employees can only see their own history: their linked employee id (not
-    // users.id). No linked employee → nothing.
-    if (!isManagerPlus(req)) {
-      const me = await employeeOf(req, pool);
+    // Whose history: the caller's own (linked employee id, not users.id) unless
+    // employee_id names someone else — allowed for HR, or for that person's
+    // reporting manager. 2026-11-26: a manager with no employee_id used to get
+    // the last 50 approved reviews of the WHOLE company as "My Reviews → History",
+    // and could read anyone's by id.
+    // Asking for someone you may not see quietly returns your own (the same
+    // contract as /competencies — performanceSelfScope tests).
+    const me = await employeeOf(req, pool);
+    const other = !!employee_id && String(employee_id) !== String(me) && await managesEmployee(req, Number(employee_id));
+    if (other) {
+      params.push(employee_id); q += ` AND pr.employee_id = $${params.length}`;
+    } else {
       if (me == null) return res.json([]);
       params.push(me); q += ` AND pr.employee_id = $${params.length}`;
-    } else if (employee_id) {
-      params.push(employee_id); q += ` AND pr.employee_id = $${params.length}`;
     }
     q += ` ORDER BY pr.created_at DESC LIMIT 50`;
     const { rows } = await pool.query(q, params);
+    // Own history follows "employee can view rating" for everyone but HR.
+    if (!other && !isHRPlus(req) && (await performanceSettings(companyId)).employee_can_view_rating === false) {
+      for (const r of rows) { r.final_rating = null; r.calibrated_rating = null; r.manager_rating = null; r.overall_rating = null; }
+    }
     res.json(rows);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -151,14 +182,17 @@ router.get('/competencies', async (req, res) => {
              WHERE TRUE`;
     if (companyId)   { params.push(companyId);   q += ` AND pc.company_id = $${params.length}`; }
     if (review_id)   { params.push(review_id);   q += ` AND pc.review_id = $${params.length}`; }
-    // An employee reads only their OWN competency scores. Unfiltered, this
-    // returned every employee's self and manager scores to anyone signed in
-    // (My Reviews calls it with no parameters) — same rule as /history above.
-    if (!isManagerPlus(req)) {
-      const me = await employeeOf(req, pool);
+    // Own scores unless employee_id names someone else (HR, or their manager) —
+    // same rule as /history above. 2026-11-26: a manager calling it with no
+    // parameters (My Reviews → Competencies) got every employee's scores.
+    // Asking for someone you may not see returns your own (tested contract).
+    const me = await employeeOf(req, pool);
+    if (employee_id && String(employee_id) !== String(me) && await managesEmployee(req, Number(employee_id))) {
+      params.push(employee_id); q += ` AND pc.employee_id = $${params.length}`;
+    } else {
       if (me == null) return res.json([]);
       params.push(me); q += ` AND pc.employee_id = $${params.length}`;
-    } else if (employee_id) { params.push(employee_id); q += ` AND pc.employee_id = $${params.length}`; }
+    }
     q += ` ORDER BY pc.competency_name`;
     const { rows } = await pool.query(q, params);
     const shaped = rows.map(r => ({
@@ -347,9 +381,15 @@ router.get('/team/members', async (req, res) => {
     let where = 'WHERE e.deleted_at IS NULL';
     if (companyId) { params.push(companyId); where += ` AND e.company_id = $${params.length}`; }
     if (department){ params.push(department); where += ` AND e.department = $${params.length}`; }
+    // A manager sees their own team (direct reports), not the whole company.
+    if (!isHRPlus(req)) {
+      const me = await employeeOf(req, pool);
+      if (me == null) return res.json([]);
+      params.push(me); where += ` AND e.reporting_manager_id = $${params.length}`;
+    }
     const q = `
       SELECT
-        e.id, e.name, e.department, e.designation, e.photo_url AS profile_picture,
+        e.id, e.name, e.office_id, e.department, e.designation, e.photo_url AS profile_picture,
         COUNT(DISTINCT pg.id) FILTER (WHERE pg.deleted_at IS NULL)                               AS total_goals,
         COUNT(DISTINCT pg.id) FILTER (WHERE pg.status='achieved' AND pg.deleted_at IS NULL)       AS achieved_goals,
         ROUND(AVG(pg.progress_pct) FILTER (WHERE pg.deleted_at IS NULL), 1)                       AS avg_goal_pct,
@@ -357,6 +397,9 @@ router.get('/team/members', async (req, res) => {
         pr.self_rating,
         pr.manager_rating,
         pr.final_rating,
+        pr.calibrated_rating,
+        pr.promotion_recommendation,
+        pr.total_marks,
         pr.review_period,
         pr.id             AS review_id
       FROM employees e
@@ -367,8 +410,9 @@ router.get('/team/members', async (req, res) => {
         ORDER BY created_at DESC LIMIT 1
       ) pr ON TRUE
       ${where}
-      GROUP BY e.id, e.name, e.department, e.designation, e.photo_url,
+      GROUP BY e.id, e.name, e.office_id, e.department, e.designation, e.photo_url,
                pr.status, pr.self_rating, pr.manager_rating, pr.final_rating,
+               pr.calibrated_rating, pr.promotion_recommendation, pr.total_marks,
                pr.review_period, pr.id
       ORDER BY e.name`;
     const { rows } = await pool.query(q, params);
@@ -420,6 +464,7 @@ router.post('/reviews/:id/self-review', async (req, res) => {
       return res.status(403).json({ error: msg, message: msg, code: 'NOT_REVIEW_OWNER' });
     }
 
+    const firstSubmit = SELF_PENDING.includes(check[0].status);
     const result = await pool.query(
       `UPDATE performance_reviews
        SET self_rating=$1, self_comments=$2, achievements=$3,
@@ -430,7 +475,28 @@ router.post('/reviews/:id/self-review', async (req, res) => {
         ? [self_rating, self_comments, achievements, challenges, learnings, next_goals, req.params.id, companyId]
         : [self_rating, self_comments, achievements, challenges, learnings, next_goals, req.params.id]
     );
-    res.json(result.rows[0]);
+    const rev = result.rows[0];
+    // Step 2: the manager (or, with no manager, the super admin) is told.
+    if (rev && firstSubmit) {
+      const { rows: [who] } = await pool.query(
+        `SELECT e.name, COALESCE($2::int, e.reporting_manager_id) AS mgr FROM employees e WHERE e.id = $1`,
+        [rev.employee_id, rev.manager_id]);
+      const name = who?.name || 'An employee';
+      const msg = {
+        title: `Self-review submitted: ${who?.name || 'employee'}`,
+        message: `${name} has submitted their self-review for ${rev.review_period || 'this cycle'}. Review it in Performance → My Reviews → My Team.`,
+        type: 'appraisal_self_submitted', referenceId: rev.id, link: '/PerformanceReviews',
+      };
+      const told = who?.mgr ? await notifyEmployee(pool, who.mgr, msg).catch(() => 0) : 0;
+      if (!told) {
+        await notifySuperAdmins(pool, rev.company_id, {
+          ...msg,
+          message: `${name} has no reporting manager with a login, so their self-review for ${rev.review_period || 'this cycle'} comes to you: review it in Talent Decisions → Final Approval.`,
+          link: '/TalentDecisions',
+        }).catch(() => {});
+      }
+    }
+    res.json(rev);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -483,8 +549,14 @@ router.get('/team-reviews', async (req, res) => {
               pr.achievements, pr.challenges, pr.learnings, pr.next_goals, pr.self_submitted_at,
               pr.manager_rating, pr.final_rating, pr.manager_comments, pr.kra_score, pr.behavioral_score,
               pr.promotion_recommendation, pr.salary_revision_percentage, pr.manager_submitted_at,
+              pr.system_rating, pr.returned_at, pr.return_note,
+              pr.manager_marks, pr.manager_marks_total, pr.system_marks_total, pr.total_marks, pr.scorecard,
               e.name AS employee_name, e.designation, e.department,
-              rc.name AS cycle_name, rc.manager_review_deadline
+              rc.name AS cycle_name, rc.manager_review_deadline,
+              (SELECT pm.proposed_designation FROM promotion_recommendations pm
+                WHERE pm.review_id = pr.id AND pm.status IN ('draft','submitted','approved') LIMIT 1) AS promotion_proposed_designation,
+              (SELECT pm.status FROM promotion_recommendations pm
+                WHERE pm.review_id = pr.id ORDER BY pm.id DESC LIMIT 1) AS promotion_status
          FROM performance_reviews pr
          JOIN employees e ON e.id = pr.employee_id
          LEFT JOIN review_cycles rc ON rc.id = pr.review_cycle_id
@@ -502,11 +574,43 @@ router.get('/team-reviews', async (req, res) => {
 router.post('/reviews/:id/manager-review', async (req, res) => {
   const blocked = await managerReviewProblem(req, req.params.id).catch(e => ({ status: 500, error: e.message }));
   if (blocked) return res.status(blocked.status).json({ error: blocked.error, message: blocked.error, code: blocked.code });
-  if (req.body.manager_rating == null || req.body.manager_rating === '' || req.body.final_rating == null || req.body.final_rating === '') {
-    return res.status(400).json({ error: 'Manager rating and final rating are required', code: 'RATING_REQUIRED' });
+
+  // 2026-11-26: the manager rates each behaviour parameter 1–5 (50 marks);
+  // the system marks (goals, tasks, attendance, leave, training) are the other
+  // 50. The manager rating, behavioural score and suggested final rating are
+  // worked out here from those marks, never typed.
+  const reviewRow = await performanceRepository.findReviewById(req.params.id, cid(req)).catch(() => null);
+  if (!reviewRow) return res.status(404).json({ error: 'Review not found' });
+  const card = await scorecardFor(reviewRow).catch(() => null);
+  if (!card) return res.status(500).json({ error: 'The system marks could not be worked out, so the review was not saved' });
+  // A part with no data is marked by the manager (or marked not applicable).
+  const man = withManualMarks(card, req.body.system_manual);
+  if (man.error) return res.status(400).json({ error: man.error, message: man.error, code: 'NO_DATA_MARKS_REQUIRED', part: man.part });
+  card.parts = man.parts; card.system_marks = man.system_marks;
+  const bm = behaviourMarks(card.behaviour_params, req.body.behaviour_stars);
+  if (bm.error) return res.status(400).json({ error: bm.error, message: bm.error, code: 'BEHAVIOUR_MARKS_REQUIRED' });
+  const totals = totalMarks(card.system_marks, bm.total);
+  const manager_rating = Math.max(1, Math.round((bm.total / 10) * 10) / 10);
+  const behavioral_score = Math.round(bm.total * 2 * 100) / 100;
+  // The manager may change the suggested final rating; blank = the suggestion.
+  const final_rating = req.body.final_rating == null || req.body.final_rating === '' ? totals.rating : req.body.final_rating;
+  const { manager_comments, kra_score, promotion_recommendation, salary_revision_percentage } = req.body;
+  if (req.body.final_rating != null && req.body.final_rating !== '' && Number(req.body.final_rating) !== Number(totals.rating)
+      && !String(manager_comments || '').trim()) {
+    return res.status(400).json({ error: 'You changed the suggested final rating — say why in your comments', code: 'OVERRIDE_REASON_REQUIRED' });
   }
-  const { manager_rating, manager_comments, kra_score, behavioral_score,
-          final_rating, promotion_recommendation, salary_revision_percentage } = req.body;
+  const hike = salary_revision_percentage === '' || salary_revision_percentage == null ? 0 : Number(salary_revision_percentage);
+  if (!Number.isFinite(hike) || hike < 0 || hike > 100) return res.status(400).json({ error: 'Suggested hike must be from 0 to 100 %', code: 'INVALID_HIKE' });
+  // "Recommend for promotion" now files a Promotion Planning recommendation
+  // (2026-11-26 — the tick used to stop at this review, and the pipeline it
+  // pointed HR to never heard of it). It needs the role proposed.
+  const proposedDesignation = String(req.body.proposed_designation || '').trim();
+  const { rows: [openPromo] } = await pool.query(
+    `SELECT id, proposed_designation, status FROM promotion_recommendations
+      WHERE review_id = $1 AND status IN ('draft','submitted','approved') LIMIT 1`, [req.params.id]).catch(() => ({ rows: [] }));
+  if (promotion_recommendation && !proposedDesignation && !openPromo) {
+    return res.status(400).json({ error: 'You recommended a promotion — give the proposed designation', code: 'PROPOSED_DESIGNATION_REQUIRED' });
+  }
   // Both columns are numeric(3,1): one decimal is kept, more would be rounded
   // by PostgreSQL, so it is refused instead.
   for (const [field, label] of [['manager_rating', 'Manager rating'], ['final_rating', 'Final rating']]) {
@@ -517,8 +621,10 @@ router.post('/reviews/:id/manager-review', async (req, res) => {
   const companyId = cid(req);
   // manager_id references employees(id), not users(id). A login with no
   // linked employee cannot be the manager of record, so nothing is written.
+  // HR / super admin with no employee record (superadmin@) may still review
+  // someone who has no reporting manager; manager_id is then left as it is.
   const managerId = await employeeOf(req, pool);
-  if (managerId == null) {
+  if (managerId == null && !isHRPlus(req)) {
     return res.status(400).json({
       error: 'Your login is not linked to an employee record, so it cannot submit a manager review.',
       code: 'NO_LINKED_EMPLOYEE',
@@ -532,21 +638,21 @@ router.post('/reviews/:id/manager-review', async (req, res) => {
     await client.query('BEGIN');
     const result = await client.query(
       `UPDATE performance_reviews
-       SET manager_id=$1, manager_rating=$2, manager_comments=$3,
+       SET manager_id=COALESCE($1, manager_id), manager_rating=$2, manager_comments=$3,
            kra_score=$4, behavioral_score=$5,
            final_rating=$6,
            promotion_recommendation=$7,
            salary_revision_percentage=$8,
            manager_submitted_at=NOW(),
-           status='manager_submitted', updated_at=NOW()
+           status='manager_submitted', returned_at=NULL, updated_at=NOW()
        WHERE id=$9${companyId ? ' AND company_id=$10' : ''} RETURNING *`,
       companyId
         ? [managerId, manager_rating, manager_comments, kra_score || null,
-           behavioral_score || null, final_rating, promotion_recommendation || false,
-           salary_revision_percentage || 0, req.params.id, companyId]
+           behavioral_score, final_rating, promotion_recommendation || false,
+           hike, req.params.id, companyId]
         : [managerId, manager_rating, manager_comments, kra_score || null,
-           behavioral_score || null, final_rating, promotion_recommendation || false,
-           salary_revision_percentage || 0, req.params.id]
+           behavioral_score, final_rating, promotion_recommendation || false,
+           hike, req.params.id]
     );
     if (!result.rows.length) {
       await client.query('ROLLBACK');
@@ -565,14 +671,50 @@ router.post('/reviews/:id/manager-review', async (req, res) => {
         });
       }
     }
-    // §278.3: keep the attendance & punctuality figures the manager saw.
-    const att = await reviewAttendance(rev).catch(() => null);
-    if (att) {
-      await client.query(`UPDATE performance_reviews SET attendance_score = $2, attendance_summary = $3::jsonb WHERE id = $1`,
-        [rev.id, att.score, JSON.stringify(att)]);
-      rev.attendance_score = att.score; rev.attendance_summary = att;
+    // §278.3 + 2026-11-25/26: keep the marks the manager saw — the system
+    // half, the manager's behaviour half, the total and the suggestion.
+    const saved = { ...card, manager_marks: bm.rows, manager_marks_total: bm.total, total_marks: totals.total, suggested_rating: totals.rating };
+    await client.query(
+      `UPDATE performance_reviews SET attendance_score = $2, attendance_summary = $3::jsonb,
+              system_rating = $4, scorecard = $5::jsonb, manager_marks = $6::jsonb,
+              manager_marks_total = $7, system_marks_total = $8, total_marks = $9 WHERE id = $1`,
+      [rev.id, card.attendance?.score ?? null, JSON.stringify(card.attendance), totals.rating, JSON.stringify(saved),
+       JSON.stringify(bm.rows), bm.total, card.system_marks, totals.total]);
+    Object.assign(rev, {
+      attendance_score: card.attendance?.score ?? null, attendance_summary: card.attendance, system_rating: totals.rating,
+      scorecard: saved, manager_marks: bm.rows, manager_marks_total: bm.total, system_marks_total: card.system_marks, total_marks: totals.total,
+    });
+    // The promotion recommendation follows the tick: filed (or updated while
+    // HR has not decided), or withdrawn when the tick is taken off.
+    if (promotion_recommendation) {
+      if (openPromo) {
+        if (openPromo.status !== 'approved') {
+          await client.query(
+            `UPDATE promotion_recommendations SET proposed_designation = COALESCE(NULLIF($2,''), proposed_designation),
+                    performance_rating = $3, justification = COALESCE(NULLIF($4,''), justification), updated_at = NOW()
+              WHERE id = $1`, [openPromo.id, proposedDesignation, rev.final_rating, manager_comments || '']);
+        }
+      } else {
+        await client.query(
+          `INSERT INTO promotion_recommendations
+             (company_id, employee_id, review_id, cycle_id, current_designation, proposed_designation,
+              current_grade, current_department, performance_rating, justification, submitted_by, status)
+           SELECT $1, e.id, $2, $3, e.designation, $4, e.grade, e.department, $5, $6, $7, 'submitted'
+             FROM employees e WHERE e.id = $8`,
+          [rev.company_id, rev.id, rev.review_cycle_id || null, proposedDesignation, rev.final_rating,
+           manager_comments || null, managerId ?? null, rev.employee_id]);
+      }
+    } else if (openPromo && openPromo.status !== 'approved') {
+      await client.query(`DELETE FROM promotion_recommendations WHERE id = $1 AND status IN ('draft','submitted')`, [openPromo.id]);
     }
     await client.query('COMMIT');
+    // Step 3: back to the super admin for the final decision.
+    const { rows: [emp] } = await pool.query(`SELECT name FROM employees WHERE id = $1`, [rev.employee_id]);
+    notifySuperAdmins(pool, rev.company_id, {
+      title: `Appraisal ready for approval: ${emp?.name || 'employee'}`,
+      message: `The manager has reviewed ${emp?.name || 'an employee'} for ${rev.review_period || 'this cycle'}: ${totals.total ?? '—'} / 100, rating ${Number(rev.final_rating)} / 5${hike ? `, suggested hike ${hike}%` : ''}. Decide the rating and the hike in Talent Decisions → Final Approval.`,
+      type: 'appraisal_final_approval', referenceId: rev.id, link: '/TalentDecisions',
+    }).catch(() => {});
     res.json(rev);
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
@@ -584,7 +726,7 @@ router.post('/reviews/:id/manager-review', async (req, res) => {
 
 /* ── HR/L2 finalize review ── */
 router.post('/reviews/:id/finalize', async (req, res) => {
-  if (!isHRPlus(req)) return forbidden(res);
+  if (!isSuperAdmin(req)) return forbidden(res, "The final approval of an appraisal is the super admin's");
   const { hr_comments } = req.body;
   const calibrated_rating = req.body.calibrated_rating === '' ? null : (req.body.calibrated_rating ?? null);
   // numeric(3,2): two decimals are kept, a third would be rounded by
@@ -594,6 +736,18 @@ router.post('/reviews/:id/finalize', async (req, res) => {
     if (problem) return res.status(400).json({ error: problem, code: 'INVALID_RATING', field: 'calibrated_rating' });
   }
   const companyId = cid(req);
+  // 2026-11-26: the super admin also decides the hike, after looking at the
+  // salary history; it goes to Finance as an approved increment. Blank = not
+  // decided here (older callers); 0 = no hike this year.
+  const hikeRaw = req.body.hike_pct;
+  const hikePct = hikeRaw === '' || hikeRaw == null ? null : Number(hikeRaw);
+  if (hikePct != null && (!Number.isFinite(hikePct) || hikePct < 0 || hikePct > 100 || Math.round(hikePct * 100) !== hikePct * 100)) {
+    return res.status(400).json({ error: 'Hike must be from 0 to 100 %, at most two decimals', code: 'INVALID_HIKE' });
+  }
+  const hikeFrom = req.body.hike_effective_date ? String(req.body.hike_effective_date).slice(0, 10) : null;
+  if (hikePct > 0 && !/^\d{4}-\d{2}-\d{2}$/.test(hikeFrom || '')) {
+    return res.status(400).json({ error: 'Give the date the hike applies from', code: 'HIKE_DATE_REQUIRED' });
+  }
   // hr_reviewer_id references employees(id), not users(id): store the
   // caller's linked employee, or NULL for a login with no employee record
   // (admin@). Who finalized is still in the audit log by users.id.
@@ -604,6 +758,20 @@ router.post('/reviews/:id/finalize', async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    const { rows: [cur] } = await client.query(
+      `SELECT status, employee_id FROM performance_reviews WHERE id = $1 AND deleted_at IS NULL${companyId ? ' AND company_id = $2' : ''} FOR UPDATE`,
+      companyId ? [req.params.id, companyId] : [req.params.id]);
+    if (!cur) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Review not found' }); }
+    if (cur.status !== 'manager_submitted') {
+      await client.query('ROLLBACK');
+      const msg = cur.status === 'completed' ? 'This review is already approved'
+        : 'The manager has not reviewed this yet. It can be approved once the manager review is in.';
+      return res.status(409).json({ error: msg, message: msg, code: 'NOT_MANAGER_REVIEWED' });
+    }
+    if (hrReviewerId != null && String(cur.employee_id) === String(hrReviewerId)) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'You cannot approve your own appraisal', code: 'SELF_APPROVAL' });
+    }
     const result = await client.query(
       `UPDATE performance_reviews
        SET calibrated_rating=$1, hr_comments=$2,
@@ -632,14 +800,197 @@ router.post('/reviews/:id/finalize', async (req, res) => {
         });
       }
     }
+
+    // The hike → an approved increment for Finance (Talent Decisions →
+    // Increment Planning → Push to Payroll, which raises the salary proposal).
+    let increment = null;
+    if (hikePct != null) {
+      await client.query(
+        `UPDATE performance_reviews SET approved_hike_pct = $2, hike_effective_date = $3::date WHERE id = $1`,
+        [rev.id, hikePct, hikePct > 0 ? hikeFrom : null]);
+      rev.approved_hike_pct = hikePct; rev.hike_effective_date = hikePct > 0 ? hikeFrom : null;
+      if (hikePct > 0) {
+        const cur = await currentAnnualCtc({ company_id: rev.company_id, employee_id: rev.employee_id, on_date: hikeFrom }).catch(() => null);   // on the pool: a failed CTC lookup must not abort this transaction
+        const base = cur?.annual_ctc ?? null;
+        const newCtc = base != null ? Math.round(base * (1 + hikePct / 100)) : null;
+        const why = `Appraisal ${rev.review_period || ''}: ${rev.total_marks != null ? `${Number(rev.total_marks)} / 100, ` : ''}`
+          + `rating ${Number(rev.calibrated_rating ?? rev.final_rating)} / 5`
+          + (Number(rev.salary_revision_percentage) > 0 ? `; manager suggested ${Number(rev.salary_revision_percentage)}%` : '')
+          + (hr_comments ? `. ${hr_comments}` : '');
+        const { rows: [inc] } = await client.query(
+          `INSERT INTO increment_recommendations
+             (company_id, employee_id, review_id, cycle_id, current_ctc, current_annual_ctc,
+              recommended_increment_pct, recommended_new_ctc, final_increment_pct, final_new_ctc, new_annual_ctc,
+              effective_date, justification, submitted_by, approved_by, approved_at, status)
+           VALUES ($1,$2,$3,$4,$5,$5,$6,$7,$6,$7,$7,$8::date,$9,$10,$11,NOW(),'approved')
+           ON CONFLICT (employee_id, cycle_id) DO UPDATE SET
+             review_id = EXCLUDED.review_id, current_ctc = EXCLUDED.current_ctc, current_annual_ctc = EXCLUDED.current_annual_ctc,
+             recommended_increment_pct = EXCLUDED.recommended_increment_pct, recommended_new_ctc = EXCLUDED.recommended_new_ctc,
+             final_increment_pct = EXCLUDED.final_increment_pct, final_new_ctc = EXCLUDED.final_new_ctc,
+             new_annual_ctc = EXCLUDED.new_annual_ctc, effective_date = EXCLUDED.effective_date,
+             justification = EXCLUDED.justification, approved_by = EXCLUDED.approved_by, approved_at = NOW(),
+             status = 'approved', rejection_reason = NULL, updated_at = NOW()
+           WHERE increment_recommendations.proposal_id IS NULL AND NOT increment_recommendations.payroll_synced
+           RETURNING *`,
+          [rev.company_id, rev.employee_id, rev.id, rev.review_cycle_id ?? null, base, hikePct, newCtc, hikeFrom,
+           why.trim(), rev.manager_id ?? null, hrReviewerId]);
+        if (!inc) {
+          await client.query('ROLLBACK');
+          return res.status(409).json({
+            error: 'Finance has already pushed this employee\'s increment for this cycle to payroll, so the hike cannot be changed here.',
+            code: 'INCREMENT_ALREADY_PUSHED',
+          });
+        }
+        await client.query(`UPDATE performance_reviews SET increment_id = $2 WHERE id = $1`, [rev.id, inc.id]);
+        rev.increment_id = inc.id;
+        increment = inc;
+      } else {
+        // No hike: an increment not yet pushed for this cycle is withdrawn.
+        await client.query(
+          `UPDATE increment_recommendations SET status = 'rejected', rejection_reason = 'No hike at final approval',
+                  approved_by = $3, approved_at = NOW(), updated_at = NOW()
+            WHERE employee_id = $1 AND cycle_id IS NOT DISTINCT FROM $2 AND proposal_id IS NULL AND NOT payroll_synced`,
+          [rev.employee_id, rev.review_cycle_id ?? null, hrReviewerId]);
+      }
+    }
     await client.query('COMMIT');
     logAudit({ userId: uid(req), module: 'Performance', recordId: req.params.id, recordType: 'review', action: 'finalize', newData: rev, req });
-    res.json(rev);
+    // The salary proposal is raised here, from the super admin's decision, so
+    // Finance only has to approve it (owner, 2026-11-26: "finance team only
+    // can handle"). Maker = the super admin, checker = Finance. If it cannot be
+    // raised (no CTC mode, no salary on record, a revision already on that
+    // date…) the increment stays approved and the reason is returned; it can
+    // be prepared later from Payroll → Salary Structure.
+    let proposalId = null; let proposalError = null;
+    if (increment) {
+      logAudit({ userId: uid(req), module: 'Performance', recordId: increment.id, recordType: 'increment_recommendation', action: 'approve', newData: increment, req });
+      try {
+        if (!(await isCtcModeOn(rev.company_id))) throw new Error('CTC mode is off in Payroll settings, so the salary proposal has to be prepared in Salary Structure');
+        const newCtc = Number(increment.final_new_ctc);
+        if (!(newCtc > 0)) throw new Error('There is no current CTC on record to apply the hike to');
+        const { rows: [inForce] } = await pool.query(
+          `SELECT structure_id FROM employee_salary_assignments WHERE employee_id = $1 AND effective_from <= $2::date
+            ORDER BY effective_from DESC, created_at DESC LIMIT 1`, [rev.employee_id, hikeFrom]);
+        const r = await createProposal({ company_id: rev.company_id, employee_id: rev.employee_id, structure_id: inForce?.structure_id ?? null,
+          effective_from: hikeFrom, annual_ctc: newCtc, source_type: 'increment', source_id: increment.id, userId: uid(req), req });
+        proposalId = r.proposal.id;
+        await pool.query(`UPDATE increment_recommendations SET proposal_id = $2, new_annual_ctc = $3, updated_at = NOW() WHERE id = $1`,
+          [increment.id, proposalId, newCtc]);
+      } catch (e) { proposalError = e.message; }
+      const { rows: [emp] } = await pool.query(`SELECT name, office_id FROM employees WHERE id = $1`, [rev.employee_id]);
+      const amt = increment.final_new_ctc != null && increment.current_annual_ctc != null
+        ? ` (₹${Math.round(increment.final_new_ctc - increment.current_annual_ctc).toLocaleString('en-IN')} a year)` : '';
+      notifyFinanceTeam(pool, rev.company_id, {
+        title: `Increment to approve: ${emp?.name || 'employee'} — ${hikePct}%`,
+        message: `The super admin approved a ${hikePct}% hike${amt} for ${emp?.name || 'an employee'}${emp?.office_id ? ` (${emp.office_id})` : ''} from ${hikeFrom}. `
+          + (proposalId ? 'Approve the salary proposal in Payroll → Salary Structure.'
+            : `The salary proposal could not be prepared automatically (${proposalError}); it is listed under Appraisal hikes in Payroll → Salary Structure.`),
+        type: 'increment_for_finance', referenceId: increment.id, link: '/SalaryStructure',
+      }).catch(() => {});
+    }
+    // Step 4: the employee is told (Settings → notify employee on rating publish).
+    if ((await performanceSettings(rev.company_id)).notify_rating_published !== false) {
+      notifyEmployee(pool, rev.employee_id, {
+        title: `Your ${rev.review_period ? rev.review_period + ' ' : ''}appraisal is complete`,
+        message: 'Your performance review has been approved. See it in Performance → My Reviews.',
+        type: 'appraisal_completed', referenceId: rev.id, link: '/PerformanceReviews',
+      }).catch(() => {});
+    }
+    res.json({ ...rev, proposal_id: proposalId, proposal_error: proposalError });
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
     res.status(500).json({ error: err.message });
   } finally {
     client.release();
+  }
+});
+
+/* ── Super admin sends a manager review back (with a reason) ── */
+router.post('/reviews/:id/return', async (req, res) => {
+  if (!isSuperAdmin(req)) return forbidden(res, 'Only the super admin sends an appraisal back');
+  const note = String(req.body?.note || '').trim();
+  if (!note) return res.status(400).json({ error: 'Say what the manager should look at again', code: 'NOTE_REQUIRED' });
+  const companyId = cid(req);
+  try {
+    const { rows: [rev] } = await pool.query(
+      `UPDATE performance_reviews SET status = 'self_submitted', returned_at = NOW(), return_note = $2, updated_at = NOW()
+        WHERE id = $1 AND deleted_at IS NULL AND status = 'manager_submitted' AND ($3::int IS NULL OR company_id = $3)
+        RETURNING *`, [req.params.id, note, companyId]);
+    if (!rev) return res.status(409).json({ error: 'Only a review the manager has submitted can be sent back', code: 'NOT_MANAGER_REVIEWED' });
+    logAudit({ userId: uid(req), module: 'Performance', recordId: rev.id, recordType: 'review', action: 'return_to_manager', newData: { note }, req });
+    const { rows: [e] } = await pool.query(`SELECT name, reporting_manager_id FROM employees WHERE id = $1`, [rev.employee_id]);
+    const told = await notifyEmployee(pool, rev.manager_id ?? e?.reporting_manager_id, {
+      title: `Appraisal sent back: ${e?.name || 'employee'}`,
+      message: `The super admin sent your review of ${e?.name || 'this employee'} back: ${note}`,
+      type: 'appraisal_returned', referenceId: rev.id, link: '/PerformanceReviews',
+    }).catch(() => 0);
+    res.json({ ...rev, manager_notified: told > 0 });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/* ── Final Approval queue: every review of a cycle, with where it stands.
+ * HR and admins may look; only the super admin approves or sends back. */
+router.get('/approval-queue', async (req, res) => {
+  if (!isHRPlus(req)) return forbidden(res);
+  try {
+    const companyId = cid(req);
+    const cycleId = req.query.cycle_id ? Number(req.query.cycle_id) : null;
+    const { rows } = await pool.query(
+      `SELECT pr.id, pr.employee_id, pr.manager_id, pr.status, pr.review_period, pr.review_cycle_id,
+              pr.self_rating, pr.manager_rating, pr.final_rating, pr.calibrated_rating, pr.system_rating,
+              pr.kra_score, pr.behavioral_score, pr.promotion_recommendation, pr.salary_revision_percentage,
+              pr.achievements, pr.challenges, pr.learnings, pr.next_goals, pr.self_comments,
+              pr.manager_comments, pr.hr_comments, pr.return_note, pr.returned_at,
+              pr.self_submitted_at, pr.manager_submitted_at, pr.hr_submitted_at,
+              pr.manager_marks, pr.manager_marks_total, pr.system_marks_total, pr.total_marks, pr.scorecard,
+              pr.approved_hike_pct, pr.hike_effective_date::text AS hike_effective_date, pr.increment_id,
+              rc.end_date::text AS cycle_end_date,
+              ir.status AS increment_status, ir.proposal_id AS increment_proposal_id, ir.payroll_synced AS increment_synced,
+              e.name AS employee_name, e.office_id, e.designation, e.department,
+              m.name AS manager_name, rc.name AS cycle_name
+         FROM performance_reviews pr
+         JOIN employees e ON e.id = pr.employee_id
+         LEFT JOIN employees m ON m.id = COALESCE(pr.manager_id, e.reporting_manager_id)
+         LEFT JOIN review_cycles rc ON rc.id = pr.review_cycle_id
+         LEFT JOIN increment_recommendations ir ON ir.id = pr.increment_id
+        WHERE pr.deleted_at IS NULL AND ($1::int IS NULL OR pr.company_id = $1)
+          AND ($2::int IS NULL OR pr.review_cycle_id = $2)
+        ORDER BY CASE pr.status WHEN 'manager_submitted' THEN 0 WHEN 'self_submitted' THEN 1 WHEN 'completed' THEN 3 ELSE 2 END,
+                 e.name`, [companyId, cycleId]);
+    res.json({ rows, can_decide: isSuperAdmin(req) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/* ── Salary history for the hike decision (super admin; HR and Finance may look) ──
+ * Every salary revision with its annual CTC and the change from the one
+ * before, past increments (% and amount), the manager's suggestion and the
+ * increment band for the rating. */
+router.get('/reviews/:id/salary-history', async (req, res) => {
+  const may = isSuperAdmin(req) || (await can(req, 'performance', 'approve')) || (await can(req, 'payroll', 'approve'));
+  if (!may) return forbidden(res, 'Salary history is for the super admin, HR and Finance');
+  try {
+    const review = await performanceRepository.findReviewById(req.params.id, cid(req));
+    if (!review) return res.status(404).json({ error: 'Review not found' });
+    res.json(await salaryHistoryFor(pool, review));
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/* ── Default marks for a review: attendance, leave, goals, tasks ── */
+router.get('/reviews/:id/scorecard', async (req, res) => {
+  try {
+    const review = await performanceRepository.findReviewById(req.params.id, cid(req));
+    if (!review) return res.status(404).json({ error: 'Review not found' });
+    const denied = await assertCanViewEmployee(pool, req, review.employee_id);
+    if (denied) return res.status(denied.status).json(denied.body);
+    res.json(await scorecardFor(review));
+  } catch (error) {
+    res.status(500).json({ error: error.message });
   }
 });
 
@@ -653,6 +1004,18 @@ router.get('/goals', async (req, res) => {
     // person's goals, for the person, their manager or HR. Linked employee id,
     // never the login id.
     const me = await employeeOf(req, pool);
+    // team=1: every goal of the caller's direct reports (HR: everyone), one list.
+    if (req.query.team === '1' || req.query.team === 'true') {
+      delete filters.team;
+      if (!isHRPlus(req)) {
+        if (me == null) return res.json([]);
+        const { rows } = await pool.query(
+          'SELECT id FROM employees WHERE reporting_manager_id = $1 AND deleted_at IS NULL AND id <> $1', [me]);
+        if (!rows.length) return res.json([]);
+        filters.employee_ids = rows.map(r => r.id);
+      }
+      return res.json(await performanceRepository.findGoals(filters));
+    }
     if (req.query.employee_id != null && req.query.employee_id !== '') {
       const target = Number(req.query.employee_id);
       const allowed = (me != null && String(target) === String(me)) || await managesEmployee(req, target);
@@ -680,6 +1043,27 @@ router.post('/goals', async (req, res) => {
       return forbidden(res, "Goals are set by the employee's manager");
     }
     body.employee_id = target;
+    // From a KRA template: it must be one of this company's active templates.
+    if (body.kra_definition_id != null && body.kra_definition_id !== '') {
+      const { rows: [k] } = await pool.query(
+        `SELECT id FROM kra_definitions WHERE id = $1 AND is_active AND ($2::int IS NULL OR company_id = $2)`,
+        [Number(body.kra_definition_id), body.company_id]);
+      if (!k) return res.status(400).json({ error: 'That KRA template does not exist', code: 'KRA_NOT_FOUND' });
+      body.kra_definition_id = k.id;
+    } else {
+      body.kra_definition_id = null;
+    }
+    // A goal belongs to a review cycle: the one its due date falls in, else
+    // the active one — so the appraisal counts it.
+    if (!body.cycle_id) {
+      const { rows: [c] } = await pool.query(
+        `SELECT id FROM review_cycles
+          WHERE ($1::int IS NULL OR company_id = $1) AND status IN ('active','draft')
+          ORDER BY ($2::date IS NOT NULL AND $2::date BETWEEN start_date AND end_date) DESC,
+                   (status = 'active') DESC, start_date DESC NULLS LAST
+          LIMIT 1`, [body.company_id, body.due_date || null]);
+      body.cycle_id = c?.id ?? null;
+    }
     const goal = await performanceRepository.createGoal(body);
     res.status(201).json(goal);
   } catch (error) {
@@ -695,7 +1079,7 @@ router.get('/my-team', async (req, res) => {
     const hr = isHRPlus(req);
     if (!hr && me == null) return res.json([]);
     const { rows } = await pool.query(
-      `SELECT id, name, designation, department FROM employees
+      `SELECT id, name, designation, department, grade, office_id FROM employees
         WHERE deleted_at IS NULL AND ($1::int IS NULL OR company_id = $1)
           AND ($2::boolean OR reporting_manager_id = $3)
           AND ($3::int IS NULL OR id <> $3 OR $2::boolean)
@@ -877,7 +1261,7 @@ const perfFilters = (req) => ({
 });
 
 router.get('/analytics/top-performers', async (req, res) => {
-  if (!isManagerPlus(req)) return forbidden(res);
+  if (!isHRPlus(req)) return forbidden(res);   // company-wide: HR + admins (2026-11-26); managers see their team in Team Performance
   try {
     const performers = await performanceRepository.getTopPerformers(req.query.limit || 10, cid(req), perfFilters(req));
     res.json(performers);
@@ -887,7 +1271,7 @@ router.get('/analytics/top-performers', async (req, res) => {
 });
 
 router.get('/analytics/department-performance', async (req, res) => {
-  if (!isManagerPlus(req)) return forbidden(res);
+  if (!isHRPlus(req)) return forbidden(res);   // company-wide: HR + admins (2026-11-26); managers see their team in Team Performance
   try {
     const data = await performanceRepository.getDepartmentPerformance(cid(req), perfFilters(req));
     res.json(data);
@@ -897,7 +1281,7 @@ router.get('/analytics/department-performance', async (req, res) => {
 });
 
 router.get('/analytics/goal-completion', async (req, res) => {
-  if (!isManagerPlus(req)) return forbidden(res);
+  if (!isHRPlus(req)) return forbidden(res);   // company-wide: HR + admins (2026-11-26); managers see their team in Team Performance
   try {
     const data = await performanceRepository.getGoalCompletionRate(cid(req), perfFilters(req));
     res.json(data);
@@ -908,7 +1292,7 @@ router.get('/analytics/goal-completion', async (req, res) => {
 
 /* ── Rating distribution (bell curve data) ── */
 router.get('/analytics/rating-distribution', async (req, res) => {
-  if (!isManagerPlus(req)) return forbidden(res);
+  if (!isHRPlus(req)) return forbidden(res);   // company-wide: HR + admins (2026-11-26); managers see their team in Team Performance
   try {
     const companyId = cid(req);
     const { cycle_id, department } = req.query;
@@ -938,7 +1322,7 @@ router.get('/analytics/rating-distribution', async (req, res) => {
 
 /* ── Dashboard summary (HR) ── */
 router.get('/analytics/dashboard', async (req, res) => {
-  if (!isManagerPlus(req)) return forbidden(res);
+  if (!isHRPlus(req)) return forbidden(res);   // company-wide: HR + admins (2026-11-26); managers see their team in Team Performance
   try {
     const companyId = cid(req);
     // Dashboard filter bar: ?cycle_id / ?department. Reviews are organised by
@@ -976,7 +1360,7 @@ router.get('/analytics/dashboard', async (req, res) => {
         SELECT
           COUNT(*) FILTER (WHERE status='completed')::int AS completed,
           COUNT(*) FILTER (WHERE status='self_submitted' OR status='manager_submitted')::int AS in_progress,
-          COUNT(*) FILTER (WHERE status='draft')::int AS not_started,
+          COUNT(*) FILTER (WHERE status IN ('self_review_pending','pending','draft'))::int AS not_started,
           COUNT(*)::int AS total,
           ROUND(AVG(COALESCE(calibrated_rating, final_rating)),2) AS avg_rating
         FROM performance_reviews
@@ -992,10 +1376,11 @@ router.get('/analytics/dashboard', async (req, res) => {
         ${goal.sql}`, goal.params),
       performanceRepository.getTopPerformers(5, companyId),
       pool.query(`
-        SELECT COUNT(*)::int AS pending_self,
-               COUNT(*) FILTER (WHERE status='self_submitted')::int AS pending_manager
+        SELECT COUNT(*) FILTER (WHERE status IN ('self_review_pending','pending','draft'))::int AS pending_self,
+               COUNT(*) FILTER (WHERE status='self_submitted')::int AS pending_manager,
+               COUNT(*) FILTER (WHERE status='manager_submitted')::int AS pending_final
         FROM performance_reviews
-        ${pend.sql} AND status IN ('draft','self_submitted')`, pend.params),
+        ${pend.sql} AND status IN ('self_review_pending','pending','draft','self_submitted','manager_submitted')`, pend.params),
     ]);
 
     res.json({

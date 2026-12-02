@@ -14,19 +14,19 @@ const performanceRepository = {
     const {
       employee_id, review_period, goal_title, goal_description,
       target_value, weightage, priority, category, due_date,
-      unit, goal_type, parent_goal_id, department_id, cycle_id, company_id,
+      unit, goal_type, parent_goal_id, department_id, cycle_id, company_id, kra_definition_id,
     } = data;
     const result = await pool.query(
       `INSERT INTO performance_goals
          (employee_id, review_period, goal_title, goal_description, target_value,
           weightage, priority, category, due_date, unit, goal_type,
-          parent_goal_id, department_id, cycle_id, company_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+          parent_goal_id, department_id, cycle_id, company_id, kra_definition_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
        RETURNING *`,
       [employee_id, review_period, goal_title, goal_description,
        target_value, weightage, priority || 'Medium', category || null,
        due_date || null, unit || null, goal_type || 'individual',
-       parent_goal_id || null, department_id || null, cycle_id || null, company_id]
+       parent_goal_id || null, department_id || null, cycle_id || null, company_id, kra_definition_id || null]
     );
     return result.rows[0];
   },
@@ -36,11 +36,13 @@ const performanceRepository = {
     let where = 'WHERE pg.deleted_at IS NULL';
     where += cidWhere(filters.company_id, params, 'pg');
     if (filters.employee_id)   { params.push(filters.employee_id);   where += ` AND pg.employee_id=$${params.length}`; }
+    // A manager's whole team at once (Goals & KPIs "Whole team", 2026-11-26).
+    if (Array.isArray(filters.employee_ids)) { params.push(filters.employee_ids); where += ` AND pg.employee_id = ANY($${params.length}::int[])`; }
     if (filters.review_period) { params.push(filters.review_period); where += ` AND pg.review_period=$${params.length}`; }
     if (filters.goal_type)     { params.push(filters.goal_type);     where += ` AND pg.goal_type=$${params.length}`; }
     if (filters.department_id) { params.push(filters.department_id); where += ` AND pg.department_id=$${params.length}`; }
     const result = await pool.query(
-      `SELECT pg.*, e.name AS employee_name
+      `SELECT pg.*, e.name AS employee_name, e.office_id AS employee_code, e.department AS employee_department
        FROM performance_goals pg
        JOIN employees e ON pg.employee_id = e.id
        ${where}
@@ -58,6 +60,8 @@ const performanceRepository = {
       'goal_title','goal_description','target_value','achieved_value',
       'weightage','priority','category','due_date','unit','status',
       'progress_pct','goal_type','parent_goal_id',
+      // Was missing, so a changed Review Period never saved (2026-11-26).
+      'review_period',
     ];
     for (const key of allowed) {
       if (data[key] !== undefined) {
@@ -83,8 +87,8 @@ const performanceRepository = {
     } = data;
     const result = await pool.query(
       `INSERT INTO performance_reviews
-         (employee_id, review_period, review_type, manager_id, review_cycle_id, company_id)
-       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+         (employee_id, review_period, review_type, manager_id, review_cycle_id, company_id, status)
+       VALUES ($1,$2,$3,$4,$5,$6,'self_review_pending') RETURNING *`,
       [employee_id, review_period, review_type || 'annual',
        manager_id || null, review_cycle_id || null, company_id]
     );

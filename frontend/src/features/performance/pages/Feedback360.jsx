@@ -5,7 +5,9 @@ import {
 } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
 import api from '@/services/api/client';
-import { PageHero, PageShell } from '@/components/pulse-ui';
+import { PageHero, PageShell, RecordDialog, rowOpen } from '@/components/pulse-ui';
+import ConfirmDialog from '@/components/core/ConfirmDialog';
+import ListFilters, { matchesSearch, optionsFrom, fmtDate, apiError, humanize } from '../components/ListFilters';
 
 const STATUS_COLOR = {
   pending:   { bg: '#7c5cf018', text: '#7c5cf0' },
@@ -22,6 +24,18 @@ const inp = { background: 'var(--color-background)', border: '1px solid var(--co
  */
 function RequestFeedback({ people, me, hr, onDone, onError }) {
   const mine = people.filter(p => hr || String(p.reporting_manager_id) === String(me));
+  // Which appraisal it feeds (2026-11-26): defaults to the active cycle, so it
+  // shows in that review's 360° summary.
+  const [cycles, setCycles] = useState([]);
+  const [cycleId, setCycleId] = useState('');
+  useEffect(() => {
+    api.get('/performance/cycles').then(r => {
+      const list = (Array.isArray(r.data) ? r.data : []).filter(c => !['closed', 'completed'].includes(c.status));
+      setCycles(list);
+      const act = list.find(c => c.status === 'active');
+      if (act) setCycleId(String(act.id));
+    }).catch(() => setCycles([]));
+  }, []);
   const [about, setAbout] = useState('');
   const [from, setFrom] = useState('');
   const [anon, setAnon] = useState(false);
@@ -39,7 +53,7 @@ function RequestFeedback({ people, me, hr, onDone, onError }) {
     if (!about || !from) { onError('Choose who the feedback is about and who should give it'); return; }
     setSaving(true);
     try {
-      await api.post('/performance/feedback', { employee_id: Number(about), feedback_provider_id: Number(from), relationship, is_anonymous: anon, due_date: due || null });
+      await api.post('/performance/feedback', { employee_id: Number(about), feedback_provider_id: Number(from), relationship, is_anonymous: anon, due_date: due || null, cycle_id: cycleId ? Number(cycleId) : null });
       onDone(`Asked ${fromP?.name} for feedback on ${aboutP?.name}`);
       setFrom(''); setAnon(false);
     } catch (e) { onError(e?.response?.data?.error || 'Could not send the request'); }
@@ -59,6 +73,12 @@ function RequestFeedback({ people, me, hr, onDone, onError }) {
           <select style={inp} value={from} onChange={e => setFrom(e.target.value)} aria-label="Feedback from">
             <option value="">Who should give it…</option>
             {people.map(p => <option key={p.id} value={p.id}>{String(p.id) === String(about) ? `${p.name} (self-review)` : p.name}</option>)}
+          </select>
+        </label>
+        <label style={{ fontSize: 12, fontWeight: 600 }}>For the appraisal
+          <select style={inp} value={cycleId} onChange={e => setCycleId(e.target.value)} aria-label="Review cycle">
+            <option value="">Not linked to a cycle</option>
+            {cycles.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
           </select>
         </label>
         <label style={{ fontSize: 12, fontWeight: 600 }}>Due by
@@ -83,7 +103,7 @@ export default function Feedback360() {
   // set, so gating on it alone hid these controls from anyone holding manager/hr
   // as a secondary role. See AuthContext.
   const { hasAnyRole, user } = useAuth();
-  const isHR  = hasAnyRole('hr', 'super_admin', 'admin');
+  const isHR  = hasAnyRole('hr', 'hr_manager', 'super_admin', 'admin');
 
   const [tab, setTab]               = useState('to_review');
   const [requests, setRequests]     = useState([]);
@@ -101,18 +121,33 @@ export default function Feedback360() {
     api.get('/performance/feedback/people').then(r => setPeople(Array.isArray(r.data) ? r.data : [])).catch(() => setPeople([]));
   }, []);
   const canRequest = people.length > 0;
+  // Filters (2026-11-26) and the cancel confirmation for Team Requests.
+  const [q, setQ] = useState('');
+  const [fStatus, setFStatus] = useState('');
+  const [fRel, setFRel] = useState('');
+  const [pendingCancel, setPendingCancel] = useState(null);
+  const [openFb, setOpenFb] = useState(null);
+  const shown = requests.filter(r => matchesSearch(q, r.employee_name, r.provider_name, r.department, r.feedback_text)
+    && (!fStatus || r.status === fStatus) && (!fRel || r.relationship === fRel));
 
   async function load() {
     setLoading(true);
     try {
-      const as = tab === 'to_review' ? 'reviewer' : 'reviewee';
+      const as = tab === 'to_review' ? 'reviewer' : tab === 'team' ? 'team' : 'reviewee';
       const res = await api.get(`/performance/feedback?as=${as}`);
       setRequests(res.data || []);
-    } catch (e) { setError(e.message); }
+    } catch (e) { setError(apiError(e)); }
     finally { setLoading(false); }
   }
 
-  useEffect(() => { load(); }, [tab]);
+  useEffect(() => { setQ(''); setFStatus(''); setFRel(''); load(); }, [tab]);
+
+  async function cancelRequest() {
+    const id = pendingCancel;
+    setPendingCancel(null);
+    try { await api.delete(`/performance/feedback/${id}`); setNotice('Request cancelled'); load(); }
+    catch (e) { setError(apiError(e, 'Could not cancel the request')); }
+  }
 
   async function submitFeedback(id) {
     const f = feedback[id] || {};
@@ -127,13 +162,13 @@ export default function Feedback360() {
       });
       setShowSubmit(null);
       load();
-    } catch (e) { setError(e.message); }
+    } catch (e) { setError(apiError(e)); }
     finally { setSubmitting(null); }
   }
 
   async function decline(id) {
     try { await api.patch(`/performance/feedback/${id}/decline`); load(); }
-    catch (e) { setError(e.message); }
+    catch (e) { setError(apiError(e)); }
   }
 
   const setF = (id, key, val) => setFeedback(f => ({ ...f, [id]: { ...(f[id] || {}), [key]: val } }));
@@ -156,6 +191,8 @@ export default function Feedback360() {
         {[
           { key: 'to_review',  label: 'Feedback to Give' },
           { key: 'about_me',   label: 'Feedback About Me' },
+          // Requests about the people who report to me (HR: everyone) — where each stands.
+          ...(canRequest ? [{ key: 'team', label: isHR ? 'All Requests' : 'My Team Requests' }] : []),
         ].map(t => (
           <button key={t.key} onClick={() => setTab(t.key)} style={{
             padding: '8px 20px', border: 'none', background: 'none', cursor: 'pointer', fontSize: 13,
@@ -192,37 +229,64 @@ export default function Feedback360() {
         </div>
       )}
 
+      <ConfirmDialog
+        open={pendingCancel != null}
+        title="Cancel feedback request"
+        message="Cancel this pending request? The person will no longer see it under Feedback to Give."
+        confirmLabel="Cancel request"
+        variant="warning"
+        onConfirm={cancelRequest}
+        onCancel={() => setPendingCancel(null)}
+      />
+
+      {!loading && requests.length > 0 && (
+        <ListFilters search={q} onSearch={setQ} placeholder={tab === 'about_me' ? 'Search giver or text…' : 'Search person…'} noun="request"
+          selects={[
+            { key: 'status', label: 'Status', value: fStatus, onChange: setFStatus, allLabel: 'All statuses', options: optionsFrom(requests, r => r.status, humanize) },
+            { key: 'rel', label: 'Relationship', value: fRel, onChange: setFRel, allLabel: 'All relationships', options: optionsFrom(requests, r => r.relationship, humanize) },
+          ]}
+          shown={shown.length} total={requests.length} onClear={() => { setQ(''); setFStatus(''); setFRel(''); }} />
+      )}
+
       {loading ? (
         <div style={{ textAlign: 'center', padding: 48, color: 'var(--color-text-secondary)' }}><RefreshCw size={18} style={{ animation: 'spin 1s linear infinite' }} /></div>
       ) : requests.length === 0 ? (
         <div style={{ textAlign: 'center', padding: 48, background: 'var(--color-background-secondary)', borderRadius: 12, border: '0.5px solid var(--color-border-tertiary)', color: 'var(--color-text-secondary)' }}>
           <CheckCircle size={36} style={{ marginBottom: 12, color: 'var(--color-text-tertiary)' }} />
-          <p style={{ margin: 0, fontWeight: 500 }}>{tab === 'to_review' ? 'No pending feedback requests' : 'No feedback received yet'}</p>
+          <p style={{ margin: 0, fontWeight: 500 }}>{tab === 'to_review' ? 'No pending feedback requests' : tab === 'team' ? 'No feedback has been requested yet — use Request feedback' : 'No feedback received yet'}</p>
         </div>
+      ) : shown.length === 0 ? (
+        <p style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-secondary)', fontSize: 13 }}>No request matches these filters.</p>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          {requests.map(r => {
+          {shown.map(r => {
             const sc = STATUS_COLOR[r.status] || STATUS_COLOR.pending;
             const isOpen = showSubmit === r.id;
             return (
               <div key={r.id} style={{ background: 'var(--color-background-secondary)', border: '0.5px solid var(--color-border-tertiary)', borderRadius: 12, overflow: 'hidden' }}>
-                <div style={{ padding: '16px 20px', display: 'flex', alignItems: 'center', gap: 16 }}>
+                <div {...rowOpen(() => setOpenFb(r), { padding: '16px 20px', display: 'flex', alignItems: 'center', gap: 16 })}>
                   <div style={{ width: 36, height: 36, borderRadius: '50%', background: '#3b82f618', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                     <User size={16} style={{ color: '#3b82f6' }} />
                   </div>
                   <div style={{ flex: 1 }}>
                     <p style={{ margin: '0 0 2px', fontWeight: 600, fontSize: 14 }}>
-                      {tab === 'to_review' ? r.employee_name : (r.provider_name || 'Anonymous')}
+                      {tab === 'to_review' ? r.employee_name
+                        : tab === 'team' ? <>{r.employee_name} <span style={{ fontWeight: 400, color: 'var(--color-text-secondary)' }}>← from {r.provider_name || '—'}{r.is_anonymous ? ' (anonymous to them)' : ''}</span></>
+                        : (r.provider_name || 'Anonymous')}
                     </p>
-                    <div style={{ display: 'flex', gap: 12, fontSize: 12, color: 'var(--color-text-secondary)' }}>
-                      <span>Relationship: {r.relationship}</span>
-                      {r.due_date && <span>Due: {r.due_date?.slice(0, 10)}</span>}
+                    <div style={{ display: 'flex', gap: 12, fontSize: 12, color: 'var(--color-text-secondary)', flexWrap: 'wrap' }}>
+                      <span>Relationship: {humanize(r.relationship)}</span>
+                      {r.due_date && <span style={r.status === 'pending' && String(r.due_date).slice(0, 10) < new Date().toLocaleDateString('en-CA') ? { color: '#dc2626', fontWeight: 600 } : undefined}>Due: {fmtDate(r.due_date)}</span>}
+                      {r.submitted_at && <span>Given: {fmtDate(r.submitted_at)}</span>}
                       {r.overall_score && <span>Score: <strong>{r.overall_score}/5</strong></span>}
                     </div>
                   </div>
                   <span style={{ background: sc.bg, color: sc.text, padding: '2px 10px', borderRadius: 20, fontSize: 11, fontWeight: 600 }}>
-                    {r.status}
+                    {humanize(r.status)}
                   </span>
+                  {tab === 'team' && r.status === 'pending' && (
+                    <button onClick={() => setPendingCancel(r.id)} style={{ padding: '6px 14px', background: '#ef444418', color: '#ef4444', border: 'none', borderRadius: 6, cursor: 'pointer', fontSize: 12 }}>Cancel</button>
+                  )}
                   {tab === 'to_review' && r.status === 'pending' && (
                     <div style={{ display: 'flex', gap: 8 }}>
                       <button onClick={() => setShowSubmit(isOpen ? null : r.id)} style={{
@@ -302,6 +366,21 @@ export default function Feedback360() {
           })}
         </div>
       )}
+      {openFb && <RecordDialog title="360° feedback" onClose={() => setOpenFb(null)}
+        subtitle={humanize(openFb.status)}
+        fields={[
+          ['About', openFb.employee_name],
+          // Same rule as the list: who gave it is shown only where the list shows it.
+          ['From', tab === 'to_review' ? null : tab === 'team' ? `${openFb.provider_name || '—'}${openFb.is_anonymous ? ' (anonymous to them)' : ''}` : (openFb.provider_name || 'Anonymous')],
+          ['Relationship', humanize(openFb.relationship)],
+          ['Cycle', openFb.cycle_name],
+          ['Due', openFb.due_date],
+          ['Given', openFb.submitted_at],
+          ['Score', openFb.overall_score ? `${openFb.overall_score} / 5` : null],
+          ['Feedback', openFb.feedback_text],
+          ['Strengths', openFb.strengths],
+          ['To improve', openFb.improvements],
+        ]} />}
     </PageShell>
   );
 }

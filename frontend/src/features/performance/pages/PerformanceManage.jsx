@@ -1,5 +1,5 @@
 import { lazy } from 'react';
-import { CalendarRange as IcCalendarRange, ClipboardList as IcClipboardList, Goal as IcGoal, Target as IcTarget, Users as IcUsers } from 'lucide-react';
+import { CalendarRange as IcCalendarRange, ClipboardList as IcClipboardList, Target as IcTarget, Users as IcUsers } from 'lucide-react';
 import { TabHub } from '@/components/pulse-ui';
 
 /**
@@ -14,13 +14,12 @@ import { TabHub } from '@/components/pulse-ui';
 const TeamPerformance = lazy(() => import('./TeamPerformance'));
 const ReviewCycleManager = lazy(() => import('./ReviewCycleManager'));
 const KRAManagement = lazy(() => import('./KRAManagement'));
-const OKRManagement = lazy(() => import('./OKRManagement'));
 
 export const TABS = [
   { id: 'team', label: 'Team Performance', icon: IcUsers, page: 'TeamPerformance', Component: TeamPerformance },
   { id: 'cycles', label: 'Review Cycles', icon: IcCalendarRange, page: 'ReviewCycleManager', Component: ReviewCycleManager },
-  { id: 'kra', label: 'KRA Management', icon: IcTarget, page: 'KRAManagement', Component: KRAManagement },
-  { id: 'okr', label: 'OKR Management', icon: IcGoal, page: 'OKRManagement', Component: OKRManagement },
+  // KRA = role templates a manager adds to someone's goals; OKRs retired (2026-11-25).
+  { id: 'kra', label: 'KRA Templates', icon: IcTarget, page: 'KRAManagement', Component: KRAManagement },
 ];
 
 export default function PerformanceManage({ setPage }) {
@@ -29,7 +28,7 @@ export default function PerformanceManage({ setPage }) {
       icon={IcClipboardList}
       eyebrow="Performance"
       title="Cycles & Goals"
-      subtitle="Team reviews, review cycles, KRAs and OKRs"
+      subtitle="Team reviews, review cycles and KRA templates"
       tabs={TABS}
       setPage={setPage}
     />

@@ -2,23 +2,39 @@ import express from 'express';
 import pool from '../../../config/db.js';
 import { logAudit } from '../../../services/AuditService.js';
 import { notifyWorkflowEvent } from '../../../services/WorkflowNotificationService.js';
-import { companyOf } from '../../../shared/scope.js';
+import { companyOf, employeeOf } from '../../../shared/scope.js';
 import { captureBefore } from '../../../middlewares/captureBefore.js';
+import { hasRole } from '../../../middlewares/auth.middleware.js';
 
 const router = express.Router();
 
-const role   = req => req.user?.role ?? 'employee';
+// Every role held (user_roles), not the primary one only (2026-11-26).
 const getCid = req => req.scope?.company_id ?? companyOf(req);
-const isHR   = req => ['hr', 'super_admin', 'admin'].includes(role(req));
-const isMgr  = req => ['manager', 'hr', 'super_admin', 'admin'].includes(role(req));
+const HR_ROLES = ['hr', 'hr_manager', 'super_admin', 'admin'];
+const isHR   = req => hasRole(req, HR_ROLES);
+const isMgr  = req => hasRole(req, ['manager', 'department_head', ...HR_ROLES]);
+
+/**
+ * A manager sees and recommends only for their direct reports; HR sees all.
+ * Returns { all: true } or { all: false, managerId } (null managerId = nobody).
+ * submitted_by / approved_by reference employees(id), so the caller's EMPLOYEE
+ * id is what gets written — the login id used to be stored there (2026-11-26).
+ */
+async function scopeOf(req) {
+  const me = await employeeOf(req, pool);
+  return isHR(req) ? { all: true, me } : { all: false, me, managerId: me };
+}
 
 /* GET /performance/promotions — list promotions */
 router.get('/', async (req, res) => {
   if (!isMgr(req)) return res.status(403).json({ error: 'Manager+ access required' });
   const cid = getCid(req);
   const { cycle_id, status, department } = req.query;
+  const scope = await scopeOf(req);
+  if (!scope.all && scope.managerId == null) return res.json([]);
   const params = [cid];
   let where = 'WHERE pr.company_id = $1';
+  if (!scope.all) { params.push(scope.managerId); where += ` AND e.reporting_manager_id = $${params.length}`; }
   if (cycle_id)   { params.push(cycle_id);   where += ` AND pr.cycle_id = $${params.length}`; }
   if (status)     { params.push(status);     where += ` AND pr.status = $${params.length}`; }
   if (department) { params.push(department); where += ` AND e.department = $${params.length}`; }
@@ -44,6 +60,7 @@ router.get('/', async (req, res) => {
 router.get('/:id', async (req, res) => {
   if (!isMgr(req)) return res.status(403).json({ error: 'Manager+ access required' });
   const cid = getCid(req);
+  const scope = await scopeOf(req);
   try {
     const { rows } = await pool.query(
       `SELECT pr.*,
@@ -54,8 +71,9 @@ router.get('/:id', async (req, res) => {
        JOIN employees e ON e.id = pr.employee_id
        LEFT JOIN employees sub ON sub.id = pr.submitted_by
        LEFT JOIN employees apv ON apv.id = pr.approved_by
-       WHERE pr.id = $1 AND pr.company_id = $2`,
-      [req.params.id, cid]
+       WHERE pr.id = $1 AND pr.company_id = $2
+         AND ($3::boolean OR e.reporting_manager_id = $4::int)`,
+      [req.params.id, cid, scope.all, scope.managerId ?? null]
     );
     if (!rows.length) return res.status(404).json({ error: 'Recommendation not found' });
     res.json(rows[0]);
@@ -71,11 +89,25 @@ router.post('/', async (req, res) => {
     proposed_department, current_department,
     effective_date, justification, performance_rating, years_in_role,
   } = req.body;
-  if (!employee_id || !proposed_designation) {
-    return res.status(400).json({ error: 'employee_id and proposed_designation required' });
+  if (!employee_id || !String(proposed_designation || '').trim()) {
+    return res.status(400).json({ error: 'Choose the employee and give the proposed designation', code: 'PROPOSED_DESIGNATION_REQUIRED' });
   }
   const cid = getCid(req);
+  const scope = await scopeOf(req);
   try {
+    // The employee must be in this company and, for a manager, report to them.
+    const { rows: [emp] } = await pool.query(
+      `SELECT id, designation, grade, department, reporting_manager_id FROM employees
+        WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL`, [employee_id, cid]);
+    if (!emp) return res.status(404).json({ error: 'Employee not found' });
+    if (!scope.all && String(emp.reporting_manager_id) !== String(scope.managerId)) {
+      return res.status(403).json({ error: 'You can recommend a promotion only for someone who reports to you', code: 'NOT_YOUR_REPORT' });
+    }
+    // One open recommendation per person: edit that one instead.
+    const { rows: [open] } = await pool.query(
+      `SELECT id FROM promotion_recommendations
+        WHERE employee_id = $1 AND company_id = $2 AND status IN ('draft','submitted','approved') LIMIT 1`, [employee_id, cid]);
+    if (open) return res.status(409).json({ error: 'This employee already has an open promotion recommendation — edit that one', code: 'PROMOTION_ALREADY_OPEN', id: open.id });
     const { rows } = await pool.query(
       `INSERT INTO promotion_recommendations
          (company_id, employee_id, review_id, cycle_id,
@@ -87,13 +119,14 @@ router.post('/', async (req, res) => {
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'submitted')
        RETURNING *`,
       [cid, employee_id, review_id || null, cycle_id || null,
-       current_designation || null, proposed_designation,
-       current_grade || null, proposed_grade || null,
-       current_department || null, proposed_department || null,
+       current_designation || emp.designation || null, String(proposed_designation).trim(),
+       current_grade || emp.grade || null, proposed_grade || null,
+       current_department || emp.department || null, proposed_department || null,
        effective_date || null, justification || null,
        performance_rating || null, years_in_role || null,
-       req.user?.userId ?? null]
+       scope.me ?? null]
     );
+    logAudit({ userId: req.user?.userId, module: 'Performance', recordId: rows[0].id, recordType: 'promotion', action: 'create', newData: rows[0], req });
     res.status(201).json(rows[0]);
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -101,6 +134,7 @@ router.post('/', async (req, res) => {
 router.patch('/:id', captureBefore('promotion_recommendations'), async (req, res) => {
   if (!isMgr(req)) return res.status(403).json({ error: 'Manager+ access required' });
   const cid = getCid(req);
+  const scope = await scopeOf(req);
   const {
     proposed_designation, proposed_grade, proposed_department,
     effective_date, justification,
@@ -115,9 +149,11 @@ router.patch('/:id', captureBefore('promotion_recommendations'), async (req, res
          justification        = COALESCE($6, justification),
          updated_at           = NOW()
        WHERE id = $1 AND company_id = $7 AND status IN ('draft','submitted')
+         AND ($8::boolean OR employee_id IN (SELECT id FROM employees WHERE reporting_manager_id = $9::int))
        RETURNING *`,
       [req.params.id, proposed_designation || null, proposed_grade ?? null,
-       proposed_department ?? null, effective_date ?? null, justification ?? null, cid]
+       proposed_department ?? null, effective_date || null, justification ?? null, cid,
+       scope.all, scope.managerId ?? null]
     );
     if (!rows.length) return res.status(404).json({ error: 'Recommendation not found or cannot be edited' });
     res.json(rows[0]);
@@ -138,11 +174,11 @@ router.patch('/:id/approve', captureBefore('promotion_recommendations'), async (
          proposed_grade       = COALESCE($4, proposed_grade),
          proposed_designation = COALESCE($5, proposed_designation),
          updated_at           = NOW()
-       WHERE id = $1 AND company_id = $6 RETURNING *`,
-      [req.params.id, req.user?.userId ?? null, effective_date ?? null,
+       WHERE id = $1 AND company_id = $6 AND status = 'submitted' RETURNING *`,
+      [req.params.id, await employeeOf(req, pool), effective_date || null,
        proposed_grade ?? null, proposed_designation ?? null, cid]
     );
-    if (!rows.length) return res.status(404).json({ error: 'Not found' });
+    if (!rows.length) return res.status(409).json({ error: 'Only a submitted recommendation can be approved', code: 'NOT_SUBMITTED' });
     const rec = rows[0];
     logAudit({ userId: req.user?.userId, module: 'Performance', recordId: req.params.id, recordType: 'promotion', action: 'approve', newData: rec, req });
     pool.query(`SELECT id AS user_id FROM users WHERE employee_id=$1`, [rec.employee_id])
@@ -156,6 +192,7 @@ router.patch('/:id/approve', captureBefore('promotion_recommendations'), async (
 router.patch('/:id/reject', captureBefore('promotion_recommendations'), async (req, res) => {
   if (!isHR(req)) return res.status(403).json({ error: 'HR access required' });
   const { rejection_reason } = req.body;
+  if (!String(rejection_reason || '').trim()) return res.status(400).json({ error: 'Give the reason for rejecting', code: 'REASON_REQUIRED' });
   const cid = getCid(req);
   try {
     const { rows } = await pool.query(
@@ -165,10 +202,10 @@ router.patch('/:id/reject', captureBefore('promotion_recommendations'), async (r
          approved_by      = $3,
          approved_at      = NOW(),
          updated_at       = NOW()
-       WHERE id = $1 AND company_id = $4 RETURNING *`,
-      [req.params.id, rejection_reason || null, req.user?.userId ?? null, cid]
+       WHERE id = $1 AND company_id = $4 AND status IN ('draft','submitted','approved') AND grade_updated = FALSE RETURNING *`,
+      [req.params.id, String(rejection_reason).trim(), await employeeOf(req, pool), cid]
     );
-    if (!rows.length) return res.status(404).json({ error: 'Not found' });
+    if (!rows.length) return res.status(409).json({ error: 'This recommendation is already applied or closed', code: 'NOT_OPEN' });
     const rec = rows[0];
     logAudit({ userId: req.user?.userId, module: 'Performance', recordId: req.params.id, recordType: 'promotion', action: 'reject', newData: rec, req });
     pool.query(`SELECT id AS user_id FROM users WHERE employee_id=$1`, [rec.employee_id])

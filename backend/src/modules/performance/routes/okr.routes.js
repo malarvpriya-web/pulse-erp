@@ -5,6 +5,19 @@ import { captureBefore } from '../../../middlewares/captureBefore.js';
 
 const router = express.Router();
 
+/*
+ * OKR Management is retired (2026-11-25): Goals & KPIs is the one goal system
+ * and the one the appraisal is scored on. The tables were empty. Reads still
+ * answer (empty lists) so nothing old breaks; every write answers 410.
+ */
+router.use((req, res, next) => {
+  if (req.method === 'GET') return next();
+  return res.status(410).json({
+    error: 'OKR Management is retired. Set goals in Performance → Goals & KPIs.',
+    code: 'OKR_RETIRED',
+  });
+});
+
 const role   = req => req.user?.role ?? 'employee';
 const getCid = req => req.scope?.company_id ?? companyOf(req);
 const isHR   = req => ['hr', 'super_admin', 'admin'].includes(role(req));

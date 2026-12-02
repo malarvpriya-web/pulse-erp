@@ -1,5 +1,5 @@
 import { lazy } from 'react';
-import { IndianRupee as IcIndianRupee, Scale as IcScale, TrendingUp as IcTrendingUp } from 'lucide-react';
+import { BarChart3 as IcBarChart, CheckCircle as IcCheckCircle, IndianRupee as IcIndianRupee, Scale as IcScale, TrendingUp as IcTrendingUp } from 'lucide-react';
 import { TabHub } from '@/components/pulse-ui';
 
 /**
@@ -11,12 +11,29 @@ import { TabHub } from '@/components/pulse-ui';
  * resolves it and every role gate behaves exactly as it did when each was its
  * own row. TabHub re-checks each tab with canRoleOpenPage() before drawing it.
  */
+const FinalApproval = lazy(() => import('./FinalApproval'));
 const CalibrationCenter = lazy(() => import('./CalibrationCenter'));
 const IncrementPlanning = lazy(() => import('./IncrementPlanning'));
+const IncrementDashboard = lazy(() => import('./IncrementDashboard'));
 const PromotionPlanning = lazy(() => import('./PromotionPlanning'));
 
+// Tabs whose data is company-wide are drawn only for the people their API
+// serves (owner 2026-11-26: "hide" — a manager could open them and got
+// "could not be loaded"). Same rules as the server:
+//   Final Approval   GET /performance/approval-queue      HR roles + admins
+//   Calibration      bell curve / session detail          HR roles + admins
+//   Increment Dash.  GET /performance/increments/dashboard performance:approve, payroll:edit or payroll:approve
+const HR_ROLES = ['hr', 'hr_manager', 'admin', 'super_admin'];
+const isHR = ({ hasAnyRole }) => hasAnyRole(...HR_ROLES);
+const readsAllIncrements = ({ hasAnyRole, hasPermission }) => hasAnyRole('admin', 'super_admin')
+  || hasPermission('performance', 'approve') || hasPermission('payroll', 'edit') || hasPermission('payroll', 'approve');
+
 export const TABS = [
-  { id: 'calibration', label: 'Calibration', icon: IcScale, page: 'CalibrationCenter', Component: CalibrationCenter },
+  // The last step of the annual appraisal: the super admin approves (2026-11-25).
+  { id: 'final', label: 'Final Approval', icon: IcCheckCircle, page: 'FinalApproval', Component: FinalApproval, show: isHR },
+  { id: 'calibration', label: 'Calibration', icon: IcScale, page: 'CalibrationCenter', Component: CalibrationCenter, show: isHR },
+  // Every year's salary bill, increments (amount, %) and after (2026-11-26).
+  { id: 'increment-dashboard', label: 'Increment Dashboard', icon: IcBarChart, page: 'IncrementDashboard', Component: IncrementDashboard, show: readsAllIncrements },
   { id: 'increment', label: 'Increment Planning', icon: IcIndianRupee, page: 'IncrementPlanning', Component: IncrementPlanning },
   { id: 'promotion', label: 'Promotion Planning', icon: IcTrendingUp, page: 'PromotionPlanning', Component: PromotionPlanning },
 ];
@@ -27,7 +44,7 @@ export default function TalentDecisions({ setPage }) {
       icon={IcScale}
       eyebrow="Performance"
       title="Talent Decisions"
-      subtitle="Rating calibration, increment planning and promotion planning"
+      subtitle="Final approval of appraisals, rating calibration, increments (dashboard and planning) and promotions"
       tabs={TABS}
       setPage={setPage}
     />

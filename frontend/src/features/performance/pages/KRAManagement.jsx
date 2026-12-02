@@ -6,19 +6,21 @@ import {
 import { useAuth } from '@/context/AuthContext';
 import api from '@/services/api/client';
 import ConfirmDialog from '@/components/core/ConfirmDialog';
-import { PageHero, PageShell } from '@/components/pulse-ui';
+import { PageHero, PageShell, RecordDialog, rowOpen } from '@/components/pulse-ui';
+import ListFilters, { matchesSearch, optionsFrom } from '../components/ListFilters';
 
 const inp = { background: 'var(--color-background)', border: '1px solid var(--color-border-tertiary)', borderRadius: 8, padding: '8px 12px', fontSize: 13, width: '100%', color: 'var(--color-text-primary)' };
 
 const BLANK_DEF = { name: '', description: '', weightage: 100, department: '', role_level: '' };
+const LEVELS = ['Junior', 'Mid-Level', 'Senior', 'Lead', 'Manager', 'Senior Manager', 'Director', 'VP', 'C-Level'];
 
 export default function KRAManagement() {
+  const [openRow, setOpenRow] = useState(null);
   // hasAnyRole, not user.role: `role` is only the PRIMARY role of a many-to-many
   // set, so gating on it alone hid these controls from anyone holding manager/hr
   // as a secondary role. See AuthContext.
   const { hasAnyRole } = useAuth();
-  const isHR  = hasAnyRole('hr', 'super_admin', 'admin');
-  const isMgr = hasAnyRole('manager', 'hr', 'super_admin', 'admin');
+  const isHR  = hasAnyRole('hr', 'hr_manager', 'super_admin', 'admin');
 
   const [tab, setTab]           = useState('definitions');
   const [defs, setDefs]         = useState([]);
@@ -31,6 +33,16 @@ export default function KRAManagement() {
   const [analytics, setAnalytics] = useState([]);
   const [pendingDeactivate, setPendingDeactivate] = useState(null);
   const [deptList, setDeptList] = useState([]);
+  // Filters (2026-11-26): templates by text, department and level; analytics by department.
+  const [q, setQ] = useState('');
+  const [fDept, setFDept] = useState('');
+  const [fLevel, setFLevel] = useState('');
+  const [aq, setAq] = useState('');
+  // A blank department / level on a template means "all"; '__all' picks those.
+  const shownDefs = defs.filter(d => matchesSearch(q, d.name, d.description, d.department, d.role_level)
+    && (!fDept || (fDept === '__all' ? !d.department : d.department === fDept))
+    && (!fLevel || (fLevel === '__all' ? !d.role_level : d.role_level === fLevel)));
+  const shownAnalytics = analytics.filter(a => matchesSearch(aq, a.department));
 
   async function loadDefs() {
     setLoading(true);
@@ -60,14 +72,16 @@ export default function KRAManagement() {
   function openEdit(d) { setForm({ name: d.name, description: d.description || '', weightage: d.weightage, department: d.department || '', role_level: d.role_level || '' }); setEditId(d.id); setShowForm(true); }
 
   async function save() {
-    if (!form.name) return;
+    if (!form.name.trim()) { setError('Give the template a name'); return; }
+    const w = Number(form.weightage);
+    if (!(w > 0 && w <= 100)) { setError('Weightage must be from 1 to 100 %'); return; }
     setSaving(true);
     try {
       if (editId) await api.patch(`/performance/kras/definitions/${editId}`, form);
       else        await api.post('/performance/kras/definitions', form);
       setShowForm(false);
       loadDefs();
-    } catch (e) { setError(e.message); }
+    } catch (e) { setError(e?.response?.data?.error || e.message); }
     finally { setSaving(false); }
   }
 
@@ -84,7 +98,8 @@ export default function KRAManagement() {
       <PageHero
         icon={Target}
         eyebrow="Performance"
-        title="KRA Framework"
+        title="KRA Templates"
+        subtitle="Standard result areas per role. Managers add them to a team member's goals in Goals & KPIs (New goal → Start from a KRA template); the goal's progress is the KRA score."
         actions={isHR && (
           <button className="plh-cta" onClick={openNew}>
             <Plus size={15} /> New KRA
@@ -140,7 +155,7 @@ export default function KRAManagement() {
                 <div><label style={{ fontSize: 12, fontWeight: 600, color: 'var(--color-text-secondary)', display: 'block', marginBottom: 4 }}>Role Level</label>
                 <select style={inp} value={form.role_level} onChange={e => setForm(f => ({ ...f, role_level: e.target.value }))}>
                   <option value="">-- All Levels --</option>
-                  {['Junior','Mid-Level','Senior','Lead','Manager','Senior Manager','Director','VP','C-Level'].map(l => <option key={l} value={l}>{l}</option>)}
+                  {LEVELS.map(l => <option key={l} value={l}>{l}</option>)}
                 </select></div>
                 <div style={{ gridColumn: '1 / -1' }}><label style={{ fontSize: 12, fontWeight: 600, color: 'var(--color-text-secondary)', display: 'block', marginBottom: 4 }}>Description</label><textarea style={{ ...inp, resize: 'vertical', minHeight: 56 }} value={form.description} onChange={e => setForm(f => ({ ...f, description: e.target.value }))} placeholder="What does this KRA measure?" /></div>
               </div>
@@ -151,6 +166,16 @@ export default function KRAManagement() {
             </div>
           )}
 
+          {!loading && defs.length > 0 && (
+            <ListFilters search={q} onSearch={setQ} placeholder="Search template name or description…" noun="template"
+              selects={[
+                { key: 'dept', label: 'Department', value: fDept, onChange: setFDept,
+                  options: [{ value: '__all', label: 'For all departments' }, ...optionsFrom(defs, d => d.department)] },
+                { key: 'level', label: 'Level', value: fLevel, onChange: setFLevel, allLabel: 'All levels',
+                  options: [{ value: '__all', label: 'For all levels' }, ...optionsFrom(defs, d => d.role_level)] },
+              ]}
+              shown={shownDefs.length} total={defs.length} onClear={() => { setQ(''); setFDept(''); setFLevel(''); }} />
+          )}
           {loading ? (
             <div style={{ textAlign: 'center', padding: 48, color: 'var(--color-text-secondary)' }}><RefreshCw size={18} style={{ animation: 'spin 1s linear infinite' }} /></div>
           ) : defs.length === 0 ? (
@@ -158,23 +183,25 @@ export default function KRAManagement() {
               <p style={{ margin: 0, fontWeight: 500 }}>No KRA definitions yet</p>
               <p style={{ margin: '4px 0 0', fontSize: 13 }}>Create KRA templates that managers can assign to employees during reviews</p>
             </div>
+          ) : shownDefs.length === 0 ? (
+            <p style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-secondary)', fontSize: 13 }}>No template matches these filters.</p>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {defs.map(d => (
+              {shownDefs.map(d => (
                 <div key={d.id} style={{ background: 'var(--color-background-secondary)', border: '0.5px solid var(--color-border-tertiary)', borderRadius: 10, padding: '14px 18px', display: 'flex', alignItems: 'flex-start', gap: 16 }}>
                   <div style={{ flex: 1 }}>
                     <p style={{ margin: '0 0 4px', fontWeight: 600, fontSize: 14, color: 'var(--color-text-primary)' }}>{d.name}</p>
                     {d.description && <p style={{ margin: '0 0 4px', fontSize: 13, color: 'var(--color-text-secondary)' }}>{d.description}</p>}
                     <div style={{ display: 'flex', gap: 16, fontSize: 12, color: 'var(--color-text-tertiary)' }}>
                       <span>Weightage: <strong style={{ color: 'var(--color-text-primary)' }}>{d.weightage}%</strong></span>
-                      {d.department && <span>Dept: {d.department}</span>}
-                      {d.role_level && <span>Level: {d.role_level}</span>}
+                      <span>Dept: {d.department || 'All'}</span>
+                      <span>Level: {d.role_level || 'All'}</span>
                     </div>
                   </div>
                   {isHR && (
                     <div style={{ display: 'flex', gap: 8 }}>
-                      <button onClick={() => openEdit(d)} style={{ padding: 6, background: 'none', border: 'none', cursor: 'pointer', color: 'var(--color-text-secondary)' }}><Edit2 size={14} /></button>
-                      <button onClick={() => setPendingDeactivate(d.id)} style={{ padding: 6, background: 'none', border: 'none', cursor: 'pointer', color: '#ef4444' }}><Trash2 size={14} /></button>
+                      <button onClick={() => openEdit(d)} aria-label={`Edit ${d.name}`} title="Edit" style={{ padding: 6, background: 'none', border: 'none', cursor: 'pointer', color: 'var(--color-text-secondary)' }}><Edit2 size={14} /></button>
+                      <button onClick={() => setPendingDeactivate(d.id)} aria-label={`Deactivate ${d.name}`} title="Deactivate" style={{ padding: 6, background: 'none', border: 'none', cursor: 'pointer', color: '#ef4444' }}><Trash2 size={14} /></button>
                     </div>
                   )}
                 </div>
@@ -188,21 +215,23 @@ export default function KRAManagement() {
         <div>
           {analytics.length === 0 ? (
             <div style={{ textAlign: 'center', padding: 48, background: 'var(--color-background-secondary)', borderRadius: 12, border: '0.5px solid var(--color-border-tertiary)', color: 'var(--color-text-secondary)' }}>
-              <p style={{ margin: 0 }}>No KRA scores yet</p>
+              <p style={{ margin: 0 }}>No goals have been made from KRA templates yet</p>
             </div>
           ) : (
             <div style={{ overflowX: 'auto' }}>
+              <ListFilters search={aq} onSearch={setAq} placeholder="Search department…" noun="department"
+                shown={shownAnalytics.length} total={analytics.length} onClear={() => setAq('')} />
               <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
                 <thead>
                   <tr style={{ borderBottom: '1px solid var(--color-border-tertiary)' }}>
-                    {['Department', 'Employees with KRAs', 'Total KRAs', 'Avg KRA Score', 'Avg Weightage'].map(h => (
+                    {['Department', 'Employees with KRA goals', 'KRA goals', 'Avg progress %', 'Avg weightage'].map(h => (
                       <th key={h} style={{ padding: '10px 12px', textAlign: 'left', fontWeight: 600, color: 'var(--color-text-secondary)', fontSize: 12 }}>{h}</th>
                     ))}
                   </tr>
                 </thead>
                 <tbody>
-                  {analytics.map((a, i) => (
-                    <tr key={i} style={{ borderBottom: '0.5px solid var(--color-border-tertiary)' }}>
+                  {shownAnalytics.map((a, i) => (
+                    <tr key={i} {...rowOpen(() => setOpenRow(a), { borderBottom: '0.5px solid var(--color-border-tertiary)' })}>
                       <td style={{ padding: '10px 12px', fontWeight: 500 }}>{a.department || '—'}</td>
                       <td style={{ padding: '10px 12px' }}>{a.employees_with_kras}</td>
                       <td style={{ padding: '10px 12px' }}>{a.total_kras}</td>
@@ -220,6 +249,7 @@ export default function KRAManagement() {
           )}
         </div>
       )}
+      {openRow && <RecordDialog title={`KRAs · ${openRow.department || 'No department'}`} record={openRow} onClose={() => setOpenRow(null)} />}
     </PageShell>
   );
 }

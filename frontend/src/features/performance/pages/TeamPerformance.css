@@ -22,10 +22,11 @@
 .tp-title { font-size: 20px; font-weight: 800; color: #fff; margin: 0 0 3px; }
 .tp-sub   { font-size: 12px; color: rgba(255,255,255,.55); margin: 0; }
 .tp-header-right { display: flex; align-items: center; gap: 10px; }
+/* Sits in the PageHero (the dark-blue second header was removed 2026-11-25). */
 .tp-dept-sel {
-  border: 1.5px solid rgba(255,255,255,.3); border-radius: 8px;
-  padding: 8px 12px; font-size: 13px; color: #fff;
-  background: rgba(255,255,255,.12); cursor: pointer;
+  border: 1px solid #e5e7eb; border-radius: 8px;
+  padding: 8px 10px; font-size: 13px; color: #111827;
+  background: #fff; cursor: pointer; min-width: 180px;
 }
 .tp-dept-sel option { color: #111827; background: #fff; }
 

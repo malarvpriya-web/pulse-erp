@@ -3,8 +3,9 @@ import api from '@/services/api/client';
 import { Plus, Target, X, TrendingUp, CheckCircle, AlertTriangle, Clock, Zap, Edit2, Trash2 } from 'lucide-react';
 import './Goals.css';
 import ConfirmDialog from '@/components/core/ConfirmDialog';
-import { PageHero, PageShell } from '@/components/pulse-ui';
+import { PageHero, PageShell, RecordDialog, rowOpen } from '@/components/pulse-ui';
 import { useAuth } from '@/context/AuthContext';
+import ListFilters, { matchesSearch, optionsFrom } from '../components/ListFilters';
 
 const EMPTY_FORM = {
   goal_title: '', goal_description: '', target_value: '', achieved_value: '0',
@@ -56,7 +57,7 @@ function ringColor(p) {
   return p >= 100 ? '#10b981' : p >= 70 ? '#4338ca' : p >= 30 ? '#7c5cf0' : '#ef4444';
 }
 
-function GoalCard({ goal, onCheckin, onEdit, onDelete, example = false, onUseTemplate, canManage = false }) {
+function GoalCard({ goal, onCheckin, onEdit, onDelete, example = false, onUseTemplate, canManage = false, showOwner = false, onOpen }) {
   const p = pct(goal);
   const color = ringColor(p);
   const r = 22, circ = 2 * Math.PI * r;
@@ -66,7 +67,10 @@ function GoalCard({ goal, onCheckin, onEdit, onDelete, example = false, onUseTem
   const isOverdue = goal.due_date && new Date(goal.due_date) < new Date() && goal.status !== 'achieved';
 
   return (
-    <div className="gl-card-v2">
+    <div {...(!example && onOpen ? rowOpen(() => onOpen(goal), undefined, 'gl-card-v2') : { className: 'gl-card-v2' })}>
+      {showOwner && goal.employee_name && (
+        <div style={{ fontSize: 11, fontWeight: 700, color: '#6B3FDB' }}>{goal.employee_name}{goal.employee_code ? ` · ${goal.employee_code}` : ''}</div>
+      )}
       <div className="gl-card-top">
         <div className="gl-card-title">{goal.goal_title || goal.title}</div>
         <div className="gl-card-badges">
@@ -157,11 +161,28 @@ export default function Goals() {
   // caller sets goals for (direct reports; HR / admin: everyone). `viewing` =
   // whose goals are shown: null = my own.
   const [team, setTeam] = useState([]);
+  // KRA templates (KRA Management): a manager starts a goal from one (2026-11-25).
+  const [kras, setKras] = useState([]);
   const [viewing, setViewing] = useState(null);
+  const [openGoal, setOpenGoal] = useState(null);
+  // Filters (2026-11-26) on top of the status tabs, and the review cycles for
+  // the Review Period picker (it was free text; cycles hold the real periods).
+  const [q, setQ] = useState('');
+  const [fPriority, setFPriority] = useState('');
+  const [fCategory, setFCategory] = useState('');
+  const [fPerson, setFPerson] = useState('');
+  const [cycles, setCycles] = useState([]);
+  useEffect(() => {
+    api.get('/performance/cycles').then(r => setCycles(Array.isArray(r.data) ? r.data : [])).catch(() => setCycles([]));
+  }, []);
   const isManager = team.length > 0;
-  const viewingMember = viewing != null ? team.find(m => String(m.id) === String(viewing)) : null;
+  // '__team' = every team member's goals in one list (2026-11-26).
+  const TEAM = '__team';
+  const teamView = viewing === TEAM;
+  const viewingMember = viewing != null && !teamView ? team.find(m => String(m.id) === String(viewing)) : null;
   useEffect(() => {
     api.get('/performance/my-team').then(r => setTeam(Array.isArray(r.data) ? r.data : [])).catch(() => setTeam([]));
+    api.get('/performance/kras/definitions').then(r => setKras(Array.isArray(r.data) ? r.data : [])).catch(() => setKras([]));
   }, []);
 
   const showToast = (msg, type = 'success') => {
@@ -171,7 +192,7 @@ export default function Goals() {
 
   const load = useCallback(() => {
     setLoading(true);
-    api.get('/performance/goals', { params: viewing != null ? { employee_id: viewing } : {} })
+    api.get('/performance/goals', { params: viewing === '__team' ? { team: 1 } : viewing != null ? { employee_id: viewing } : {} })
       .then(r => setGoals(Array.isArray(r.data) ? r.data : []))
       .catch(() => setGoals([]))
       .finally(() => setLoading(false));
@@ -179,7 +200,7 @@ export default function Goals() {
 
   useEffect(() => { load(); }, [load]);
 
-  const openCreate = () => { setEditGoal(null); setForm({ ...EMPTY_FORM, employee_id: viewing != null ? String(viewing) : '' }); setShowForm(true); };
+  const openCreate = () => { setEditGoal(null); setForm({ ...EMPTY_FORM, employee_id: viewing != null && viewing !== '__team' ? String(viewing) : '' }); setShowForm(true); };
   const openEdit   = (g) => {
     setEditGoal(g);
     setForm({
@@ -199,7 +220,10 @@ export default function Goals() {
   };
 
   const handleSave = async () => {
-    if (!form.goal_title) return;
+    if (!form.goal_title.trim()) { showToast('Give the goal a title', 'error'); return; }
+    if (form.target_value !== '' && !(Number(form.target_value) > 0)) { showToast('The target must be more than 0', 'error'); return; }
+    const wt = Number(form.weightage);
+    if (form.weightage !== '' && !(wt > 0 && wt <= 100)) { showToast('Weightage must be from 1 to 100 %', 'error'); return; }
     if (!editGoal && !form.employee_id) { showToast('Choose the team member this goal is for', 'error'); return; }
     setSaving(true);
     try {
@@ -257,20 +281,25 @@ export default function Goals() {
       ...EMPTY_FORM,
       goal_title: g.goal_title, goal_description: g.goal_description, target_value: String(g.target_value),
       unit: g.unit, category: g.category, priority: g.priority, weightage: String(g.weightage), due_date: g.due_date,
-      employee_id: viewing != null ? String(viewing) : '',
+      employee_id: viewing != null && viewing !== '__team' ? String(viewing) : '',
     });
     setShowForm(true);
   };
 
+  // Search / priority / category narrow the list; the status tabs count within it.
+  const narrowed = list.filter(g => matchesSearch(q, g.goal_title || g.title, g.goal_description || g.description, g.category, g.unit, g.review_period)
+    && (!fPriority || g.priority === fPriority) && (!fCategory || g.category === fCategory)
+    && (!fPerson || String(g.employee_id) === fPerson));
   const counts = {
-    all:      list.length,
-    active:   list.filter(g => g.status === 'active').length,
-    achieved: list.filter(g => g.status === 'achieved').length,
-    at_risk:  list.filter(g => g.status === 'at_risk').length,
-    overdue:  list.filter(g => g.status === 'overdue').length,
-    draft:    list.filter(g => g.status === 'draft').length,
+    all:      narrowed.length,
+    active:   narrowed.filter(g => g.status === 'active').length,
+    achieved: narrowed.filter(g => g.status === 'achieved').length,
+    at_risk:  narrowed.filter(g => g.status === 'at_risk').length,
+    overdue:  narrowed.filter(g => g.status === 'overdue').length,
+    draft:    narrowed.filter(g => g.status === 'draft').length,
   };
-  const filtered = tab === 'all' ? list : list.filter(g => g.status === tab);
+  const filtered = tab === 'all' ? narrowed : narrowed.filter(g => g.status === tab);
+  const periods = [...new Set([...cycles.map(c => c.review_period).filter(Boolean), form.review_period].filter(Boolean))];
 
   return (
     <PageShell dock={
@@ -300,12 +329,13 @@ export default function Goals() {
           <div className="gl-viewing">
             <label htmlFor="gl-viewing">Viewing</label>
             <select id="gl-viewing" className="gl-select-v2" value={viewing ?? ''}
-              onChange={e => { setShowExample(false); setTab('all'); setViewing(e.target.value === '' ? null : e.target.value); }}>
+              onChange={e => { setShowExample(false); setTab('all'); setQ(''); setFPriority(''); setFCategory(''); setFPerson(''); setViewing(e.target.value === '' ? null : e.target.value); }}>
               <option value="">My goals</option>
+              <option value="__team">Whole team ({team.length})</option>
               {team.map(m => <option key={m.id} value={m.id}>{m.name}{m.designation ? ` — ${m.designation}` : ''}</option>)}
             </select>
             <span className="gl-viewing-hint">
-              {viewingMember ? `You set ${viewingMember.name}'s goals: add, edit or delete them here.` : 'Pick a team member to set their goals.'}
+              {teamView ? 'Every team member’s goals in one list — filter by person below.' : viewingMember ? `You set ${viewingMember.name}'s goals: add, edit or delete them here.` : 'Pick a team member (or Whole team) to set their goals.'}
             </span>
           </div>
         ) : (
@@ -351,6 +381,18 @@ export default function Goals() {
           ))}
         </div>
 
+        {list.length > 0 && (
+          <ListFilters search={q} onSearch={setQ} placeholder="Search goal, description, unit…" noun="goal"
+            selects={[
+              { key: 'priority', label: 'Priority', value: fPriority, onChange: setFPriority, allLabel: 'All priorities', options: optionsFrom(list, g => g.priority) },
+              { key: 'category', label: 'Category', value: fCategory, onChange: setFCategory, allLabel: 'All categories', options: optionsFrom(list, g => g.category) },
+              ...(teamView ? [{ key: 'person', label: 'Team member', value: fPerson, onChange: setFPerson, allLabel: 'Everyone',
+                options: [...new Map(list.map(g => [String(g.employee_id), g.employee_name])).entries()]
+                  .sort((a, b) => String(a[1]).localeCompare(String(b[1]))).map(([value, label]) => ({ value, label })) }] : []),
+            ]}
+            shown={narrowed.length} total={list.length} onClear={() => { setQ(''); setFPriority(''); setFCategory(''); setFPerson(''); }} />
+        )}
+
         {/* Filter tabs */}
         <div className="gl-tabs">
           {TAB_FILTERS.map(t => (
@@ -371,10 +413,10 @@ export default function Goals() {
         ) : filtered.length === 0 ? (
           <div className="gl-empty">
             <Target size={40} color="#d1d5db" />
-            <p>{list.length === 0 ? 'No goals set yet' : `No ${tab.replace('_', ' ')} goals`}</p>
+            <p>{list.length === 0 ? 'No goals set yet' : narrowed.length === 0 ? 'No goal matches these filters' : `No ${tab.replace('_', ' ')} goals`}</p>
             {list.length === 0 && (
               <div style={{ display: 'flex', gap: 8, marginTop: 8, justifyContent: 'center' }}>
-                {isManager && viewing != null && (
+                {isManager && viewing != null && viewing !== '__team' && (
                   <button className="gl-btn-primary" onClick={openCreate}>
                     <Plus size={14} /> Set First Goal
                   </button>
@@ -396,9 +438,11 @@ export default function Goals() {
                 example={example}
                 onUseTemplate={useTemplate}
                 canManage={viewing != null}
+                showOwner={teamView}
                 onCheckin={g => { setCheckin(g); setCiVal(String(g.achieved_value || g.current_value || '')); setCiNote(''); }}
                 onEdit={openEdit}
                 onDelete={setPendingHandleDelete}
+                onOpen={setOpenGoal}
               />
             ))}
           </div>
@@ -407,6 +451,30 @@ export default function Goals() {
 
       {/* The delete button only set pendingHandleDelete — this dialog was never
           rendered, so a goal could not be deleted (2026-11-11). */}
+      {openGoal && <RecordDialog title={openGoal.goal_title || openGoal.title || 'Goal'}
+        subtitle={openGoal.employee_name ? `${openGoal.employee_name}${openGoal.employee_code ? ` · ${openGoal.employee_code}` : ''}` : undefined}
+        fields={[
+          ['Description', openGoal.goal_description || openGoal.description],
+          ['Status', String(openGoal.status || 'active').replace('_', ' ')],
+          ['Progress', `${pct(openGoal)}%`],
+          ['Achieved', `${openGoal.achieved_value ?? openGoal.current_value ?? 0} of ${openGoal.target_value || 0} ${openGoal.unit || ''}`],
+          ['Weightage', openGoal.weightage != null ? `${Number(openGoal.weightage)}%` : null],
+          ['Priority', openGoal.priority],
+          ['Category', openGoal.category],
+          ['KRA', openGoal.kra_name || openGoal.kra_title],
+          ['Review period', openGoal.review_period],
+          ['Start date', openGoal.start_date],
+          ['Due date', openGoal.due_date],
+          ['Set by', openGoal.assigned_by_name || openGoal.created_by_name],
+          ['Last check-in note', openGoal.last_checkin_note || openGoal.checkin_note || openGoal.notes],
+          ['Updated', openGoal.updated_at],
+        ]}
+        onClose={() => setOpenGoal(null)}
+        actions={<>
+          {viewing != null && <button className="pulse-btn-secondary" onClick={() => { const g = openGoal; setOpenGoal(null); openEdit(g); }}>Edit</button>}
+          <button className="pulse-btn-primary" onClick={() => { const g = openGoal; setOpenGoal(null); setCheckin(g); setCiVal(String(g.achieved_value || g.current_value || '')); setCiNote(''); }}>Check in</button>
+        </>} />}
+
       <ConfirmDialog
         open={pendingHandleDelete != null}
         title="Delete goal"
@@ -472,6 +540,27 @@ export default function Goals() {
                   </select>
                 </div>
               )}
+              {!editGoal && kras.length > 0 && (() => {
+                const member = team.find(m => String(m.id) === String(form.employee_id));
+                const fits = kras.filter(k => !k.department || !member?.department || k.department === member.department);
+                return (
+                  <div className="gl-field">
+                    <label className="gl-label-v2" htmlFor="gl-kra">Start from a KRA template</label>
+                    <select id="gl-kra" className="gl-select-v2" value={form.kra_definition_id || ''}
+                      onChange={e => {
+                        const k = kras.find(x => String(x.id) === e.target.value);
+                        setForm(f => k ? {
+                          ...f, kra_definition_id: String(k.id), goal_title: k.name,
+                          goal_description: k.description || f.goal_description,
+                          weightage: k.weightage != null ? String(Number(k.weightage)) : f.weightage, category: 'KRA',
+                        } : { ...f, kra_definition_id: '' });
+                      }}>
+                      <option value="">None — write my own goal</option>
+                      {fits.map(k => <option key={k.id} value={k.id}>{k.name}{k.department ? ` (${k.department})` : ''}</option>)}
+                    </select>
+                  </div>
+                );
+              })()}
               <div className="gl-field">
                 <label className="gl-label-v2">Goal Title *</label>
                 <input className="gl-input-v2" placeholder="e.g. Increase revenue by 20%"
@@ -506,10 +595,12 @@ export default function Goals() {
                     onChange={e => setForm(f => ({ ...f, category: e.target.value }))} />
                 </div>
                 <div className="gl-field">
-                  <label className="gl-label-v2">Review Period</label>
-                  <input className="gl-input-v2" placeholder="Q1 2026"
-                    value={form.review_period}
-                    onChange={e => setForm(f => ({ ...f, review_period: e.target.value }))} />
+                  <label className="gl-label-v2" htmlFor="gl-period">Review Period</label>
+                  <select id="gl-period" className="gl-select-v2" value={form.review_period}
+                    onChange={e => setForm(f => ({ ...f, review_period: e.target.value }))}>
+                    <option value="">From the due date (automatic)</option>
+                    {periods.map(p => <option key={p} value={p}>{p}</option>)}
+                  </select>
                 </div>
               </div>
               <div className="gl-form-row">

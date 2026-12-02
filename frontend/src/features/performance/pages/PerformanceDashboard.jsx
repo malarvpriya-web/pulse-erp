@@ -13,7 +13,7 @@ import { useAuth } from '@/context/AuthContext';
 import api from '@/services/api/client';
 import { ChartExpandButton } from '@/components/dashboard/DashCard';
 import useDashboardFilters from '@/hooks/useDashboardFilters';
-import { DashboardFilterBar, PageHero, PageShell } from '@/components/pulse-ui';
+import { DashboardFilterBar, PageHero, PageShell, RecordDialog, rowOpen } from '@/components/pulse-ui';
 import '@/components/dashboard/dashkit.css';
 
 const COLORS = ['#10b981', '#3b82f6', '#7c5cf0', '#ef4444', '#8b5cf6'];
@@ -45,6 +45,7 @@ function KPICard({ label, value, sub, icon: Icon, color = '#3b82f6', index = 0 }
 }
 
 export default function PerformanceDashboard() {
+  const [openRow, setOpenRow] = useState(null);
   const { user } = useAuth();
   const [loading, setLoading] = useState(true);
   const [error, setError]   = useState(null);
@@ -138,12 +139,16 @@ export default function PerformanceDashboard() {
     </div>
   );
 
-  const totalReviews   = dash?.total_reviews ?? 0;
-  const completed      = dash?.completed_reviews ?? 0;
+  // GET /performance/analytics/dashboard answers { reviews: {...}, pending: {...} }.
+  // These read flat keys (dash.total_reviews …) that it never sent, so every
+  // tile showed 0 whatever the data (fixed 2026-11-25).
+  const totalReviews   = Number(dash?.reviews?.total ?? 0);
+  const completed      = Number(dash?.reviews?.completed ?? 0);
   const completionPct  = totalReviews ? Math.round(completed * 100 / totalReviews) : 0;
-  const avgRating      = dash?.avg_rating ?? '—';
-  const pendingSelf    = dash?.pending_self ?? 0;
-  const pendingMgr     = dash?.pending_manager ?? 0;
+  const avgRating      = dash?.reviews?.avg_rating != null ? Number(dash.reviews.avg_rating).toFixed(2) : '—';
+  const pendingSelf    = Number(dash?.pending?.pending_self ?? 0);
+  const pendingMgr     = Number(dash?.pending?.pending_manager ?? 0);
+  const pendingFinal   = Number(dash?.pending?.pending_final ?? 0);
 
   const ratingChart = (h) => (
     <ResponsiveContainer width="100%" height={h}>
@@ -238,8 +243,9 @@ export default function PerformanceDashboard() {
         <KPICard index={1} label="Completed Reviews" value={`${completed} (${completionPct}%)`} icon={CheckCircle} color="#10b981" />
         <KPICard index={2} label="Pending Self Reviews" value={pendingSelf} icon={Clock} color="#7c5cf0" />
         <KPICard index={3} label="Pending Manager Reviews" value={pendingMgr} icon={Users} color="#ef4444" />
-        <KPICard index={4} label="Avg Rating" value={avgRating} sub="(calibrated)" icon={Star} color="#8b5cf6" />
-        <KPICard index={5} label="Top Performers" value={topPerf.length} sub="Rating ≥ 4.0" icon={Award} color="#10b981" />
+        <KPICard index={4} label="Awaiting Super Admin" value={pendingFinal} icon={CheckCircle} color="#d97706" />
+        <KPICard index={5} label="Avg Rating" value={avgRating} sub="(calibrated)" icon={Star} color="#8b5cf6" />
+        <KPICard index={6} label="Top Performers" value={topPerf.length} sub="Rating ≥ 4.0" icon={Award} color="#10b981" />
       </div>
 
       {/* Charts row 1 */}
@@ -317,7 +323,7 @@ export default function PerformanceDashboard() {
               </thead>
               <tbody>
                 {topPerf.map((p, i) => (
-                  <tr key={i} style={{ borderBottom: '0.5px solid var(--color-border-tertiary)' }}>
+                  <tr key={i} {...rowOpen(() => setOpenRow(p), { borderBottom: '0.5px solid var(--color-border-tertiary)' })}>
                     <td style={{ padding: '8px 12px', fontWeight: 500 }}>{p.name}</td>
                     <td style={{ padding: '8px 12px', color: 'var(--color-text-secondary)' }}>{p.department}</td>
                     <td style={{ padding: '8px 12px', color: 'var(--color-text-secondary)' }}>{p.designation}</td>
@@ -335,6 +341,7 @@ export default function PerformanceDashboard() {
           </div>
         </div>
       )}
+      {openRow && <RecordDialog title={openRow.name} subtitle={[openRow.designation, openRow.department].filter(Boolean).join(' · ')} record={openRow} onClose={() => setOpenRow(null)} />}
     </PageShell>
   );
 }

@@ -30,8 +30,15 @@ router.get('/', async (req, res) => {
     // Seeing someone else's feedback (no `as`) is HR's; everyone else is
     // limited to their own, as giver or as the person reviewed.
     const asGiver = as === 'reviewer';
-    const asReviewee = as === 'reviewee' || (!asGiver && !isHR(req));
-    if (asGiver || asReviewee) {
+    // 'team' (2026-11-26): feedback about the caller's direct reports — what a
+    // manager asked for and where it stands; HR gets every request.
+    const asTeam = as === 'team';
+    const asReviewee = as === 'reviewee' || (!asGiver && !asTeam && !isHR(req));
+    if (asTeam && !isHR(req)) {
+      if (me == null) return res.json([]);
+      params.push(me);
+      where += ` AND e.reporting_manager_id = $${params.length}`;
+    } else if (asGiver || asReviewee) {
       if (me == null) return res.json([]);
       params.push(me);
       where += asGiver ? ` AND pf.feedback_provider_id = $${params.length}` : ` AND pf.employee_id = $${params.length}`;
@@ -195,10 +202,32 @@ router.patch('/:id/decline', captureBefore('performance_feedback'), async (req, 
 router.get('/aggregate/:employeeId', async (req, res) => {
   if (!isMgr(req)) return res.status(403).json({ error: 'Manager+ access required' });
   const cid = getCid(req);
-  const { cycle_id, min_submissions = 3 } = req.query;
+  const { cycle_id, review_id, min_submissions = 3 } = req.query;
+  // HR, or the employee's reporting manager — any manager could read anyone's
+  // 360 results before (2026-11-26).
+  if (!isHR(req)) {
+    const me = await employeeOf(req, pool);
+    const { rows: [rep] } = await pool.query(
+      'SELECT 1 FROM employees WHERE id = $1 AND reporting_manager_id = $2 AND company_id = $3 AND deleted_at IS NULL',
+      [req.params.employeeId, me ?? -1, cid]);
+    if (!rep) return res.status(403).json({ error: "Only HR or this employee's manager can see their 360° feedback" });
+  }
   const params = [req.params.employeeId, cid];
-  let extra = '';
-  if (cycle_id) { params.push(cycle_id); extra = ` AND cycle_id = $${params.length}`; }
+  // extraFor(alias): the cycle filter for a query on performance_feedback [alias].
+  let extraFor = () => '';
+  if (review_id) {
+    // For an appraisal: feedback linked to the review's cycle, plus requests
+    // that carry no cycle but were given between the cycle's start and its
+    // final-approval deadline (end date + 90 days when there is none).
+    params.push(review_id);
+    const n = params.length;
+    extraFor = (a) => ` AND (${a}cycle_id = (SELECT review_cycle_id FROM performance_reviews WHERE id = $${n})
+                OR (${a}cycle_id IS NULL AND EXISTS (
+                  SELECT 1 FROM performance_reviews r JOIN review_cycles rc ON rc.id = r.review_cycle_id
+                   WHERE r.id = $${n}
+                     AND COALESCE(${a}submitted_at, ${a}created_at)::date BETWEEN rc.start_date
+                         AND COALESCE(rc.calibration_deadline, rc.end_date + 90))))`;
+  } else if (cycle_id) { params.push(cycle_id); const n = params.length; extraFor = (a) => ` AND ${a}cycle_id = $${n}`; }
   try {
     const [submitted, byRelationship] = await Promise.all([
       pool.query(
@@ -207,7 +236,7 @@ router.get('/aggregate/:employeeId', async (req, res) => {
            COUNT(*) FILTER (WHERE status = 'submitted')::int AS total_submitted,
            ROUND(AVG(overall_score) FILTER (WHERE status = 'submitted')::numeric, 2) AS avg_score
          FROM performance_feedback
-         WHERE employee_id = $1 AND company_id = $2${extra}`,
+         WHERE employee_id = $1 AND company_id = $2${extraFor('performance_feedback.')}`,
         params
       ),
       pool.query(
@@ -216,7 +245,7 @@ router.get('/aggregate/:employeeId', async (req, res) => {
            COUNT(*)::int AS count,
            ROUND(AVG(overall_score)::numeric, 2) AS avg_score
          FROM performance_feedback
-         WHERE employee_id = $1 AND company_id = $2 AND status = 'submitted'${extra}
+         WHERE employee_id = $1 AND company_id = $2 AND status = 'submitted'${extraFor('performance_feedback.')}
          GROUP BY relationship`,
         params
       ),
@@ -235,7 +264,7 @@ router.get('/aggregate/:employeeId', async (req, res) => {
            pf.feedback_text, pf.strengths, pf.improvements, pf.overall_score
          FROM performance_feedback pf
          LEFT JOIN employees e ON e.id = pf.feedback_provider_id
-         WHERE pf.employee_id = $1 AND pf.company_id = $2 AND pf.status = 'submitted'${extra}`,
+         WHERE pf.employee_id = $1 AND pf.company_id = $2 AND pf.status = 'submitted'${extraFor('pf.')}`,
         params
       );
       feedback_comments = comments;
@@ -252,13 +281,18 @@ router.get('/aggregate/:employeeId', async (req, res) => {
 
 /* DELETE /performance/feedback/:id — HR only */
 router.delete('/:id', captureBefore('performance_feedback'), async (req, res) => {
-  if (!isHR(req)) return res.status(403).json({ error: 'HR access required' });
+  // HR, or the manager of the person the feedback is about — the people who
+  // may ask (POST above) may also take a pending request back (2026-11-26).
   const cid = getCid(req);
   try {
-    await pool.query(
-      'DELETE FROM performance_feedback WHERE id = $1 AND company_id = $2 AND status = \'pending\'',
-      [req.params.id, cid]
+    const me = await employeeOf(req, pool);
+    const { rowCount } = await pool.query(
+      `DELETE FROM performance_feedback pf
+        WHERE pf.id = $1 AND pf.company_id = $2 AND pf.status = 'pending'
+          AND ($3::boolean OR pf.employee_id IN (SELECT id FROM employees WHERE reporting_manager_id = $4::int))`,
+      [req.params.id, cid, isHR(req), me ?? null]
     );
+    if (!rowCount) return res.status(404).json({ error: 'No pending request of yours with this id' });
     res.json({ message: 'Feedback request cancelled' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });

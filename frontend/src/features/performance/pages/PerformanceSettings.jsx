@@ -8,36 +8,42 @@ const PURPLE = '#6B3FDB';
 const LIGHT  = '#f5f3ff';
 const BORDER = '#e9e4ff';
 
+/*
+ * Only settings something reads (2026-11-25). The earlier screen also offered
+ * review frequency, review windows, rating scale, PIP / promotion thresholds,
+ * goal caps, cascading, skip-level and goal-deadline reminders — none of them
+ * was read anywhere, so they were removed. Review dates live on each cycle
+ * (Cycles & Goals → Review Cycles); ratings are always 1–5.
+ */
+// Same defaults as the server (backend/src/shared/performanceScorecard.js).
+const DEFAULT_BEHAVIOUR = [
+  { key: 'job_knowledge', label: 'Job knowledge & skills', max: 8, hint: 'Knows the work, the product and the tools; needs little supervision' },
+  { key: 'quality', label: 'Quality of work', max: 8, hint: 'Accurate, right first time, follows the process and standards' },
+  { key: 'communication', label: 'Communication', max: 7, hint: 'Clear, timely updates; listens; reports problems early' },
+  { key: 'team_coordination', label: 'Team coordination', max: 7, hint: 'Works with other people and departments; helps colleagues' },
+  { key: 'ownership', label: 'Ownership & initiative', max: 7, hint: 'Takes responsibility, follows through, suggests improvements' },
+  { key: 'customer_focus', label: 'Customer focus', max: 7, hint: 'Internal and external customers: responsive, keeps commitments' },
+  { key: 'discipline_safety', label: 'Discipline & safety', max: 6, hint: 'Follows company rules, conduct and safety practices' },
+];
+const SYSTEM_KEYS = ['marks_goals', 'marks_tasks', 'marks_attendance', 'marks_leave', 'marks_training'];
+const SYSTEM_DEFAULT = { marks_goals: 20, marks_tasks: 10, marks_attendance: 10, marks_leave: 5, marks_training: 5 };
+const r1 = (v) => Math.round(v * 10) / 10;
+const sysVal = (st, k) => (st[k] === '' || st[k] == null || !Number.isFinite(Number(st[k])) ? SYSTEM_DEFAULT[k] : Number(st[k]));
+const systemSum = (st) => r1(SYSTEM_KEYS.reduce((a, k) => a + sysVal(st, k), 0));
+const behaviourSum = (list) => r1(list.reduce((a, p) => a + (Number(p.max) || 0), 0));
+
 const SECTIONS = [
   {
-    id: 'review_cycle',
-    title: 'Review Cycle',
-    icon: '🔄',
+    id: 'marks',
+    title: 'System marks (50 of 100)',
+    icon: '⚖️',
+    note: 'Worked out from live data for the review cycle — nobody types them. Goals, tasks and training earn their % of the marks; attendance and leave use the rating tables in Attendance → Settings. A part with no data is left out and the rest scaled to 50. The five must add up to 50; 0 leaves a part out.',
     fields: [
-      { key: 'cycle_frequency', label: 'Review Frequency', type: 'select', options: ['Monthly','Quarterly','Half-Yearly','Annual'] },
-      { key: 'self_review_days', label: 'Self-Review Window (days)', type: 'number', placeholder: '7' },
-      { key: 'manager_review_days', label: 'Manager Review Window (days)', type: 'number', placeholder: '14' },
-      { key: 'calibration_days', label: 'Calibration Period (days)', type: 'number', placeholder: '7' },
-    ],
-  },
-  {
-    id: 'rating',
-    title: 'Rating Scale',
-    icon: '⭐',
-    fields: [
-      { key: 'rating_scale', label: 'Rating Scale', type: 'select', options: ['1–5','1–10','A-B-C-D','Exceptional/Meets/Below'] },
-      { key: 'min_rating_to_promote', label: 'Min Rating for Promotion', type: 'number', placeholder: '4' },
-      { key: 'pip_trigger_rating', label: 'PIP Trigger Rating (below)', type: 'number', placeholder: '2' },
-    ],
-  },
-  {
-    id: 'goals',
-    title: 'Goals & OKRs',
-    icon: '🎯',
-    fields: [
-      { key: 'max_goals_per_cycle', label: 'Max Goals per Cycle', type: 'number', placeholder: '5' },
-      { key: 'goal_weight_mandatory', label: 'Goal Weightage must total 100%', type: 'toggle' },
-      { key: 'cascade_goals', label: 'Enable goal cascading from manager', type: 'toggle' },
+      { key: 'marks_goals', label: 'Goals', type: 'number', placeholder: '20', default: 20 },
+      { key: 'marks_tasks', label: 'Task completion', type: 'number', placeholder: '10', default: 10 },
+      { key: 'marks_attendance', label: 'Attendance & punctuality', type: 'number', placeholder: '10', default: 10 },
+      { key: 'marks_leave', label: 'Leave', type: 'number', placeholder: '5', default: 5 },
+      { key: 'marks_training', label: 'Training completed', type: 'number', placeholder: '5', default: 5 },
     ],
   },
   {
@@ -45,19 +51,16 @@ const SECTIONS = [
     title: 'Notifications',
     icon: '🔔',
     fields: [
-      { key: 'notify_review_due', label: 'Notify when review is due', type: 'toggle' },
-      { key: 'notify_goal_deadline', label: 'Notify 7 days before goal deadline', type: 'toggle' },
-      { key: 'notify_rating_published', label: 'Notify employee on rating publish', type: 'toggle' },
+      { key: 'notify_review_due', label: 'Tell employees and managers when a cycle is sent out', type: 'toggle', default: true },
+      { key: 'notify_rating_published', label: 'Tell the employee when the super admin approves', type: 'toggle', default: true },
     ],
   },
   {
-    id: 'permissions',
-    title: 'Permissions',
-    icon: '🔒',
+    id: 'visibility',
+    title: 'Visibility',
+    icon: '👁️',
     fields: [
-      { key: 'employee_can_view_rating', label: 'Employee can view their own rating', type: 'toggle' },
-      { key: 'hr_can_edit_submitted', label: 'HR can edit submitted reviews', type: 'toggle' },
-      { key: 'allow_skip_levels', label: 'Allow skip-level review', type: 'toggle' },
+      { key: 'employee_can_view_rating', label: 'Employee sees their final rating once approved', type: 'toggle', default: true },
     ],
   },
 ];
@@ -99,30 +102,18 @@ export default function PerformanceSettings({ setPage }) {
     return () => { alive = false; };
   }, [attempt]);
 
+  const behaviour = Array.isArray(settings.behaviour_params) ? settings.behaviour_params : DEFAULT_BEHAVIOUR;
+  const setBehaviour = (list) => setSettings((st) => ({ ...st, behaviour_params: list }));
+
   const save = async () => {
     if (loadState !== 'ready') return;   // never save over settings that did not load
+    // Both halves of the 100 must be whole: 50 system + 50 manager.
+    if (systemSum(settings) !== 50) { toast.error(`System marks add up to ${systemSum(settings)} — they must add up to 50`); return; }
+    if (behaviour.some((p) => !String(p.label || '').trim() || !(Number(p.max) > 0))) { toast.error('Every behaviour parameter needs a name and marks'); return; }
+    if (behaviourSum(behaviour) !== 50) { toast.error(`Behaviour marks add up to ${behaviourSum(behaviour)} — they must add up to 50`); return; }
     setSaving(true);
     try {
       await api.post('/settings/performance', settings);
-
-      // Create an initial review cycle if none exists so pages don't crash
-      try {
-        const cyclesRes = await api.get('/performance/cycles');
-        if (!cyclesRes.data?.length && settings.cycle_frequency) {
-          const freq = settings.cycle_frequency;
-          const year = new Date().getFullYear();
-          const period = freq === 'Quarterly'   ? `Q1 ${year}`  :
-                         freq === 'Half-Yearly'  ? `H1 ${year}`  :
-                         freq === 'Monthly'      ? `Month 1 ${year}` :
-                                                   `FY ${year}`;
-          await api.post('/performance/cycles', {
-            name:        `${freq} Review ${year}`,
-            cycle_type:  freq.toLowerCase().replace('-', '_').replace(' ', '_'),
-            review_period: period,
-            start_date:  new Date().toISOString().slice(0, 10),
-          });
-        }
-      } catch { /* cycle creation is best-effort */ }
 
       toast.success('Performance settings saved');
     } catch {
@@ -138,7 +129,7 @@ export default function PerformanceSettings({ setPage }) {
         icon={SlidersHorizontal}
         eyebrow="Performance"
         title="Performance Settings"
-        subtitle="Configure review cycles, rating scales, goal policies, and notifications."
+        subtitle="Appraisal marks (system 50 + manager 50), notifications and rating visibility."
       />
     }>
 
@@ -165,7 +156,13 @@ export default function PerformanceSettings({ setPage }) {
         <div key={section.id} style={{ background: '#fff', border: `1px solid ${BORDER}`, borderRadius: 12, padding: 20, marginBottom: 16 }}>
           <h3 style={{ fontWeight: 700, fontSize: 15, color: '#1f2937', margin: '0 0 16px', display: 'flex', alignItems: 'center', gap: 8 }}>
             <span>{section.icon}</span>{section.title}
+            {section.id === 'marks' && (
+              <span style={{ marginLeft: 'auto', fontSize: 13, fontWeight: 600, color: systemSum(settings) === 50 ? '#16a34a' : '#dc2626' }}>
+                Total {systemSum(settings)} / 50
+              </span>
+            )}
           </h3>
+          {section.note && <p style={{ fontSize: 12, color: '#6b7280', margin: '-8px 0 14px' }}>{section.note}</p>}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 16 }}>
             {section.fields.map(field => (
               <div key={field.key}>
@@ -173,23 +170,23 @@ export default function PerformanceSettings({ setPage }) {
                 {field.type === 'toggle' ? (
                   <button
                     type="button"
-                    onClick={() => set(field.key, !settings[field.key])}
+                    onClick={() => set(field.key, !(settings[field.key] ?? field.default))}
                     style={{ display: 'flex', alignItems: 'center', gap: 8, background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}
                   >
                     <div style={{
                       width: 42, height: 24, borderRadius: 12, flexShrink: 0, position: 'relative',
-                      background: settings[field.key] ? PURPLE : '#d1d5db',
+                      background: (settings[field.key] ?? field.default) ? PURPLE : '#d1d5db',
                       transition: 'background 0.2s',
                     }}>
                       <div style={{
                         position: 'absolute', top: 3,
-                        left: settings[field.key] ? 21 : 3,
+                        left: (settings[field.key] ?? field.default) ? 21 : 3,
                         width: 18, height: 18, borderRadius: '50%', background: '#fff',
                         transition: 'left 0.2s', boxShadow: '0 1px 3px rgba(0,0,0,0.2)',
                       }} />
                     </div>
-                    <span style={{ fontSize: 13, fontWeight: settings[field.key] ? 600 : 400, color: settings[field.key] ? PURPLE : '#9ca3af' }}>
-                      {settings[field.key] ? 'Enabled' : 'Disabled'}
+                    <span style={{ fontSize: 13, fontWeight: (settings[field.key] ?? field.default) ? 600 : 400, color: (settings[field.key] ?? field.default) ? PURPLE : '#9ca3af' }}>
+                      {(settings[field.key] ?? field.default) ? 'Enabled' : 'Disabled'}
                     </span>
                   </button>
                 ) : field.type === 'select' ? (
@@ -198,13 +195,52 @@ export default function PerformanceSettings({ setPage }) {
                     {field.options.map(o => <option key={o} value={o}>{o}</option>)}
                   </select>
                 ) : (
-                  <input type={field.type} value={settings[field.key] ?? ''} onChange={e => set(field.key, e.target.value)} placeholder={field.placeholder} style={{ width: '100%', padding: '8px 10px', borderRadius: 8, border: `1px solid ${BORDER}`, fontSize: 13, boxSizing: 'border-box' }} />
+                  <input type={field.type} min={field.type === 'number' ? 0 : undefined} value={settings[field.key] ?? ''} onChange={e => set(field.key, e.target.value)} placeholder={field.placeholder} style={{ width: '100%', padding: '8px 10px', borderRadius: 8, border: `1px solid ${BORDER}`, fontSize: 13, boxSizing: 'border-box' }} />
                 )}
               </div>
             ))}
           </div>
         </div>
       ))}
+
+      <div style={{ background: '#fff', border: `1px solid ${BORDER}`, borderRadius: 12, padding: 20, marginBottom: 16 }} data-testid="behaviour-params">
+        <h3 style={{ fontWeight: 700, fontSize: 15, color: '#1f2937', margin: '0 0 6px', display: 'flex', alignItems: 'center', gap: 8 }}>
+          <span>🤝</span>Manager&apos;s behaviour marks (50 of 100)
+          <span style={{ marginLeft: 'auto', fontSize: 13, fontWeight: 600, color: behaviourSum(behaviour) === 50 ? '#16a34a' : '#dc2626' }}>
+            Total {behaviourSum(behaviour)} / 50
+          </span>
+        </h3>
+        <p style={{ fontSize: 12, color: '#6b7280', margin: '0 0 12px' }}>
+          The manager rates each one 1–5 stars; it earns stars ÷ 5 of its marks. Total (system + manager) ÷ 20 is the suggested 1–5 final rating.
+          {' '}Changing these affects reviews submitted from now on; submitted ones keep the marks they were given.
+        </p>
+        {behaviour.map((p, i) => (
+          <div key={p.key} style={{ display: 'grid', gridTemplateColumns: 'minmax(160px, 1fr) minmax(200px, 2fr) 80px 32px', gap: 8, marginBottom: 8, alignItems: 'center' }}>
+            <input aria-label={`Parameter ${i + 1} name`} value={p.label} placeholder="Name"
+              onChange={(e) => setBehaviour(behaviour.map((x, j) => (j === i ? { ...x, label: e.target.value } : x)))}
+              style={{ padding: '8px 10px', borderRadius: 8, border: `1px solid ${BORDER}`, fontSize: 13 }} />
+            <input aria-label={`Parameter ${i + 1} guidance`} value={p.hint || ''} placeholder="What the manager looks for"
+              onChange={(e) => setBehaviour(behaviour.map((x, j) => (j === i ? { ...x, hint: e.target.value } : x)))}
+              style={{ padding: '8px 10px', borderRadius: 8, border: `1px solid ${BORDER}`, fontSize: 13 }} />
+            <input aria-label={`Parameter ${i + 1} marks`} type="number" min="1" value={p.max}
+              onChange={(e) => setBehaviour(behaviour.map((x, j) => (j === i ? { ...x, max: e.target.value === '' ? '' : Number(e.target.value) } : x)))}
+              style={{ padding: '8px 10px', borderRadius: 8, border: `1px solid ${BORDER}`, fontSize: 13 }} />
+            <button type="button" aria-label={`Remove ${p.label || 'parameter'}`} disabled={behaviour.length <= 1}
+              onClick={() => setBehaviour(behaviour.filter((_, j) => j !== i))}
+              style={{ border: 'none', background: 'none', color: '#dc2626', fontSize: 18, cursor: behaviour.length <= 1 ? 'not-allowed' : 'pointer' }}>×</button>
+          </div>
+        ))}
+        <div style={{ display: 'flex', gap: 10, marginTop: 4 }}>
+          <button type="button" onClick={() => setBehaviour([...behaviour, { key: `param_${Date.now()}`, label: '', max: 5, hint: '' }])}
+            style={{ padding: '7px 14px', borderRadius: 7, border: `1px solid ${BORDER}`, background: LIGHT, color: PURPLE, fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>
+            + Add parameter
+          </button>
+          <button type="button" onClick={() => setBehaviour(DEFAULT_BEHAVIOUR)}
+            style={{ padding: '7px 14px', borderRadius: 7, border: `1px solid ${BORDER}`, background: '#fff', color: '#374151', fontSize: 13, cursor: 'pointer' }}>
+            Reset to the standard list
+          </button>
+        </div>
+      </div>
 
       <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 12 }}>
         <button onClick={() => setPage?.('PerformanceReviews')} style={{ padding: '10px 24px', borderRadius: 8, border: `1px solid ${BORDER}`, background: '#fff', color: '#374151', fontWeight: 600, fontSize: 14, cursor: 'pointer' }}>Cancel</button>

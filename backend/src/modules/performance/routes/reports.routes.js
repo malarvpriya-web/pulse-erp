@@ -1,14 +1,29 @@
 import express from 'express';
 import pool from '../../../config/db.js';
-import { companyOf } from '../../../shared/scope.js';
+import { companyOf, employeeOf } from '../../../shared/scope.js';
 import { toCsvObjects } from '../../../shared/csv.js';
+import { hasRole } from '../../../middlewares/auth.middleware.js';
 
 const router = express.Router();
 
-const role   = req => req.user?.role ?? 'employee';
+// Every role held (user_roles), not the primary one only (2026-11-26).
 const getCid = req => req.scope?.company_id ?? companyOf(req);
-const isHR   = req => ['hr', 'super_admin', 'admin'].includes(role(req));
-const isMgr  = req => ['manager', 'hr', 'super_admin', 'admin'].includes(role(req));
+const HR_ROLES = ['hr', 'hr_manager', 'super_admin', 'admin'];
+const isHR   = req => hasRole(req, HR_ROLES);
+const isMgr  = req => hasRole(req, ['manager', 'department_head', ...HR_ROLES]);
+
+/**
+ * A manager's reports cover their direct reports only; HR sees the company
+ * (2026-11-26 - every manager used to get every employee's ratings and hike %).
+ * Pushes the manager id onto `params` and returns the SQL to append ('' for HR).
+ * A manager with no linked employee matches nobody.
+ */
+async function teamClause(req, params) {
+  if (isHR(req)) return '';
+  const me = await employeeOf(req, pool);
+  params.push(me ?? -1);
+  return ` AND e.reporting_manager_id = $${params.length}`;
+}
 
 // Delegates to the shared writer, which additionally neutralises values a
 // spreadsheet would EVALUATE as formulas (a leading = + - @). `minimal: true`
@@ -32,6 +47,7 @@ router.get('/summary', async (req, res) => {
   const { cycle_id, department, format } = req.query;
   const params = [cid];
   let where = 'WHERE pr.company_id = $1 AND pr.deleted_at IS NULL';
+  where += await teamClause(req, params);
   if (cycle_id)   { params.push(cycle_id);   where += ` AND pr.review_cycle_id = $${params.length}`; }
   if (department) { params.push(department); where += ` AND e.department = $${params.length}`; }
   try {
@@ -68,6 +84,7 @@ router.get('/pending', async (req, res) => {
   const params = [cid];
   let extra = '';
   if (cycle_id) { params.push(cycle_id); extra = ` AND pr.review_cycle_id = $${params.length}`; }
+  extra += await teamClause(req, params);
   try {
     const { rows } = await pool.query(
       `SELECT
@@ -98,6 +115,7 @@ router.get('/rating-distribution', async (req, res) => {
   const { cycle_id, department, format } = req.query;
   const params = [cid];
   let where = 'WHERE pr.company_id = $1 AND pr.deleted_at IS NULL AND pr.status IN (\'completed\',\'calibrated\')';
+  where += await teamClause(req, params);
   if (cycle_id)   { params.push(cycle_id);   where += ` AND pr.review_cycle_id = $${params.length}`; }
   if (department) { params.push(department); where += ` AND e.department = $${params.length}`; }
   try {
@@ -192,6 +210,7 @@ router.get('/goals', async (req, res) => {
   const { cycle_id, department, format } = req.query;
   const params = [cid];
   let where = 'WHERE pg.company_id = $1 AND pg.deleted_at IS NULL';
+  where += await teamClause(req, params);
   if (cycle_id)   { params.push(cycle_id);   where += ` AND pg.cycle_id = $${params.length}`; }
   if (department) { params.push(department); where += ` AND e.department = $${params.length}`; }
   try {
@@ -217,20 +236,22 @@ router.get('/kra-scores', async (req, res) => {
   if (!isMgr(req)) return res.status(403).json({ error: 'Manager+ access required' });
   const cid = getCid(req);
   const { cycle_id, department, format } = req.query;
+  // KRAs are goals made from KRA templates (2026-11-25); score = progress %.
   const params = [cid];
-  let where = 'WHERE ek.company_id = $1';
-  if (cycle_id)   { params.push(cycle_id);   where += ` AND ek.cycle_id = $${params.length}`; }
+  let where = 'WHERE g.company_id = $1 AND g.deleted_at IS NULL AND g.kra_definition_id IS NOT NULL';
+  where += await teamClause(req, params);
+  if (cycle_id)   { params.push(cycle_id);   where += ` AND g.cycle_id = $${params.length}`; }
   if (department) { params.push(department); where += ` AND e.department = $${params.length}`; }
   try {
     const { rows } = await pool.query(
       `SELECT
          e.office_id AS employee_code, e.name AS employee_name, e.department, e.designation,
-         COALESCE(ek.custom_name, kd.name) AS kra_name,
-         ek.weightage, ek.target, ek.self_score, ek.manager_score, ek.final_score,
-         ek.evidence
-       FROM employee_kras ek
-       JOIN employees e ON e.id = ek.employee_id
-       LEFT JOIN kra_definitions kd ON kd.id = ek.kra_id
+         kd.name AS kra_name, g.goal_title,
+         g.weightage, g.target_value AS target, g.achieved_value AS achieved, g.unit,
+         g.progress_pct AS score_pct, g.status, g.due_date
+       FROM performance_goals g
+       JOIN employees e ON e.id = g.employee_id
+       LEFT JOIN kra_definitions kd ON kd.id = g.kra_definition_id
        ${where}
        ORDER BY e.department, e.name`,
       params

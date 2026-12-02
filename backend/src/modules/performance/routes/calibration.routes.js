@@ -41,7 +41,7 @@ router.get('/sessions', async (req, res) => {
 });
 
 router.get('/sessions/:id', async (req, res) => {
-  if (!isMgr(req)) return res.status(403).json({ error: 'Manager+ access required' });
+  if (!isHR(req)) return res.status(403).json({ error: 'HR access required' });   // ratings: HR only (2026-11-26)
   const cid = getCid(req);
   try {
     const [sessionRes, adjRes] = await Promise.all([
@@ -102,18 +102,31 @@ router.patch('/sessions/:id', captureBefore('calibration_sessions'), async (req,
   if (!isHR(req)) return res.status(403).json({ error: 'HR access required' });
   const cid = getCid(req);
   const { session_name, session_date, status, notes, bell_curve_target } = req.body;
+  // Department and cycle may be changed too (2026-11-26); '' / null = whole
+  // company / any cycle, so they are set only when the body names them.
+  const setDept = Object.prototype.hasOwnProperty.call(req.body, 'department');
+  const setCycle = Object.prototype.hasOwnProperty.call(req.body, 'cycle_id');
+  if (session_name != null && !String(session_name).trim()) return res.status(400).json({ error: 'Give the session a name' });
   try {
+    const { rows: [cur] } = await pool.query('SELECT status FROM calibration_sessions WHERE id = $1 AND company_id = $2', [req.params.id, cid]);
+    if (!cur) return res.status(404).json({ error: 'Session not found' });
+    if (cur.status === 'completed') return res.status(409).json({ error: 'This session is finalized and can no longer be edited', code: 'SESSION_COMPLETED' });
     const { rows } = await pool.query(
       `UPDATE calibration_sessions SET
          session_name     = COALESCE($2, session_name),
-         session_date     = COALESCE($3, session_date),
+         session_date     = CASE WHEN $10::boolean THEN $3::date ELSE session_date END,
          status           = COALESCE($4, status),
-         notes            = COALESCE($5, notes),
+         notes            = CASE WHEN $11::boolean THEN $5 ELSE notes END,
          bell_curve_target= COALESCE($6::jsonb, bell_curve_target),
+         department       = CASE WHEN $8::boolean THEN NULLIF($12, '') ELSE department END,
+         cycle_id         = CASE WHEN $9::boolean THEN $13::int ELSE cycle_id END,
          updated_at       = NOW()
        WHERE id = $1 AND company_id = $7 RETURNING *`,
-      [req.params.id, session_name || null, session_date ?? null, status || null,
-       notes ?? null, bell_curve_target ? JSON.stringify(bell_curve_target) : null, cid]
+      [req.params.id, session_name ? String(session_name).trim() : null, session_date || null, status || null,
+       notes ?? null, bell_curve_target ? JSON.stringify(bell_curve_target) : null, cid,
+       setDept, setCycle, Object.prototype.hasOwnProperty.call(req.body, 'session_date'),
+       Object.prototype.hasOwnProperty.call(req.body, 'notes'),
+       req.body.department ?? '', req.body.cycle_id ? Number(req.body.cycle_id) : null]
     );
     if (!rows.length) return res.status(404).json({ error: 'Session not found' });
     res.json(rows[0]);
@@ -227,7 +240,7 @@ router.post('/sessions/:id/adjust', async (req, res) => {
 /* ─── BELL CURVE / RATING DISTRIBUTION ─────────────────────────────────── */
 
 router.get('/bell-curve', async (req, res) => {
-  if (!isMgr(req)) return res.status(403).json({ error: 'Manager+ access required' });
+  if (!isHR(req)) return res.status(403).json({ error: 'HR access required' });   // ratings: HR only (2026-11-26)
   const cid = getCid(req);
   const { cycle_id, department } = req.query;
   const params = [cid];

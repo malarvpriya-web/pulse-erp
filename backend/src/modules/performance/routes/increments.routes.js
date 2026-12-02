@@ -7,6 +7,7 @@ import { captureBefore } from '../../../middlewares/captureBefore.js';
 import { can } from '../../../middlewares/auth.middleware.js';
 import { currentAnnualCtc, createProposal, ProposalError } from '../../payroll/salaryProposals.service.js';
 import { normalizePayrollSettings } from '../../payroll/payrollSettings.js';
+import { incrementDashboard } from '../services/incrementDashboard.js';
 
 // CTC-driven increments (PAYROLL_DATA_FLOW_AUDIT.md Part 4) apply only when the
 // company has switched ctc_mode on; otherwise the legacy Basic-ratio path runs.
@@ -26,10 +27,11 @@ const getCid = req => req.scope?.company_id ?? companyOf(req);
 // recommendations for the whole company — every row carries current and
 // proposed CTC — and ignored a user's other roles.
 //   bands, approve / reject      performance:approve  (admin, hr, super_admin: the old isHR set)
-//   recommendations, company-wide  read: performance:approve (HR runs the cycle) or
-//                                payroll:edit (pushes approved increments) — not
-//                                payroll:view alone: finance_manager reads payroll
-//                                but has no increment duty (PC-01 closure decision 2);
+//   recommendations, company-wide  read: performance:approve (HR runs the cycle),
+//                                payroll:edit (pushes approved increments) or
+//                                payroll:approve (finance_manager — PC-01 decision 2
+//                                was reversed by the owner on 2026-11-26: approved
+//                                hikes are shared with the finance team; read only);
 //                                create: payroll:edit
 //   budget summary               the same company-wide read (a one-person department
 //                                gives that person's CTC back)
@@ -38,7 +40,10 @@ const getCid = req => req.scope?.company_id ?? companyOf(req);
 //   push to payroll              payroll:edit, and only through a salary
 //                                proposal (CTC mode); never a direct salary write
 async function readsAllIncrements(req) {
-  return (await can(req, 'performance', 'approve')) || (await can(req, 'payroll', 'edit'));
+  // 2026-11-26 (owner): approved appraisal hikes are "shared to the finance
+  // team", so payroll:approve (finance_manager) reads them too. Read only —
+  // approving bands/increments stays performance:approve, the push payroll:edit.
+  return (await can(req, 'performance', 'approve')) || (await can(req, 'payroll', 'edit')) || (await can(req, 'payroll', 'approve'));
 }
 
 async function recommendationScope(req, action) {
@@ -53,6 +58,24 @@ async function recommendationScope(req, action) {
 }
 
 /* ─── INCREMENT BANDS (rating → % matrix) ───────────────────────────────── */
+
+/**
+ * A band must make sense before it is saved (2026-11-26 — anything was
+ * accepted): rating 1–5 with from ≤ to, % 0–100 with min ≤ default ≤ max.
+ * `b` is the band as it will be after the change (PATCH merges first).
+ */
+function bandProblem(b) {
+  const n = (v) => (v == null || v === '' ? null : Number(v));
+  const from = n(b.rating_from), to = n(b.rating_to);
+  const min = n(b.increment_pct_min) ?? 0, max = n(b.increment_pct_max) ?? 0, def = n(b.increment_pct_default) ?? 0;
+  if (!String(b.band_name || '').trim()) return 'Give the band a name';
+  if (!(from >= 1 && from <= 5) || !(to >= 1 && to <= 5)) return 'Ratings must be from 1 to 5';
+  if (from > to) return '"Rating from" must not be above "Rating to"';
+  for (const v of [min, max, def]) if (!Number.isFinite(v) || v < 0 || v > 100) return 'Increment % must be from 0 to 100';
+  if (min > max) return 'Min % must not be above Max %';
+  if (def < min || def > max) return 'Default % must be between Min % and Max %';
+  return null;
+}
 
 router.get('/bands', async (req, res) => {
   if (!(await can(req, 'performance', 'approve'))) return res.status(403).json({ error: 'HR access required' });
@@ -78,9 +101,8 @@ router.post('/bands', async (req, res) => {
     cycle_id, band_name, rating_from, rating_to,
     increment_pct_min, increment_pct_max, increment_pct_default, budget_pct,
   } = req.body;
-  if (!band_name || rating_from == null || rating_to == null) {
-    return res.status(400).json({ error: 'band_name, rating_from, rating_to required' });
-  }
+  const problem = bandProblem(req.body);
+  if (problem) return res.status(400).json({ error: problem, code: 'INVALID_BAND' });
   const cid = getCid(req);
   try {
     const { rows } = await pool.query(
@@ -104,6 +126,14 @@ router.patch('/bands/:id', captureBefore('increment_bands'), async (req, res) =>
     increment_pct_min, increment_pct_max, increment_pct_default, budget_pct,
   } = req.body;
   try {
+    const { rows: [cur] } = await pool.query('SELECT * FROM increment_bands WHERE id = $1 AND company_id = $2', [req.params.id, cid]);
+    if (!cur) return res.status(404).json({ error: 'Band not found' });
+    const merged = { ...cur };
+    for (const k of ['band_name', 'rating_from', 'rating_to', 'increment_pct_min', 'increment_pct_max', 'increment_pct_default']) {
+      if (req.body[k] != null && req.body[k] !== '') merged[k] = req.body[k];
+    }
+    const problem = bandProblem(merged);
+    if (problem) return res.status(400).json({ error: problem, code: 'INVALID_BAND' });
     const { rows } = await pool.query(
       `UPDATE increment_bands SET
          band_name              = COALESCE($2, band_name),
@@ -328,6 +358,10 @@ router.post('/recommendations/:id/push-payroll', async (req, res) => {
       return res.status(400).json({ error: 'Recommendation not found or not approved' });
     }
     const rec = recs[0];
+    if (rec.proposal_id) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ code: 'ALREADY_PUSHED', error: 'A salary proposal has already been prepared for this increment' });
+    }
     if (await ctcModeOn(cid)) {
       // CTC mode: a DRAFT salary proposal on the increment's effective date,
       // priced from the approved annual CTC with a full component breakdown.
@@ -367,6 +401,15 @@ router.post('/recommendations/:id/push-payroll', async (req, res) => {
     await client.query('ROLLBACK');
     res.status(500).json({ error: err.message });
   } finally { client.release(); }
+});
+
+/* GET /increments/dashboard — every year: salary bill, increments (amount, %),
+ * after; planned hikes; departments; each employee's CTC per year. Company-wide
+ * increment read (super admin, HR, Finance). */
+router.get('/dashboard', async (req, res) => {
+  if (!(await readsAllIncrements(req))) return res.status(403).json({ error: 'Company-wide increment access required' });
+  try { res.json(await incrementDashboard(pool, getCid(req))); }
+  catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 /* GET /increments/budget-summary — aggregate budget view (HR only) */

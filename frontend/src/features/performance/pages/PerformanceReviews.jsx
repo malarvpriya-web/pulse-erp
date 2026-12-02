@@ -15,6 +15,7 @@ import api from '@/services/api/client';
 import { submitErrorMessage } from '../submitErrorMessage';
 import './PerformanceReviews.css';
 import TeamReviews from '../components/TeamReviews';
+import ReviewScorecard from '../components/ReviewScorecard';
 import { useTeamReviews } from '../components/useTeamReviews';
 import { PageHero, PageShell } from '@/components/pulse-ui';
 
@@ -35,6 +36,8 @@ function EmptyState({ icon: Icon, title, sub, action }) {
   );
 }
 
+// A review waiting for the employee ('pending' is the column default).
+const SELF_PENDING = ['self_review_pending', 'pending', 'draft'];
 const RATING_LABELS = { 1: 'Poor', 2: 'Below Average', 3: 'Meets Expectations', 4: 'Exceeds Expectations', 5: 'Outstanding' };
 const STATUS_META = {
   on_track:  { label: 'On Track',  color: '#22c55e', bg: '#f0fdf4' },
@@ -73,7 +76,7 @@ const Toast = ({ toast, onClose }) => {
   );
 };
 
-/* ── Self Assessment Drawer ─────────────────────────── */
+/* ── Self Assessment (centered dialog — no side drawers) ── */
 function SelfAssessmentDrawer({ review, onClose, onSubmit }) {
   const toast = useToast();
   const [form, setForm] = useState({
@@ -112,21 +115,22 @@ function SelfAssessmentDrawer({ review, onClose, onSubmit }) {
   return (
     <>
       <div className="prf-overlay" onClick={onClose}/>
-      <div className="prf-drawer">
-        <div className="prf-drawer-header">
+      <div className="prf-mgr-modal" role="dialog" aria-label="Self assessment" style={{ width: 640 }}>
+        <div className="prf-mgr-modal-hd">
           <div>
-            <h3>Self Assessment</h3>
-            <p className="prf-drawer-sub">{review?.cycle} · {review?.period}</p>
+            <h3 style={{ color: '#fff' }}>Self Assessment — your year</h3>
+            <p className="prf-drawer-sub">{review?.cycle} · {review?.period}. Goes to your manager, then to the super admin for approval.</p>
           </div>
-          <button className="prf-drawer-close" onClick={onClose}><X size={20}/></button>
+          <button className="prf-drawer-close" onClick={onClose} aria-label="Close"><X size={20}/></button>
         </div>
-        <div className="prf-drawer-body">
+        <div className="prf-mgr-modal-body">
+          <ReviewScorecard reviewId={review.id} compact />
           <section>
             <label className="prf-field-label">Overall Self Rating *</label>
             <StarRating value={form.self_rating} onChange={v => set('self_rating', v)}/>
           </section>
           <section>
-            <label className="prf-field-label">Key Highlights & Achievements</label>
+            <label className="prf-field-label">Your achievements this year</label>
             <textarea
               className="prf-textarea"
               rows={4}
@@ -177,44 +181,6 @@ function SelfAssessmentDrawer({ review, onClose, onSubmit }) {
   );
 }
 
-/* ── Goal Detail Expand ─────────────────────────────── */
-function GoalRow({ goal }) {
-  const [open, setOpen] = useState(false);
-  const meta = STATUS_META[goal.status] || STATUS_META.on_track;
-  return (
-    <div className="prf-goal-row">
-      <div className="prf-goal-top" onClick={() => setOpen(o => !o)}>
-        <div className="prf-goal-left">
-          <span className="prf-goal-badge" style={{ background: meta.bg, color: meta.color }}>{meta.label}</span>
-          <span className="prf-goal-title">{goal.title}</span>
-          <span className="prf-goal-cat">{goal.category}</span>
-        </div>
-        <div className="prf-goal-right">
-          <span className="prf-goal-pct">{goal.progress}%</span>
-          <div className="prf-goal-bar-wrap">
-            <div className="prf-goal-bar-fill" style={{ width: `${goal.progress}%`, background: meta.color }}/>
-          </div>
-          <span className="prf-goal-weight">Wt: {goal.weight}%</span>
-          {open ? <ChevronUp size={15}/> : <ChevronDown size={15}/>}
-        </div>
-      </div>
-      {open && (
-        <div className="prf-goal-detail">
-          <div className="prf-goal-detail-row">
-            <span>Due Date</span><strong>{goal.due}</strong>
-          </div>
-          <div className="prf-goal-detail-row">
-            <span>Progress</span><strong>{goal.progress} / {goal.target} units</strong>
-          </div>
-          <div className="prf-goal-detail-row">
-            <span>Weight</span><strong>{goal.weight}% of total score</strong>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
 // Cycle dates arrive as 'YYYY-MM-DD' or an ISO timestamp; shown DD Mon YY.
 // The date part is read as text — new Date('Y-M-D') is UTC midnight.
 function fmtCycleDate(v) {
@@ -225,7 +191,7 @@ function fmtCycleDate(v) {
 const todayYmd = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
 
 /* ── Main Component ─────────────────────────────────── */
-export default function PerformanceReviews() {
+export default function PerformanceReviews({ setPage }) {
   const { user: _user } = useAuth();
   const [tab, setTab] = useState('overview');
   const [review, setReview] = useState(null);
@@ -296,10 +262,16 @@ export default function PerformanceReviews() {
         id:          h.id,
         cycle:       h.cycle_name || h.review_period || '—',
         period:      h.review_period || '—',
-        final_rating:Number(h.final_rating || h.overall_rating || 0),
+        // null when Performance Settings hides ratings from employees.
+        final_rating:(h.calibrated_rating ?? h.final_rating ?? h.overall_rating) != null ? Number(h.calibrated_rating ?? h.final_rating ?? h.overall_rating) : null,
         manager:     h.manager_name || '—',
         completed_at:h.manager_submitted_at ? new Date(h.manager_submitted_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—',
-        badge:       h.final_rating >= 4.5 ? 'Outstanding' : h.final_rating >= 3.5 ? 'Exceeds Expectations' : h.final_rating >= 2.5 ? 'Meets Expectations' : 'Below Expectations',
+        badge:       (() => {
+          const v = h.calibrated_rating ?? h.final_rating ?? h.overall_rating;
+          if (v == null) return 'Rating not shown';
+          const n = Number(v);
+          return n >= 4.5 ? 'Outstanding' : n >= 3.5 ? 'Exceeds Expectations' : n >= 2.5 ? 'Meets Expectations' : 'Below Expectations';
+        })(),
       })));
     }
     setLoading(false);
@@ -317,8 +289,10 @@ export default function PerformanceReviews() {
     self_review_pending: { label: 'Self Review Pending', icon: <Clock size={14}/>, color: '#7c5cf0' },
     // The statuses the server actually writes (self-review / manager-review /
     // finalize) — without these two every in-flight review read "In Progress".
+    pending: { label: 'Self Review Pending', icon: <Clock size={14}/>, color: '#7c5cf0' },
+    draft: { label: 'Self Review Pending', icon: <Clock size={14}/>, color: '#7c5cf0' },
     self_submitted: { label: 'Self Assessment Submitted — waiting for your manager', icon: <Clock size={14}/>, color: '#6366f1' },
-    manager_submitted: { label: 'Manager Reviewed — waiting for HR to finalise', icon: <Clock size={14}/>, color: '#0ea5e9' },
+    manager_submitted: { label: "Manager Reviewed — waiting for the super admin's approval", icon: <Clock size={14}/>, color: '#0ea5e9' },
     pending_manager_review: { label: 'Awaiting Manager Review', icon: <Clock size={14}/>, color: '#6366f1' },
     completed: { label: 'Review Completed', icon: <CheckCircle size={14}/>, color: '#22c55e' },
     in_progress: { label: 'In Progress', icon: <RefreshCw size={14}/>, color: '#3b82f6' },
@@ -347,7 +321,7 @@ export default function PerformanceReviews() {
         <EmptyState
           icon={Star}
           title="No active review cycle"
-          sub="An admin needs to configure a review cycle in Performance Settings before reviews can be shown."
+          sub="Your appraisal appears here once HR sends out the year's review cycle (Cycles & Goals → Review Cycles → Activate)."
         />
         {/* A manager with no review of their own still reviews their team. */}
         {team.length > 0 && <div style={{ marginTop: 16 }}><TeamReviews team={team} reload={reloadTeam} onToast={showToast} /></div>}
@@ -367,7 +341,7 @@ export default function PerformanceReviews() {
             <RefreshCw size={15} className={loading ? 'prf-spin' : ''}/>
             Refresh
           </button>
-          {review.status === 'self_review_pending' && (
+          {SELF_PENDING.includes(review.status) && (
             <button className="plh-cta" onClick={() => setShowDrawer(true)}>
               <FileText size={15}/> Start Self Assessment
             </button>
@@ -399,8 +373,8 @@ export default function PerformanceReviews() {
       <div className="prf-status-banner" style={{ borderColor: sc.color }}>
         <span className="prf-status-icon" style={{ color: sc.color }}>{sc.icon}</span>
         <span className="prf-status-text" style={{ color: sc.color }}>{sc.label}</span>
-        {review.status === 'self_review_pending' && (
-          <span className="prf-status-hint">Complete your self assessment to proceed</span>
+        {SELF_PENDING.includes(review.status) && (
+          <span className="prf-status-hint">Write up your achievements for the year to proceed</span>
         )}
         {review.status === 'completed' && review.final_rating && (
           <span className="prf-status-rating">
@@ -433,7 +407,6 @@ export default function PerformanceReviews() {
       <div className="prf-tabs">
         {[
           { key: 'overview',      label: 'Overview',      icon: <BarChart2 size={14}/> },
-          { key: 'goals',         label: 'Goals & KPIs',  icon: <Target size={14}/> },
           { key: 'competencies',  label: 'Competencies',  icon: <Award size={14}/> },
           { key: 'history',       label: 'History',       icon: <Clock size={14}/> },
           ...(team.length ? [{ key: 'team', label: `My Team (${team.length})`, icon: <Star size={14}/> }] : []),
@@ -459,9 +432,9 @@ export default function PerformanceReviews() {
                   hard-coded to a 2025 cycle and showed on every review. */}
               {[
                 { label: 'Review Period Started', date: fmtCycleDate(review.cycle_start), done: !!review.cycle_start && review.cycle_start.slice(0, 10) <= todayYmd() },
-                { label: 'Self Assessment Due',   date: fmtCycleDate(review.self_deadline), done: review.status !== 'self_review_pending' },
-                { label: 'Manager Review',         date: fmtCycleDate(review.manager_deadline), done: review.status === 'completed' },
-                { label: 'Final Rating Published', date: fmtCycleDate(review.calibration_deadline || review.cycle_end), done: review.status === 'completed' },
+                { label: 'Self Assessment Due',   date: fmtCycleDate(review.self_deadline), done: !SELF_PENDING.includes(review.status) },
+                { label: 'Manager Review',         date: fmtCycleDate(review.manager_deadline), done: ['manager_submitted', 'completed'].includes(review.status) },
+                { label: 'Super Admin Approval',   date: fmtCycleDate(review.calibration_deadline || review.cycle_end), done: review.status === 'completed' },
               ].map((step, i) => (
                 <div key={i} className="prf-timeline-step">
                   <div className={`prf-tl-dot ${step.done ? 'prf-tl-done' : ''}`}>
@@ -474,6 +447,10 @@ export default function PerformanceReviews() {
                 </div>
               ))}
             </div>
+          </div>
+
+          <div className="prf-card prf-card-full" style={{ gridColumn: '1 / -1' }}>
+            <ReviewScorecard reviewId={review.id} />
           </div>
 
           {/* Ratings comparison */}
@@ -502,9 +479,15 @@ export default function PerformanceReviews() {
             )}
           </div>
 
-          {/* Goals summary */}
+          {/* Goals summary. The full list lives in Goals & KPIs only — My Reviews
+              had a second, read-only copy as a tab (removed 2026-11-26). */}
           <div className="prf-card">
-            <h2 className="prf-card-title">Goals Summary</h2>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <h2 className="prf-card-title">Goals Summary</h2>
+              {setPage && <button className="prf-btn-ghost" style={{ fontSize: 12 }} onClick={() => setPage('Goals')}>Open Goals &amp; KPIs <ChevronRight size={13} /></button>}
+            </div>
+            <p style={{ fontSize: 12, color: 'var(--color-text-secondary)', margin: '0 0 8px' }}>{goals.length} goal{goals.length === 1 ? '' : 's'} · average progress {avgProgress}%</p>
+            {goals.length === 0 && <p style={{ fontSize: 13, color: 'var(--color-text-secondary)' }}>No goals set yet — your manager sets them in Goals &amp; KPIs.</p>}
             <div className="prf-goals-summary-grid">
               {Object.entries(
                 goals.reduce((acc, g) => { acc[g.status] = (acc[g.status]||0)+1; return acc; }, {})
@@ -522,23 +505,11 @@ export default function PerformanceReviews() {
         </div>
       )}
 
-      {/* ─── Goals Tab ─── */}
-      {tab === 'goals' && (
-        <div className="prf-card prf-card-full">
-          <div className="prf-card-head">
-            <h2 className="prf-card-title">Goals & KPIs</h2>
-            <span className="prf-card-sub">{goals.length} goals · Weighted average: {avgProgress}%</span>
-          </div>
-          <div className="prf-goals-list">
-            {goals.length === 0 ? (
-              <EmptyState icon={Target} title="No goals set" sub="Goals will appear here once assigned" />
-            ) : goals.map(g => <GoalRow key={g.id} goal={g}/>)}
-          </div>
-        </div>
-      )}
-
       {/* ─── Competencies Tab ─── */}
-      {tab === 'competencies' && (
+      {tab === 'competencies' && competencies.length === 0 && (
+        <EmptyState icon={Award} title="No competency scores yet" sub="Competency scores appear once they are rated in your review or in Learning Center → Skills & Competencies." />
+      )}
+      {tab === 'competencies' && competencies.length > 0 && (
         <div className="prf-grid">
           <div className="prf-card prf-card-lg">
             <h2 className="prf-card-title">Competency Radar</h2>
@@ -621,7 +592,7 @@ export default function PerformanceReviews() {
                     </div>
                     <div className="prf-hist-badge">{h.badge}</div>
                     <div className="prf-hist-rating">
-                      <span className="prf-hist-score">{h.final_rating}</span>
+                      <span className="prf-hist-score">{h.final_rating ?? '—'}</span>
                       <span className="prf-hist-max">/ 5</span>
                     </div>
                     <div className="prf-hist-meta">
