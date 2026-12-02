@@ -67,6 +67,7 @@ const isDate = (s) => /^\d{4}-\d{2}-\d{2}$/.test(String(s || ''));
 // ── Setting ─────────────────────────────────────────────────────────────────
 
 export async function getSettings(companyId, db = pool) {
+  if (companyId == null) return { required: true };
   const { rows: [r] } = await db.query(
     `SELECT settings FROM company_settings WHERE company_id = $1 AND module = $2 LIMIT 1`, [companyId ?? 0, SETTINGS_MODULE]);
   return { required: r?.settings?.required !== false };
@@ -644,14 +645,24 @@ export async function summary(companyId) {
 // ── The gate ────────────────────────────────────────────────────────────────
 
 /**
+ * A payment always belongs to a company — the approval it needs is the
+ * company's. A caller with no company (a login with no company scope, a
+ * legacy row with NULL company_id) used to skip the gate entirely; now the
+ * payment is refused until the record and the user have a company.
+ */
+export function companyRequiredError() {
+  return httpErr(409, 'This payment has no company, so its Daily Payment Request approval cannot be checked. Choose a company (or set the company on the record) and try again.', 'PAYMENT_COMPANY_REQUIRED');
+}
+
+/**
  * Called inside the pay endpoint's transaction, before or after its own
  * checks but before COMMIT. Refuses unless an approved line covers `amount`,
  * then records the payment against the line. Returns the line, or null when
  * the super admin has switched the rule off / nothing leaves the bank.
  */
 export async function consumeApproval(client, { companyId, type, sourceId, amount = null, reference = null, userId = null, label = null }) {
-  if (companyId == null) return null;
-  if (amount != null && !(Number(amount) > 0.005)) return null;
+  if (amount != null && !(Number(amount) > 0.005)) return null;   // nothing leaves the bank
+  if (companyId == null) throw companyRequiredError();
   if (!(await getSettings(companyId, client)).required) return null;
   const what = label || `This ${TYPES[type]?.label.toLowerCase() || 'payment'}`;
   const { rows: [l] } = await client.query(`
@@ -693,7 +704,7 @@ async function applyPayment(client, l, { amount, reference, userId, what }) {
 
 /** Same check without using the approval (e.g. building a payment batch). Returns remaining or throws. */
 export async function assertApproved(db, { companyId, type, sourceId, amount = null, label = null }) {
-  if (companyId == null) return null;
+  if (companyId == null) throw companyRequiredError();
   if (!(await getSettings(companyId, db)).required) return null;
   const what = label || `This ${TYPES[type]?.label.toLowerCase() || 'payment'}`;
   const { rows: [l] } = await db.query(`
@@ -710,7 +721,8 @@ export async function assertApproved(db, { companyId, type, sourceId, amount = n
 
 /** Approved amount left per record, for auto-allocation (supplier payments). Map<sourceId, remaining>. */
 export async function approvedRemaining(db, companyId, type, sourceIds) {
-  if (companyId == null || !(await getSettings(companyId, db)).required) return null;
+  if (companyId == null) return new Map();   // no company → nothing can be approved
+  if (!(await getSettings(companyId, db)).required) return null;
   const { rows } = await db.query(`
     SELECT source_id, SUM(COALESCE(approved_amount, amount) - paid_amount) AS remaining
       FROM daily_payment_request_lines
@@ -721,6 +733,7 @@ export async function approvedRemaining(db, companyId, type, sourceIds) {
 
 /** Use an approved GST / other line directly (manual voucher, issued cheque without a bill). */
 export async function consumeLineById(client, { companyId, lineId, amount, reference, userId, what = 'This payment' }) {
+  if (companyId == null) throw companyRequiredError();
   if (!/^\d+$/.test(String(lineId ?? ''))) throw httpErr(422, 'Choose the approved payment request line this payment is for.', 'PAYMENT_LINE_REQUIRED');
   const { rows: [l] } = await client.query(
     `SELECT * FROM daily_payment_request_lines WHERE id = $1 AND company_id = $2 FOR UPDATE`, [lineId, companyId]);

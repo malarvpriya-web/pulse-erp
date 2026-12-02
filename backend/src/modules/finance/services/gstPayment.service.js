@@ -108,6 +108,7 @@ async function chartIds(client, companyId) {
 }
 
 export async function payGst(companyId, body, userId) {
+  if (companyId == null) throw httpErr(409, 'Choose a company first — GST is paid per company.', 'PAYMENT_COMPANY_REQUIRED');
   const period = String(body.period || '');
   const p = parsePeriod(period);
   if (!p) throw httpErr(422, 'Period must be MMYYYY (e.g. 112026)', 'PERIOD_INVALID');

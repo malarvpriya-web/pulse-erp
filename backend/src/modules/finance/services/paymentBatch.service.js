@@ -277,7 +277,7 @@ async function validateBatchInput(client, data, companyId, exceptBatchId = null)
   const lines = [];
   const billUse = new Map();
   // Daily Payment Request: a batch pays only bills the super admin approved.
-  const approvalRequired = companyId != null && (await dprSettings(companyId, client)).required;
+  const approvalRequired = companyId == null || (await dprSettings(companyId, client)).required;
   for (const [n, item] of items.entries()) {
     const at = `Line ${n + 1}`;
     const amount = Math.round(parseFloat(item.amount) * 100) / 100;
@@ -577,7 +577,7 @@ class PaymentBatchService {
       const paymentDate = batch.batch_date || new Date().toISOString().split('T')[0];
       // Daily Payment Request: every line uses its bill's approval (checked
       // again here — an approval may have been revoked or used since saving).
-      const approvalRequired = batch.company_id != null && (await dprSettings(batch.company_id, client)).required;
+      const approvalRequired = batch.company_id == null || (await dprSettings(batch.company_id, client)).required;
       for (const item of items) {
         if (!item.bill_id) {
           if (approvalRequired) {

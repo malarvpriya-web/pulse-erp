@@ -672,7 +672,7 @@ router.post('/pdc', requirePermission('finance', 'edit'), async (req, res) => {
         [cid, cheque_type, String(cheque_number).trim(), cheque_date, amount, party_id || null, bank_account_id || null, bank_name || null,
          reference_type || null, reference_id || null, notes || null]);
       let out = row;
-      if (cheque_type === 'payable' && cid != null && (await dprSettings(cid, client)).required) {
+      if (cheque_type === 'payable' && (cid == null || (await dprSettings(cid, client)).required)) {
         const uid = req.user?.userId ?? req.user?.id ?? null;
         const ref = `CHQ ${String(cheque_number).trim()}`;
         const line = reference_type === 'bill' && reference_id
@@ -804,7 +804,7 @@ router.put('/pdc/:id/status', requirePermission('finance', 'approve'), captureBe
     {
       const { rows: [cur] } = await pool.query(`SELECT cheque_type, payment_request_line_id FROM pdc_register WHERE id = $1 AND ($2::int IS NULL OR company_id = $2)`,
         [/^\d+$/.test(req.params.id) ? req.params.id : null, cid]);
-      if (cur?.cheque_type === 'payable' && (cur.payment_request_line_id || (cid != null && (await dprSettings(cid)).required))) {
+      if (cur?.cheque_type === 'payable' && (cur.payment_request_line_id || cid == null || (await dprSettings(cid)).required)) {
         return res.status(409).json({ code: 'USE_TRANSITION_ROUTE', error: 'An issued cheque moves through Deposit, Clear, Bounce or Cancel — not this status setter.' });
       }
     }

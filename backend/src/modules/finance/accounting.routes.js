@@ -144,9 +144,13 @@ async function resolveLineCostCentres(lines, companyId) {
  * it is posted. Returns an error { status, body } or null.
  */
 async function voucherLineProblem(companyId, lines, lineId) {
-  if (companyId == null || !(await dprSettings(companyId)).required) return null;
+  if (companyId != null && !(await dprSettings(companyId)).required) return null;
   const out = await bankOutflow(pool, companyId, lines);
   if (!(out > 0.005)) return null;
+  if (companyId == null) {
+    return { status: 409, body: { code: 'PAYMENT_COMPANY_REQUIRED',
+      error: 'This voucher pays money out of the bank but has no company, so its payment approval cannot be checked. Choose a company first.' } };
+  }
   if (!/^\d+$/.test(String(lineId ?? ''))) {
     return { status: 422, body: { code: 'PAYMENT_LINE_REQUIRED',
       error: `This voucher pays ₹${out.toLocaleString('en-IN')} out of the bank. Choose the approved Daily Payment Request line it pays (an "other payment" line) — the super admin must approve it first. GST is paid from Tax & Compliance → GST → Payments.` } };
@@ -325,7 +329,7 @@ router.post('/journal-entries/:id/post', requirePermission('finance', 'approve')
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      if (outflow > 0.005 && entry.company_id != null && (await dprSettings(entry.company_id, client)).required) {
+      if (outflow > 0.005 && (entry.company_id == null || (await dprSettings(entry.company_id, client)).required)) {
         await consumeLineById(client, { companyId: entry.company_id, lineId: entry.payment_request_line_id, amount: outflow,
           reference: entry.entry_number, userId: req.user?.userId ?? req.user?.id ?? null, what: `Voucher ${entry.entry_number}` });
       }

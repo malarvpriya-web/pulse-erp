@@ -17,6 +17,7 @@
  *   · the switch is the super admin's; off → payments are not gated
  *   · the Approval Center row is the super admin's alone
  *   · reversing a payment voucher gives its approval back
+ *   · a payment with no company is refused, never waved through the gate
  *   · GST: a month's GST is paid from its own screen with an approved line;
  *     the journal clears the payable, uses the input credit and credits the
  *     bank; cancelling reverses it and gives the approval back
@@ -48,6 +49,7 @@ const { default: accountingRoutes } = await import('../modules/finance/accountin
 const { SOURCE_BY_TYPE }           = await import('../modules/approvals/approvals.sources.js');
 const { default: extendedRoutes }  = await import('../modules/finance/routes/extended.routes.js');
 const { default: gstRoutes }       = await import('../modules/finance/gst.routes.js');
+const dprService                   = await import('../modules/finance/services/dailyPaymentRequest.service.js');
 const { verifiedVendorFixture, dropBeneficiaryFixtures } = await import('./helpers/paymentGlFixture.js');
 
 const app = buildApp(
@@ -372,6 +374,23 @@ describe('Daily Payment Request', () => {
     expect(Number(backAgain.paid_amount)).toBe(0);
     // The correct payment can now be recorded with the same approval.
     expect((await call(U.fm, 'post', '/api/gst/payments').send({ ...payBody, cin: 'HDFC2611330009' })).status).toBe(201);
+  });
+
+  it('a payment with no company is refused — the gate is never skipped', async () => {
+    const client = await pool.connect();
+    try {
+      await expect(dprService.consumeApproval(client, { companyId: null, type: 'supplier_bill', sourceId: '1', amount: 100 }))
+        .rejects.toMatchObject({ status: 409, code: 'PAYMENT_COMPANY_REQUIRED' });
+      await expect(dprService.assertApproved(client, { companyId: null, type: 'supplier_bill', sourceId: '1', amount: 100 }))
+        .rejects.toMatchObject({ code: 'PAYMENT_COMPANY_REQUIRED' });
+      await expect(dprService.consumeLineById(client, { companyId: null, lineId: 1, amount: 100 }))
+        .rejects.toMatchObject({ code: 'PAYMENT_COMPANY_REQUIRED' });
+      // nothing leaves the bank → nothing to approve, company or not
+      expect(await dprService.consumeApproval(client, { companyId: null, type: 'expense_claim', sourceId: '1', amount: 0 })).toBeNull();
+      // no company → nothing counts as approved, and the rule cannot be off
+      expect(await dprService.approvedRemaining(client, null, 'supplier_bill', ['1'])).toEqual(new Map());
+      expect(await dprService.getSettings(null, client)).toEqual({ required: true });
+    } finally { client.release(); }
   });
 
   it('the switch is the super admin\'s; with it off, payments are not gated', async () => {
