@@ -278,6 +278,15 @@ export function canSecurityAccessPage(page) {
   return getSectionForPage(page) !== 'HR' || SECURITY_HR_SCOPED_PAGES.has(page);
 }
 
+// ── IT Administrator (it_admin, migration 20261209000001) ──────────────────
+// Holds the 'HR' section ONLY for Employee Records → Asset Management and
+// Laptops & Desktops (the hub's Policies / HR Documents tabs drop out through
+// TabHub's canRoleOpenPage filter) plus its own self-service rows.
+export const IT_ADMIN_HR_SCOPED_PAGES = new Set(['EmployeeRecords', 'EmployeeAssets', 'DeviceInventory', 'EmployeeDashboard', 'MyEmployeeRecord', 'MyGatePasses', 'MyLearning', 'PayslipViewer']);
+export function canItAdminAccessPage(page) {
+  return getSectionForPage(page) !== 'HR' || IT_ADMIN_HR_SCOPED_PAGES.has(page);
+}
+
 // True if the manager role may render `page`. Mirrors canHrAccessPage/
 // canFinanceAccessPage above.
 export function canManagerAccessPage(page) {
@@ -623,6 +632,11 @@ export const ROLE_SECTION_ALLOWLIST = {
   security: [
     'Home', 'Approvals', 'HR', 'Notifications', 'Org Chart', 'QR Codes',
   ],
+  // IT Administrator (migration 20261209000001): Employee Records → Asset
+  // Management + Laptops & Desktops under HR (scoped by canItAdminAccessPage).
+  it_admin: [
+    'Home', 'HR', 'Notifications', 'Org Chart', 'QR Codes',
+  ],
   // Phase-42 granular production seats. production_manager holds FULL
   // production+bom (bom has no top-level section), view/add/edit/approve/
   // export engineering, view/add/edit/delete/approve quality, view-only
@@ -826,6 +840,7 @@ export function canRoleOpenPage(role, page, { menuAccess, hasDirectReports = fal
   if (role === 'hr_exec' && !canHrExecAccessPage(page)) return false;
   if (role === 'manager' && !canManagerAccessPage(page)) return false;
   if (role === 'security' && !canSecurityAccessPage(page)) return false;
+  if (role === 'it_admin' && !canItAdminAccessPage(page)) return false;
   if (!canRoleAccessAdminOnlyPage(role, page)) return false;
   if (!canRoleAccessSuperAdminPage(role, page)) return false;
   if (!canRoleAccessPageBySection(role, page)) return false;
@@ -894,6 +909,7 @@ export function canRenderPage(role, page, { route, menuAccess, hasPermission, ha
   if (role === 'hr_exec' && !granted && !canHrExecAccessPage(page)) return false;
   if (role === 'manager' && !granted && !canManagerAccessPage(page)) return false;
   if (role === 'security' && !granted && !canSecurityAccessPage(page)) return false;
+  if (role === 'it_admin' && !granted && !canItAdminAccessPage(page)) return false;
   if (!canRoleAccessAdminOnlyPage(role, page)) return false;
   if (!canRoleAccessSuperAdminPage(role, page)) return false;
   if (!canRoleAccessPageBySection(role, page)) return false;

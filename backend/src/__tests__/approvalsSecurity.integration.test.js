@@ -135,19 +135,29 @@ let leaveSeq = 0;
 // that has started cannot be cancelled; back-dated leave is refused).
 const isoDay = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 const NATIONAL_HOLIDAYS = new Set(['01-01', '01-26', '08-15', '10-02', '12-25']);
-/** `count` weekdays from the first Monday at least `minDaysAhead` days out, skipping national holidays. */
+/**
+ * `count` weekdays from the first Monday at least `minDaysAhead` days out,
+ * skipping national holidays, all in ONE calendar year: leave balances are per
+ * year, so a run in late December whose dates spilled into January found no
+ * balance to deduct (seen 9 Dec 26). If they would straddle, start in January.
+ */
 function futureWeekdays(minDaysAhead, count) {
+  const pick = (d) => {
+    while (d.getDay() !== 1) d.setDate(d.getDate() + 1);
+    const out = [];
+    while (out.length < count) {
+      if (d.getDay() >= 1 && d.getDay() <= 5 && !NATIONAL_HOLIDAYS.has(isoDay(d).slice(5))) out.push(isoDay(d));
+      d.setDate(d.getDate() + 1);
+    }
+    return out;
+  };
   const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() + minDaysAhead);
-  while (d.getDay() !== 1) d.setDate(d.getDate() + 1);
-  const out = [];
-  while (out.length < count) {
-    const md = isoDay(d).slice(5);
-    if (d.getDay() >= 1 && d.getDay() <= 5 && !NATIONAL_HOLIDAYS.has(md)) out.push(isoDay(d));
-    d.setDate(d.getDate() + 1);
-  }
-  return out;
+  const out = pick(d);
+  return out[0].slice(0, 4) === out[out.length - 1].slice(0, 4) ? out : pick(new Date(+out[out.length - 1].slice(0, 4), 0, 2));
 }
 const LEAVE_DATES = futureWeekdays(21, 8);
+/** The leave year those dates fall in — the balance row is made and read for it. */
+const LEAVE_YEAR = Number(LEAVE_DATES[0].slice(0, 4));
 // A two-day trip on a Tuesday–Wednesday at least a week ahead, and the
 // financial year it falls in (travel budgets are set per FY).
 const [, TRIP_FROM, TRIP_TO] = futureWeekdays(7, 3);
@@ -162,8 +172,8 @@ async function applyLeave() {
   return res.body.id ?? res.body.application?.id ?? res.body.data?.id;
 }
 const usedDays = async () => Number((await one(
-  `SELECT used_days FROM leave_balances WHERE employee_id = $1 AND leave_type_id = $2 AND year = 2026`,
-  [fx.emp.req, leaveType])).used_days);
+  `SELECT used_days FROM leave_balances WHERE employee_id = $1 AND leave_type_id = $2 AND year = $3`,
+  [fx.emp.req, leaveType, LEAVE_YEAR])).used_days);
 const leave = (id) => one('SELECT * FROM leave_applications WHERE id = $1', [id]);
 
 beforeAll(async () => {
@@ -191,7 +201,7 @@ beforeAll(async () => {
      VALUES ('Zz Casual', 'ZZCL', 12, $1, true, true) RETURNING id`, [A])).id;
   await pool.query(
     `INSERT INTO leave_balances (employee_id, leave_type_id, year, allocated_days, used_days, opening_balance, carried_forward_days, encashed_days)
-     VALUES ($1, $2, 2026, 12, 0, 0, 0, 0)`, [fx.emp.req, leaveType]);
+     VALUES ($1, $2, $3, 12, 0, 0, 0, 0)`, [fx.emp.req, leaveType, LEAVE_YEAR]);
 }, 90000);
 
 afterAll(cleanup);

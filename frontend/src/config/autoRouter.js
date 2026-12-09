@@ -158,6 +158,7 @@ const PAGE_DISPLAY_NAMES = {
   AttendanceAnalytics:    'Attendance Analytics',
   OrgChart:               'Org Chart',
   EmployeeAssets:         'Employee Assets',
+  DeviceInventory:        'Laptops & Desktops',
   BiometricAccess:        'Gate Pass & Visitors',
   GatePassVisitors:       'Gate Pass & Visitors',
   MyGatePasses:           'My Gate Passes',

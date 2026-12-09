@@ -103,7 +103,8 @@ describe('menu structure', () => {
   // visitor form and has no use for the phonebook.
   it('its audience is the roles that hold the HR section, minus employee and security (2026-11-12)', () => {
     const holders = (s) => Object.keys(ROLE_SECTION_ALLOWLIST).filter(r => ROLE_SECTION_ALLOWLIST[r].includes(s)).sort();
-    expect(holders('Employee Directory')).toEqual(holders('HR').filter(r => r !== 'employee' && r !== 'security'));
+    // it_admin (9 Dec 26) holds HR only for Employee Records → laptops; no phonebook either.
+    expect(holders('Employee Directory')).toEqual(holders('HR').filter(r => r !== 'employee' && r !== 'security' && r !== 'it_admin'));
     expect(holders('Employee Directory')).toEqual(
       ['hr', 'hr_exec', 'hr_manager', 'manager', 'payroll_admin']);
   });
@@ -114,9 +115,9 @@ describe('menu structure', () => {
     expect(ROUTES.EmployeesData.module).toBe('employees');
   });
 
-  it('Employee Records keeps its three tabs (Employee Documents removed 11 Nov 26)', async () => {
+  it('Employee Records keeps its tabs (Employee Documents removed 11 Nov 26; Laptops & Desktops added 8 Dec 26)', async () => {
     const { TABS } = await import('@/features/hr/pages/EmployeeRecords');
-    expect(TABS.map(t => t.page)).toEqual(['EmployeeAssets', 'Policies', 'Downloads']);
+    expect(TABS.map(t => t.page)).toEqual(['EmployeeAssets', 'DeviceInventory', 'Policies', 'Downloads']);
     expect(hr.submenu.some(s => s.page === 'EmployeeRecords')).toBe(true);
   });
 

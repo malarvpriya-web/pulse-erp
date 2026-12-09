@@ -277,6 +277,7 @@ export const ROUTES = {
   EmployeeReports:       { module: 'hr', component: lazy(() => import('@/features/hr/pages/EmployeeReports')), props: ctx => ({ setPage: ctx.setPage }) },
   HRBenchmarkingDashboard: { component: lazy(() => import('@/features/hr/pages/HRBenchmarkingDashboard')) },
   EmployeeAssets:        { component: lazy(() => import('@/features/hr/pages/EmployeeAssets')) },
+  DeviceInventory:       { component: lazy(() => import('@/features/hr/pages/DeviceInventory')) },
 
   // ── Attendance ───────────────────────────────────────────────────────────
   // Hub page — merged report submenus
@@ -1415,6 +1416,7 @@ export const NAV_ITEMS = [
     // role. Keeping them preserves the section gate exactly, and TabHub
     // re-checks each tab with canRoleOpenPage() before drawing it.
     { name: 'EmployeeAssets',            page: 'EmployeeAssets', inHub: 'EmployeeRecords' },
+    { name: 'DeviceInventory',           page: 'DeviceInventory', inHub: 'EmployeeRecords' },
     { name: 'Policies',                  page: 'Policies', inHub: 'EmployeeRecords' },
     { name: 'Downloads',                 page: 'Downloads', inHub: 'EmployeeRecords' },
     { name: 'Offboarding',              page: 'Offboarding', inHub: 'ExitCenter' },

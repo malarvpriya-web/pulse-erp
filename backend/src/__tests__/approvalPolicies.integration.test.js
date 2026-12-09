@@ -116,9 +116,35 @@ async function leaveTypeFor(cid) {
 async function balanceFor(key, cid) {
   await pool.query(
     `INSERT INTO leave_balances (employee_id, leave_type_id, year, allocated_days, used_days, opening_balance, carried_forward_days, encashed_days)
-     VALUES ($1, $2, 2026, 12, 0, 0, 0, 0)`, [fx.emp[key], fx.type[cid]]);
+     VALUES ($1, $2, $3, 12, 0, 0, 0, 0)`, [fx.emp[key], fx.type[cid], LEAVE_YEAR]);
 }
-const DATES = ['2026-12-07', '2026-12-08', '2026-12-09', '2026-12-10', '2026-12-11', '2026-12-14', '2026-12-15', '2026-12-16', '2026-12-17', '2026-12-18'];
+// Dates are relative to today (9 Dec 26). They used to be fixed to 7–18 Dec
+// 2026, and the suite failed the day they became past dates (back-dated leave
+// is refused).
+const isoDay = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const NATIONAL_HOLIDAYS = new Set(['01-01', '01-26', '08-15', '10-02', '12-25']);
+/**
+ * `count` weekdays from the first Monday at least `minDaysAhead` days out,
+ * skipping national holidays, all in ONE calendar year: leave balances are per
+ * year, so a run in late December whose dates spilled into January found no
+ * balance to deduct (seen 9 Dec 26). If they would straddle, start in January.
+ */
+function futureWeekdays(minDaysAhead, count) {
+  const pick = (d) => {
+    while (d.getDay() !== 1) d.setDate(d.getDate() + 1);
+    const out = [];
+    while (out.length < count) {
+      if (d.getDay() >= 1 && d.getDay() <= 5 && !NATIONAL_HOLIDAYS.has(isoDay(d).slice(5))) out.push(isoDay(d));
+      d.setDate(d.getDate() + 1);
+    }
+    return out;
+  };
+  const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() + minDaysAhead);
+  const out = pick(d);
+  return out[0].slice(0, 4) === out[out.length - 1].slice(0, 4) ? out : pick(new Date(+out[out.length - 1].slice(0, 4), 0, 2));
+}
+const DATES = futureWeekdays(21, 10);
+const LEAVE_YEAR = Number(DATES[0].slice(0, 4));
 let dateSeq = 0;
 async function applyLeave(key, cid) {
   const d = DATES[dateSeq++];
@@ -130,8 +156,8 @@ async function applyLeave(key, cid) {
 }
 const leave = (id) => one('SELECT * FROM leave_applications WHERE id = $1', [id]);
 const used = async (key, cid) => Number((await one(
-  'SELECT used_days FROM leave_balances WHERE employee_id = $1 AND leave_type_id = $2 AND year = 2026',
-  [fx.emp[key], fx.type[cid]])).used_days);
+  'SELECT used_days FROM leave_balances WHERE employee_id = $1 AND leave_type_id = $2 AND year = $3',
+  [fx.emp[key], fx.type[cid], LEAVE_YEAR])).used_days);
 
 beforeAll(async () => {
   await cleanup();

@@ -1,5 +1,5 @@
 import { lazy } from 'react';
-import { Download as IcDownload, FolderOpen as IcFolderOpen, Laptop as IcLaptop, Scale as IcScale } from 'lucide-react';
+import { Download as IcDownload, FolderOpen as IcFolderOpen, Laptop as IcLaptop, MonitorCheck as IcMonitorCheck, Scale as IcScale } from 'lucide-react';
 import { TabHub } from '@/components/pulse-ui';
 
 /**
@@ -12,6 +12,7 @@ import { TabHub } from '@/components/pulse-ui';
  * own row. TabHub re-checks each tab with canRoleOpenPage() before drawing it.
  */
 const EmployeeAssets = lazy(() => import('./EmployeeAssets'));
+const DeviceInventory = lazy(() => import('./DeviceInventory'));
 const Policies = lazy(() => import('./Policies'));
 const Downloads = lazy(() => import('./Downloads'));
 
@@ -19,6 +20,8 @@ export const TABS = [
   // 'Employee Documents' removed 11 Nov 26 (owner): documents are collected on
   // Add Employee, uploaded by HR only. /EmployeeDocuments redirects here.
   { id: 'assets', label: 'Asset Management', icon: IcLaptop, page: 'EmployeeAssets', Component: EmployeeAssets },
+  // 8 Dec 26 (owner): what is ON each company computer — PulseDeviceCheck.ps1 reports in.
+  { id: 'devices', label: 'Laptops & Desktops', icon: IcMonitorCheck, page: 'DeviceInventory', Component: DeviceInventory },
   { id: 'policies', label: 'Policies', icon: IcScale, page: 'Policies', Component: Policies },
   { id: 'downloads', label: 'HR Documents', icon: IcDownload, page: 'Downloads', Component: Downloads },
 ];
@@ -29,7 +32,7 @@ export default function EmployeeRecords({ setPage }) {
       icon={IcFolderOpen}
       eyebrow="Human Resources"
       title="Employee Records"
-      subtitle="Allocated assets, company policies and downloadable forms"
+      subtitle="Allocated assets, company computers, policies and downloadable forms"
       tabs={TABS}
       setPage={setPage}
     />

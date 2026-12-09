@@ -146,6 +146,17 @@ afterAll(async () => {
   if (client) { await client.query('ROLLBACK'); client.release(); }
 });
 
+
+/** Real roles (not another suite's throwaway ZZ… role) with no row for `module`. */
+async function rolesMissing(module) {
+  const { rows } = await client.query(
+    `SELECT r.code FROM roles r
+      WHERE r.code IS NOT NULL AND r.code NOT ILIKE 'zz%'
+        AND NOT EXISTS (SELECT 1 FROM role_permissions rp WHERE rp.role_id = r.id AND rp.module = $1)
+      ORDER BY r.code`, [module]);
+  return rows.map((x) => x.code);
+}
+
 describe('the scope predicates actually work', () => {
   it('caseScopeSql reaches a case in the caller\'s tenant', async () => {
     const r = await client.query(
@@ -441,10 +452,10 @@ describe('the permission matrix is seeded for every role', () => {
   it('no role is left with PERMISSION_NOT_CONFIGURED on bgv', async () => {
     // requirePermission fails CLOSED on a missing row, so an unseeded role gets a
     // 403 that reads like a bug rather than a decision.
-    const { rows: [r] } = await client.query(
-      `SELECT (SELECT COUNT(*)::int FROM roles WHERE code IS NOT NULL) AS roles,
-              (SELECT COUNT(*)::int FROM role_permissions WHERE module = 'bgv') AS seeded`);
-    expect(r.seeded).toBe(r.roles);
+    // Names, not counts: other suites running in parallel create throwaway
+    // roles (codes ZZ…, removed in their afterAll) that hold no bgv row — a
+    // count comparison failed whenever one was alive (seen 9 Dec 26).
+    expect(await rolesMissing('bgv')).toEqual([]);
   });
 
   it('the HR tier can view, and hr_manager / hr_exec are not forgotten', async () => {
@@ -671,10 +682,7 @@ describe('closing a case requires every check to be resolved', () => {
 
 describe('sensitive discrepancy detail is gated by its own permission', () => {
   it('bgv_sensitive is seeded for every role, and only the HR/Admin tier holds it', async () => {
-    const { rows: [counts] } = await client.query(
-      `SELECT (SELECT COUNT(*)::int FROM roles WHERE code IS NOT NULL) AS roles,
-              (SELECT COUNT(*)::int FROM role_permissions WHERE module='bgv_sensitive') AS seeded`);
-    expect(counts.seeded, 'an unseeded role gets a 403 that reads like a bug').toBe(counts.roles);
+    expect(await rolesMissing('bgv_sensitive'), 'an unseeded role gets a 403 that reads like a bug').toEqual([]);
 
     const { rows: granted } = await client.query(
       `SELECT LOWER(r.code) AS code FROM role_permissions rp JOIN roles r ON r.id=rp.role_id

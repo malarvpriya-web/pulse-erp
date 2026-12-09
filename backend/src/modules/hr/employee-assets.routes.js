@@ -100,7 +100,8 @@ async function liveEmployee(cid, employeeId) {
   return rows.length > 0;
 }
 
-const HR_ROLES = ['admin', 'super_admin', 'hr', 'hr_manager', 'hr_exec', 'HR', 'Admin', 'SuperAdmin'];
+// it_admin (IT Administrator, migration 20261209000001) allocates laptops/desktops too.
+const HR_ROLES = ['admin', 'super_admin', 'hr', 'hr_manager', 'hr_exec', 'it_admin', 'HR', 'Admin', 'SuperAdmin'];
 
 // All asset routes require authentication
 router.use(verifyToken);

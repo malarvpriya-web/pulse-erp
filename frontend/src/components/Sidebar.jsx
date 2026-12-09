@@ -27,7 +27,7 @@ import {
   ROLE_SECTION_ALLOWLIST, roleHasSectionAllowlist, HR_SCOPED_PAGES,
   FINANCE_RESTRICTED_SECTIONS, FINANCE_SELF_SERVICE_PAGES,
   FINANCE_ANALYTICS_SCOPED_PAGES, MANAGER_ANALYTICS_SCOPED_PAGES,
-  HR_EXEC_EXCLUDED_PAGES, MANAGER_HR_SCOPED_PAGES, SECURITY_HR_SCOPED_PAGES, ALWAYS_VISIBLE,
+  HR_EXEC_EXCLUDED_PAGES, MANAGER_HR_SCOPED_PAGES, SECURITY_HR_SCOPED_PAGES, IT_ADMIN_HR_SCOPED_PAGES, ALWAYS_VISIBLE,
   canOpenEmployeeMaster, EMPLOYEE_DIRECTORY_PAGE, EMPLOYEE_MASTER_PAGE, holdsModuleGrant, OWN_LEAVE_PAGES,
 } from '@/config/menuCatalog';
 
@@ -372,6 +372,21 @@ export default function Sidebar() {
     ) {
       const submenu = item.submenu.filter(
         sub => sub.separator || SECURITY_HR_SCOPED_PAGES.has(sub.page)
+      );
+      if (submenu.length !== item.submenu.length) item = { ...item, submenu };
+    }
+
+    // IT Administrator holds 'HR' only for Employee Records (Asset Management,
+    // Laptops & Desktops) and its own rows — when every role held is it_admin
+    // or employee. Someone who is also HR keeps the full menu.
+    if (
+      item.name === 'HR' && hasAnyRole('it_admin') && !isAdminRole &&
+      (roles || []).every(r => ['it_admin', 'employee'].includes(String(r).toLowerCase())) &&
+      menuAccess(item.name) !== 'view' && menuAccess(item.name) !== 'edit' &&
+      Array.isArray(item.submenu)
+    ) {
+      const submenu = item.submenu.filter(
+        sub => sub.separator || IT_ADMIN_HR_SCOPED_PAGES.has(sub.page)
       );
       if (submenu.length !== item.submenu.length) item = { ...item, submenu };
     }

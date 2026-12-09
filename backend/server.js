@@ -153,6 +153,7 @@ import iotServiceRoutes       from "./src/modules/iot/routes/service.routes.js";
 import iotPilotRoutes, { deviceRouter as iotPilotDeviceRoutes } from "./src/modules/iot/routes/pilot.routes.js";
 import complianceRoutes       from "./src/modules/compliance/compliance.routes.js";
 import unifiedAssetsRoutes     from "./src/modules/assets/assets.routes.js";
+import itDevicesRoutes, { deviceRouter as itDevicesAgentRoutes } from "./src/modules/assets/itDevices.routes.js";
 import rdRoutes                from "./src/modules/rd/rd.routes.js";
 import rdInputsRoutes          from "./src/modules/rd/rdInputs.routes.js";
 import tenderRoutes            from "./src/modules/tenders/tenders.routes.js";
@@ -925,6 +926,11 @@ v1Router.use("/iot",                verifyToken, auditMutations('iot'), iotServi
 v1Router.use("/iot",                verifyToken, auditMutations('iot'), iotPilotRoutes);   // hardware pilot evidence (user-authed routes)
 v1Router.use("/compliance",         verifyToken, auditMutations('compliance'), complianceRoutes);
 v1Router.use("/assets",             verifyToken, auditMutations('assets'), unifiedAssetsRoutes); // read-only consolidation over fixed_assets/assets_register/allocations
+// Laptops & Desktops. The agent router claims only POST /it-devices/agent/enroll,
+// /agent/checkin and /agent/policy (enrollment key / device token, no user session) and must
+// come BEFORE the verifyToken mount; everything else falls through to it.
+v1Router.use("/it-devices",         itDevicesAgentRoutes);
+v1Router.use("/it-devices",         verifyToken, auditMutations('assets'), itDevicesRoutes);
 v1Router.use("/rd",                 verifyToken, auditMutations('rd'), rdRoutes); // R&D artifact repo + patents + product lifecycle (PLM)
 v1Router.use("/rd-inputs",          verifyToken, requireCompanyScope, auditMutations('rd'), rdInputsRoutes); // §277 improvement inputs from sales close + commissioning
 v1Router.use("/tenders",            verifyToken, auditMutations('crm'), tenderRoutes); // Government tender workspace over opportunities
