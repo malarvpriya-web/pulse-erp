@@ -39,6 +39,7 @@ import { requirePermission, allowRoles } from '../../middlewares/auth.middleware
 import { companyOf } from '../../shared/scope.js';
 import { memoryRateLimit } from '../../middlewares/rateLimit.js';
 import { evaluate } from './itDeviceCompliance.js';
+import { meshEmbedEnabled, meshEmbedPath } from './meshRemote.js';
 
 const sha256 = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
 /** The login token carries userId (not id). */
@@ -675,7 +676,7 @@ router.get('/:id', requirePermission('assets', 'view'), async (req, res) => {
     loadSettings(pool, d.company_id),
   ]);
   delete d.token_hash;
-  res.json({ data: { ...d, software, history, actions, policy: policyFor(settings, d), remote_ready: !!settings.remote_url } });
+  res.json({ data: { ...d, software, history, actions, policy: policyFor(settings, d), remote_ready: meshEmbedEnabled() || !!settings.remote_url, remote_embedded: meshEmbedEnabled() } });
 });
 
 async function logAction(req, d, action, reason, untilAt = null) {
@@ -703,10 +704,13 @@ router.post('/:id/remote', allowRoles(...REMOTE_ROLES), async (req, res) => {
   const reason = str(req.body?.reason, 500);
   if (!reason || reason.length < 5) return res.status(400).json({ message: 'Write why you are opening this computer (at least 5 characters).' });
   const settings = await loadSettings(pool, cid);
-  if (!settings.remote_url) return res.status(409).json({ message: 'Set the remote access server first (Controls tab).' });
+  if (!settings.remote_url && !meshEmbedEnabled()) return res.status(409).json({ message: 'Set the remote access server first (Controls tab).' });
   if (!d.hostname) return res.status(409).json({ message: 'This computer has not reported its name yet.' });
   await logAction(req, d, mode === 'control' ? 'remote_control' : 'remote_view', reason);
   // MeshCentral: gotodevicename finds the machine, viewmode=11 opens its Desktop tab.
+  // Configured for Pulse (meshRemote.js): a one-time signed path on Pulse's own
+  // origin, shown in a frame on the page — no second site, no second login.
+  if (meshEmbedEnabled()) return res.json({ embed_path: meshEmbedPath(d.hostname, mode), mode });
   const url = `${settings.remote_url}/?gotodevicename=${encodeURIComponent(d.hostname)}&viewmode=11`;
   res.json({ url, mode });
 });

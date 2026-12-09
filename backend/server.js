@@ -154,6 +154,7 @@ import iotPilotRoutes, { deviceRouter as iotPilotDeviceRoutes } from "./src/modu
 import complianceRoutes       from "./src/modules/compliance/compliance.routes.js";
 import unifiedAssetsRoutes     from "./src/modules/assets/assets.routes.js";
 import itDevicesRoutes, { deviceRouter as itDevicesAgentRoutes } from "./src/modules/assets/itDevices.routes.js";
+import { meshProxy } from "./src/modules/assets/meshRemote.js";
 import rdRoutes                from "./src/modules/rd/rd.routes.js";
 import rdInputsRoutes          from "./src/modules/rd/rdInputs.routes.js";
 import tenderRoutes            from "./src/modules/tenders/tenders.routes.js";
@@ -430,6 +431,11 @@ app.set('trust proxy', TRUST_PROXY_HOPS);
 
 app.use(requestId);
 app.use(requestLogger);
+// Remote screen view inside Pulse (Laptops & Desktops, 9 Dec 26): /remote/* and its
+// websockets pass straight through to MeshCentral. Mounted BEFORE helmet, CORS, the
+// global rate limit and the body parsers: MeshCentral serves its own pages, frames,
+// assets and uploads and authenticates them itself. No-op unless MESHCENTRAL_* is set.
+app.use(meshProxy());
 // Security headers — API-only server: CSP and crossOriginEmbedderPolicy
 // are disabled (irrelevant for JSON responses; enabling them can break CORS
 // preflight handling for some browser clients).

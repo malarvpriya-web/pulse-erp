@@ -24,6 +24,8 @@ import { downloadCsv } from '@/features/employees/csvExport';
 import { PageHero, PageShell, StatBand, Stat, rowOpen } from '@/components/pulse-ui';
 
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
+/** The Pulse server's own address: remote screens are passed through it (/remote/…). */
+const API_ORIGIN = new URL(API_BASE, window.location.href).origin;
 const SCRIPT_URL = '/downloads/PulseDeviceCheck.ps1';
 const OFFLINE_DAYS = 3;
 
@@ -300,6 +302,7 @@ function DeviceDialog({ id, onClose, onChanged, notify }) {
   const [saving, setSaving] = useState(false);
   const [confirm, setConfirm] = useState(null);
   const [remote, setRemote] = useState(null); // { mode, reason }
+  const [screen, setScreen] = useState(null); // { src, mode } — the computer's screen, shown inside Pulse
   const [usb, setUsb] = useState({ hours: 2, reason: '' });
 
   const load = useCallback(async () => {
@@ -319,10 +322,10 @@ function DeviceDialog({ id, onClose, onChanged, notify }) {
       .catch(() => setEmployees([]));
   }, []);
   useEffect(() => {
-    const onKey = (e) => { if (e.key === 'Escape' && !confirm && !remote) onClose(); };
+    const onKey = (e) => { if (e.key === 'Escape' && !confirm && !remote && !screen) onClose(); };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, confirm, remote]);
+  }, [onClose, confirm, remote, screen]);
 
   const save = async (body, okText) => {
     setSaving(true);
@@ -335,12 +338,16 @@ function DeviceDialog({ id, onClose, onChanged, notify }) {
     finally { setSaving(false); }
   };
   const openRemote = async () => {
-    // Open the tab now (inside the click) so the browser does not block it.
-    const win = window.open('about:blank', '_blank');
+    // Shown inside Pulse when the server passes remote access through (the
+    // normal case). Only an unconfigured server falls back to a new tab, and
+    // that tab is opened inside the click so the browser does not block it.
+    const win = d?.remote_embedded ? null : window.open('about:blank', '_blank');
     setSaving(true);
     try {
       const r = await api.post(`/it-devices/${id}/remote`, { mode: remote.mode, reason: remote.reason });
-      if (win) { win.opener = null; win.location.href = r.data.url; } else window.open(r.data.url, '_blank', 'noopener');
+      if (r.data.embed_path) {
+        setScreen({ src: new URL(r.data.embed_path, API_ORIGIN).href, mode: remote.mode });
+      } else if (win) { win.opener = null; win.location.href = r.data.url; } else window.open(r.data.url, '_blank', 'noopener');
       setRemote(null);
       load();
     } catch (e) { win?.close(); notify(errText(e, 'Could not open remote access.'), 'error'); }
@@ -548,13 +555,31 @@ function DeviceDialog({ id, onClose, onChanged, notify }) {
           )}
         </div>
       </div>
+      {screen && (
+        <div role="dialog" aria-modal="true" aria-label={`Screen of ${d?.hostname || 'computer'}`} onClick={(e) => e.stopPropagation()}
+          style={{ position: 'fixed', inset: 0, zIndex: 10002, background: '#0f172a', display: 'flex', flexDirection: 'column' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '10px 16px', color: '#fff', flexWrap: 'wrap' }}>
+            {screen.mode === 'control' ? <MousePointerClick size={18} /> : <MonitorPlay size={18} />}
+            <div style={{ fontWeight: 700 }}>{d?.hostname}</div>
+            <div style={{ fontSize: 12, color: '#cbd5e1' }}>
+              {d?.employee_name ? `${d.employee_name} · ` : ''}{screen.mode === 'control' ? 'Control: mouse and keyboard' : 'View only'}
+            </div>
+            <div style={{ fontSize: 12, color: '#94a3b8', flex: 1, minWidth: 200 }}>
+              Click <b style={{ color: '#fff' }}>Connect</b> below to show the screen. The computer must be on and set up with the Pulse check script.
+            </div>
+            <button className="pulse-btn-secondary" onClick={() => setScreen(null)}>Close</button>
+          </div>
+          <iframe title={`Screen of ${d?.hostname || 'computer'}`} src={screen.src}
+            allow="clipboard-read; clipboard-write; fullscreen" style={{ flex: 1, border: 0, background: '#fff' }} />
+        </div>
+      )}
       {remote && (
         <div role="dialog" aria-modal="true" aria-label="Remote access" onClick={(e) => { e.stopPropagation(); setRemote(null); }}
           style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.35)', zIndex: 10001, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
           <div onClick={(e) => e.stopPropagation()} style={{ width: 460, maxWidth: '100%', background: '#fff', borderRadius: 12, padding: 22, boxShadow: '0 20px 60px rgba(0,0,0,.2)' }}>
             <h3 style={{ margin: '0 0 6px', fontSize: 16 }}>{remote.mode === 'control' ? 'Take control of' : 'View the screen of'} {d?.hostname}</h3>
             <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 12 }}>
-              Opens the remote access console in a new tab. Your name, the time and the reason are saved in the Access log.
+              {d?.remote_embedded ? 'The screen opens here in Pulse.' : 'Opens the remote access console in a new tab.'} Your name, the time and the reason are saved in the Access log.
             </div>
             <label style={{ fontSize: 12, fontWeight: 600 }}>Reason *
               <input style={{ ...input, width: '100%', marginTop: 4 }} autoFocus value={remote.reason} onChange={(e) => setRemote({ ...remote, reason: e.target.value })}

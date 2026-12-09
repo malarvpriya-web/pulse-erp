@@ -30,6 +30,19 @@ const { buildApp } = await import('./helpers/testApp.js');
 const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser } = await import('./helpers/isolatedCompany.js');
 const { verifyToken } = await import('../middlewares/auth.middleware.js');
 const { default: userRouter, deviceRouter } = await import('../modules/assets/itDevices.routes.js');
+const { decodeMeshCookie } = await import('../modules/assets/meshRemote.js');
+
+// The developer's backend/.env may configure MeshCentral pass-through; each
+// remote test sets exactly what it needs and this restores the rest.
+const MESH_ENV = ['MESHCENTRAL_INTERNAL_URL', 'MESHCENTRAL_DOMAIN', 'MESHCENTRAL_VIEW_USER', 'MESHCENTRAL_CONTROL_USER', 'MESHCENTRAL_LOGIN_KEY'];
+const savedMeshEnv = Object.fromEntries(MESH_ENV.map((k) => [k, process.env[k]]));
+const setMeshEnv = (on) => {
+  for (const k of MESH_ENV) delete process.env[k];
+  if (on) Object.assign(process.env, {
+    MESHCENTRAL_INTERNAL_URL: 'https://127.0.0.1:1', MESHCENTRAL_DOMAIN: 'remote', MESHCENTRAL_VIEW_USER: 'pulseview',
+    MESHCENTRAL_CONTROL_USER: 'pulsecontrol', MESHCENTRAL_LOGIN_KEY: 'ab'.repeat(80),
+  });
+};
 
 const PREFIX = 'ZZITD';
 let co; let other; let app; let empId; let allocId; let key;
@@ -61,6 +74,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  for (const [k, v] of Object.entries(savedMeshEnv)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   if (co) await cleanup(co.companyId);
   if (other) await cleanup(other.companyId);
 });
@@ -223,6 +237,7 @@ describe('Laptops & Desktops', () => {
     expect((await request(app).post(`/api/it-devices/${deviceId}/remote`).set(as(hr)).send({ mode: 'view', reason: 'check files' })).status).toBe(403);
     expect((await api().post(`/${deviceId}/remote`, { mode: 'view' })).status).toBe(400);
     expect((await api(other).post(`/${deviceId}/remote`, { mode: 'view', reason: 'check files' })).status).toBe(404);
+    setMeshEnv(false); // no pass-through configured: the server address, in a new tab
     const r = await api().post(`/${deviceId}/remote`, { mode: 'control', reason: 'check files before exit' });
     expect(r.status).toBe(200);
     expect(r.body.url).toBe('https://mesh.zz.invalid/?gotodevicename=ZZ-LT-01&viewmode=11');
@@ -230,6 +245,25 @@ describe('Laptops & Desktops', () => {
     expect(d.actions.map((a) => a.action)).toEqual(['remote_control', 'usb_unlock', 'usb_lock', 'usb_unlock']);
     expect(d.actions[0].user_name).toBeTruthy();
     expect((await api().get('/actions')).body.data).toHaveLength(4);
+  });
+
+  it('inside Pulse: a one-time signed path as the view-only or the control MeshCentral user', async () => {
+    setMeshEnv(true);
+    const view = await api().post(`/${deviceId}/remote`, { mode: 'view', reason: 'Outlook not opening' });
+    expect(view.status).toBe(200);
+    expect(view.body.url).toBeUndefined();
+    const u = new URL(view.body.embed_path, 'http://pulse.invalid');
+    expect(u.pathname).toBe('/remote/');
+    expect(Object.fromEntries([...u.searchParams].filter(([k]) => k !== 'login'))).toEqual({ gotodevicename: 'ZZ-LT-01', viewmode: '11', hide: '5' });
+    const cookie = decodeMeshCookie(u.searchParams.get('login'), 'ab'.repeat(80));
+    expect(cookie).toMatchObject({ u: 'user/remote/pulseview', a: 3 });
+    expect(cookie.once).toMatch(/^[0-9a-f]{24}$/);
+    expect(Math.abs(cookie.time - Date.now() / 1000)).toBeLessThan(60);
+    const ctl = await api().post(`/${deviceId}/remote`, { mode: 'control', reason: 'Outlook not opening' });
+    const c2 = decodeMeshCookie(new URL(ctl.body.embed_path, 'http://pulse.invalid').searchParams.get('login'), 'ab'.repeat(80));
+    expect(c2.u).toBe('user/remote/pulsecontrol');
+    expect(c2.once).not.toBe(cookie.once);
+    expect((await api().get(`/${deviceId}`)).body.data).toMatchObject({ remote_ready: true, remote_embedded: true });
   });
 
   it('the IT Administrator (it_admin) can open screens, change controls and allocate a laptop', async () => {

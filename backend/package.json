@@ -52,6 +52,7 @@
     "express": "^5.2.1",
     "googleapis": "^171.4.0",
     "helmet": "^8.1.0",
+    "http-proxy-middleware": "3.0.10",
     "jsonwebtoken": "^9.0.3",
     "mammoth": "^1.12.3",
     "multer": "^2.0.2",
