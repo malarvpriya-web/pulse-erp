@@ -999,7 +999,7 @@ function ControlsTab({ notify }) {
             </label>
             <label style={label}>Windows agent download link
               <input style={{ ...input, width: '100%', marginTop: 4, fontFamily: 'monospace' }} value={form.remote_agent_url} onChange={set('remote_agent_url')} placeholder="https://remote.yourcompany.in/meshagents?id=4&meshid=…&installflags=2" />
-              <span style={help}>From MeshCentral → your device group → Add Agent → Windows → "Background only" → copy the link. Every computer installs it at its next check.</span>
+              <span style={help}>From MeshCentral → your device group → Add Agent → Windows → "Background only" → copy the link, then put the <b>Pulse server address</b> in front instead of MeshCentral's (e.g. http://192.168.1.17:5000/remote/meshagents?…): computers cannot download from MeshCentral's own certificate. Every computer installs it at its next check.</span>
             </label>
           </div>
         </div>

@@ -47,7 +47,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$AgentVersion = '1.1.0'
+$AgentVersion = '1.1.1'
 $Home_   = Join-Path $env:ProgramData 'PulseDeviceCheck'
 $Config  = Join-Path $Home_ 'config.json'
 $LogFile = Join-Path $Home_ 'last-report.txt'
@@ -194,7 +194,9 @@ function Get-DeviceInfo {
   $av = Get-AntivirusState
 
   return [ordered]@{
-    hostname        = $env:COMPUTERNAME
+    # The DNS host name keeps its case ("Malar", not "MALAR"): it is the name the
+    # remote agent reports, and Pulse opens a screen by matching it exactly.
+    hostname        = $($h = [Net.Dns]::GetHostName(); if ($h) { $h } else { $env:COMPUTERNAME })
     device_type     = $(if ($isLaptop) { 'Laptop' } else { 'Desktop' })
     manufacturer    = [string]$cs.Manufacturer
     model           = [string]$cs.Model
