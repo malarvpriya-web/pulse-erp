@@ -26,7 +26,8 @@ import { PageHero, PageShell, StatBand, Stat, rowOpen } from '@/components/pulse
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
 /** The Pulse server's own address: remote screens are passed through it (/remote/…). */
 const API_ORIGIN = new URL(API_BASE, window.location.href).origin;
-const SCRIPT_URL = '/downloads/PulseDeviceCheck.ps1';
+/** The one copy of the check script, served by the Pulse server (set-up computers update themselves from it). */
+const SCRIPT_URL = `${API_BASE}/it-devices/agent/script`;
 const OFFLINE_DAYS = 3;
 
 const COMPLIANCE = {

@@ -34,6 +34,8 @@
 import express from 'express';
 import crypto from 'crypto';
 import os from 'os';
+import fsp from 'fs';
+import { fileURLToPath } from 'url';
 import pool from '../../config/db.js';
 import { logAudit } from '../../services/AuditService.js';
 import { requirePermission, allowRoles } from '../../middlewares/auth.middleware.js';
@@ -241,6 +243,24 @@ async function loadSettings(db, cid) {
   return { ...SETTINGS_DEFAULTS, ...(rows[0] || {}) };
 }
 
+// ── The check script: one copy, served from here (9 Dec 26) ────────────────
+// agent/PulseDeviceCheck.ps1 is THE script. The Set up tab builds the setup
+// file from GET /it-devices/agent/script, and every set-up computer compares
+// its own $AgentVersion with agent.version in each policy answer; when they
+// differ it downloads the script, checks agent.sha256 and that it parses, and
+// replaces its stored copy. Raise $AgentVersion in the script to roll out.
+const AGENT_FILE = fileURLToPath(new URL('./agent/PulseDeviceCheck.ps1', import.meta.url));
+let agentCache = null;
+export function agentScript() {
+  const st = fsp.statSync(AGENT_FILE);
+  if (!agentCache || agentCache.mtimeMs !== st.mtimeMs || agentCache.size !== st.size) {
+    const body = fsp.readFileSync(AGENT_FILE);
+    const version = (body.toString('latin1').match(/^\$AgentVersion\s*=\s*'([0-9.]+)'/m) || [])[1] || null;
+    agentCache = { mtimeMs: st.mtimeMs, size: st.size, body, version, sha256: crypto.createHash('sha256').update(body).digest('hex') };
+  }
+  return agentCache;
+}
+
 /** What a machine must enforce right now. */
 function policyFor(settings, device) {
   // Someone serving notice never gets USB back, even inside an unlock window.
@@ -257,6 +277,7 @@ function policyFor(settings, device) {
     } : null,
     remote_agent_url: settings.remote_agent_url || null,
     poll_minutes: POLL_MINUTES,
+    agent: (() => { try { const a = agentScript(); return { version: a.version, sha256: a.sha256 }; } catch { return null; } })(),
   };
 }
 
@@ -266,9 +287,10 @@ async function recordState(db, deviceId, s) {
   await db.query(
     `UPDATE it_devices SET usb_state = COALESCE($2, usb_state), remote_agent_on = COALESCE($3, remote_agent_on),
             folders_on_nas = COALESCE($4, folders_on_nas), nas_reachable = COALESCE($5, nas_reachable),
-            policy_seen_at = NOW()
+            agent_version = COALESCE($6, agent_version), policy_seen_at = NOW()
       WHERE id = $1`,
-    [deviceId, USB_STATES.includes(s.usb_state) ? s.usb_state : null, bool(s.remote_agent_on), bool(s.folders_on_nas), bool(s.nas_reachable)],
+    [deviceId, USB_STATES.includes(s.usb_state) ? s.usb_state : null, bool(s.remote_agent_on), bool(s.folders_on_nas), bool(s.nas_reachable),
+      /^[0-9.]{1,20}$/.test(String(s.agent_version || '')) ? String(s.agent_version) : null],
   );
 }
 
@@ -354,6 +376,24 @@ async function deviceFromToken(req, res) {
   if (rows[0].status !== 'active') { res.status(403).json({ message: 'This device has been retired in Pulse.' }); return null; }
   return rows[0];
 }
+
+const scriptLimit = memoryRateLimit({ windowMs: 60 * 60 * 1000, max: 120, bucket: 'it-script' });
+/** The current check script (no secrets in it; the setup file and self-update fetch it). */
+deviceRouter.get('/agent/script', scriptLimit, (req, res) => {
+  try {
+    const a = agentScript();
+    res.set('Content-Type', 'text/plain; charset=us-ascii');
+    res.set('Content-Disposition', 'attachment; filename="PulseDeviceCheck.ps1"');
+    res.set('Cache-Control', 'no-store');
+    if (a.version) res.set('X-Agent-Version', a.version);
+    res.set('X-Agent-Sha256', a.sha256);
+    res.set('Access-Control-Expose-Headers', 'X-Agent-Version, X-Agent-Sha256');
+    res.send(a.body);
+  } catch (err) {
+    console.error('[it-devices] script missing', err.message);
+    res.status(500).json({ message: 'Check script not found on the server' });
+  }
+});
 
 const policyLimit = memoryRateLimit({ windowMs: 60 * 60 * 1000, max: 30, bucket: 'it-policy',
   key: (req) => `itp:${str(req.body?.device_uid, 160) || req.ip}` });

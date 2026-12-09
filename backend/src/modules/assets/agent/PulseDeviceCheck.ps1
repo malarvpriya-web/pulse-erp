@@ -25,6 +25,8 @@
          - install the company remote access agent (MeshCentral) so IT can
            view and control the screen from Pulse
     5. Schedule a daily re-check and a 15-minute policy check (as SYSTEM).
+    6. Keep itself up to date: when Pulse has a newer version of this script,
+       it downloads it, checks its fingerprint and replaces its own copy.
 
   It does NOT read files, e-mails, browsing history or keystrokes.
 
@@ -47,7 +49,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$AgentVersion = '1.1.1'
+$AgentVersion = '1.2.0'
 $Home_   = Join-Path $env:ProgramData 'PulseDeviceCheck'
 $Config  = Join-Path $Home_ 'config.json'
 $LogFile = Join-Path $Home_ 'last-report.txt'
@@ -419,6 +421,30 @@ function Get-ControlState($Pol) {
     remote_agent_on = [bool](Try-Get { (Get-Service -Name 'Mesh Agent' -ErrorAction Stop).Status -eq 'Running' } $false)
     folders_on_nas  = Get-FoldersOnNas
     nas_reachable   = Test-NasReachable $share
+    agent_version   = $AgentVersion
+  }
+}
+
+# Pulse sends the current script version and its SHA-256 with every policy
+# answer. A different version: download it, check the fingerprint and that it
+# parses, then replace the stored copy the scheduled tasks run. The new copy
+# takes over from the next run.
+function Update-Self($Cfg, $Agent) {
+  if (-not $Agent -or -not $Agent.version -or ([string]$Agent.version -eq $AgentVersion)) { return }
+  $target = Join-Path $Home_ 'PulseDeviceCheck.ps1'
+  $tmp = "$target.new"
+  try {
+    Invoke-WebRequest -Uri ($Cfg.server.TrimEnd('/') + '/it-devices/agent/script') -OutFile $tmp -UseBasicParsing -TimeoutSec 120
+    $hash = (Get-FileHash -Path $tmp -Algorithm SHA256).Hash.ToLower()
+    if ($Agent.sha256 -and ($hash -ne ([string]$Agent.sha256).ToLower())) { throw 'fingerprint does not match' }
+    $errs = $null
+    [void][Management.Automation.Language.Parser]::ParseFile($tmp, [ref]$null, [ref]$errs)
+    if ($errs.Count -gt 0) { throw 'downloaded script does not parse' }
+    Move-Item -Path $tmp -Destination $target -Force
+    "$(Get-Date -Format s)  Updated from $AgentVersion to $($Agent.version)" | Add-Content -Path (Join-Path $Home_ 'updates.log')
+  } catch {
+    "$(Get-Date -Format s)  Update to $($Agent.version) failed: $($_.Exception.Message)" | Add-Content -Path (Join-Path $Home_ 'errors.log')
+    Try-Get { Remove-Item -Path $tmp -Force -ErrorAction Stop } | Out-Null
   }
 }
 
@@ -535,6 +561,7 @@ if ($Policy) {
     $r = Send-PolicyState $cfg $null
     Apply-Policy $r.policy
     Send-PolicyState $cfg $r.policy | Out-Null
+    Update-Self $cfg $r.policy.agent
     exit 0
   } catch {
     "$(Get-Date -Format s)  Policy check failed: $(Read-ErrorMessage $_)" | Add-Content -Path (Join-Path $Home_ 'errors.log')
@@ -554,6 +581,7 @@ if ($CheckIn) {
     Show-Result $dev $sw $res
     Apply-Policy $res.policy
     Try-Get { Send-PolicyState $cfg $res.policy } | Out-Null
+    Update-Self $cfg $res.policy.agent
     exit 0
   } catch {
     $msg = Read-ErrorMessage $_

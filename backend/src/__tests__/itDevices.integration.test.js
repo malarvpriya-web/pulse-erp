@@ -207,6 +207,21 @@ describe('Laptops & Desktops', () => {
     expect(d).toMatchObject({ usb_state: 'blocked', remote_agent_on: true, folders_on_nas: null, nas_reachable: true });
   });
 
+  it('serves the one check script, and every policy names its version and fingerprint (self-update)', async () => {
+    const s = await request(app).get('/api/it-devices/agent/script').buffer(true).parse((res, cb) => {
+      const chunks = []; res.on('data', (c) => chunks.push(c)); res.on('end', () => cb(null, Buffer.concat(chunks)));
+    });
+    expect(s.status).toBe(200);
+    const { createHash } = await import('node:crypto');
+    const sha = createHash('sha256').update(s.body).digest('hex');
+    expect(s.headers['x-agent-sha256']).toBe(sha);
+    expect(s.body.toString('latin1')).toContain(`$AgentVersion = '${s.headers['x-agent-version']}'`);
+    const p = await request(app).post('/api/it-devices/agent/policy').set('X-Device-Token', token)
+      .send({ device_uid: 'SN-ZZ-SN-001', state: { agent_version: '1.0.0' } });
+    expect(p.body.policy.agent).toEqual({ version: s.headers['x-agent-version'], sha256: sha });
+    expect((await api().get(`/${deviceId}`)).body.data.agent_version).toBe('1.0.0');
+  });
+
   it('USB unlock needs a reason and 1–72 h, reaches the policy, and can be locked again', async () => {
     expect((await api().post(`/${deviceId}/usb`, { action: 'unlock', hours: 2 })).status).toBe(400);
     expect((await api().post(`/${deviceId}/usb`, { action: 'unlock', hours: 99, reason: 'copy drivers' })).status).toBe(400);
