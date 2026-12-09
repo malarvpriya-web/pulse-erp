@@ -2,6 +2,7 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import path from "path";
 import { fileURLToPath } from 'url';
+import { execSync } from 'child_process';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -24,8 +25,29 @@ function devOnlyExternals() {
   };
 }
 
+// ── Build stamp for "A new version of Pulse is ready" (components/UpdateBanner.jsx) ──
+// `vite build` stamps the bundle with a build id (__PULSE_BUILD__) and writes the
+// same id to /version.json. Open copies of Pulse compare the two and offer
+// Update now when they differ. Dev server and vitest get 'dev' and never check.
+const IS_BUILD = process.argv.includes('build');
+const PULSE_BUILD = IS_BUILD ? (() => {
+  let sha = process.env.RENDER_GIT_COMMIT || process.env.GITHUB_SHA || '';
+  if (!sha) { try { sha = execSync('git rev-parse HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); } catch { sha = 'local'; } }
+  return `${sha.slice(0, 10)}-${Date.now().toString(36)}`;
+})() : 'dev';
+function pulseBuildStamp() {
+  return {
+    name: 'pulse-build-stamp',
+    apply: 'build',
+    generateBundle() {
+      this.emitFile({ type: 'asset', fileName: 'version.json', source: JSON.stringify({ build: PULSE_BUILD, built_at: new Date().toISOString() }) });
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), devOnlyExternals()],
+  plugins: [react(), devOnlyExternals(), pulseBuildStamp()],
+  define: { __PULSE_BUILD__: JSON.stringify(PULSE_BUILD) },
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src"),

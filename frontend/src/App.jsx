@@ -1,5 +1,6 @@
 import { lazy, Suspense, useState } from "react";
 import { Routes, Route, Navigate, useNavigate, useLocation } from "react-router-dom";
+import UpdateBanner from '@/components/UpdateBanner';
 import { useAuth } from "@/context/AuthContext";
 import Layout from "./components/Layout";
 import Login from "./pages/Login";
@@ -41,6 +42,8 @@ function App() {
 
   return (
     <ErrorBoundary>
+      {/* "A new version of Pulse is ready — Update now" on every page, Home included (9 Dec 26). */}
+      <UpdateBanner />
       <Routes>
         <Route
           path="/login"
