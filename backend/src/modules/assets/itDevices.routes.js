@@ -33,6 +33,7 @@
  */
 import express from 'express';
 import crypto from 'crypto';
+import os from 'os';
 import pool from '../../config/db.js';
 import { logAudit } from '../../services/AuditService.js';
 import { requirePermission, allowRoles } from '../../middlewares/auth.middleware.js';
@@ -525,9 +526,25 @@ const httpUrl = (v) => {
 const UNC = /^\\\\[^\\/:*?"<>|\s][^\\/:*?"<>|]*\\[^\\/:*?"<>|]+(\\[^\\/:*?"<>|]+)*\\?$/;
 // %USERNAME% may appear inside a path (Windows expands it for each user).
 
+/**
+ * Addresses other office computers can use to reach this Pulse server, best
+ * first (192.168.x before 10.x / 172.16–31.x). The Set up tab fills the
+ * setup file with the first one instead of "localhost", which only works on
+ * the server itself. Behind a proxy / in the cloud, PULSE_PUBLIC_API_URL wins.
+ */
+function serverHints() {
+  if (process.env.PULSE_PUBLIC_API_URL) return [process.env.PULSE_PUBLIC_API_URL.replace(/\/+$/, '')];
+  const port = process.env.PORT || 5000;
+  const rank = (ip) => (ip.startsWith('192.168.') ? 0 : /^172\.(1[6-9]|2\d|3[01])\./.test(ip) ? 1 : ip.startsWith('10.') ? 2 : 9);
+  return Object.values(os.networkInterfaces()).flat()
+    .filter((a) => a && a.family === 'IPv4' && !a.internal && rank(a.address) < 9)
+    .map((a) => a.address).sort((x, y) => rank(x) - rank(y))
+    .map((ip) => `http://${ip}:${port}/api`);
+}
+
 router.get('/settings', requirePermission('assets', 'view'), async (req, res) => {
   const cid = needCompany(req, res); if (cid == null) return;
-  res.json({ data: await loadSettings(pool, cid), poll_minutes: POLL_MINUTES });
+  res.json({ data: await loadSettings(pool, cid), poll_minutes: POLL_MINUTES, server_hints: serverHints() });
 });
 
 router.put('/settings', allowRoles(...REMOTE_ROLES), async (req, res) => {

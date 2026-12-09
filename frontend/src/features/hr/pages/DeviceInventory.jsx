@@ -737,12 +737,68 @@ function RulesTab({ notify, onChanged }) {
 // ─────────────────────────────────────────────────────────────────────────────
 // Set up a device
 // ─────────────────────────────────────────────────────────────────────────────
+/** A Pulse address other PCs can use: http(s), host, optional port and path. Nothing a .cmd file would treat specially. */
+const SAFE_SERVER = /^https?:\/\/[A-Za-z0-9.-]+(:\d{1,5})?(\/[A-Za-z0-9._/-]*)?$/;
+const SETUP_MARKER = '::PULSE-SCRIPT::';
+
+/**
+ * PulseSetup.cmd: one file IT double-clicks on a new company computer.
+ * It asks Windows for administrator rights itself (the Yes prompt), unpacks
+ * the current PulseDeviceCheck.ps1 (carried inside as base64 after the
+ * marker line, which cmd never reaches) and runs it with this Pulse server and
+ * a setup key made for this file. ASCII + CRLF, as cmd.exe expects.
+ */
+function buildSetupCmd(server, key, ps1) {
+  if (!SAFE_SERVER.test(server)) throw new Error('The Pulse server address has characters a setup file cannot carry.');
+  if (!/^pdk_[A-Za-z0-9_-]+$/.test(key)) throw new Error('Unexpected setup key.');
+  // eslint-disable-next-line no-control-regex
+  if (/[^\x00-\x7f]/.test(ps1)) throw new Error('The check script is not plain ASCII.');
+  const b64 = btoa(ps1).match(/.{1,76}/g);
+  const made = new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+  const unpack = [
+    `$t=[IO.File]::ReadAllText($env:PULSE_FILE)`,
+    `$b=$t.Substring($t.LastIndexOf('${SETUP_MARKER}')+${SETUP_MARKER.length}) -replace '[^A-Za-z0-9+/=]',''`,
+    `$p=Join-Path $env:TEMP 'PulseDeviceCheck.ps1'`,
+    `[IO.File]::WriteAllBytes($p,[Convert]::FromBase64String($b))`,
+    `& $p -Server $env:PULSE_SERVER -EnrollmentKey $env:PULSE_KEY`,
+    `Remove-Item $p -ErrorAction SilentlyContinue`,
+  ].join('; ');
+  return [
+    '@echo off',
+    'rem Pulse - set up this company computer.',
+    'rem Double-click this file and click Yes when Windows asks. Nothing to type.',
+    `rem Made in Pulse on ${made} for ${server}`,
+    'rem It contains a setup key: keep this file with IT, revoke the key in Pulse when done.',
+    'net session >nul 2>&1',
+    'if errorlevel 1 (',
+    '  echo Asking Windows for permission...',
+    `  powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"`,
+    '  exit /b',
+    ')',
+    'title Pulse - setting up this computer',
+    `set "PULSE_SERVER=${server}"`,
+    `set "PULSE_KEY=${key}"`,
+    'set "PULSE_FILE=%~f0"',
+    `powershell -NoProfile -ExecutionPolicy Bypass -Command "${unpack}"`,
+    'echo.',
+    'echo Finished. Press any key to close this window.',
+    'pause >nul',
+    'exit /b',
+    SETUP_MARKER,
+    ...b64,
+    '',
+  ].join('\r\n');
+}
+
 function SetupTab({ notify }) {
   const [keys, setKeys] = useState([]);
   const [newKey, setNewKey] = useState(null);
   const [server, setServer] = useState(() => {
     try { return localStorage.getItem('deviceInventory.server') || API_BASE; } catch { return API_BASE; }
   });
+  const [hints, setHints] = useState([]);
+  const [building, setBuilding] = useState(false);
+  const [showManual, setShowManual] = useState(false);
   const [confirmRevoke, setConfirmRevoke] = useState(null);
 
   const load = useCallback(async () => {
@@ -750,6 +806,14 @@ function SetupTab({ notify }) {
     catch (e) { notify(e?.response?.data?.message || 'Could not load keys.', 'error'); }
   }, [notify]);
   useEffect(() => { load(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  // The server knows its own office address; use it instead of "localhost".
+  useEffect(() => {
+    api.get('/it-devices/settings').then((r) => {
+      const list = r.data?.server_hints || [];
+      setHints(list);
+      setServer((cur) => (/localhost|127\.0\.0\.1/.test(cur) && list[0] ? list[0] : cur));
+    }).catch(() => {});
+  }, []);
 
   const saveServer = (v) => { setServer(v); try { localStorage.setItem('deviceInventory.server', v); } catch { /* ignore */ } };
   const createKey = async () => {
@@ -758,6 +822,25 @@ function SetupTab({ notify }) {
       setNewKey(r.data?.data?.key);
       load();
     } catch (e) { notify(e?.response?.data?.message || 'Could not create a key.', 'error'); }
+  };
+  const downloadSetupFile = async () => {
+    setBuilding(true);
+    try {
+      const res = await fetch(SCRIPT_URL, { cache: 'no-store' });
+      if (!res.ok) throw new Error('Could not load the check script.');
+      const ps1 = await res.text();
+      const day = new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' });
+      const k = await api.post('/it-devices/keys', { label: `Setup file ${day}` });
+      const text = buildSetupCmd(server, k.data?.data?.key, ps1);
+      const url = URL.createObjectURL(new Blob([text], { type: 'application/octet-stream' }));
+      const a = document.createElement('a');
+      a.href = url; a.download = 'PulseSetup.cmd';
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      notify('PulseSetup.cmd downloaded. Copy it to the new computer and double-click it.');
+      load();
+    } catch (e) { notify(e?.response?.data?.message || e?.message || 'Could not make the setup file.', 'error'); }
+    finally { setBuilding(false); }
   };
   const revoke = async (k) => {
     try { await api.delete(`/it-devices/keys/${k.id}`); notify('Key revoked'); load(); }
@@ -770,45 +853,65 @@ function SetupTab({ notify }) {
   const keyText = newKey || '<paste your enrollment key>';
   const command = `powershell -ExecutionPolicy Bypass -File .\\PulseDeviceCheck.ps1 -Server "${server}" -EnrollmentKey "${keyText}"`;
   const localhostWarning = /localhost|127\.0\.0\.1/.test(server);
+  const serverOk = SAFE_SERVER.test(server);
   const step = { display: 'flex', gap: 12, alignItems: 'flex-start', marginBottom: 18 };
   const num = { width: 26, height: 26, borderRadius: '50%', background: 'var(--color-primary)', color: '#fff', fontWeight: 700, fontSize: 13, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 };
   const code = { display: 'block', background: '#111827', color: '#e5e7eb', padding: '10px 12px', borderRadius: 8, fontSize: 12, fontFamily: 'monospace', wordBreak: 'break-all', whiteSpace: 'pre-wrap' };
 
   return (
     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 14, alignItems: 'start' }}>
-      <div style={card}>
-        <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 14 }}>Set up a company computer (about 2 minutes)</div>
+      <div style={{ display: 'grid', gap: 14 }}>
+        <div style={card}>
+          <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 4 }}>Set up a company computer</div>
+          <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 16 }}>Once per computer, when IT first prepares it. After this, View screen works for it from Pulse.</div>
 
-        <div style={step}><div style={num}>1</div><div style={{ flex: 1 }}>
-          <div style={{ fontWeight: 600, fontSize: 13 }}>Download the check script</div>
-          <div style={{ fontSize: 12, color: '#6b7280', margin: '4px 0 8px' }}>Copy it to the new computer (USB stick or shared folder).</div>
-          <a className="pulse-btn-secondary" href={SCRIPT_URL} download="PulseDeviceCheck.ps1" style={{ display: 'inline-flex', gap: 6, alignItems: 'center', textDecoration: 'none' }}><Download size={14} /> PulseDeviceCheck.ps1</a>
-        </div></div>
+          <div style={step}><div style={num}>1</div><div style={{ flex: 1 }}>
+            <div style={{ fontWeight: 600, fontSize: 13 }}>Download the setup file</div>
+            <div style={{ fontSize: 12, color: '#6b7280', margin: '4px 0 8px' }}>One file for any number of computers. If the browser asks, choose <b>Keep</b>.</div>
+            <button className="pulse-btn-primary" onClick={downloadSetupFile} disabled={building || !serverOk}><Download size={14} /> {building ? 'Making the file…' : 'Download setup file'}</button>
+          </div></div>
 
-        <div style={step}><div style={num}>2</div><div style={{ flex: 1 }}>
-          <div style={{ fontWeight: 600, fontSize: 13 }}>Pulse server address</div>
-          <div style={{ fontSize: 12, color: '#6b7280', margin: '4px 0 8px' }}>The address the computer uses to reach Pulse, ending in /api.</div>
+          <div style={step}><div style={num}>2</div><div style={{ flex: 1 }}>
+            <div style={{ fontWeight: 600, fontSize: 13 }}>Copy it to the new computer</div>
+            <div style={{ fontSize: 12, color: '#6b7280', marginTop: 4 }}>Pen drive or a shared folder.</div>
+          </div></div>
+
+          <div style={{ ...step, marginBottom: 6 }}><div style={num}>3</div><div style={{ flex: 1 }}>
+            <div style={{ fontWeight: 600, fontSize: 13 }}>On that computer, double-click <code>PulseSetup.cmd</code> and click <b>Yes</b></div>
+            <div style={{ fontSize: 12, color: '#6b7280', marginTop: 4, lineHeight: 1.6 }}>
+              A window shows the computer's details, what is missing and what must be removed, and sets up the controls and screen access. It takes 1–2 minutes; then press any key to close it.
+              If Windows shows "Windows protected your PC", click <b>More info</b> → <b>Run anyway</b>.
+            </div>
+          </div></div>
+        </div>
+
+        <div style={card}>
+          <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 6 }}>Pulse server address used by the file</div>
           <input style={{ ...input, width: '100%', fontFamily: 'monospace' }} value={server} onChange={(e) => saveServer(e.target.value.trim())} aria-label="Pulse server address" />
-          {localhostWarning && <div style={{ fontSize: 12, color: '#92400e', marginTop: 6 }}>"localhost" only works on the Pulse server itself. For other computers, use the server's network name or IP, e.g. http://192.168.1.10:5000/api</div>}
-        </div></div>
+          {!serverOk && <div style={{ fontSize: 12, color: 'var(--color-danger)', marginTop: 6 }}>Use an address like http://192.168.1.17:5000/api</div>}
+          {serverOk && localhostWarning && <div style={{ fontSize: 12, color: '#92400e', marginTop: 6 }}>"localhost" only works on the Pulse server itself.{hints[0] ? <> Use <button className="pulse-btn-secondary" style={{ padding: '1px 8px' }} onClick={() => saveServer(hints[0])}>{hints[0]}</button></> : ' Use the server\'s network address, e.g. http://192.168.1.10:5000/api'}</div>}
+          {!localhostWarning && <div style={{ fontSize: 12, color: '#6b7280', marginTop: 6 }}>Filled in automatically. Change it only if Pulse moves to another server.</div>}
+        </div>
 
-        <div style={step}><div style={num}>3</div><div style={{ flex: 1 }}>
-          <div style={{ fontWeight: 600, fontSize: 13 }}>Get an enrollment key</div>
-          <div style={{ fontSize: 12, color: '#6b7280', margin: '4px 0 8px' }}>One key can set up any number of computers. It is shown once; revoke it when you're done.</div>
-          {newKey
-            ? <div style={{ display: 'flex', gap: 8 }}><code style={{ ...code, flex: 1 }}>{newKey}</code><button className="pulse-btn-secondary" onClick={() => copy(newKey)} aria-label="Copy key"><Copy size={14} /></button></div>
-            : <button className="pulse-btn-primary" onClick={createKey}><KeyRound size={14} /> Create key</button>}
-        </div></div>
-
-        <div style={step}><div style={num}>4</div><div style={{ flex: 1 }}>
-          <div style={{ fontWeight: 600, fontSize: 13 }}>On the computer: open PowerShell as Administrator, go to the folder with the script and run</div>
-          <div style={{ display: 'flex', gap: 8, marginTop: 8 }}><code style={{ ...code, flex: 1 }}>{command}</code><button className="pulse-btn-secondary" onClick={() => copy(command)} aria-label="Copy command"><Copy size={14} /></button></div>
-          <div style={{ fontSize: 12, color: '#6b7280', marginTop: 8, lineHeight: 1.6 }}>
-            It prints the computer's details, <b>what needs to be installed</b> and <b>what must be removed</b>, registers it here, applies the Controls (USB, NAS, remote access), and schedules a daily re-check plus a 15-minute controls check.<br />
-            Add <code>-InstallMissing</code> to install missing programs that have a winget ID.<br />
-            Remove from a computer: <code>-Uninstall</code>.
-          </div>
-        </div></div>
+        <div style={card}>
+          <button className="pulse-btn-secondary" onClick={() => setShowManual((v) => !v)} aria-expanded={showManual}>{showManual ? 'Hide' : 'Show'} the manual way (PowerShell)</button>
+          {showManual && (
+            <div style={{ marginTop: 14 }}>
+              <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 10 }}>Only if the setup file cannot be used. Same result.</div>
+              <a className="pulse-btn-secondary" href={SCRIPT_URL} download="PulseDeviceCheck.ps1" style={{ display: 'inline-flex', gap: 6, alignItems: 'center', textDecoration: 'none', marginBottom: 10 }}><Download size={14} /> PulseDeviceCheck.ps1</a>
+              <div style={{ marginBottom: 10 }}>
+                {newKey
+                  ? <div style={{ display: 'flex', gap: 8 }}><code style={{ ...code, flex: 1 }}>{newKey}</code><button className="pulse-btn-secondary" onClick={() => copy(newKey)} aria-label="Copy key"><Copy size={14} /></button></div>
+                  : <button className="pulse-btn-secondary" onClick={createKey}><KeyRound size={14} /> Create key</button>}
+              </div>
+              <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>In PowerShell as Administrator, in the script's folder:</div>
+              <div style={{ display: 'flex', gap: 8 }}><code style={{ ...code, flex: 1 }}>{command}</code><button className="pulse-btn-secondary" onClick={() => copy(command)} aria-label="Copy command"><Copy size={14} /></button></div>
+              <div style={{ fontSize: 12, color: '#6b7280', marginTop: 8, lineHeight: 1.6 }}>
+                Add <code>-InstallMissing</code> to install missing programs that have a winget ID. Remove from a computer: <code>-Uninstall</code>.
+              </div>
+            </div>
+          )}
+        </div>
       </div>
 
       <div style={{ display: 'grid', gap: 14 }}>
@@ -825,7 +928,7 @@ function SetupTab({ notify }) {
           <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13, lineHeight: 1.7, color: '#374151' }}>
             <li>USB pen drives, external disks and phones locked</li>
             <li>NAS drive mapped; Desktop and Documents on the NAS</li>
-            <li>Remote access agent, so IT can view and control the screen</li>
+            <li>Screen access, so IT can view and control the screen from Pulse</li>
           </ul>
           <div style={{ fontSize: 12, color: '#6b7280', marginTop: 10 }}>
             It does not read files, e-mail, browsing history or keystrokes. Put a line in the IT policy employees sign saying company computers may be viewed and controlled remotely by IT without notice.
@@ -833,7 +936,7 @@ function SetupTab({ notify }) {
         </div>
 
         <div style={card}>
-          <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 10 }}>Enrollment keys</div>
+          <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 10 }}>Setup keys</div>
           {!keys.length && <div style={{ fontSize: 13, color: '#6b7280' }}>No keys yet.</div>}
           {keys.map((k) => (
             <div key={k.id} style={{ display: 'flex', gap: 10, alignItems: 'center', padding: '8px 0', borderTop: '1px solid #f3f4f6', fontSize: 13 }}>
@@ -846,7 +949,7 @@ function SetupTab({ notify }) {
                 : <button className="pulse-btn-secondary" onClick={() => setConfirmRevoke(k)}>Revoke</button>}
             </div>
           ))}
-          <div style={{ fontSize: 12, color: '#6b7280', marginTop: 8 }}>Revoking a key stops new set-ups with it. Computers already set up keep checking in.</div>
+          <div style={{ fontSize: 12, color: '#6b7280', marginTop: 8 }}>Each setup file carries its own key. Revoke it when the computers are done (or if the file is lost): computers already set up keep working.</div>
         </div>
       </div>
 
