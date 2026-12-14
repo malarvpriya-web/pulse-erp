@@ -28,7 +28,7 @@ function KPICard({ label, value, sub, color = '#6B3FDB', icon, index = 0 }) {
   );
 }
 
-export default function VendorDashboard({ setPage }) {
+export default function VendorDashboard({ setPage, onTab }) {
   const [stats, setStats] = useState(null);
   const [charts, setCharts] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -94,7 +94,13 @@ export default function VendorDashboard({ setPage }) {
     setTraceLoading(false);
   };
 
-  const nav = (page) => setPage && setPage(page);
+  // 10 Dec 26: inside Vendor Center these open the hub's own tab instead of
+  // leaving it for a stand-alone page (several of which are now merged tabs).
+  const TAB_OF = { VendorApprovalQueue: 'registrations', VendorRiskDashboard: 'risk', VendorScorecard: '360', VendorManagement: 'master', Vendor360: '360' };
+  const nav = (page) => {
+    if (onTab && TAB_OF[page]) return onTab(TAB_OF[page]);
+    if (setPage) setPage(page);
+  };
 
   const distChart = (h) => (
     <ResponsiveContainer width="100%" height={h}>
@@ -155,8 +161,8 @@ export default function VendorDashboard({ setPage }) {
       <div style={styles.navGrid}>
         {[
           { page: 'VendorApprovalQueue', label: 'Approval Queue',    icon: '✅', color: '#3b82f6', desc: 'SCM → Quality → Finance → Mgmt' },
-          { page: 'VendorRiskDashboard', label: 'Risk Engine',        icon: '🔴', color: '#ef4444', desc: '5-dimension risk model' },
-          { page: 'VendorScorecard',     label: 'Vendor Scorecard',   icon: '📊', color: '#8b5cf6', desc: 'Quality · Delivery · Cost' },
+          { page: 'VendorRiskDashboard', label: 'Risk & Performance', icon: '🔴', color: '#ef4444', desc: 'Calculated health · manual risk' },
+          { page: 'VendorScorecard',     label: 'Vendor Scorecard',   icon: '📊', color: '#8b5cf6', desc: 'In Vendor 360° › Scorecard' },
           { page: 'VendorManagement',    label: 'Vendor Master',      icon: '🏭', color: '#6B3FDB', desc: 'Contacts · Documents · Banks' },
           { page: 'Vendor360',           label: 'Vendor 360°',         icon: '🔭', color: '#10b981', desc: 'Full vendor intelligence' },
           { page: 'ProcurementReports',  label: 'Reports',            icon: '📄', color: '#7c5cf0', desc: 'NCR · CAPA · Master · Risk' },

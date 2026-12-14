@@ -1,5 +1,5 @@
 import { lazy } from 'react';
-import { FileText as IcFileText, ClipboardList as IcClipboardList, Compass as IcCompass, Gauge as IcGauge, Sprout as IcSprout, TrendingUp as IcTrendingUp } from 'lucide-react';
+import { FileText as IcFileText, ClipboardList as IcClipboardList, Compass as IcCompass, Gauge as IcGauge, Sprout as IcSprout } from 'lucide-react';
 import { TabHub } from '@/components/pulse-ui';
 
 /**
@@ -15,7 +15,6 @@ const RfqWorkspace = lazy(() => import('./RfqWorkspace'));
 const SourcingStrategy = lazy(() => import('./SourcingStrategy'));
 const RfxEvaluation = lazy(() => import('./RfxEvaluation'));
 const SupplierCapacity = lazy(() => import('./SupplierCapacity'));
-const SupplierPerformanceIndex = lazy(() => import('./SupplierPerformanceIndex'));
 const SupplierDevelopment = lazy(() => import('./SupplierDevelopment'));
 
 export const TABS = [
@@ -24,7 +23,8 @@ export const TABS = [
   { id: 'strategy', label: 'Sourcing Strategy', icon: IcCompass, page: 'SourcingStrategy', Component: SourcingStrategy },
   { id: 'rfx', label: 'RFx Evaluation', icon: IcClipboardList, page: 'RfxEvaluation', Component: RfxEvaluation },
   { id: 'capacity', label: 'Supplier Capacity', icon: IcGauge, page: 'SupplierCapacity', Component: SupplierCapacity },
-  { id: 'performance', label: 'Supplier Performance', icon: IcTrendingUp, page: 'SupplierPerformanceIndex', Component: SupplierPerformanceIndex },
+  // 10 Dec 26: Supplier Performance moved to Vendor Center → Risk & Performance
+  // (it and the Risk Engine scored the same vendors two ways in two hubs).
   { id: 'development', label: 'Supplier Development', icon: IcSprout, page: 'SupplierDevelopment', Component: SupplierDevelopment },
 ];
 
@@ -34,7 +34,7 @@ export default function SourcingCenter({ setPage }) {
       icon={IcCompass}
       eyebrow="Procurement"
       title="Sourcing & Supplier Strategy"
-      subtitle="RFQs and quotes, category strategy, RFx scoring, supplier capacity, performance index and development plans"
+      subtitle="RFQs and quotes, category strategy, RFx scoring, supplier capacity and development plans"
       tabs={TABS}
       setPage={setPage}
     />

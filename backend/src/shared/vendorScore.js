@@ -79,7 +79,35 @@ export const SCORECARD_DIMENSIONS = [
   'support_score', 'compliance_score', 'documentation_score',
 ];
 
+/**
+ * 10 Dec 26 — ONE scorecard formula. Two screens wrote the same row with
+ * different arithmetic (Scorecard tab: plain average of 6; Vendor 360: plain
+ * average of 5 while its screen DISPLAYED 30/25/15/15/15 weights). These weights
+ * are now the only ones, and both screens show them. Weights sum to 100.
+ */
+export const SCORECARD_WEIGHTS = {
+  quality_score: 30, delivery_score: 25, cost_score: 15,
+  support_score: 10, compliance_score: 10, documentation_score: 10,
+};
+
+/**
+ * Weighted 0–100 overall over the dimensions that were actually scored.
+ * An unscored dimension (null/blank) is left OUT and the remaining weights are
+ * re-based — unmeasured is not zero. Returns null when nothing was scored.
+ */
+export function scorecardOverall(scores = {}) {
+  let num = 0; let den = 0;
+  for (const [k, w] of Object.entries(SCORECARD_WEIGHTS)) {
+    const v = scores[k];
+    if (v === null || v === undefined || v === '' || Number.isNaN(Number(v))) continue;
+    num += Number(v) * w; den += w;
+  }
+  return den ? Math.round((num / den) * 100) / 100 : null;
+}
+
 export default {
+  SCORECARD_WEIGHTS,
+  scorecardOverall,
   SCORECARD_SCALE_MAX,
   VENDOR_SCORE_BANDS,
   SCORECARD_DIMENSIONS,

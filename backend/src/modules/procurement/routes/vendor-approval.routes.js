@@ -14,6 +14,7 @@ import VendorService from '../services/vendor.service.js';
 import { uploadFile } from '../../../services/StorageService.js';
 import { companyOf } from '../../../shared/scope.js';
 import { resolveVendorParty } from '../services/vendorIdentity.service.js';
+import { getProcSettings } from '../services/procurementSettings.service.js';
 import { captureBefore } from '../../../middlewares/captureBefore.js';
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
@@ -353,9 +354,23 @@ router.put('/:id/management-review', requireProcurement('approve', 'department_h
       if (newStatus === 'Approved' && !vendorId) {
         const riskScore = await VendorService.computeInitialRisk(reg);
 
-        // Generate vendor code
-        const { rows: [ct] } = await client.query(`SELECT COUNT(*) AS cnt FROM vendors WHERE company_id=$1 OR company_id IS NULL`, [reg.company_id]);
-        const code = `VND-${String(Number(ct.cnt) + 1).padStart(4, '0')}`;
+        // Generate vendor code. Was COUNT(*)+1, which re-issues a code already
+        // in use as soon as any vendor is deleted or numbered by hand — and since
+        // 14 Dec 26 EVERY new vendor is created here, so take the highest VND-n.
+        const { rows: [ct] } = await client.query(`
+          SELECT COALESCE(MAX(NULLIF(regexp_replace(vendor_code, '^VND-0*', ''), '')::int), 0) AS n
+            FROM vendors
+           WHERE (company_id=$1 OR company_id IS NULL) AND vendor_code ~ '^VND-[0-9]+$'`, [reg.company_id]);
+        const code = `VND-${String(Number(ct.n) + 1).padStart(4, '0')}`;
+
+        // Commercial terms the requester set on the registration (the single
+        // Add Vendor form). Payment terms left blank take the company default
+        // from Procurement Settings, as the old direct add did.
+        let paymentTerms = reg.payment_terms_days;
+        if (paymentTerms == null) {
+          const dflt = parseInt((await getProcSettings(reg.company_id, client)).default_payment_terms_days, 10);
+          if (Number.isFinite(dflt)) paymentTerms = dflt;
+        }
 
         // ⚠ status is inserted as 'active', LOWER CASE. It used to be 'Active'
         // here and nowhere else: the column default is 'active', every other
@@ -378,12 +393,14 @@ router.put('/:id/management-review', requireProcurement('approve', 'department_h
             bank_name, account_number, ifsc,
             status, classification,
             risk_score, risk_rating,
-            approved_by, approved_at, registration_id, company_id
+            approved_by, approved_at, registration_id, company_id,
+            lead_time_days, credit_limit, payment_terms_days
           ) VALUES (
-            $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,'active','Approved',$27,$28,$29,NOW(),$30,$31
+            $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,'active','Approved',$27,$28,$29,NOW(),$30,$31,
+            COALESCE($32::int, 14), COALESCE($33::numeric, 0), $34::int
           ) RETURNING id
         `, [
-          reg.vendor_name, reg.vendor_type || 'General', reg.vendor_type, reg.vendor_type, code,
+          reg.vendor_name, reg.category || reg.vendor_type || 'General', reg.vendor_type, reg.vendor_type, code,
           reg.gstin, reg.pan, reg.udyam_number, reg.msme_status, reg.iec, reg.cin, reg.website,
           reg.address, reg.city, reg.state, reg.country || 'India', reg.pincode,
           reg.contact_person, reg.email, reg.phone,
@@ -391,6 +408,7 @@ router.put('/:id/management-review', requireProcurement('approve', 'department_h
           reg.bank_name, reg.account_number, reg.ifsc,
           riskScore, riskScore >= 70 ? 'High' : riskScore >= 40 ? 'Medium' : 'Low',
           uid(req), reg.id, reg.company_id,
+          reg.lead_time_days, reg.credit_limit, paymentTerms,
         ]);
 
         vendorId = vendor.id;

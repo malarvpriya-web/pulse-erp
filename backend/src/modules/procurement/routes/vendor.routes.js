@@ -123,7 +123,7 @@ router.get('/vendors', requireProcurement('view'), async (req, res) => {
  * of failing in a way that looks like a routing bug.
  */
 const MOVED = [
-  ['post',  '/vendors',                         'POST /api/procurement/vendors'],
+  ['post',  '/vendors',                         'POST /api/vendor-portal/registrations'],
   ['put',   '/vendors/:id',                     'PUT /api/procurement/vendors/:id'],
   ['get',   '/rfqs',                            'GET /api/procurement/rfqs'],
   ['post',  '/rfqs',                            'POST /api/procurement/rfqs'],

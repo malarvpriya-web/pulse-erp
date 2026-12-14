@@ -33,11 +33,11 @@ function CustomTooltip({ active, payload, label }) {
     }}>
       <div style={{ fontWeight: 700, color: '#111827', marginBottom: 6 }}>{label}</div>
       <div style={{ color, fontWeight: 700, fontSize: 16 }}>
-        {d?.health_score?.toFixed(1)} — {d?.health_status}
+        {d?.health_score == null ? '—' : Number(d.health_score).toFixed(1)} — {d?.health_status}
       </div>
       {payload.slice(1).map(p => (
         <div key={p.dataKey} style={{ color: p.color, marginTop: 3 }}>
-          {p.name}: {p.value?.toFixed(1)}
+          {p.name}: {p.value == null ? '—' : Number(p.value).toFixed(1)}
         </div>
       ))}
     </div>
@@ -210,10 +210,10 @@ export default function VendorHealthTrend({ vendorId }) {
                       {row.delivery_score == null ? '—' : row.delivery_score.toFixed(1)}
                     </td>
                     <td style={{ padding: '9px 14px', fontSize: 13, color: '#374151' }}>
-                      {row.cost_score.toFixed(1)}
+                      {row.cost_score == null ? '—' : row.cost_score.toFixed(1)}
                     </td>
                     <td style={{ padding: '9px 14px', fontSize: 13, color: '#374151' }}>
-                      {row.compliance_score.toFixed(1)}
+                      {row.compliance_score == null ? '—' : row.compliance_score.toFixed(1)}
                     </td>
                   </tr>
                 );

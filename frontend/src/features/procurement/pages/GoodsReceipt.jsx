@@ -5,6 +5,7 @@ import { usePageAccess } from '@/hooks/usePageAccess';
 import ReadOnlyBanner from '@/components/ReadOnlyBanner';
 import QualityTestsPanel from '@/features/quality/components/QualityTestsPanel';
 import './GoodsReceipt.css';
+import ListFilters, { useListFilters } from '../components/ListFilters';
 import { PageHero, PageShell, LoadError } from '@/components/pulse-ui';
 
 const STATUS_CFG = {
@@ -113,7 +114,13 @@ export default function GoodsReceipt() {
       const rows = {};
       items.forEach(it => {
         const remaining = parseFloat(it.quantity || 0) - parseFloat(it.received_quantity || 0);
-        rows[it.id] = { quantity_received: Math.max(0, remaining), quantity_rejected: 0, batch_number: '', expiry_date: '', remarks: '' };
+        rows[it.id] = {
+          quantity_received: Math.max(0, remaining), quantity_rejected: 0, batch_number: '', expiry_date: '', remarks: '',
+          // Supplier lot identity + warranty, captured at the door. Warranty defaults
+          // to what was agreed on the PO line; blank lets the server inherit it.
+          supplier_batch_no: '',
+          supplier_warranty_months: it.warranty_months ?? '',
+        };
       });
       setItemRows(rows);
       setStep(2);
@@ -174,6 +181,9 @@ export default function GoodsReceipt() {
           quantity_rejected: itemRows[it.id]?.quantity_rejected ?? 0,
           batch_number:      itemRows[it.id]?.batch_number || '',
           expiry_date:       itemRows[it.id]?.expiry_date || null,
+          supplier_batch_no: itemRows[it.id]?.supplier_batch_no?.trim() || null,
+          supplier_warranty_months: itemRows[it.id]?.supplier_warranty_months === '' || itemRows[it.id]?.supplier_warranty_months == null
+            ? null : Number(itemRows[it.id].supplier_warranty_months),
           rate:              parseFloat(it.rate || 0),
           remarks:           itemRows[it.id]?.remarks || '',
         })),
@@ -220,6 +230,11 @@ export default function GoodsReceipt() {
     return matchSearch && matchStatus;
   });
 
+  // 10 Dec 26: supplier and receipt-date filters on top of search + status.
+  const gf = useListFilters(filtered, {
+    selects: [{ key: 'supplier', label: 'Supplier', get: g => g.supplier_name || g.vendor_name || '' }],
+    date: g => g.received_date || g.grn_date || g.created_at,
+  });
   const kpis = {
     total:    grns.length,
     pending:  grns.filter(g => g.status === 'pending').length,
@@ -326,6 +341,7 @@ export default function GoodsReceipt() {
           <button className="grn-clear" onClick={() => setStatusF('All')}>Clear</button>
         )}
       </div>
+      <ListFilters f={gf} />
 
       {/* Table */}
       <div className="grn-table-wrap">
@@ -333,7 +349,7 @@ export default function GoodsReceipt() {
           <div className="grn-loading"><div className="grn-spinner" /></div>
         ) : loadErr ? (
           <LoadError message={loadErr} onRetry={load} />
-        ) : filtered.length === 0 ? (
+        ) : gf.rows.length === 0 ? (
           <div className="grn-empty">
             <Package size={40} />
             <p>{search || statusF !== 'All' ? 'No receipts match your filters' : 'No goods receipts yet'}</p>
@@ -356,7 +372,7 @@ export default function GoodsReceipt() {
               </tr>
             </thead>
             <tbody>
-              {filtered.map((g, i) => {
+              {gf.rows.map((g, i) => {
                 const cfg = sc(g.status);
                 return (
                   <tr key={g.id || i}>
@@ -500,6 +516,8 @@ export default function GoodsReceipt() {
                         <th>Received</th>
                         <th>Rejected</th>
                         <th style={{ color: '#16a34a' }}>Accepted ↗</th>
+                        <th title="The supplier's own batch / lot number on the packing — needed for recalls">Supplier lot no.</th>
+                        <th title="Warranty the supplier gives on this item, in months. Pre-filled from the PO.">Supplier warranty (mo)</th>
                         <th>Remarks</th>
                       </tr>
                     </thead>
@@ -537,6 +555,26 @@ export default function GoodsReceipt() {
                             </td>
                             <td className="grn-qty-cell" style={{ fontWeight: 600, color: accepted > 0 ? '#16a34a' : '#9ca3af' }}>
                               {accepted}
+                            </td>
+                            <td>
+                              <input
+                                type="text"
+                                className="grn-remarks-input"
+                                value={row.supplier_batch_no || ''}
+                                onChange={e => updateRow(it.id, 'supplier_batch_no', e.target.value)}
+                                placeholder="e.g. LOT-2412A"
+                              />
+                            </td>
+                            <td className="grn-qty-cell">
+                              <input
+                                type="number"
+                                className="grn-qty-input"
+                                min={0}
+                                step={1}
+                                value={row.supplier_warranty_months ?? ''}
+                                onChange={e => updateRow(it.id, 'supplier_warranty_months', e.target.value === '' ? '' : Math.max(0, Math.round(Number(e.target.value) || 0)))}
+                                placeholder="—"
+                              />
                             </td>
                             <td>
                               <input

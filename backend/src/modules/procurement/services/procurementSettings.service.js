@@ -41,6 +41,8 @@ export const PROC_DEFAULTS = {
   enforce_avl:                 false,
   auto_ncr_on_rejection:       false,
   auto_draft_reorder_prs:      true,
+  // Manager approves, then the super admin (3 Dec 26). Off for a new company.
+  pr_two_level_approval:       false,
   pr_prefix:                   'PR',
   po_prefix:                   'PO',
   grn_prefix:                  'GRN',

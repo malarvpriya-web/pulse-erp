@@ -498,7 +498,73 @@ export async function listInitiatives({ companyId, stage, lever, vendorId, limit
   }));
 }
 
+/**
+ * Edit an initiative's details (10 Dec 26). Until now only its stage could be
+ * changed, so a typo in a baseline price stayed in the pipeline value for ever.
+ *
+ * Editable while identified / negotiated / contracted. Once realised (finance
+ * signed it off), rejected or lapsed it is history. The stage itself is NOT
+ * edited here — that still goes through changeStage() and its graph. Every
+ * edit is written to the savings_events ledger.
+ */
+const EDITABLE_STAGES = new Set(['identified', 'negotiated', 'contracted']);
+const EDITABLE_FIELDS = [
+  'title', 'description', 'lever', 'category_id', 'vendor_id', 'item_id',
+  'baseline_unit_price', 'target_unit_price', 'baseline_annual_qty',
+  'baseline_basis', 'baseline_note', 'currency', 'effective_from', 'effective_to', 'owner_user_id',
+];
+export async function updateInitiative({ companyId, userId, id, body }) {
+  const b = body ?? {};
+  if (b.title !== undefined && !String(b.title).trim()) return { error: 'title is required', status: 400 };
+  if (b.lever && !LEVERS.includes(b.lever)) return { error: `lever must be one of: ${LEVERS.join(', ')}`, status: 400 };
+  if (b.baseline_basis && !BASES.includes(b.baseline_basis)) return { error: `baseline_basis must be one of: ${BASES.join(', ')}`, status: 400 };
+  for (const k of ['baseline_unit_price', 'target_unit_price', 'baseline_annual_qty']) {
+    if (b[k] !== undefined && b[k] !== null && b[k] !== '' && (Number.isNaN(Number(b[k])) || Number(b[k]) < 0)) {
+      return { error: `${k.replace(/_/g, ' ')} cannot be negative`, status: 400 };
+    }
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows: [old] } = await client.query(
+      `SELECT * FROM savings_initiatives WHERE id=$1 AND company_id=$2 AND deleted_at IS NULL FOR UPDATE`, [id, companyId]);
+    if (!old) { await client.query('ROLLBACK'); return { error: 'Initiative not found', status: 404 }; }
+    if (!EDITABLE_STAGES.has(old.stage)) {
+      await client.query('ROLLBACK');
+      return { error: `A ${old.stage} initiative is closed and cannot be edited.`, status: 409 };
+    }
+    const next = { ...old };
+    const changed = [];
+    for (const k of EDITABLE_FIELDS) {
+      if (b[k] === undefined) continue;
+      const v = b[k] === '' ? null : (k === 'title' ? String(b[k]).trim() : b[k]);
+      if (String(v ?? '') !== String(old[k] ?? '')) { next[k] = v; changed.push(k); }
+    }
+    if (!changed.length) { await client.query('ROLLBACK'); return { initiative: old }; }
+    const estimated = computeAnnualSaving(next);
+    const { rows: [row] } = await client.query(`
+      UPDATE savings_initiatives SET title=$2, description=$3, lever=$4, category_id=$5, vendor_id=$6, item_id=$7,
+             baseline_unit_price=$8, target_unit_price=$9, baseline_annual_qty=$10, baseline_basis=$11,
+             baseline_note=$12, currency=$13, effective_from=$14, effective_to=$15, owner_user_id=$16,
+             estimated_annual_saving=$17, updated_at=NOW()
+       WHERE id=$1 RETURNING *`,
+    [id, next.title, next.description, next.lever, next.category_id, next.vendor_id, next.item_id,
+      next.baseline_unit_price, next.target_unit_price, next.baseline_annual_qty, next.baseline_basis,
+      next.baseline_note, next.currency || 'INR', next.effective_from, next.effective_to, next.owner_user_id, estimated]);
+    await client.query(`
+      INSERT INTO savings_events (initiative_id, company_id, event_type, from_stage, to_stage, note, created_by)
+      VALUES ($1,$2,'adjustment',$3,$3,$4,$5)`,
+    [id, companyId, old.stage, `Edited: ${changed.join(', ')}`, userId ?? null]);
+    await client.query('COMMIT');
+    return { initiative: row };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally { client.release(); }
+}
+
 export default {
+  updateInitiative,
   createInitiative, changeStage, postRealisation, getInitiative,
   loadPipeline, listInitiatives, canTransition, computeAnnualSaving,
   STAGES, LEVERS, BASES,

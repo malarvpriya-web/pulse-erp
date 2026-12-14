@@ -9,7 +9,10 @@ import api from '@/services/api/client';
 import { PageHero, PageShell } from '@/components/pulse-ui';
 import { useAuth } from '@/context/AuthContext';
 import QuoteEntryDialog from '../components/QuoteEntryDialog';
+import AddVendorDialog from '../components/AddVendorDialog';
+import { INDIAN_STATES, VENDOR_TYPES } from '../components/vendorFormOptions';
 import VocabSelect from '@/components/core/VocabSelect';
+import ListFilters, { useListFilters } from '../components/ListFilters';
 
 /* ── helpers ──────────────────────────────────────────────────────────────── */
 // A quoted amount in the currency it was quoted in. formatINR() on a USD 10
@@ -134,15 +137,6 @@ const INR_TT = { formatter: (v, n) => [formatINR(v), n], contentStyle: { fontSiz
 // Inventory → Component Pricing; removed 30 Nov 26.
 
 /* ── constants ─────────────────────────────────────────────────────────────── */
-const INDIAN_STATES = [
-  'Andhra Pradesh','Arunachal Pradesh','Assam','Bihar','Chhattisgarh','Goa','Gujarat',
-  'Haryana','Himachal Pradesh','Jharkhand','Karnataka','Kerala','Madhya Pradesh',
-  'Maharashtra','Manipur','Meghalaya','Mizoram','Nagaland','Odisha','Punjab',
-  'Rajasthan','Sikkim','Tamil Nadu','Telangana','Tripura','Uttar Pradesh','Uttarakhand',
-  'West Bengal','Andaman and Nicobar Islands','Chandigarh',
-  'Dadra and Nagar Haveli and Daman and Diu','Delhi','Jammu and Kashmir',
-  'Ladakh','Lakshadweep','Puducherry',
-];
 
 // The twelve vendor categories that stood here were also copied into
 // ProcurementSettings (DEFAULT_VENDOR_CATEGORIES). Both now read the
@@ -170,7 +164,6 @@ const EMPTY_VENDOR = {
   status: 'active',
 };
 
-const VENDOR_TYPES = ['Manufacturer', 'Distributor', 'Trader', 'Service Provider', 'Contractor', 'Consultant'];
 const EMPTY_RFQ_ITEM = { item_id: null, item_description: '', quantity: '', unit: 'Nos' };
 const EMPTY_RFQ    = { items: [{ ...EMPTY_RFQ_ITEM }], required_by: '', linked_pr_id: '', linked_pr_label: '', vendor_ids: [], rfx_type: 'RFQ', objective: '' };
 const EMPTY_MATCH  = { po_id: '', grn_id: '', vendor_invoice_no: '', vendor_invoice_date: '', vendor_invoice_amount: '' };
@@ -231,7 +224,7 @@ export default function VendorManagement({ mode = 'vendors', embedded = false } 
   const [vendorModal,    setVendorModal]    = useState(false);
   const [editVendor,     setEditVendor]     = useState(null);
   const [vendorForm,     setVendorForm]     = useState(EMPTY_VENDOR);
-  const [rfqModal,       setRfqModal]       = useState(false);
+  const [rfqModal,       setRfqModal]       = useState(null);   // the draft RFQ being edited
   const [rfqForm,        setRfqForm]        = useState(EMPTY_RFQ);
   const [openPRs,        setOpenPRs]        = useState([]);
   const [viewQuotesRfq,  setViewQuotesRfq]  = useState(null);
@@ -251,6 +244,10 @@ export default function VendorManagement({ mode = 'vendors', embedded = false } 
   const [scorecardVendor,setScorecardVendor]= useState(null);
   const [scorecardData,  setScorecardData]  = useState(null);
   const [saveError,      setSaveError]      = useState('');
+  // 14 Dec 26: '+ Add Vendor' no longer writes to the master directly — it
+  // opens the shared AddVendorDialog, which sends the vendor for approval.
+  const [addOpen,        setAddOpen]        = useState(false);
+  const [addNotice,      setAddNotice]      = useState('');
 
   const isMounted = useRef(true);
   useEffect(() => { isMounted.current = true; return () => { isMounted.current = false; }; }, []);
@@ -306,41 +303,6 @@ export default function VendorManagement({ mode = 'vendors', embedded = false } 
 
   useEffect(() => { fetchVendors(); fetchRfqs(); fetchMatches(); fetchOpenPRs(); }, [fetchVendors, fetchRfqs, fetchMatches, fetchOpenPRs]);
 
-  // RFQ used to only take a hand-typed "PR ID" text field with zero item-line
-  // carryover, then later only pre-filled from the PR header's own legacy
-  // item_name/quantity/unit scalars — those go unpopulated on any PR created
-  // through the current multi-line flow (real data lives in
-  // purchase_request_items). Fetch the PR's real child items and carry all
-  // of them over, not just one guessed line.
-  const applyPRToRfq = async (prId) => {
-    const pr = openPRs.find(p => String(p.id) === String(prId));
-    if (!pr) { setRfqForm(f => ({ ...f, linked_pr_id: '' })); return; }
-    try {
-      const r = await api.get(`/procurement/purchase-requests/${prId}`);
-      const prItems = r.data?.items || [];
-      setRfqForm(f => ({
-        ...f,
-        linked_pr_id: String(pr.id), linked_pr_label: pr.request_number || `PR-${pr.id}`,
-        items: prItems.length
-          ? prItems.map(it => ({
-              item_id: it.item_id || null,
-              item_description: it.item_name || '',
-              quantity: it.quantity || '',
-              unit: it.unit_of_measure || 'Nos',
-            }))
-          : f.items,
-      }));
-    } catch {
-      // Fall back to the PR header's own scalar fields if the detail fetch
-      // fails — still better than leaving the picker inert.
-      setRfqForm(f => ({
-        ...f,
-        linked_pr_id: String(pr.id), linked_pr_label: pr.request_number || `PR-${pr.id}`,
-        items: [{ item_id: null, item_description: pr.item_name || pr.notes || '', quantity: pr.quantity || '', unit: pr.unit || 'Nos' }],
-      }));
-    }
-  };
-
   const fetchScorecard = useCallback(async (vendor) => {
     setScorecardVendor(vendor); setScorecardData(null);
     try {
@@ -352,7 +314,7 @@ export default function VendorManagement({ mode = 'vendors', embedded = false } 
   }, []);
 
   /* ── Vendor actions ── */
-  function openAddVendor() { setEditVendor(null); setVendorForm(EMPTY_VENDOR); setSaveError(''); setVendorModal(true); }
+  function openAddVendor() { setAddNotice(''); setAddOpen(true); }
   function openEditVendor(v) { setEditVendor(v); setVendorForm({ ...v }); setSaveError(''); setVendorModal(true); }
 
   async function saveVendor() {
@@ -366,10 +328,6 @@ export default function VendorManagement({ mode = 'vendors', embedded = false } 
         const r = await api.put(`/procurement/vendors/${editVendor.id}`, vendorForm);
         if (!isMounted.current) return;
         setVendors(vs => vs.map(v => v.id === editVendor.id ? { ...r.data, avg_quality: v.avg_quality, avg_delivery: v.avg_delivery, avg_price: v.avg_price, avg_overall: v.avg_overall } : v));
-      } else {
-        await api.post('/procurement/vendors', vendorForm);
-        if (!isMounted.current) return;
-        fetchVendors();
       }
       setVendorModal(false);
     } catch (e) {
@@ -378,6 +336,21 @@ export default function VendorManagement({ mode = 'vendors', embedded = false } 
     }
   }
 
+  const fr = useListFilters(rfqs, {
+    search: r => [r.rfq_number, r.item_description, r.objective],
+    selects: [{ key: 'status', label: 'Status', plural: 'statuses', get: r => r.status, labelOf: v => String(v).replace(/_/g, ' ') }],
+    date: r => r.required_by || r.created_at,
+  });
+
+  const fm = useListFilters(matches, {
+    search: m => [m.po_number, m.vendor_name, m.vendor_invoice_no],
+    selects: [
+      { key: 'status', label: 'Status', plural: 'statuses', get: m => m.match_status, labelOf: v => (MATCH_STATUS_MAP[v] || [])[2] || String(v).replace(/_/g, ' ') },
+      { key: 'vendor', label: 'Vendor', get: m => m.vendor_name || '' },
+    ],
+    date: m => m.invoice_date || m.created_at,
+  });
+
   /* ── RFQ actions ── */
   // One RFQ creator (30 Nov 26): RFx Evaluation's New RFx dialog — it picks items
   // from the Item Master, links a purchase request and invites vendors in one step.
@@ -385,6 +358,29 @@ export default function VendorManagement({ mode = 'vendors', embedded = false } 
   function addRfqItem()    { setRfqForm(f => ({ ...f, items: [...f.items, { ...EMPTY_RFQ_ITEM }] })); }
   function removeRfqItem(idx) { setRfqForm(f => ({ ...f, items: f.items.filter((_, i) => i !== idx) })); }
   function updateRfqItem(idx, patch) { setRfqForm(f => ({ ...f, items: f.items.map((it, i) => i === idx ? { ...it, ...patch } : it) })); }
+
+  // Edit a DRAFT RFQ (10 Dec 26) — once sent, vendors have it, so it is fixed.
+  async function openEditRFQ(rfq) {
+    setSaveError('');
+    try {
+      const { data } = await api.get(`/procurement/rfqs/${rfq.id}`);
+      const items = (data.items || []).map(it => ({ item_id: it.item_id || null, item_description: it.item_name || it.item_description || '', quantity: it.quantity || '', unit: it.unit || 'Nos' }));
+      setRfqForm({
+        ...EMPTY_RFQ,
+        items: items.length ? items : [{ item_id: null, item_description: data.item_description || '', quantity: data.quantity || '', unit: data.unit || 'Nos' }],
+        required_by: String(data.required_by || '').slice(0, 10), objective: data.objective || '',
+        vendor_ids: (Array.isArray(data.vendor_ids) ? data.vendor_ids : []).map(String),
+      });
+      setRfqModal(data);
+    } catch (e) { setRfqError(e.response?.data?.error || 'Could not open the RFQ'); }
+  }
+  async function cancelRFQ(rfq) {
+    const reason = window.prompt(`Why is ${rfq.rfq_number} being cancelled?${rfq.status !== 'draft' ? ' Vendors who were sent it will not be told automatically.' : ''}`);
+    if (reason === null) return;
+    if (!reason.trim()) { setRfqError('A reason is required to cancel an RFQ.'); return; }
+    try { await api.patch(`/procurement/rfqs/${rfq.id}/cancel`, { reason: reason.trim() }); fetchRfqs(); }
+    catch (e) { setRfqError(e.response?.data?.error || 'Could not cancel the RFQ'); }
+  }
 
   async function saveRFQ() {
     setSaveError('');
@@ -397,14 +393,17 @@ export default function VendorManagement({ mode = 'vendors', embedded = false } 
       return;
     }
     try {
-      const { linked_pr_label: _l, ...rfqPayload } = rfqForm;
-      await api.post('/procurement/rfqs', rfqPayload);
+      await api.put(`/procurement/rfqs/${rfqModal.id}`, {
+        required_by: rfqForm.required_by || null, objective: rfqForm.objective || null,
+        vendor_ids: rfqForm.vendor_ids.map(Number),
+        items: rfqForm.items.map(it => ({ item_id: it.item_id || null, item_name: it.item_description.trim(), quantity: Number(it.quantity), unit: it.unit || 'Nos' })),
+      });
       if (!isMounted.current) return;
-      setRfqModal(false);
+      setRfqModal(null);
       fetchRfqs();
     } catch (e) {
       if (!isMounted.current) return;
-      setSaveError(e.response?.data?.error || e.message || 'Failed to create RFQ.');
+      setSaveError(e.response?.data?.error || e.message || 'Failed to save the RFQ.');
     }
   }
 
@@ -580,6 +579,13 @@ export default function VendorManagement({ mode = 'vendors', embedded = false } 
             <button style={{ ...btn('ghost'), marginLeft: 'auto' }} onClick={fetchVendors}>Refresh</button>
             <button style={btn('primary')} onClick={openAddVendor}>+ Add Vendor</button>
           </div>
+          {addNotice && (
+            <div role="status" style={{ margin: '0 0 12px', padding: '10px 14px', background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: 8, fontSize: 13, color: '#166534', display: 'flex', alignItems: 'center', gap: 10 }}>
+              <span style={{ flex: 1 }}>{addNotice}</span>
+              <button type="button" style={btn('ghost')} onClick={() => navigate('/VendorCenter?tab=registrations')}>Track in Registrations</button>
+              <button type="button" aria-label="Dismiss" style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#166534' }} onClick={() => setAddNotice('')}>×</button>
+            </div>
+          )}
           <TabError message={vendorError} onRetry={fetchVendors} />
           {vendorLoading
             ? <div style={{ textAlign: 'center', padding: 32, color: '#6B3FDB' }}>Loading vendors…</div>
@@ -658,6 +664,7 @@ export default function VendorManagement({ mode = 'vendors', embedded = false } 
             <button style={btn('primary')} onClick={openNewRFQ}>+ New RFQ</button>
           </div>
           <TabError message={rfqError} onRetry={fetchRfqs} />
+          <ListFilters f={fr} placeholder="Search RFQ number, item, objective…" />
           {rfqLoading
             ? <div style={{ textAlign: 'center', padding: 32, color: '#6B3FDB' }}>Loading RFQs…</div>
             : (
@@ -670,7 +677,7 @@ export default function VendorManagement({ mode = 'vendors', embedded = false } 
                   </tr>
                 </thead>
                 <tbody>
-                  {rfqs.map(r => {
+                  {fr.rows.map(r => {
                     const [sc, sbg] = RFQ_STATUS_MAP[r.status] || ['#374151', '#f3f4f6'];
                     return (
                       <tr key={r.id}>
@@ -703,12 +710,18 @@ export default function VendorManagement({ mode = 'vendors', embedded = false } 
                             {r.status === 'closed' && (
                               <button style={{ ...btn('ghost'), fontSize: 11, padding: '3px 8px' }} onClick={() => openViewQuotes(r)}>View</button>
                             )}
+                            {r.status === 'draft' && (
+                              <button style={{ ...btn('ghost'), fontSize: 11, padding: '3px 8px' }} onClick={() => openEditRFQ(r)}>Edit</button>
+                            )}
+                            {['draft', 'sent', 'responses_received'].includes(r.status) && (
+                              <button style={{ ...btn('ghost'), fontSize: 11, padding: '3px 8px', color: '#b91c1c' }} onClick={() => cancelRFQ(r)}>Cancel</button>
+                            )}
                           </div>
                         </td>
                       </tr>
                     );
                   })}
-                  {!rfqs.length && <tr><td colSpan={8} style={{ ...TD, textAlign: 'center', color: '#9ca3af', padding: 32 }}>No RFQs found</td></tr>}
+                  {!fr.rows.length && <tr><td colSpan={8} style={{ ...TD, textAlign: 'center', color: '#9ca3af', padding: 32 }}>{rfqs.length ? 'No RFQ matches the filters.' : 'No RFQs found'}</td></tr>}
                 </tbody>
               </table>
             )
@@ -726,6 +739,7 @@ export default function VendorManagement({ mode = 'vendors', embedded = false } 
             <button style={btn('primary')} onClick={() => { setMatchForm(EMPTY_MATCH); setSaveError(''); setMatchModal(true); }}>+ Add Match</button>
           </div>
           <TabError message={matchError} onRetry={fetchMatches} />
+          <ListFilters f={fm} placeholder="Search PO, vendor, invoice no…" />
           {matchLoading
             ? <div style={{ textAlign: 'center', padding: 32, color: '#6B3FDB' }}>Loading matches…</div>
             : (
@@ -738,10 +752,10 @@ export default function VendorManagement({ mode = 'vendors', embedded = false } 
                   </tr>
                 </thead>
                 <tbody>
-                  {!matches.length && (
-                    <tr><td colSpan={8} style={{ ...TD, textAlign: 'center', color: '#9ca3af', padding: 32 }}>No records. Click "+ Add Match" to create one.</td></tr>
+                  {!fm.rows.length && (
+                    <tr><td colSpan={8} style={{ ...TD, textAlign: 'center', color: '#9ca3af', padding: 32 }}>{matches.length ? 'No match fits the filters.' : 'No records. Click "+ Add Match" to create one.'}</td></tr>
                   )}
-                  {matches.map(m => {
+                  {fm.rows.map(m => {
                     const [sc, sbg, sl] = MATCH_STATUS_MAP[m.match_status] || ['#374151', '#f3f4f6', m.match_status];
                     return (
                       <tr key={m.id}>
@@ -905,12 +919,19 @@ export default function VendorManagement({ mode = 'vendors', embedded = false } 
 
       {/* ═══ MODALS ═══ */}
 
-      {/* Add/Edit Vendor */}
+      {addOpen && (
+        <AddVendorDialog
+          onClose={() => setAddOpen(false)}
+          onSubmitted={() => { setAddOpen(false); setAddNotice('Vendor sent for approval (SCM → Quality → Finance → Management). It will appear in this list once management approves it.'); }}
+        />
+      )}
+
+      {/* Edit Vendor (new vendors are added through AddVendorDialog) */}
       {vendorModal && (
         <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.4)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000 }}>
           <div style={{ background: '#fff', borderRadius: 16, padding: 28, width: 660, maxHeight: '90vh', overflowY: 'auto', boxShadow: '0 20px 60px rgba(0,0,0,0.2)' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 }}>
-              <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700, color: '#1f2937' }}>{editVendor ? 'Edit Vendor' : 'Add Vendor'}</h2>
+              <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700, color: '#1f2937' }}>Edit Vendor</h2>
               <button style={{ background: 'none', border: 'none', fontSize: 20, cursor: 'pointer', color: '#6b7280' }} onClick={() => setVendorModal(false)}>×</button>
             </div>
             {saveError && <div style={{ marginBottom: 12, padding: '10px 14px', background: '#fee2e2', border: '1px solid #fecaca', borderRadius: 8, fontSize: 13, color: '#991b1b' }}>{saveError}</div>}
@@ -955,12 +976,64 @@ export default function VendorManagement({ mode = 'vendors', embedded = false } 
             {fieldRow('Address', <textarea style={{ ...inp, height: 60, resize: 'vertical' }} value={vendorForm.address} onChange={e => setVendorForm(f => ({ ...f, address: e.target.value }))} />)}
             <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 20 }}>
               <button style={btn('ghost')} onClick={() => setVendorModal(false)}>Cancel</button>
-              <button style={btn('primary')} onClick={saveVendor}>{editVendor ? 'Update Vendor' : 'Add Vendor'}</button>
+              <button style={btn('primary')} onClick={saveVendor}>Update Vendor</button>
             </div>
           </div>
         </div>
       )}
 
+
+      {/* Edit a draft RFQ */}
+      {rfqModal && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.4)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000 }} onClick={e => { if (e.target === e.currentTarget) setRfqModal(null); }}>
+          <div style={{ background: '#fff', borderRadius: 16, padding: 28, width: 640, maxHeight: '86vh', overflowY: 'auto', boxShadow: '0 20px 60px rgba(0,0,0,0.2)' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+              <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700, color: '#1f2937' }}>Edit {rfqModal.rfq_number}</h2>
+              <button style={{ background: 'none', border: 'none', fontSize: 20, cursor: 'pointer', color: '#6b7280' }} onClick={() => setRfqModal(null)}>×</button>
+            </div>
+            <p style={{ margin: '0 0 12px', fontSize: 12, color: '#6b7280' }}>A draft can change freely. Once it is sent to vendors it is fixed — cancel it and raise a new one instead.</p>
+            {saveError && <div style={{ marginBottom: 12, padding: '10px 14px', background: '#fee2e2', border: '1px solid #fecaca', borderRadius: 8, fontSize: 13, color: '#991b1b' }}>{saveError}</div>}
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 2fr', gap: 12, marginBottom: 12 }}>
+              <label style={{ fontSize: 12, color: '#6b7280' }}>Required by
+                <input type="date" value={rfqForm.required_by} onChange={e => setRfqForm(f => ({ ...f, required_by: e.target.value }))}
+                  style={{ display: 'block', width: '100%', marginTop: 4, padding: '7px 10px', border: '1px solid #e5e7eb', borderRadius: 8, boxSizing: 'border-box' }} />
+              </label>
+              <label style={{ fontSize: 12, color: '#6b7280' }}>Objective
+                <input value={rfqForm.objective} onChange={e => setRfqForm(f => ({ ...f, objective: e.target.value }))}
+                  style={{ display: 'block', width: '100%', marginTop: 4, padding: '7px 10px', border: '1px solid #e5e7eb', borderRadius: 8, boxSizing: 'border-box' }} />
+              </label>
+            </div>
+            <div style={{ fontSize: 13, fontWeight: 700, color: '#374151', marginBottom: 6 }}>Items</div>
+            {rfqForm.items.map((it, idx) => (
+              <div key={idx} style={{ display: 'grid', gridTemplateColumns: '3fr 1fr 1fr auto', gap: 8, marginBottom: 6 }}>
+                <input placeholder="Description" value={it.item_description} onChange={e => updateRfqItem(idx, { item_description: e.target.value })}
+                  style={{ padding: '7px 10px', border: '1px solid #e5e7eb', borderRadius: 8 }} />
+                <input type="number" min="0" placeholder="Qty" value={it.quantity} onChange={e => updateRfqItem(idx, { quantity: e.target.value })}
+                  style={{ padding: '7px 10px', border: '1px solid #e5e7eb', borderRadius: 8 }} />
+                <input placeholder="Unit" value={it.unit} onChange={e => updateRfqItem(idx, { unit: e.target.value })}
+                  style={{ padding: '7px 10px', border: '1px solid #e5e7eb', borderRadius: 8 }} />
+                <button style={{ ...btn('ghost'), padding: '4px 10px' }} disabled={rfqForm.items.length < 2} onClick={() => removeRfqItem(idx)}>×</button>
+              </div>
+            ))}
+            <button style={{ ...btn('ghost'), fontSize: 12, marginBottom: 12 }} onClick={addRfqItem}>+ Add item</button>
+            <div style={{ fontSize: 13, fontWeight: 700, color: '#374151', marginBottom: 6 }}>Vendors to invite</div>
+            <div style={{ border: '1px solid #e9e4ff', borderRadius: 8, padding: 10, maxHeight: 180, overflowY: 'auto' }}>
+              {vendors.filter(v => v.status === 'active').map(v => (
+                <label key={v.id} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '3px 0', fontSize: 13, cursor: 'pointer' }}>
+                  <input type="checkbox" checked={rfqForm.vendor_ids.includes(String(v.id))} onChange={e => setRfqForm(f => ({
+                    ...f, vendor_ids: e.target.checked ? [...f.vendor_ids, String(v.id)] : f.vendor_ids.filter(x => x !== String(v.id)),
+                  }))} />
+                  {v.vendor_name}<span style={{ color: '#9ca3af', fontSize: 12 }}>{v.category}</span>
+                </label>
+              ))}
+            </div>
+            <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 20 }}>
+              <button style={btn('ghost')} onClick={() => setRfqModal(null)}>Cancel</button>
+              <button style={btn('primary')} onClick={saveRFQ}>Save changes</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Send to Vendors */}
       {sendVendorsRfq && (

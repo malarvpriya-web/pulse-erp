@@ -5,6 +5,7 @@ import { usePageAccess } from '@/hooks/usePageAccess';
 import ReadOnlyBanner from '@/components/ReadOnlyBanner';
 import { PageHero, PageShell, RecordDialog, rowOpen, Stat } from '@/components/pulse-ui';
 import { useToast } from '@/context/ToastContext';
+import ListFilters, { useListFilters } from '../components/ListFilters';
 
 /**
  * Procurement → Savings Register.
@@ -49,7 +50,7 @@ export default function SavingsRegister() {
   const [items, setItems] = useState([]);
   const [loading, setLoading] = useState(false);
   const [open, setOpen] = useState(null);
-  const [creating, setCreating] = useState(false);
+  const [creating, setCreating] = useState(false);   // true = new, or the id being edited
   const [form, setForm] = useState(blank());
   const [real, setReal] = useState(null);   // realisation form for an initiative
   const [busy, setBusy] = useState(false);
@@ -73,16 +74,32 @@ export default function SavingsRegister() {
 
   const estimate = (Number(form.baseline_unit_price) - Number(form.target_unit_price)) * Number(form.baseline_annual_qty);
 
+  const editing = typeof creating === 'number';
   const create = async () => {
     if (!form.title.trim()) return toast.error('Give the initiative a title');
     setBusy(true);
     try {
       const body = Object.fromEntries(Object.entries(form).map(([k, v]) => [k, v === '' ? null : v]));
-      await api.post('/procurement/savings', body);
-      toast.success('Savings initiative added'); setCreating(false); load();
-    } catch (e) { toast.error(e.response?.data?.error || 'Could not add the initiative'); }
+      if (editing) await api.put(`/procurement/savings/${creating}`, body);
+      else await api.post('/procurement/savings', body);
+      toast.success(editing ? 'Initiative updated' : 'Savings initiative added'); setCreating(false); setOpen(null); load();
+    } catch (e) { toast.error(e.response?.data?.error || (editing ? 'Could not save the changes' : 'Could not add the initiative')); }
     finally { setBusy(false); }
   };
+  const startEdit = (r) => {
+    const d = v => (v ? String(v).slice(0, 10) : '');
+    setForm({ ...blank(), ...Object.fromEntries(Object.keys(blank()).map(k => [k, r[k] ?? ''])), effective_from: d(r.effective_from), effective_to: d(r.effective_to) });
+    setCreating(r.id);
+  };
+  const f = useListFilters(rows, {
+    search: r => [r.initiative_number, r.title, r.vendor_name, r.item_name],
+    selects: [
+      { key: 'stage', label: 'Stage', get: r => r.stage, labelOf: v => chip(v).label },
+      { key: 'lever', label: 'Lever', get: r => r.lever, labelOf: v => LEVERS[v] || v },
+      { key: 'vendor', label: 'Vendor', get: r => r.vendor_name },
+    ],
+    date: r => r.created_at,
+  });
 
   const move = async (r, stage) => {
     const note = window.prompt(`Note for moving ${r.initiative_number || r.title} to ${chip(stage).label} (optional)`);
@@ -126,13 +143,14 @@ export default function SavingsRegister() {
         <Stat icon={PiggyBank} label="Contracted" value={inr(stageValue('contracted'))} />
         <Stat icon={PiggyBank} label="Realised" value={inr(rows.reduce((a, r) => a + Number(r.realised_amount || 0), 0))} />
       </div>
+      <ListFilters f={f} placeholder="Search number, title, vendor…" />
       <div style={{ background: '#fff', borderRadius: 12, border: '1px solid #f0f0f4', overflowX: 'auto' }}>
         <table style={{ width: '100%', borderCollapse: 'collapse' }}>
           <thead><tr>{['Number', 'Initiative', 'Lever', 'Vendor', 'Est. annual saving', 'Realised', 'Stage'].map(h => <th key={h} style={TH}>{h}</th>)}</tr></thead>
           <tbody>
             {loading && <tr><td colSpan={7} style={{ ...TD, color: '#9ca3af' }}>Loading…</td></tr>}
-            {!loading && !rows.length && <tr><td colSpan={7} style={{ ...TD, color: '#9ca3af', textAlign: 'center', padding: 32 }}>No savings initiatives yet.</td></tr>}
-            {rows.map(r => (
+            {!loading && !f.rows.length && <tr><td colSpan={7} style={{ ...TD, color: '#9ca3af', textAlign: 'center', padding: 32 }}>{rows.length ? 'No initiative matches the filters.' : 'No savings initiatives yet.'}</td></tr>}
+            {f.rows.map(r => (
               <tr key={r.id} {...rowOpen(() => openRow(r))}>
                 <td style={{ ...TD, fontFamily: 'monospace' }}>{r.initiative_number}</td>
                 <td style={TD}>{r.title}</td>
@@ -159,6 +177,9 @@ export default function SavingsRegister() {
           ]}
           actions={readOnly ? null : (
             <>
+              {['identified', 'negotiated', 'contracted'].includes(open.stage) && (
+                <button className="pulse-btn-secondary" onClick={() => startEdit(open)}>Edit details</button>
+              )}
               {['contracted', 'realised'].includes(open.stage) && (
                 <button className="pulse-btn-secondary" onClick={() => setReal({ id: open.id, amount: '', period_start: '', period_end: '', evidence_ref: '', note: '' })}>Record realised saving</button>
               )}
@@ -194,8 +215,8 @@ export default function SavingsRegister() {
       )}
 
       {creating && (
-        <RecordDialog title="New Savings Initiative" width={700} onClose={() => setCreating(false)} fields={[]}
-          actions={<><button className="pulse-btn-secondary" onClick={() => setCreating(false)}>Cancel</button><button className="pulse-btn-primary" disabled={busy} onClick={create}>{busy ? 'Saving…' : 'Add Initiative'}</button></>}>
+        <RecordDialog title={editing ? 'Edit Savings Initiative' : 'New Savings Initiative'} width={700} onClose={() => setCreating(false)} fields={[]}
+          actions={<><button className="pulse-btn-secondary" onClick={() => setCreating(false)}>Cancel</button><button className="pulse-btn-primary" disabled={busy} onClick={create}>{busy ? 'Saving…' : editing ? 'Save changes' : 'Add Initiative'}</button></>}>
           <label style={lbl}>Title *<input style={inp} value={form.title} onChange={e => setForm(f => ({ ...f, title: e.target.value }))} /></label>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
             <label style={lbl}>Lever<select style={inp} value={form.lever} onChange={e => setForm(f => ({ ...f, lever: e.target.value }))}>{Object.entries(LEVERS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></label>
@@ -209,6 +230,7 @@ export default function SavingsRegister() {
             <label style={lbl}>Effective from<input type="date" style={inp} value={form.effective_from} onChange={e => setForm(f => ({ ...f, effective_from: e.target.value }))} /></label>
             <label style={lbl}>Effective to<input type="date" style={inp} value={form.effective_to} onChange={e => setForm(f => ({ ...f, effective_to: e.target.value }))} /></label>
           </div>
+          <label style={lbl}>Baseline note<input style={inp} value={form.baseline_note} onChange={e => setForm(f => ({ ...f, baseline_note: e.target.value }))} /></label>
           <label style={lbl}>Description<textarea rows={2} style={inp} value={form.description} onChange={e => setForm(f => ({ ...f, description: e.target.value }))} /></label>
         </RecordDialog>
       )}

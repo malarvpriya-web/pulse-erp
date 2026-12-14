@@ -189,10 +189,7 @@ function DriveStructure({ docs }) {
       </div>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: 10 }}>
         {(docs.folders || []).map(f => (
-          <div key={f.id} style={{ ...C.card, padding: '14px 16px', display: 'flex', alignItems: 'flex-start', gap: 10, cursor: 'pointer' }}
-            onMouseEnter={e => e.currentTarget.style.boxShadow = '0 4px 12px rgba(107,63,219,.12)'}
-            onMouseLeave={e => e.currentTarget.style.boxShadow = 'none'}
-          >
+          <div key={f.id} style={{ ...C.card, padding: '14px 16px', display: 'flex', alignItems: 'flex-start', gap: 10 }}>
             <span style={{ fontSize: 22, flexShrink: 0 }}>📂</span>
             <div>
               <div style={{ fontSize: 12, fontWeight: 700, color: '#111827' }}>{f.name}</div>
@@ -210,9 +207,59 @@ const SCORE_WEIGHTS = [
   { key: 'quality_score',    label: 'Quality',     weight: 30, color: '#6B3FDB' },
   { key: 'delivery_score',   label: 'Delivery',    weight: 25, color: '#2563eb' },
   { key: 'cost_score',       label: 'Cost',        weight: 15, color: '#16a34a' },
-  { key: 'support_score',    label: 'Support',     weight: 15, color: '#6d28d9' },
-  { key: 'compliance_score', label: 'Compliance',  weight: 15, color: '#0891b2' },
+  { key: 'support_score',    label: 'Support',     weight: 10, color: '#6d28d9' },
+  { key: 'compliance_score', label: 'Compliance',  weight: 10, color: '#0891b2' },
+  { key: 'documentation_score', label: 'Documents', weight: 10, color: '#d97706' },
 ];
+// Same maths as the server (shared/vendorScore.js scorecardOverall): weighted over
+// the dimensions actually scored, so a row without a documentation score is not dragged down.
+const weightedOverall = sc => {
+  let num = 0; let den = 0;
+  SCORE_WEIGHTS.forEach(w => {
+    const v = sc?.[w.key];
+    if (v === null || v === undefined || v === '' || Number.isNaN(Number(v))) return;
+    num += Number(v) * w.weight; den += w.weight;
+  });
+  return den ? Math.round((num / den) * 10) / 10 : 0;
+};
+const classOf = o => (o >= 80 ? 'Preferred' : o >= 60 ? 'Approved' : o >= 40 ? 'Watchlist' : 'Blocked');
+
+function ScoreHistory({ vendorId, refreshKey }) {
+  const [rows, setRows] = useState(null);
+  useEffect(() => {
+    if (!vendorId) return;
+    api.get('/vendor-portal/scorecards', { params: { vendor_id: vendorId } })
+      .then(r => setRows(Array.isArray(r.data) ? r.data : []))
+      .catch(() => setRows([]));
+  }, [vendorId, refreshKey]);
+  if (!rows || !rows.length) return null;
+  return (
+    <SectionCard title={`Scorecard history (${rows.length})`}>
+      <div style={{ overflowX: 'auto' }}>
+        <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+          <thead>
+            <tr style={{ background: '#fafafa' }}>
+              {['Period', ...SCORE_WEIGHTS.map(w => w.label), 'Overall', 'Risk', 'Remarks'].map(h => (
+                <th key={h} style={{ padding: '8px 12px', fontSize: 11, fontWeight: 700, color: '#6b7280', textAlign: 'left', borderBottom: '1px solid #f0f0f4', textTransform: 'uppercase' }}>{h}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map(r => (
+              <tr key={r.id} style={{ borderBottom: '1px solid #f8f8fc' }}>
+                <TD bold>Q{r.period_quarter} {r.period_year}</TD>
+                {SCORE_WEIGHTS.map(w => <TD key={w.key}>{r[w.key] == null ? '—' : Number(r[w.key]).toFixed(0)}</TD>)}
+                <TD bold>{r.overall_score == null ? '—' : Number(r.overall_score).toFixed(1)}</TD>
+                <TD>{r.risk_rating || '—'}</TD>
+                <TD>{r.remarks || '—'}</TD>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </SectionCard>
+  );
+}
 const CLASSIFICATION_CFG = {
   Preferred: { color: '#16a34a', bg: '#dcfce7', icon: '🌟' },
   Approved:  { color: '#2563eb', bg: '#dbeafe', icon: '✅' },
@@ -220,8 +267,8 @@ const CLASSIFICATION_CFG = {
   Blocked:   { color: '#dc2626', bg: '#fee2e2', icon: '🚫' },
 };
 
-function ScorecardTab({ scorecard, onScore }) {
-  if (!scorecard || scorecard.overall_score === 0) {
+function ScorecardTab({ scorecard, onScore, vendorId, refreshKey }) {
+  if (!scorecard || !Number(scorecard.overall_score)) {
     return (
       <div style={{ ...C.card, padding: 48, textAlign: 'center' }}>
         <div style={{ fontSize: 40, marginBottom: 12 }}>📊</div>
@@ -236,8 +283,9 @@ function ScorecardTab({ scorecard, onScore }) {
 
   const cls = scorecard.classification || 'Approved';
   const clsCfg = CLASSIFICATION_CFG[cls] || CLASSIFICATION_CFG.Approved;
-  const radarData = SCORE_WEIGHTS.map(w => ({ subject: w.label, A: parseFloat(scorecard[w.key] || 0) }));
-  const barData   = SCORE_WEIGHTS.map(w => ({
+  const radarData = SCORE_WEIGHTS.filter(w => scorecard[w.key] != null).map(w => ({ subject: w.label, A: parseFloat(scorecard[w.key] || 0) }));
+  const scored = SCORE_WEIGHTS.filter(w => scorecard[w.key] != null);
+  const barData   = scored.map(w => ({
     name:     w.label,
     raw:      parseFloat(scorecard[w.key] || 0),
     weighted: Math.round(parseFloat(scorecard[w.key] || 0) * (w.weight / 100)),
@@ -261,8 +309,13 @@ function ScorecardTab({ scorecard, onScore }) {
             }[cls]}
           </div>
           {scorecard.scored_at && (
-            <div style={{ fontSize: 12, color: '#6b7280', marginTop: 4 }}>Last scored: {fmtDate(scorecard.scored_at)}</div>
+            <div style={{ fontSize: 12, color: '#6b7280', marginTop: 4 }}>
+              Last scored: {fmtDate(scorecard.scored_at)}{scorecard.period_quarter ? ` · Q${scorecard.period_quarter} ${scorecard.period_year}` : ''}
+            </div>
           )}
+          <button onClick={onScore} style={{ marginTop: 10, padding: '6px 14px', background: C.primary, color: '#fff', border: 'none', borderRadius: 8, cursor: 'pointer', fontWeight: 600, fontSize: 12 }}>
+            Score this quarter
+          </button>
         </div>
         <div style={{ textAlign: 'center' }}>
           <div style={{ fontSize: 48, fontWeight: 900, color: clsCfg.color, lineHeight: 1 }}>{Math.round(scorecard.overall_score)}</div>
@@ -275,7 +328,7 @@ function ScorecardTab({ scorecard, onScore }) {
         <div style={{ ...C.card, padding: 24 }}>
           <div style={{ fontSize: 14, fontWeight: 700, color: '#111827', marginBottom: 20 }}>Dimension Scores</div>
           <div style={{ display: 'flex', justifyContent: 'space-around', marginBottom: 16 }}>
-            {SCORE_WEIGHTS.map(w => (
+            {scored.map(w => (
               <ScoreGauge key={w.key} label={w.label} score={parseFloat(scorecard[w.key] || 0)} color={w.color} />
             ))}
           </div>
@@ -330,31 +383,41 @@ function ScorecardTab({ scorecard, onScore }) {
 
       {/* Scoring formula note */}
       <div style={{ padding: '12px 16px', background: '#fafafa', borderRadius: 8, fontSize: 12, color: '#6b7280', border: '1px solid #f0f0f4' }}>
-        <strong style={{ color: '#374151' }}>Scoring Formula:</strong> Quality (30%) + Delivery (25%) + Cost (15%) + Support (15%) + Compliance (15%) = 100 points.
+        <strong style={{ color: '#374151' }}>Scoring Formula:</strong> Quality (30%) + Delivery (25%) + Cost (15%) + Support (10%) + Compliance (10%) + Documentation (10%) = 100 points. A dimension left blank is left out and the rest are re-weighted.
         {scorecard.source === 'computed' && ' Score is auto-computed from live quality/delivery/finance data.'}
         {scorecard.source === 'stored'   && ' Score is from the last manual evaluation.'}
       </div>
+      <ScoreHistory vendorId={vendorId} refreshKey={refreshKey} />
     </div>
   );
 }
 
 // ── Score Form ─────────────────────────────────────────────────────────────────
-function ScoreForm({ vendorId, onSaved, onCancel }) {
-  const [form, setForm] = useState({ quality_score: 70, delivery_score: 70, cost_score: 70, support_score: 70, compliance_score: 70, notes: '' });
+function ScoreForm({ vendorId, current, onSaved, onCancel }) {
+  const toast = useToast();
+  const now = new Date();
+  const [form, setForm] = useState(() => {
+    const base = { quality_score: 70, delivery_score: 70, cost_score: 70, support_score: 70, compliance_score: 70, documentation_score: 70, notes: '' };
+    // Prefill from the last scorecard so re-scoring a quarter is an edit, not retyping.
+    if (current && current.source === 'stored') SCORE_WEIGHTS.forEach(w => { if (current[w.key] != null) base[w.key] = Number(current[w.key]); });
+    return { ...base, period_year: now.getFullYear(), period_quarter: Math.floor(now.getMonth() / 3) + 1 };
+  });
   const [saving, setSaving] = useState(false);
 
-  const overall = Math.round(
-    form.quality_score * 0.30 + form.delivery_score * 0.25 +
-    form.cost_score * 0.15 + form.support_score * 0.15 + form.compliance_score * 0.15
-  );
-  const cls = overall >= 80 ? 'Preferred' : overall >= 60 ? 'Approved' : overall >= 40 ? 'Watchlist' : 'Blocked';
+  const overall = Math.round(weightedOverall(form));
+  const cls = classOf(overall);
 
   const save = async () => {
+    const bad = SCORE_WEIGHTS.find(w => form[w.key] !== '' && (Number(form[w.key]) < 0 || Number(form[w.key]) > 100));
+    if (bad) { toast.error(`${bad.label} must be between 0 and 100`); return; }
     setSaving(true);
     try {
-      await api.post(`/vendor-360/${vendorId}/scorecard`, form);
+      await api.post(`/vendor-360/${vendorId}/scorecard`, { ...form, remarks: form.notes });
+      toast.success(`Scorecard saved for Q${form.period_quarter} ${form.period_year}`);
       onSaved();
-    } catch { /* silent */ } finally { setSaving(false); }
+    } catch (e) {
+      toast.error(e.response?.data?.error || 'Could not save the scorecard');
+    } finally { setSaving(false); }
   };
 
   return (
@@ -362,12 +425,29 @@ function ScoreForm({ vendorId, onSaved, onCancel }) {
       <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 14, color: '#374151' }}>
         Vendor Scorecard (0–100 per dimension) → Overall: <span style={{ color: CLASSIFICATION_CFG[cls]?.color }}>{overall}/100 — {cls}</span>
       </div>
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 12, marginBottom: 12 }}>
+      <div style={{ display: 'flex', gap: 12, marginBottom: 12, alignItems: 'flex-end' }}>
+        <div>
+          <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 4 }}>Year</div>
+          <select value={form.period_year} onChange={e => setForm(f => ({ ...f, period_year: Number(e.target.value) }))}
+            style={{ padding: '6px 8px', border: `1px solid ${C.border}`, borderRadius: 8, fontSize: 13 }}>
+            {[0, 1, 2].map(k => now.getFullYear() - k).map(y => <option key={y} value={y}>{y}</option>)}
+          </select>
+        </div>
+        <div>
+          <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 4 }}>Quarter</div>
+          <select value={form.period_quarter} onChange={e => setForm(f => ({ ...f, period_quarter: Number(e.target.value) }))}
+            style={{ padding: '6px 8px', border: `1px solid ${C.border}`, borderRadius: 8, fontSize: 13 }}>
+            {[1, 2, 3, 4].map(q => <option key={q} value={q}>Q{q}</option>)}
+          </select>
+        </div>
+        <div style={{ fontSize: 11, color: '#9ca3af', paddingBottom: 6 }}>Scoring the same quarter again replaces that quarter's scores.</div>
+      </div>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', gap: 12, marginBottom: 12 }}>
         {SCORE_WEIGHTS.map(w => (
           <div key={w.key}>
             <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 4 }}>{w.label} ({w.weight}%)</div>
             <input type="number" min={0} max={100} step={5} value={form[w.key]}
-              onChange={e => setForm(f => ({ ...f, [w.key]: parseFloat(e.target.value) || 0 }))}
+              onChange={e => setForm(f => ({ ...f, [w.key]: e.target.value === '' ? '' : Math.max(0, Math.min(100, parseFloat(e.target.value) || 0)) }))}
               style={{ width: '100%', padding: '6px 8px', border: `1px solid ${C.border}`, borderRadius: 8, fontSize: 14, fontWeight: 700, textAlign: 'center', boxSizing: 'border-box' }} />
           </div>
         ))}
@@ -435,7 +515,7 @@ function VendorTravelTab({ vendorId }) {
   );
 }
 
-export default function Vendor360() {
+export default function Vendor360({ embedded = false, goTab } = {}) {
   const toast = useToast();
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
@@ -459,7 +539,9 @@ export default function Vendor360() {
   const [purchasesErr, setPurchasesErr] = useState('');
   const [purchaseSearch, setPurchaseSearch] = useState('');
   const [showScoreForm, setShowScoreForm] = useState(false);
+  const [scoreRefresh, setScoreRefresh] = useState(0);
   const mountedRef = useRef(true);
+  const scoreFormRef = useRef(null);
   // Re-arm on mount, do not just disarm on unmount. StrictMode mounts, unmounts
   // and remounts every component in dev: the cleanup set this to false and
   // nothing ever set it back, so every `if (mountedRef.current)` guard below
@@ -563,14 +645,14 @@ export default function Vendor360() {
   );
 
   return (
-    <PageShell dock={
+    <PageShell embedded={embedded} dock={embedded ? null : (
       <PageHero
         icon={LayoutDashboard}
         eyebrow="Procurement"
         title={v.name || 'Vendor 360°'}
         subtitle={v.name ? (v.category || 'Full vendor intelligence') : 'Pick a vendor to see spend, purchases, quality and risk'}
       />
-    }>
+    )}>
       {/* Two-pane body. Both panes used to be rendered inside PageHero's
            slot, which is a narrow flex item at the end of the hero row:
           the KPI grid and every tab table were being squeezed into a ~200px
@@ -593,7 +675,7 @@ export default function Vendor360() {
           <div style={{ flex: 1, overflowY: 'auto' }}>
             {listLoading ? <div style={{ padding: 20, color: '#9ca3af', textAlign: 'center', fontSize: 13 }}>Loading…</div> : (
               vendors.map(vv => (
-                <div key={vv.id} onClick={() => { setSelectedId(vv.id); setParams({ vendor: String(vv.id) }, { replace: true }); }}
+                <div key={vv.id} onClick={() => { setSelectedId(vv.id); setParams(prev => { const n = new URLSearchParams(prev); n.set('vendor', String(vv.id)); return n; }, { replace: true }); }}
                   style={{ padding: '12px 14px', borderBottom: `1px solid ${C.border}`, cursor: 'pointer', background: selectedId === vv.id ? C.light : '#fff', borderLeft: selectedId === vv.id ? `3px solid ${C.primary}` : '3px solid transparent' }}>
                   <div style={{ fontWeight: 600, fontSize: 13, color: '#111827', marginBottom: 2 }}>{vv.name}</div>
                   <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 4 }}>{vv.vendor_code} · {vv.vendor_type || vv.category || 'Vendor'}</div>
@@ -647,17 +729,19 @@ export default function Vendor360() {
 
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
                   {actionBtn('+ Score Vendor', () => setShowScoreForm(f => !f))}
-                  {actionBtn('Create RFQ', () => {})}
-                  {actionBtn('Create PO', () => {})}
-                  {actionBtn('Raise NCR', () => {})}
-                  {actionBtn('Vendor Portal', () => {})}
+                  {/* Each lands on the page that owns the record, with its create
+                      form already open and this vendor picked (?new=1&vendor=). */}
+                  {actionBtn('Create RFQ', () => navigate(`/SourcingCenter?tab=rfx&new=1&vendor=${selectedId}`))}
+                  {actionBtn('Create PO', () => navigate(`/PurchaseOrders?new=1&vendor=${selectedId}`))}
+                  {actionBtn('Raise NCR', () => navigate(`/NCRManagement?new=1&vendor=${selectedId}`))}
+                  {actionBtn('Registration & Portal', () => (goTab ? goTab('registrations') : navigate('/VendorCenter?tab=registrations')))}
                 </div>
               </div>
 
               {showScoreForm && (
-                <ScoreForm vendorId={selectedId}
-                  onSaved={() => { setShowScoreForm(false); loadVendor(selectedId); }}
-                  onCancel={() => setShowScoreForm(false)} />
+                <div ref={scoreFormRef}><ScoreForm vendorId={selectedId} current={data?.scorecard}
+                  onSaved={() => { setShowScoreForm(false); setScoreRefresh(k => k + 1); loadVendor(selectedId); }}
+                  onCancel={() => setShowScoreForm(false)} /></div>
               )}
 
               {/* Row 2: 8 KPI Header Cards */}
@@ -675,7 +759,8 @@ export default function Vendor360() {
               {/* Tabs */}
               <div style={{ display: 'flex', gap: 2, overflowX: 'auto', paddingBottom: 1 }}>
                 {TABS.map(t => (
-                  <button className="plh-cta" key={t} onClick={() => setTab(t)}>
+                  <button key={t} type="button" role="tab" aria-selected={tab === t} onClick={() => setTab(t)}
+                    style={{ padding: '9px 14px', border: 'none', borderBottom: `2px solid ${tab === t ? C.primary : 'transparent'}`, background: 'none', color: tab === t ? C.primary : '#6b7280', fontSize: 13, fontWeight: tab === t ? 700 : 500, cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0 }}>
                     {t}
                   </button>
                 ))}
@@ -704,7 +789,7 @@ export default function Vendor360() {
                           ['Bank',          reg.bank_name],
                           ['IFSC',          reg.ifsc],
                           ['MSME',          reg.msme_status],
-                          ['ISO',           reg.iso_certificates ? 'Certified' : null],
+                          ['ISO',           reg.iso_certificates && reg.iso_certificates !== '[]' ? 'Certified' : null],
                         ].filter(([, v]) => v).map(([k, val]) => (
                           <div key={k} style={{ display: 'flex', padding: '5px 0', borderBottom: '1px solid #f9f9fb', gap: 8 }}>
                             <span style={{ width: 110, fontSize: 12, color: '#6b7280', flexShrink: 0 }}>{k}</span>
@@ -1094,7 +1179,7 @@ export default function Vendor360() {
                         <ComplianceRow doc="PAN Card"                       done={!!docs.compliance.pan} />
                         <ComplianceRow doc="Bank Details"                   done={!!(reg.bank_name)} />
                         <ComplianceRow doc="MSME / Udyam Registration"     done={!!docs.compliance.msme_status} />
-                        <ComplianceRow doc="ISO Certification"              done={!!(docs.compliance.iso_certificates)} />
+                        <ComplianceRow doc="ISO Certification"              done={!!docs.compliance.iso_certificates && docs.compliance.iso_certificates !== '[]'} />
                         {/* Case-insensitive: the approval flow used to write 'Active' while the
               column default and every other writer use 'active'. The writer is
               fixed and the rows normalised, but a reader that hard-codes one
@@ -1108,7 +1193,7 @@ export default function Vendor360() {
 
               {/* ─── SCORECARD ────────────────────────────────────────────────── */}
               {tab === 'Scorecard' && (
-                <ScorecardTab scorecard={sc} onScore={() => setShowScoreForm(true)} />
+                <ScorecardTab scorecard={sc} vendorId={selectedId} refreshKey={scoreRefresh} onScore={() => { setShowScoreForm(true); setTimeout(() => scoreFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 50); }} />
               )}
 
               {/* ─── TIMELINE ─────────────────────────────────────────────────── */}

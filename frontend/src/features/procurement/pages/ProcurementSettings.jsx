@@ -50,6 +50,7 @@ const DEFAULT_SETTINGS = {
 
   // Reorder rules
   auto_draft_reorder_prs:       true,
+  pr_two_level_approval:        false,
   // Quality rules
   require_quality_inspection:   true,
   auto_ncr_on_rejection:        false,
@@ -288,6 +289,12 @@ export default function ProcurementSettings() {
               desc={`Off (recommended): whoever raises a requisition or purchase order cannot also approve it — it must go to another approver. Requests at or below ${fmtINR(S.auto_approve_below)} need no approval and are unaffected.`}
             >
               <Toggle checked={!!S.allow_self_approval} onChange={v => update('allow_self_approval', v)} color="#dc2626" />
+            </Row>
+            <Row
+              label="Purchase requests: manager, then super admin"
+              desc="On: a manager's approval is the first step and the request is approved only when the super admin approves it too. The super admin can approve at any time, with or without a manager's step (useful while there are no managers). Off: one approval is enough."
+            >
+              <Toggle checked={!!S.pr_two_level_approval} onChange={v => update('pr_two_level_approval', v)} color="#0284c7" />
             </Row>
             <Row
               label="Enforce Approved Vendor List"

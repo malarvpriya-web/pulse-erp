@@ -72,6 +72,7 @@ export default function ProcurementReports() {
   const [loading,    setLoading]    = useState(false);
   const [toast,      setToast]      = useState(null);
   const [dateRange,  setDateRange]  = useState({ from: '', to: '' });
+  const [facetQ,     setFacetQ]     = useState('');   // narrows the vendor / category tables
   const isMounted = useRef(true);
   useEffect(() => { isMounted.current = true; return () => { isMounted.current = false; }; }, []);
 
@@ -97,13 +98,20 @@ export default function ProcurementReports() {
   };
   useEffect(() => { load(); }, []);
 
-  const exportCSV = (path, name) => {
-    const params = [];
-    if (dateRange.from) params.push(`from=${dateRange.from}`);
-    if (dateRange.to)   params.push(`to=${dateRange.to}`);
-    const qs = params.length ? '?' + params.join('&') : '';
-    window.open(`/api/procurement/${path}/export${qs}`, '_blank');
+  // 10 Dec 26: was window.open('/api/procurement/…') — a bare URL carries no
+  // login token and the wrong API prefix, so every export answered 401/404.
+  const exportCSV = async (path, name) => {
+    try {
+      const params = {};
+      if (dateRange.from) params.from = dateRange.from;
+      if (dateRange.to)   params.to   = dateRange.to;
+      const r = await api.get(`/procurement/${path}/export`, { params, responseType: 'blob' });
+      const url = URL.createObjectURL(new Blob([r.data], { type: 'text/csv' }));
+      const a = Object.assign(document.createElement('a'), { href: url, download: `${path}-${new Date().toISOString().slice(0, 10)}.csv` });
+      a.click(); setTimeout(() => URL.revokeObjectURL(url), 2000);
+    } catch (e) { showToast(e.response?.status === 403 ? `You do not have export rights for ${name}` : `${name} export failed`, 'error'); }
   };
+  const matchFacet = (r, key) => !facetQ || String(r[key] || '').toLowerCase().includes(facetQ.toLowerCase());
 
   const inp = { padding: '7px 10px', border: '1px solid #d1d5db', borderRadius: 8, fontSize: 13 };
   const card = { background: '#fff', borderRadius: 12, boxShadow: '0 1px 3px rgba(0,0,0,.07)', padding: 20 };
@@ -133,7 +141,11 @@ export default function ProcurementReports() {
           <input type="date" style={inp} value={dateRange.from} onChange={e => setDateRange(r => ({ ...r, from: e.target.value }))} />
           <span style={{ color: '#9ca3af', fontSize: 13 }}>to</span>
           <input type="date" style={inp} value={dateRange.to} onChange={e => setDateRange(r => ({ ...r, to: e.target.value }))} />
-          <button onClick={load} style={{ background: '#10b981', border: 'none', borderRadius: 8, padding: '8px 16px', cursor: 'pointer', color: '#fff', fontWeight: 600, fontSize: 13, display: 'flex', alignItems: 'center', gap: 6 }}>
+          <input placeholder="Vendor or category…" style={{ ...inp, minWidth: 180 }} value={facetQ} onChange={e => setFacetQ(e.target.value)} />
+          {(dateRange.from || dateRange.to || facetQ) && (
+            <button onClick={() => { setDateRange({ from: '', to: '' }); setFacetQ(''); }} style={{ ...inp, background: '#fff', cursor: 'pointer' }}>Clear</button>
+          )}
+          <button onClick={load} style={{ background: 'var(--color-primary, #6B3FDB)', border: 'none', borderRadius: 8, padding: '8px 16px', cursor: 'pointer', color: '#fff', fontWeight: 600, fontSize: 13, display: 'flex', alignItems: 'center', gap: 6 }}>
             <RefreshCw size={14} /> Apply
           </button>
         </div>
@@ -203,14 +215,14 @@ export default function ProcurementReports() {
                 <Users size={18} color="#6366f1" />
                 <h3 style={{ margin: 0, fontSize: 15, fontWeight: 700 }}>Top Vendors by Spend</h3>
               </div>
-              <SpendTable rows={spendData.by_vendor || []} labelKey="vendor_name" valueKey="total_spend" />
+              <SpendTable rows={(spendData.by_vendor || []).filter(r => matchFacet(r, 'vendor_name'))} labelKey="vendor_name" valueKey="total_spend" />
             </div>
             <div style={card}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 16 }}>
                 <Package size={18} color="#7c5cf0" />
                 <h3 style={{ margin: 0, fontSize: 15, fontWeight: 700 }}>Spend by Category</h3>
               </div>
-              <SpendTable rows={spendData.by_category || []} labelKey="category" valueKey="total_spend" />
+              <SpendTable rows={(spendData.by_category || []).filter(r => matchFacet(r, 'category'))} labelKey="category" valueKey="total_spend" />
             </div>
           </div>
 

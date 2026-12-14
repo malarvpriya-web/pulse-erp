@@ -1,5 +1,6 @@
 import pool from '../../shared/db.js';
 import { nextPurchaseRequestNumber } from '../../../shared/docNumber.js';
+import { resolveDemandLinks } from '../services/demandLinks.service.js';
 
 // The requisition screen offers exactly these four; anything else is a client
 // that has drifted from the UI and must not reach the column, which is a bare
@@ -26,6 +27,9 @@ class PurchaseRequestRepository {
       request_number, requested_by_employee_id, department_id, department,
       request_date, required_date, notes, company_id, priority, status,
       source_suggestion_id,
+      // The demand this requisition is for — already resolved and
+      // company-checked by resolveDemandLinks() in the caller.
+      sales_order_id = null, production_order_id = null, project_id = null,
     } = data;
     // priority was collected by the drawer and dropped on the floor here — the
     // column exists, so every "Urgent" request was silently filed as 'medium'.
@@ -40,13 +44,14 @@ class PurchaseRequestRepository {
     const result = await client.query(
       `INSERT INTO purchase_requests (request_number, requested_by_employee_id, department_id, department,
                                       request_date, required_date, notes, company_id, priority, status,
-                                      source_suggestion_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+                                      source_suggestion_id, sales_order_id, production_order_id, project_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *`,
       [request_number, requested_by_employee_id ?? null, department_id ?? null, department ?? null,
        request_date, required_date, notes, company_id ?? null,
        PR_PRIORITIES.includes(pr) ? pr : 'medium',
        status || PR_INITIAL_STATUS,
-       source_suggestion_id ?? null]
+       source_suggestion_id ?? null,
+       sales_order_id ?? null, production_order_id ?? null, project_id ?? null]
     );
     return result.rows[0];
   }
@@ -83,17 +88,25 @@ class PurchaseRequestRepository {
     company_id, item_id = null, item_name, quantity, unit = null,
     estimated_cost = null, required_date = null, notes = null,
     priority = 'medium', requested_by_employee_id = null, status = 'draft',
+    // Demand links (sales order / production order / project, or an order
+    // number from MRP pegging). Resolved here, non-strict: a stale reference
+    // drops the link, it never stops the requisition being raised.
+    sales_order_id = null, production_order_id = null, project_id = null, order_number = null,
   }) {
+    const links = await resolveDemandLinks(client, company_id ?? null,
+      { sales_order_id, production_order_id, project_id, order_number }, { strict: false });
     const requestNumber = await this.getNextNumber(client, company_id ?? null);
     const pr = String(priority || 'medium').toLowerCase();
     const { rows } = await client.query(
       `INSERT INTO purchase_requests
          (request_number, company_id, item_id, item_name, quantity, unit, estimated_cost,
-          status, requested_by_employee_id, notes, priority, request_date, required_date)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,CURRENT_DATE,$12) RETURNING *`,
+          status, requested_by_employee_id, notes, priority, request_date, required_date,
+          sales_order_id, production_order_id, project_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,CURRENT_DATE,$12,$13,$14,$15) RETURNING *`,
       [requestNumber, company_id ?? null, item_id, item_name, quantity, unit, estimated_cost,
        status, requested_by_employee_id, notes,
-       PR_PRIORITIES.includes(pr) ? pr : 'medium', required_date]
+       PR_PRIORITIES.includes(pr) ? pr : 'medium', required_date,
+       links.sales_order_id, links.production_order_id, links.project_id]
     );
     return rows[0];
   }
@@ -169,9 +182,15 @@ class PurchaseRequestRepository {
   async findById(id, companyId = null, client = null) {
     const db = client ?? pool;
     const result = await db.query(
-      `SELECT pr.*, e.first_name, e.last_name
+      `SELECT pr.*, e.first_name, e.last_name,
+              so.order_number AS sales_order_number,
+              po.production_order_no,
+              pj.project_code, pj.project_name
        FROM purchase_requests pr
        LEFT JOIN employees e ON pr.requested_by_employee_id = e.id
+       LEFT JOIN sales_orders so      ON so.id = pr.sales_order_id
+       LEFT JOIN production_orders po ON po.id = pr.production_order_id
+       LEFT JOIN projects pj          ON pj.id = pr.project_id
        WHERE pr.id = $1 AND pr.deleted_at IS NULL
          AND ($2::int IS NULL OR pr.company_id = $2)`,
       [id, companyId]

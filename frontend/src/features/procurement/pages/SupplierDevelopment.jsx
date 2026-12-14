@@ -32,6 +32,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { Sprout, Plus, X, Target, CalendarClock, CheckCircle2, AlertTriangle } from 'lucide-react';
 import api from '@/services/api/client';
 import { PageHero, PageShell, StatBand, Stat, SectionTitle } from '@/components/pulse-ui';
+import ListFilters, { useListFilters } from '../components/ListFilters';
 
 // ── Vocabulary ────────────────────────────────────────────────────────────────
 const STATUS_TONE = {
@@ -111,6 +112,15 @@ export default function SupplierDevelopment() {
   const [openPlan, setOpenPlan]   = useState(null);
   const [draft, setDraft]         = useState(null);
   const [busy, setBusy]           = useState(false);
+  const fp = useListFilters(plans, {
+    search: p => [p.plan_number, p.title, p.vendor_name, p.method],
+    selects: [
+      { key: 'status', label: 'Status', plural: 'statuses', get: p => p.status, labelOf: v => STATUS_TONE[v]?.label || v },
+      { key: 'vendor', label: 'Supplier', get: p => p.vendor_name },
+      { key: 'method', label: 'Method', get: p => p.method },
+    ],
+    date: p => p.created_at,
+  });
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -264,6 +274,7 @@ export default function SupplierDevelopment() {
         {/* ── Plans ─────────────────────────────────────────────────────────── */}
         <div>
           <SectionTitle>Development plans</SectionTitle>
+          <ListFilters f={fp} placeholder="Search plan, supplier…" />
           <div style={{ ...card, padding: 0, overflow: 'hidden' }}>
             <div style={{ overflowX: 'auto' }}>
               <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 760 }}>
@@ -283,12 +294,15 @@ export default function SupplierDevelopment() {
                   {loading && (
                     <tr><td style={{ ...td, color: '#9ca3af' }} colSpan={8}>Loading…</td></tr>
                   )}
+                  {!loading && plans.length > 0 && fp.rows.length === 0 && (
+                    <tr><td style={{ ...td, color: '#9ca3af' }} colSpan={8}>No plan matches the filters.</td></tr>
+                  )}
                   {!loading && plans.length === 0 && (
                     <tr><td style={{ ...td, color: '#9ca3af' }} colSpan={8}>
                       No development plans yet. Pick a supplier on the right to see what its record argues for.
                     </td></tr>
                   )}
-                  {plans.map((p) => (
+                  {fp.rows.map((p) => (
                     <tr key={p.id} style={{ cursor: 'pointer' }} onClick={() => openDetail(p.id)}>
                       <td style={{ ...td, fontWeight: 600 }}>
                         {p.plan_number}

@@ -67,16 +67,20 @@ class GRNRepository {
       grn_id, po_item_id, item_id, quantity_received, quantity_rejected, rate, remarks,
       batch_number = null, supplier_batch_no = null, manufacturer = null,
       manufacturer_part_no = null, manufacturing_date = null, expiry_date = null,
+      supplier_warranty_months = null,
     } = data;
+    const swm = supplier_warranty_months === '' || supplier_warranty_months == null
+      || !Number.isFinite(Number(supplier_warranty_months))
+      ? null : Math.max(0, Math.round(Number(supplier_warranty_months)));
     const result = await client.query(
       `INSERT INTO grn_items
          (grn_id, po_item_id, item_id, quantity_received, quantity_rejected, rate, remarks,
           batch_number, supplier_batch_no, manufacturer, manufacturer_part_no,
-          manufacturing_date, expiry_date)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *`,
+          manufacturing_date, expiry_date, supplier_warranty_months)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING *`,
       [grn_id, po_item_id, item_id, quantity_received, quantity_rejected, rate, remarks,
        batch_number, supplier_batch_no, manufacturer, manufacturer_part_no,
-       manufacturing_date, expiry_date]
+       manufacturing_date, expiry_date, swm]
     );
     return result.rows[0];
   }

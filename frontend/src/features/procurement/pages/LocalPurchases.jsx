@@ -5,6 +5,7 @@ import { usePageAccess } from '@/hooks/usePageAccess';
 import ReadOnlyBanner from '@/components/ReadOnlyBanner';
 import { PageHero, PageShell, RecordDialog, rowOpen, Stat } from '@/components/pulse-ui';
 import { useToast } from '@/context/ToastContext';
+import ListFilters, { useListFilters } from '../components/ListFilters';
 
 /**
  * Procurement → Local Purchases — small or urgent buys made outside the PO
@@ -34,7 +35,6 @@ export default function LocalPurchases() {
   const [editor, setEditor] = useState(null);   // { id? } while the form is open
   const [form, setForm] = useState(blank());
   const [busy, setBusy] = useState(false);
-  const [fStatus, setFStatus] = useState('');
 
   const load = useCallback(async () => {
     setLoading(true); setErr('');
@@ -81,7 +81,17 @@ export default function LocalPurchases() {
     catch (e) { toast.error(e.response?.data?.error || 'Update failed'); }
   };
 
-  const shown = rows.filter(r => !fStatus || r.status === fStatus);
+  const f = useListFilters(rows, {
+    search: r => [r.request_number, r.description, r.vendor_name_text, r.notes],
+    selects: [
+      { key: 'status', label: 'Status', plural: 'statuses', get: r => r.status, labelOf: v => chip(v).label },
+      { key: 'bill', label: 'Bill', get: r => (r.bill_status === 'received' ? 'received' : 'awaited'),
+        options: [{ value: 'received', label: 'Bill received' }, { value: 'awaited', label: 'Bill awaited' }] },
+    ],
+    date: r => r.request_date,
+  });
+  const shown = f.rows;
+  const setFStatus = v => f.setSel('status', v);
   const sum = s => rows.filter(r => r.status === s).reduce((a, r) => a + Number(r.amount || 0), 0);
   const TH = { textAlign: 'left', padding: '10px 12px', fontSize: 12, color: '#6b7280', fontWeight: 600, borderBottom: '1px solid #f0f0f4' };
   const TD = { padding: '10px 12px', fontSize: 13, borderBottom: '1px solid #f9f9fb' };
@@ -112,14 +122,14 @@ export default function LocalPurchases() {
         <Stat icon={Receipt} label="Bills awaited" value={rows.filter(r => r.status === 'approved' && r.bill_status !== 'received').length} />
         <Stat icon={XCircle} label="Rejected" value={rows.filter(r => r.status === 'rejected').length} onClick={() => setFStatus('rejected')} />
       </div>
-      {fStatus && <button className="pulse-btn-secondary" style={{ marginBottom: 12 }} onClick={() => setFStatus('')}>Show all</button>}
+      <ListFilters f={f} placeholder="Search number, item, shop…" />
       {err && <div style={{ padding: 12, background: '#fef2f2', color: '#991b1b', borderRadius: 8, marginBottom: 12 }}>{err}</div>}
       <div style={{ background: '#fff', borderRadius: 12, border: '1px solid #f0f0f4', overflowX: 'auto' }}>
         <table style={{ width: '100%', borderCollapse: 'collapse' }}>
           <thead><tr>{['Number', 'Date', 'What was bought', 'Shop / vendor', 'Amount', 'Status', 'Bill'].map(h => <th key={h} style={TH}>{h}</th>)}</tr></thead>
           <tbody>
             {loading && <tr><td colSpan={7} style={{ ...TD, color: '#9ca3af' }}>Loading…</td></tr>}
-            {!loading && !shown.length && <tr><td colSpan={7} style={{ ...TD, color: '#9ca3af', textAlign: 'center', padding: 32 }}>No local purchases.</td></tr>}
+            {!loading && !shown.length && <tr><td colSpan={7} style={{ ...TD, color: '#9ca3af', textAlign: 'center', padding: 32 }}>{rows.length ? 'No purchase matches the filters.' : 'No local purchases.'}</td></tr>}
             {shown.map(r => (
               <tr key={r.id} {...rowOpen(() => setOpen(r))}>
                 <td style={{ ...TD, fontFamily: 'monospace' }}>{r.request_number}</td>

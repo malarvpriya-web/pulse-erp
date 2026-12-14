@@ -1,4 +1,6 @@
 import { Vendor360Repo as repo } from '../repositories/vendor360.repository.js';
+import { saveVendorScorecard } from './vendorScorecard.service.js';
+import { scorecardOverall } from '../../../shared/vendorScore.js';
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // 49D-9  SCORECARD ENGINE
@@ -10,10 +12,16 @@ function computeScorecard({ stored, deliveryMetrics, ncrs, inspections, capas, f
     const c  = parseFloat(stored.cost_score       || 0);
     const s  = parseFloat(stored.support_score    || 0);
     const co = parseFloat(stored.compliance_score || 0);
-    const overall = Math.round(((q + d + c + s + co) / 5) * 10) / 10;
+    const doc = stored.documentation_score == null ? null : parseFloat(stored.documentation_score);
+    // 10 Dec 26: the stored overall IS the weighted figure (vendorScorecard.service.js) —
+    // this used to re-average the five scores equally and show a different number.
+    const overall = stored.overall_score != null ? parseFloat(stored.overall_score)
+      : scorecardOverall({ quality_score: q, delivery_score: d, cost_score: c, support_score: s, compliance_score: co, documentation_score: doc });
     return { quality_score: q, delivery_score: d, cost_score: c, support_score: s,
-             compliance_score: co, overall_score: overall,
-             source: 'stored', scored_at: stored.scored_at };
+             compliance_score: co, documentation_score: doc, overall_score: overall,
+             risk_rating: stored.risk_rating, remarks: stored.remarks,
+             period_year: stored.period_year, period_quarter: stored.period_quarter,
+             source: 'stored', scored_at: stored.updated_at || stored.created_at };
   }
 
   // Compute from live data when no stored scorecard exists
@@ -46,9 +54,11 @@ function computeScorecard({ stored, deliveryMetrics, ncrs, inspections, capas, f
 
   const supportScore = 70; // No direct signal; default conservative
 
-  const overall = Math.round(
-    ((qualityScore + deliveryScore + costScore + supportScore + complianceScore) / 5) * 10
-  ) / 10;
+  // Same weights as a stored scorecard (documentation has no live signal, so it is left out).
+  const overall = scorecardOverall({
+    quality_score: qualityScore, delivery_score: deliveryScore, cost_score: costScore,
+    support_score: supportScore, compliance_score: complianceScore,
+  });
 
   return {
     quality_score:    Math.round(qualityScore    * 10) / 10,
@@ -555,16 +565,15 @@ export const Vendor360Service = {
     return { ...sc, classification: classifyVendor(sc.overall_score) };
   },
 
+  // 10 Dec 26: same writer and weighted formula as Vendor Center's scorecard
+  // (vendorScorecard.service.js). This used to average 5 scores equally while
+  // the screen showed 30/25/15/15/15 weights, and overwrote the other screen's row.
   async saveScorecard(vendorId, companyId, body, userId) {
-    const overall = Math.round(
-      (((body.quality_score    || 0) +
-        (body.delivery_score   || 0) +
-        (body.cost_score       || 0) +
-        (body.support_score    || 0) +
-        (body.compliance_score || 0)) / 5) * 10
-    ) / 10;
-    const classification = classifyVendor(overall);
-    return repo.saveScorecard(vendorId, companyId, { ...body, overall_score: overall, classification }, userId);
+    const sc = await saveVendorScorecard({
+      companyId, vendorId, year: body.period_year, quarter: body.period_quarter,
+      scores: body, remarks: body.remarks, userId,
+    });
+    return { ...sc, classification: classifyVendor(sc.overall_score) };
   },
 
   // ── GET /vendor-360/:vendorId/risk ───────────────────────────────────────

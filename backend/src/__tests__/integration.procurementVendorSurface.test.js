@@ -351,6 +351,75 @@ describe('approval stage ordering', () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
+// 14 Dec 26 (owner): ONE way to add a vendor. Master "+ Add Vendor" used to write
+// straight into the master as active; now both buttons post a registration and
+// the vendor exists only after SCM → Quality → Finance → Management.
+describe('one way to add a vendor', () => {
+  const full = (name, extra = {}) => ({
+    vendor_name: name, email: 'zzvs-add@example.test', phone: '9990000010',
+    category: 'Electronics', vendor_type: 'Manufacturer',
+    gstin: '27aabct3518q1zv', pan: 'aabct3518q', iec: 'IEC123', cin: 'U00000MH2011PTC000000',
+    city: 'Pune', state: 'Maharashtra', country: 'India', postal_code: '411001',
+    lead_time_days: '21', credit_limit: '250000', payment_terms_days: '45',
+    ...extra,
+  });
+
+  it('refuses a caller with no procurement grant', async () => {
+    const res = await salesRep().post('/api/vendor-portal/registrations').send(full(`${TAG} Add Sneaky`));
+    expect(res.status).toBe(403);
+  });
+
+  it('applies the GSTIN format the finance master enforces', async () => {
+    const res = await exec().post('/api/vendor-portal/registrations').send(full(`${TAG} Add Bad`, { gstin: '27AAAABB12C' }));
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/GSTIN/);
+  });
+
+  it('refuses a vendor that is already in the master', async () => {
+    const res = await exec().post('/api/vendor-portal/registrations').send(full(`${TAG} supplier a`, { gstin: '' }));
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('VENDOR_EXISTS');
+    expect(res.body.vendor_id).toBe(vendorA);
+  });
+
+  it('sends the vendor for approval, then creates it in the master with the terms the requester set', async () => {
+    const add = await exec().post('/api/vendor-portal/registrations').send(full(`${TAG} Add Flow`));
+    expect(add.status).toBe(201);
+    expect(add.body.status).toBe('Submitted');
+
+    // Nothing in the master yet — that is the point.
+    const { rows: none } = await pool.query(`SELECT id FROM vendors WHERE vendor_name=$1`, [`${TAG} Add Flow`]);
+    expect(none).toHaveLength(0);
+
+    // A second submission for the same supplier is refused while the first waits.
+    const again = await exec().post('/api/vendor-portal/registrations').send(full(`${TAG} Add Flow again`));
+    expect(again.status).toBe(409);
+    expect(again.body.code).toBe('REGISTRATION_PENDING');
+
+    const id = add.body.id;
+    for (const [stage, decision] of [['scm-review', 'Approve'], ['quality-review', 'Approve'], ['finance-review', 'Approve'], ['management-review', 'Approved']]) {
+      const r = await adminUser().put(`/api/vendor-approval/${id}/${stage}`).send({ decision, remarks: 'ok' });
+      expect(r.status, `${stage}: ${JSON.stringify(r.body)}`).toBe(200);
+    }
+
+    const { rows: [reg] } = await pool.query(`SELECT vendor_id, submitted_by FROM vendor_registrations WHERE id=$1`, [id]);
+    expect(reg.vendor_id).toBeTruthy();
+    expect(reg.submitted_by).toBe(actors.procurement_exec.id);
+    const { rows: [v] } = await pool.query(`SELECT * FROM vendors WHERE id=$1`, [reg.vendor_id]);
+    expect(v.status).toBe('active');
+    expect(v.category).toBe('Electronics');
+    expect(v.gstin).toBe('27AABCT3518Q1ZV');
+    expect(v.postal_code).toBe('411001');
+    expect(v.iec).toBe('IEC123');
+    expect(v.lead_time_days).toBe(21);
+    expect(Number(v.credit_limit)).toBe(250000);
+    expect(v.payment_terms_days).toBe(45);
+    expect(v.vendor_code).toMatch(/^VND-\d{4,}$/);
+    expect(v.party_id).toBeTruthy();
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
 describe('tenant isolation on the vendor surface', () => {
   it('will not read or review another tenant\'s registration', async () => {
     const { rows: [reg] } = await pool.query(
@@ -395,7 +464,7 @@ describe('the removed shadow endpoints', () => {
    */
   it.each([
     ['put',   `/api/vendors/1`,                    'PUT /api/procurement/vendors/:id'],
-    ['post',  `/api/vendors`,                      'POST /api/procurement/vendors'],
+    ['post',  `/api/vendors`,                      'POST /api/vendor-portal/registrations'],
     ['patch', `/api/three-way-match/1/resolve`,     'PATCH /api/procurement/three-way-match/:id/resolve'],
     ['put',   `/api/rfqs/1/quotes/1/winner`,        'PATCH /api/procurement/rfqs/:rfqId/award/:vendorId'],
   ])('%s %s is gone and names its replacement', async (verb, path, canonical) => {

@@ -41,6 +41,8 @@ async function computeAndSave(vendorId, companyId) {
     { rows: [fulfilStats] },
     { rows: [ppvStats] },
     { rows: [responseStats] },
+    { rows: [inspStats] },
+    { rows: [auditStats] },
   ] = await Promise.all([
     // Scoped. Four of the nine reads below already carried company_id and five
     // did not, so a caller in one tenant could score a vendor belonging to
@@ -316,6 +318,28 @@ async function computeAndSave(vendorId, companyId) {
              AND first_capa.first_at IS NOT NULL
              AND first_capa.first_at >= n.created_at)              AS ncrs_considered`,
       [vendorId, companyId]).catch(() => ({ rows: [{}] })),
+
+    // Quality → Inspections (12 Dec 26): supplier (source) and incoming inspections
+    // record lot, sample and defective quantities. Over the last 12 months they are
+    // the rejection evidence for this supplier; with none recorded the GRN line
+    // rejected quantity above stays the measure. One figure, read here and shown
+    // on Quality → Supplier Quality.
+    q(`SELECT COUNT(*) FILTER (WHERE overall_result IN ('pass','fail','conditional'))         AS lots_decided,
+              COUNT(*) FILTER (WHERE overall_result IN ('pass','conditional'))                AS lots_accepted,
+              COALESCE(SUM(COALESCE(sample_qty, lot_qty)), 0)                               AS inspected_qty,
+              COALESCE(SUM(rejected_qty), 0)                                                AS rejected_qty
+         FROM inspection_reports
+        WHERE vendor_id = $1 AND ($2::int IS NULL OR company_id = $2) AND deleted_at IS NULL
+          AND stage IN ('SUPPLIER','IQC') AND status = 'completed'
+          AND COALESCE(completed_at, inspected_at) > NOW() - INTERVAL '12 months'`,
+      [vendorId, companyId]).catch(() => ({ rows: [{}] })),
+
+    // Supplier audits failed in the last 12 months (Quality → Audits).
+    q(`SELECT COUNT(*) AS failed_audits_12m FROM quality_audits
+        WHERE vendor_id = $1 AND ($2::int IS NULL OR company_id = $2) AND deleted_at IS NULL
+          AND audit_type = 'supplier' AND result = 'fail'
+          AND COALESCE(actual_date, planned_date) > CURRENT_DATE - INTERVAL '12 months'`,
+      [vendorId, companyId]).catch(() => ({ rows: [{}] })),
   ]);
 
   if (!vendor) throw Object.assign(new Error('Vendor not found'), { status: 404 });
@@ -340,8 +364,14 @@ async function computeAndSave(vendorId, companyId) {
   const promisedDateGRNs  = Number(grnStats?.promised_date_grns || 0);
   const totalReceivedQty  = parseFloat(grnStats?.total_received_qty || 0);
   const totalRejectedQty  = parseFloat(grnStats?.total_rejected_qty || 0);
-  const passedInsp        = Number(grnStats?.passed_inspections  || 0);
-  const totalInsp         = Number(grnStats?.total_inspections   || 0);
+  const inspectedQty      = parseFloat(inspStats?.inspected_qty || 0);
+  // Inspection lots count alongside GRN verdicts; quantity evidence comes from the
+  // inspections when there is any, else from the GRN lines.
+  const passedInsp        = Number(grnStats?.passed_inspections  || 0) + Number(inspStats?.lots_accepted || 0);
+  const totalInsp         = Number(grnStats?.total_inspections   || 0) + Number(inspStats?.lots_decided  || 0);
+  const rejectionQtyUsed  = inspectedQty > 0 ? parseFloat(inspStats?.rejected_qty || 0) : totalRejectedQty;
+  const receivedQtyUsed   = inspectedQty > 0 ? inspectedQty : totalReceivedQty;
+  const failedAudits12m   = Number(auditStats?.failed_audits_12m || 0);
 
   // ── NCR metrics ───────────────────────────────────────────────────────────────
   const openNCR       = Number(ncrStats?.open_ncr       || 0);
@@ -377,7 +407,7 @@ async function computeAndSave(vendorId, companyId) {
       totalInspections: totalInsp, passedInspections: passedInsp,
       openNCR, repeatNCR, criticalNCR,
       totalCAPAs, closedCAPAs,
-      rejectionQty: totalRejectedQty, totalReceivedQty,
+      rejectionQty: rejectionQtyUsed, totalReceivedQty: receivedQtyUsed,
     },
     deliveryInputs: {
       totalGRNs, onTimeGRNs, delayedGRNs, avgDelayDays, partialDeliveries,
@@ -443,7 +473,7 @@ async function computeAndSave(vendorId, companyId) {
     riskEventInputs: {
       lateDeliveries12m:   latePOs12m,
       criticalNCR12m,
-      failedAudits12m:     0,
+      failedAudits12m,
       supplyInterruptions: 0,
       complianceViolations: expiredDocs,
       // A spotless event record only means something once there has been
@@ -465,7 +495,7 @@ async function computeAndSave(vendorId, companyId) {
     qualityResult:    result.detail.quality,
     complianceInputs: result.detail.compliance,
     costResult:       result.detail.cost,
-    riskEventInputs:  { failedAudits12m: 0, ...result.detail.risk_events },
+    riskEventInputs:  { failedAudits12m, ...result.detail.risk_events },
   });
 
   // ── Upsert health score ───────────────────────────────────────────────────────
@@ -618,8 +648,8 @@ async function computeAndSave(vendorId, companyId) {
   const otdPct = result.detail.delivery.otdMeasured
     && ['promised', 'mixed'].includes(result.detail.delivery.otdBasis)
     ? result.detail.delivery.otdPct : null;
-  const defectRatePct = totalReceivedQty > 0
-    ? parseFloat(((totalRejectedQty / totalReceivedQty) * 100).toFixed(2))
+  const defectRatePct = receivedQtyUsed > 0
+    ? parseFloat(((rejectionQtyUsed / receivedQtyUsed) * 100).toFixed(2))
     : null;
   await q(`UPDATE vendors
               SET classification = $1,

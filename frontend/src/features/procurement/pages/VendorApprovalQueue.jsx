@@ -71,7 +71,7 @@ function StatusBadge({ status }) {
   );
 }
 
-export default function VendorApprovalQueue() {
+export default function VendorApprovalQueue({ openId }) {
   const [queue, setQueue] = useState([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -115,6 +115,9 @@ export default function VendorApprovalQueue() {
     } catch { setDetail(reg); }
     setDetailLoading(false);
   };
+
+  // Opened from the registration list ("Review in approval queue") — go straight to it.
+  useEffect(() => { if (openId) openDetail({ id: openId }); }, [openId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const openReview = (stage) => {
     setReviewStage(stage);

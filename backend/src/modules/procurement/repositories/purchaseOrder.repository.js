@@ -47,11 +47,15 @@ class PurchaseOrderRepository {
   }
 
   async createItem(client, data) {
-    const { po_id, item_id, quantity, rate, tax_rate, tax_amount, total_amount } = data;
+    const { po_id, item_id, quantity, rate, tax_rate, tax_amount, total_amount, rate_contract_id = null } = data;
+    // Supplier warranty on this line (months). NULL lets trg_poi_warranty_default
+    // fill it from the vendor price list; it then flows to the GRN batch.
+    const wm = data.warranty_months;
+    const warrantyMonths = wm === '' || wm == null || !Number.isFinite(Number(wm)) ? null : Math.max(0, Math.round(Number(wm)));
     const result = await client.query(
-      `INSERT INTO purchase_order_items (po_id, item_id, quantity, rate, tax_rate, tax_amount, total_amount) 
-       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
-      [po_id, item_id, quantity, rate, tax_rate, tax_amount, total_amount]
+      `INSERT INTO purchase_order_items (po_id, item_id, quantity, rate, tax_rate, tax_amount, total_amount, rate_contract_id, warranty_months)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+      [po_id, item_id, quantity, rate, tax_rate, tax_amount, total_amount, rate_contract_id, warrantyMonths]
     );
     return result.rows[0];
   }
@@ -188,9 +192,10 @@ class PurchaseOrderRepository {
     // master must still appear on its PO — an inner join silently dropped it and
     // the order read as short-shipped against its own total.
     const result = await db.query(
-      `SELECT poi.*, ii.item_code, ii.item_name, ii.unit_of_measure
+      `SELECT poi.*, ii.item_code, ii.item_name, ii.unit_of_measure, rc.contract_number
        FROM purchase_order_items poi
        LEFT JOIN inventory_items ii ON poi.item_id = ii.id
+       LEFT JOIN rate_contracts rc ON rc.id = poi.rate_contract_id
        JOIN purchase_orders po ON po.id = poi.po_id
        WHERE poi.po_id = $1 AND ($2::int IS NULL OR po.company_id = $2)
        ORDER BY poi.created_at`,

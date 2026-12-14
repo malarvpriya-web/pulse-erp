@@ -9,6 +9,7 @@ import ReadOnlyBanner from '@/components/ReadOnlyBanner';
 import './PurchaseRequest.css';
 import { PageHero, PageShell } from '@/components/pulse-ui';
 import BudgetCheckNotice from '@/features/finance/components/BudgetCheckNotice';
+import ListFilters, { useListFilters } from '../components/ListFilters';
 
 const STATUS_META = {
   draft:             { bg: '#f3f4f6', color: '#6b7280', label: 'Draft'            },
@@ -23,6 +24,10 @@ const STATUS_META = {
   cancelled:         { bg: '#f3f4f6', color: '#9ca3af', label: 'Cancelled'        },
 };
 const sm = s => STATUS_META[(s || '').replace(/ /g, '_').toLowerCase()] || { bg: '#f3f4f6', color: '#6b7280', label: s || '—' };
+// A request a manager approved and the super admin has not yet (two-level approval, 3 Dec 26).
+const smOf = (pr) => (pr?.status === 'pending_approval' && pr?.manager_approved_at
+  ? { bg: '#fef3c7', color: '#92400e', label: 'Manager approved — waiting for super admin' }
+  : sm(pr?.status));
 
 const PRIORITY_META = {
   urgent: { bg: '#fee2e2', color: '#dc2626', label: 'Urgent'  },
@@ -44,6 +49,11 @@ const emptyForm = () => ({
   department:    '',
   priority:      'medium',
   notes:         '',
+  // The order this requisition is for — keeps procurement traceable to the
+  // customer order (the server fills sales order / project from a production order).
+  sales_order_id:      '',
+  production_order_id: '',
+  project_id:          '',
   items:         [emptyItem()],
 });
 
@@ -57,6 +67,9 @@ export default function PurchaseRequest() {
   const [departments, setDepartments] = useState([]);
   const [invItems,    setInvItems]    = useState([]);
   const [vendors,     setVendors]     = useState([]);
+  const [salesOrders, setSalesOrders] = useState([]);
+  const [prodOrders,  setProdOrders]  = useState([]);
+  const [projects,    setProjects]    = useState([]);
   const [loading,     setLoading]     = useState(false);
   const [search,      setSearch]      = useState('');
   const [fStatus,     setFStatus]     = useState('');
@@ -107,6 +120,18 @@ export default function PurchaseRequest() {
     api.get('/procurement/vendors')
       .then(r => { if (isMounted.current) setVendors(listOf(r.data, 'vendors', 'suppliers').filter(v => String(v.status || 'active').toLowerCase() === 'active')); })
       .catch(() => {});
+    // Open orders only — a requisition is raised for work still to be done.
+    api.get('/sales/orders')
+      .then(r => { if (isMounted.current) setSalesOrders(listOf(r.data, 'data', 'orders').filter(o => !['cancelled', 'completed', 'closed'].includes(String(o.order_status || '').toLowerCase()))); })
+      .catch(() => {});
+    api.get('/production/orders')
+      .then(r => { if (isMounted.current) setProdOrders(listOf(r.data, 'data', 'orders').filter(o => !['completed', 'closed', 'cancelled'].includes(String(o.status || '').toLowerCase()))); })
+      .catch(() => {});
+    // Live projects (14 Dec 26) — a requisition can be raised straight for a
+    // project, so its material cost reaches the project. Hidden without Projects access.
+    api.get('/projects/projects')
+      .then(r => { if (isMounted.current) setProjects(listOf(r.data, 'data', 'projects').filter(p => !['completed', 'cancelled'].includes(String(p.status || '').toLowerCase()))); })
+      .catch(() => {});
   }, []);
 
   const fetchPr = async (id) => (await api.get(`/procurement/purchase-requests/${id}`)).data;
@@ -123,6 +148,9 @@ export default function PurchaseRequest() {
       department:    pr.department || '',
       priority:      pr.priority || 'medium',
       notes:         pr.notes || '',
+      sales_order_id:      pr.sales_order_id ?? '',
+      production_order_id: pr.production_order_id ?? '',
+      project_id:          pr.project_id ?? '',
       items: (pr.items?.length ? pr.items : [emptyItem()]).map(i => ({
         item_id: i.item_id ?? '', item_name: i.item_name || '', quantity: parseFloat(i.quantity) || 1,
         expected_price: parseFloat(i.expected_price) || 0, remarks: i.remarks || '',
@@ -174,6 +202,8 @@ export default function PurchaseRequest() {
 
   const handleApprove = id => act(id, () => api.put(`/procurement/purchase-requests/${id}/approve`), res => {
     const level = res.data?.approval_level;
+    // Two-level approval (3 Dec 26): a manager's approval is step 1.
+    if (res.data?.stage === 'awaiting_super_admin') return 'Approved by you — the super admin gives the final approval';
     return level === 'auto' ? 'PR auto-approved (below threshold)' : `PR approved (${(level || '').toUpperCase()} level)`;
   });
 
@@ -238,6 +268,14 @@ export default function PurchaseRequest() {
         && (!fStatus || p.status === fStatus);
   });
 
+  // 10 Dec 26: department, priority and request-date filters on top of search + status.
+  const pf = useListFilters(displayed, {
+    selects: [
+      { key: 'department', label: 'Department', get: p => p.department || '' },
+      { key: 'priority', label: 'Priority', plural: 'priorities', get: p => p.priority || '' },
+    ],
+    date: p => p.request_date || p.created_at,
+  });
   const counts = TABS.reduce((acc, s) => { acc[s] = prs.filter(p => p.status === s).length; return acc; }, {});
   const lineTotal = form.items.reduce((s, i) => s + (parseFloat(i.quantity) || 0) * (parseFloat(i.expected_price) || 0), 0);
   const requestor = pr => pr.requested_by || (pr.first_name ? `${pr.first_name} ${pr.last_name || ''}`.trim() : 'System');
@@ -314,10 +352,11 @@ export default function PurchaseRequest() {
           ))}
         </div>
       </div>
+      <ListFilters f={pf} />
 
       {loading ? (
         <div className="pr-loading"><div className="pr-spinner" /></div>
-      ) : displayed.length === 0 ? (
+      ) : pf.rows.length === 0 ? (
         <div className="pr-empty">
           <ShoppingCart size={40} color="#d1d5db" />
           <p>No purchase requests found</p>
@@ -340,8 +379,8 @@ export default function PurchaseRequest() {
               </tr>
             </thead>
             <tbody>
-              {displayed.map(pr => {
-                const s  = sm(pr.status);
+              {pf.rows.map(pr => {
+                const s  = smOf(pr);
                 const p  = pm(pr.priority);
                 const who = requestor(pr);
                 return (
@@ -373,7 +412,7 @@ export default function PurchaseRequest() {
         <div className="pr-overlay" onClick={() => setDetail(null)}>
           <div className="pr-drawer" style={{ width: 680 }} onClick={e => e.stopPropagation()}>
             <div className="pr-drawer-hd">
-              <h3>{detail.request_number} <span className="pr-badge" style={{ marginLeft: 8, background: sm(detail.status).bg, color: sm(detail.status).color }}>{sm(detail.status).label}</span></h3>
+              <h3>{detail.request_number} <span className="pr-badge" style={{ marginLeft: 8, background: smOf(detail).bg, color: smOf(detail).color }}>{smOf(detail).label}</span></h3>
               <button className="pr-icon-btn" onClick={() => setDetail(null)}><X size={16} /></button>
             </div>
             <div className="pr-drawer-body">
@@ -388,6 +427,10 @@ export default function PurchaseRequest() {
               <div className="pr-row2">
                 <div className="pr-field"><label>Priority</label><div>{pm(detail.priority).label}</div></div>
                 <div className="pr-field"><label>Estimated Value</label><div><strong>{fmt(detail.total_amount)}</strong></div></div>
+              </div>
+              <div className="pr-row2">
+                <div className="pr-field"><label>For Sales Order</label><div>{detail.sales_order_number || '—'}</div></div>
+                <div className="pr-field"><label>For Production Order</label><div>{detail.production_order_no || '—'}{detail.project_code ? ` · ${detail.project_code}` : ''}</div></div>
               </div>
               {detail.status === 'pending_approval' && (
                 <BudgetCheckNotice department={detail.department} prId={detail.id} amount={detail.total_amount} date={detail.request_date} />
@@ -523,6 +566,40 @@ export default function PurchaseRequest() {
                   </select>
                 </div>
               </div>
+
+              <div className="pr-row2">
+                <div className="pr-field">
+                  <label>For Sales Order</label>
+                  <select value={form.sales_order_id} onChange={e => setF('sales_order_id', e.target.value)}>
+                    <option value="">Not for a specific order</option>
+                    {salesOrders.map(o => (
+                      <option key={o.id} value={o.id}>{o.order_number}{o.customer_name ? ` — ${o.customer_name}` : ''}</option>
+                    ))}
+                  </select>
+                </div>
+                <div className="pr-field">
+                  <label>For Production Order</label>
+                  <select value={form.production_order_id} onChange={e => setF('production_order_id', e.target.value)}>
+                    <option value="">Not for a production order</option>
+                    {prodOrders.map(o => (
+                      <option key={o.id} value={o.id}>{o.production_order_no}{o.product_name ? ` — ${o.product_name}` : ''}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              {projects.length > 0 && (
+                <div className="pr-row2">
+                  <div className="pr-field">
+                    <label>For Project</label>
+                    <select value={form.project_id} onChange={e => setF('project_id', e.target.value)}>
+                      <option value="">Not for a project (or taken from the order)</option>
+                      {projects.map(p => (
+                        <option key={p.id} value={p.id}>{p.project_code} — {p.project_name}</option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              )}
 
               <div className="pr-items-section">
                 <div className="pr-items-hd">

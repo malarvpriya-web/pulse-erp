@@ -117,6 +117,7 @@ export default function PriceHistory() {
   const [showForm,   setShowForm]   = useState(false);
   const [form,       setForm]       = useState(EMPTY_FORM);
   const [saving,     setSaving]     = useState(false);
+  const [editId,     setEditId]     = useState(null);
   const [toast,      setToast]      = useState(null);
 
   const searchRef  = useRef(null);
@@ -177,13 +178,15 @@ export default function PriceHistory() {
     if (!form.unit_price) return showToast('Unit price is required', 'error');
     setSaving(true);
     try {
-      await api.post('/procurement/price-history', {
+      if (editId) await api.put(`/procurement/price-history/${editId}`, form);
+      else await api.post('/procurement/price-history', {
         item_id: selectedItem.id,
         item_name_text: selectedItem.item_name,
         ...form,
       });
       if (!isMounted.current) return;
-      showToast('Price recorded successfully');
+      showToast(editId ? 'Price updated' : 'Price recorded successfully');
+      setEditId(null);
       setShowForm(false);
       setForm(EMPTY_FORM);
       loadHistory();
@@ -191,6 +194,29 @@ export default function PriceHistory() {
       if (!isMounted.current) return;
       showToast(e.response?.data?.error || 'Failed to save', 'error');
     } finally { if (isMounted.current) setSaving(false); }
+  };
+
+  const isManual = r => r.source === 'manual' && r.id && (!r.reference_type || ['manual', 'quote', 'market'].includes(String(r.reference_type).toLowerCase()));
+  const openNew = () => { setEditId(null); setForm({ ...EMPTY_FORM, price_date: new Date().toISOString().slice(0, 10) }); setShowForm(true); };
+  const openEdit = r => {
+    setEditId(r.id);
+    setForm({
+      vendor_name_text: r.vendor_name && r.vendor_name !== 'Unknown' ? r.vendor_name : '',
+      unit_price: r.unit_price ?? '', quantity: r.quantity ?? '',
+      price_date: (r.price_date || '').slice(0, 10), price_type: r.price_type || 'purchase',
+      reference_number: r.reference_number || '', notes: r.notes || '',
+    });
+    setShowForm(true);
+  };
+  const closeForm = () => { setShowForm(false); setEditId(null); };
+  const handleDelete = async r => {
+    if (!window.confirm(`Delete the ${INR(r.unit_price)} price recorded on ${fmtDate(r.price_date)}?`)) return;
+    try {
+      await api.delete(`/procurement/price-history/${r.id}`);
+      if (!isMounted.current) return;
+      showToast('Price deleted');
+      loadHistory();
+    } catch (e) { showToast(e.response?.data?.error || 'Failed to delete', 'error'); }
   };
 
   // Assign consistent colors to vendors
@@ -228,7 +254,7 @@ export default function PriceHistory() {
         actions={<>
           <button className="plh-cta plh-cta--ghost" onClick={loadHistory} title="Refresh"><RefreshCw size={14} /></button>
           {selectedItem && (
-            <button className="plh-cta" onClick={() => { setForm(EMPTY_FORM); setShowForm(true); }}>
+            <button className="plh-cta" onClick={openNew}>
               <Plus size={14} /> Add Price
             </button>
           )}
@@ -440,13 +466,14 @@ export default function PriceHistory() {
                     <th>Vendor</th>
                     <th>Reference</th>
                     <th>Notes</th>
+                    <th></th>
                   </tr>
                 </thead>
                 <tbody>
                   {withDelta.map((r, i) => {
                     const vColor = vendorColors[r.vendor_name] || '#6b7280';
                     return (
-                      <tr key={i}>
+                      <tr key={r.id ? `m${r.id}` : i}>
                         <td style={{ color: '#6b7280', fontSize: 12, whiteSpace: 'nowrap' }}>{fmtDate(r.price_date)}</td>
                         <td>
                           <span className="ph-price-cell">{INR(r.unit_price)}</span>
@@ -475,6 +502,14 @@ export default function PriceHistory() {
                           )}
                         </td>
                         <td style={{ fontSize: 12, color: '#6b7280' }}>{r.notes || '—'}</td>
+                        <td style={{ whiteSpace: 'nowrap', textAlign: 'right' }}>
+                          {isManual(r) ? (
+                            <>
+                              <button className="pulse-btn-secondary" style={{ padding: '3px 10px', fontSize: 12 }} onClick={() => openEdit(r)}>Edit</button>{' '}
+                              <button className="pulse-btn-secondary" style={{ padding: '3px 10px', fontSize: 12, color: 'var(--color-danger)' }} onClick={() => handleDelete(r)}>Delete</button>
+                            </>
+                          ) : <span style={{ fontSize: 11, color: '#9ca3af' }} title="Prices from a purchase order are facts of that order — amend the order instead">From order</span>}
+                        </td>
                       </tr>
                     );
                   })}
@@ -499,11 +534,11 @@ export default function PriceHistory() {
 
       {/* Add price modal */}
       {showForm && (
-        <div className="ph-overlay" onClick={e => e.target === e.currentTarget && setShowForm(false)}>
+        <div className="ph-overlay" onClick={e => e.target === e.currentTarget && closeForm()}>
           <div className="ph-modal">
             <div className="ph-modal-hd">
-              <h2>Record Price — {selectedItem?.item_name}</h2>
-              <button className="ph-modal-close" onClick={() => setShowForm(false)}><X size={14} /></button>
+              <h2>{editId ? 'Edit Price' : 'Record Price'} — {selectedItem?.item_name}</h2>
+              <button className="ph-modal-close" onClick={closeForm}><X size={14} /></button>
             </div>
             <div className="ph-modal-body">
               <div className="ph-row2">
@@ -547,7 +582,7 @@ export default function PriceHistory() {
               </div>
             </div>
             <div className="ph-modal-ft">
-              <button className="ph-btn-cancel" onClick={() => setShowForm(false)}>Cancel</button>
+              <button className="ph-btn-cancel" onClick={closeForm}>Cancel</button>
               <button className="ph-btn-save" onClick={handleSavePrice} disabled={saving || !form.unit_price}>
                 <Save size={13} />
                 {saving ? 'Saving…' : 'Save Price'}

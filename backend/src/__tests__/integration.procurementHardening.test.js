@@ -546,23 +546,17 @@ describe('AP bill creation', () => {
 
 // ═══════════════════════════════════════════════════════════════════════════
 describe('business validation', () => {
-  it('refuses a malformed GSTIN the finance master would reject', async () => {
-    const res = await request(buyer()).post('/api/procurement/vendors')
-      .send({ vendor_name: `${TAG} bad gstin`, gstin: '27AAAABB12C' });
-    expect(res.status).toBe(400);
-    expect(res.body.error).toMatch(/GSTIN/);
-  });
-
-  it('gives a newly created vendor a finance identity in the same commit', async () => {
+  // 14 Dec 26: the direct create is retired — every new vendor goes through the
+  // registration + 4-stage approval. The GSTIN check, finance party and payment
+  // terms now live on that path (integration.procurementVendorSurface ›
+  // 'one way to add a vendor').
+  it('no longer creates a vendor directly, and says where to go instead', async () => {
     const res = await request(buyer()).post('/api/procurement/vendors')
       .send({ vendor_name: `${TAG} New Supplier`, category: 'Raw Materials', payment_terms_days: 60 });
-    expect(res.status).toBe(201);
-    expect(res.body.party_id).toBeTruthy();
-    expect(res.body.finance_party.matched_on).toBe('created');
-
-    const { rows: [party] } = await pool.query('SELECT * FROM parties WHERE id=$1', [res.body.party_id]);
-    expect(party.company_id).toBe(CO_A);
-    expect(Number(party.payment_terms)).toBe(60);
+    expect(res.status).toBe(410);
+    expect(res.body.code).toBe('USE_VENDOR_REGISTRATION');
+    const { rows } = await pool.query(`SELECT id FROM vendors WHERE vendor_name = $1`, [`${TAG} New Supplier`]);
+    expect(rows).toHaveLength(0);
   });
 
   it('refuses a receipt dated in the future', async () => {

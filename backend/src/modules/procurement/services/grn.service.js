@@ -403,6 +403,9 @@ class GRNService {
       manufacturer_part_no: item.manufacturer_part_no || null,
       manufacturing_date: item.manufacturing_date || null,
       bin_id: item.bin_id || null,
+      // Supplier warranty in months, as stated on this consignment. Blank →
+      // inherited from the PO line by trg_batch_supplier_warranty.
+      supplier_warranty_months: item.supplier_warranty_months ?? null,
     }, client);   // <-- the transaction client, not the pool
 
     // Uses the shared postStock() helper (also updates
@@ -626,7 +629,13 @@ class GRNService {
       if (already) { await client.query('ROLLBACK'); return { released: false, reason: 'already_posted' }; }
 
       const { rows: items } = await client.query(
-        `SELECT item_id, quantity_received, quantity_rejected, rate FROM grn_items WHERE grn_id=$1`,
+        // Every lot field the store keeper captured at the door, not just qty and
+        // rate — otherwise a lot released after IQC lost its supplier lot no.,
+        // manufacturer, part no., dates and supplier warranty (Equipment 360).
+        `SELECT item_id, quantity_received, quantity_rejected, rate,
+                batch_number, supplier_batch_no, manufacturer, manufacturer_part_no,
+                manufacturing_date, expiry_date, supplier_warranty_months
+           FROM grn_items WHERE grn_id=$1`,
         [grnId]
       );
 

@@ -58,6 +58,7 @@ export default function VendorRiskDashboard() {
     financial_risk: 0, quality_risk: 0, delivery_risk: 0, compliance_risk: 0, dependency_risk: 0, notes: '',
   });
   const [showAssessForm, setShowAssessForm] = useState(false);
+  const [suggestedFrom, setSuggestedFrom] = useState(null);
   const [toast, setToast] = useState('');
 
   const showToast = msg => { setToast(msg); setTimeout(() => setToast(''), 3000); };
@@ -108,6 +109,25 @@ export default function VendorRiskDashboard() {
       setRiskData(data);
     } catch { setRiskData([]); }
     setRiskLoading(false);
+  };
+
+  // 10 Dec 26: the manual form starts from the calculated Supplier Performance
+  // health (risk = 100 − score) so the two views agree unless someone overrides.
+  const openAssessForm = async () => {
+    if (showAssessForm) { setShowAssessForm(false); return; }
+    const blank = { financial_risk: 0, quality_risk: 0, delivery_risk: 0, compliance_risk: 0, dependency_risk: 0, notes: '' };
+    setNewAssess(blank); setSuggestedFrom(null); setShowAssessForm(true);
+    try {
+      const { data } = await api.get(`/vendor-health/${selected.id}`);
+      const h = data?.health || data || {};
+      const inv = v => (v == null || Number.isNaN(Number(v)) ? 0 : Math.max(0, Math.min(100, Math.round(100 - Number(v)))));
+      const next = {
+        financial_risk: inv(h.financial_score), quality_risk: inv(h.quality_score),
+        delivery_risk: inv(h.delivery_score), compliance_risk: inv(h.compliance_score),
+        dependency_risk: inv(h.dependency_score), notes: '',
+      };
+      if (RISK_DIMS.some(d => next[d] > 0)) { setNewAssess(next); setSuggestedFrom(h.health_score ?? null); }
+    } catch { /* no calculated health yet — start from zero */ }
   };
 
   const computeRisk = async () => {
@@ -270,7 +290,7 @@ export default function VendorRiskDashboard() {
                     <span style={{ fontSize: 13, color: '#6b7280' }}>Score: {Number(selected.risk_score || 0).toFixed(1)}/100</span>
                   </div>
                 </div>
-                <button onClick={() => setShowAssessForm(s => !s)} style={styles.btnPrimary}>
+                <button onClick={openAssessForm} style={styles.btnPrimary}>
                   {showAssessForm ? 'Cancel' : '+ New Assessment'}
                 </button>
               </div>
@@ -279,6 +299,11 @@ export default function VendorRiskDashboard() {
               {showAssessForm && (
                 <div style={styles.section}>
                   <div style={styles.sectionTitle}>Manual Risk Assessment</div>
+                  {suggestedFrom != null && (
+                    <div style={{ fontSize: 12, color: '#6b7280', background: '#f5f3ff', borderRadius: 6, padding: '8px 10px', marginBottom: 12 }}>
+                      Pre-filled from the calculated supplier health (score {Number(suggestedFrom).toFixed(0)}/100; risk = 100 − score). Move a slider to override with your own judgement.
+                    </div>
+                  )}
                   {RISK_DIMS.map(d => (
                     <div key={d} style={{ marginBottom: 14 }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>

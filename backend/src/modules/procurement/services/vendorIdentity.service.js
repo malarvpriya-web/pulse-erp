@@ -64,6 +64,7 @@
  *                               construction rather than by predicate hygiene.
  */
 import pool from '../../shared/db.js';
+import { nextSuppPartyCode } from '../../../shared/docNumber.js';
 
 /**
  * The party_type values that denote a payable counterparty.
@@ -76,23 +77,8 @@ import pool from '../../shared/db.js';
  */
 export const SUPPLIER_PARTY_TYPES = ['supplier', 'vendor', 'both'];
 
-/**
- * Next code in the SUPP-nnn series.
- *
- * Scoped to supplier-type parties on purpose: customers run their own CUST-nnn
- * series (see customerIdentity.service.nextPartyCode) and sharing one counter
- * across both would make every new supplier code jump by the customer count.
- * Caller must hold a transaction — this is a read-then-insert.
- */
-async function nextSupplierPartyCode(client) {
-  const { rows } = await client.query(
-    `SELECT COALESCE(MAX(NULLIF(regexp_replace(party_code, '\\D', '', 'g'), ''))::int, 0) AS mx
-       FROM parties p
-      WHERE LOWER(p.party_type) = ANY($1)`,
-    [SUPPLIER_PARTY_TYPES]
-  );
-  return `SUPP-${String((rows[0]?.mx ?? 0) + 1).padStart(3, '0')}`;
-}
+// Party codes come from the one shared generator (SUPP-nnn) — shared/docNumber.js.
+const nextSupplierPartyCode = (client) => nextSuppPartyCode(client);
 
 /**
  * Bind a vendor to its canonical finance party, creating the party if needed.
@@ -157,11 +143,10 @@ export async function resolveVendorParty(client, vendorId, { create = true } = {
       `SELECT p.* FROM parties p
         WHERE p.gstin = $1 AND p.deleted_at IS NULL
           AND (p.company_id IS NOT DISTINCT FROM $2 OR p.company_id IS NULL)
-          AND LOWER(p.party_type) = ANY($3)
-          AND NOT EXISTS (SELECT 1 FROM vendors v2 WHERE v2.party_id = p.id AND v2.id <> $4)
-        ORDER BY (p.company_id IS NOT NULL) DESC, p.created_at
+          AND NOT EXISTS (SELECT 1 FROM vendors v2 WHERE v2.party_id = p.id AND v2.id <> $3)
+        ORDER BY (LOWER(p.party_type) = ANY($4)) DESC, (p.company_id IS NOT NULL) DESC, p.created_at
         LIMIT 1`,
-      [vendor.gstin, vendor.company_id, SUPPLIER_PARTY_TYPES, id]
+      [vendor.gstin, vendor.company_id, id, SUPPLIER_PARTY_TYPES]
     );
     if (rows[0]) return bind(client, id, rows[0], vendor, 'gstin');
   }
@@ -176,10 +161,9 @@ export async function resolveVendorParty(client, vendorId, { create = true } = {
       `SELECT p.* FROM parties p
         WHERE p.deleted_at IS NULL
           AND (p.company_id IS NOT DISTINCT FROM $1)
-          AND LOWER(p.party_type) = ANY($2)
           AND crm_norm_name(p.name) = crm_norm_name($3)
           AND NOT EXISTS (SELECT 1 FROM vendors v2 WHERE v2.party_id = p.id AND v2.id <> $4)
-        ORDER BY p.created_at
+        ORDER BY (LOWER(p.party_type) = ANY($2)) DESC, p.created_at
         LIMIT 1`,
       [vendor.company_id, SUPPLIER_PARTY_TYPES, displayName, id]
     );
@@ -203,7 +187,8 @@ export async function resolveVendorParty(client, vendorId, { create = true } = {
       vendor.pan, vendor.company_id,
       // parties.payment_terms is a day count, the same unit as vendors.payment_terms_days.
       vendor.payment_terms_days ?? 30,
-      vendor.credit_limit ?? 0,
+      // No customer credit limit: what a supplier extends to us is not ours to grant (NULL = no limit, 2 Dec 26).
+      null,
       vendor.bank_name, vendor.account_number, vendor.ifsc, vendor.udyam_number,
     ]
   );
@@ -212,6 +197,15 @@ export async function resolveVendorParty(client, vendorId, { create = true } = {
 
 async function bind(client, vendorId, party, vendor, matchedOn, created = false) {
   await client.query(`UPDATE vendors SET party_id = $1, updated_at = NOW() WHERE id = $2`, [party.id, vendorId]);
+  // A match on a customer party (02 Dec 26): the organisation we sell to is now
+  // also a supplier — one party typed 'Both', not a second "Supplier" row with
+  // the same name or GSTIN. Steps 2–3 used to match supplier types only, so the
+  // vendor minted a duplicate identity beside the customer.
+  if (!SUPPLIER_PARTY_TYPES.includes(String(party.party_type).toLowerCase())) {
+    const { rows } = await client.query(
+      `UPDATE parties SET party_type = 'Both', updated_at = NOW() WHERE id = $1 RETURNING *`, [party.id]);
+    party = rows[0] || party;
+  }
   return { party, vendor: { ...vendor, party_id: party.id }, created, matchedOn };
 }
 

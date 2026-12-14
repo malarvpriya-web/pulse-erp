@@ -5,6 +5,7 @@ import { usePageAccess } from '@/hooks/usePageAccess';
 import ReadOnlyBanner from '@/components/ReadOnlyBanner';
 import { PageHero, PageShell, RecordDialog, rowOpen, Stat } from '@/components/pulse-ui';
 import { useToast } from '@/context/ToastContext';
+import ListFilters, { useListFilters } from '../components/ListFilters';
 
 /**
  * Procurement → Supplier Returns (Return to Vendor).
@@ -36,6 +37,7 @@ export default function SupplierReturns() {
   const [grns, setGrns] = useState([]);
   const [form, setForm] = useState({ grn_id: '', reason: '', return_date: new Date().toISOString().slice(0, 10), notes: '', lines: [] });
   const [busy, setBusy] = useState(false);
+  const [edit, setEdit] = useState(null);   // { id, return_date, reason, notes } — pending returns only
 
   const load = useCallback(async () => {
     setLoading(true); setErr('');
@@ -108,6 +110,23 @@ export default function SupplierReturns() {
     } catch (e) { toast.error(e.response?.data?.error || 'Update failed'); }
   };
 
+  const saveEdit = async () => {
+    if (!String(edit.reason || '').trim()) return toast.error('A reason is required');
+    setBusy(true);
+    try {
+      await api.put(`/procurement/rtv/${edit.id}`, { return_date: edit.return_date, reason: edit.reason.trim(), notes: edit.notes || null });
+      toast.success('Return updated'); setEdit(null); setOpen(null); load();
+    } catch (e) { toast.error(e.response?.data?.error || 'Could not save the changes'); }
+    finally { setBusy(false); }
+  };
+  const f = useListFilters(rows, {
+    search: r => [r.rtv_number, r.vendor_name, r.grn_number, r.reason],
+    selects: [
+      { key: 'status', label: 'Status', plural: 'statuses', get: r => r.status, labelOf: v => chip(v).label },
+      { key: 'vendor', label: 'Supplier', get: r => r.vendor_name },
+    ],
+    date: r => r.return_date,
+  });
   const count = s => rows.filter(r => r.status === s).length;
   const TH = { textAlign: 'left', padding: '10px 12px', fontSize: 12, color: '#6b7280', fontWeight: 600, borderBottom: '1px solid #f0f0f4' };
   const TD = { padding: '10px 12px', fontSize: 13, borderBottom: '1px solid #f9f9fb' };
@@ -129,13 +148,14 @@ export default function SupplierReturns() {
         <Stat icon={CheckCircle} label="Closed" value={count('closed')} />
       </div>
       {err && <div style={{ padding: 12, background: '#fef2f2', color: '#991b1b', borderRadius: 8, marginBottom: 12 }}>{err}</div>}
+      <ListFilters f={f} placeholder="Search return, supplier, receipt, reason…" />
       <div style={{ background: '#fff', borderRadius: 12, border: '1px solid #f0f0f4', overflowX: 'auto' }}>
         <table style={{ width: '100%', borderCollapse: 'collapse' }}>
           <thead><tr>{['Return #', 'Date', 'Supplier', 'Receipt', 'Reason', 'Status', ''].map(h => <th key={h} style={TH}>{h}</th>)}</tr></thead>
           <tbody>
             {loading && <tr><td colSpan={7} style={{ ...TD, color: '#9ca3af' }}>Loading…</td></tr>}
-            {!loading && !rows.length && <tr><td colSpan={7} style={{ ...TD, color: '#9ca3af', textAlign: 'center', padding: 32 }}>No supplier returns yet.</td></tr>}
-            {rows.map(r => (
+            {!loading && !f.rows.length && <tr><td colSpan={7} style={{ ...TD, color: '#9ca3af', textAlign: 'center', padding: 32 }}>{rows.length ? 'No return matches the filters.' : 'No supplier returns yet.'}</td></tr>}
+            {f.rows.map(r => (
               <tr key={r.id} {...rowOpen(() => openRow(r))}>
                 <td style={{ ...TD, fontFamily: 'monospace' }}>{r.rtv_number}</td>
                 <td style={TD}>{fmtD(r.return_date)}</td>
@@ -153,7 +173,10 @@ export default function SupplierReturns() {
       {open && (
         <RecordDialog title={open.rtv_number} subtitle={open.vendor_name} badge={chip(open.status).label} onClose={() => setOpen(null)}
           fields={[['Return date', fmtD(open.return_date)], ['Goods receipt', open.grn_number || '—'], ['Reason', open.reason || '—'], ['Notes', open.notes || '—']]}
-          actions={!readOnly && NEXT[open.status] ? <button className="pulse-btn-primary" onClick={() => advance(open)}>{NEXT[open.status][1]}</button> : null}>
+          actions={!readOnly ? (<>
+            {open.status === 'pending' && <button className="pulse-btn-secondary" onClick={() => setEdit({ id: open.id, return_date: String(open.return_date || '').slice(0, 10), reason: open.reason || '', notes: open.notes || '' })}>Edit</button>}
+            {NEXT[open.status] && <button className="pulse-btn-primary" onClick={() => advance(open)}>{NEXT[open.status][1]}</button>}
+          </>) : null}>
           <table style={{ width: '100%', borderCollapse: 'collapse', marginTop: 8 }}>
             <thead><tr>{['Item', 'Qty returned', 'Rate', 'Value'].map(h => <th key={h} style={TH}>{h}</th>)}</tr></thead>
             <tbody>
@@ -163,6 +186,22 @@ export default function SupplierReturns() {
               {!(open.items || []).length && <tr><td colSpan={4} style={{ ...TD, color: '#9ca3af' }}>No lines recorded.</td></tr>}
             </tbody>
           </table>
+        </RecordDialog>
+      )}
+
+      {edit && (
+        <RecordDialog title="Edit Supplier Return" onClose={() => setEdit(null)} fields={[]}
+          actions={<><button className="pulse-btn-secondary" onClick={() => setEdit(null)}>Cancel</button><button className="pulse-btn-primary" disabled={busy} onClick={saveEdit}>{busy ? 'Saving…' : 'Save changes'}</button></>}>
+          <label style={{ display: 'block', fontSize: 12, color: '#6b7280' }}>Return date
+            <input type="date" style={inp} value={edit.return_date} max={new Date().toISOString().slice(0, 10)} onChange={e => setEdit(x => ({ ...x, return_date: e.target.value }))} />
+          </label>
+          <label style={{ display: 'block', fontSize: 12, color: '#6b7280', marginTop: 12 }}>Reason *
+            <input style={inp} value={edit.reason} onChange={e => setEdit(x => ({ ...x, reason: e.target.value }))} />
+          </label>
+          <label style={{ display: 'block', fontSize: 12, color: '#6b7280', marginTop: 12 }}>Notes
+            <textarea rows={2} style={inp} value={edit.notes} onChange={e => setEdit(x => ({ ...x, notes: e.target.value }))} />
+          </label>
+          <p style={{ fontSize: 12, color: '#6b7280', margin: '10px 0 0' }}>Quantities cannot be changed here: the stock already left when the return was raised. To send more back, raise another return.</p>
         </RecordDialog>
       )}
 

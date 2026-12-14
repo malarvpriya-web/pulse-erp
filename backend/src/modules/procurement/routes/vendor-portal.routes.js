@@ -1,12 +1,8 @@
 import express from 'express';
 import pool from '../../../config/db.js';
-import { allowRoles } from '../../../middlewares/auth.middleware.js';
-import { logAudit } from '../../../services/AuditService.js';
-import { notifyWorkflowEvent } from '../../../services/WorkflowNotificationService.js';
 import { companyOf } from '../../../shared/scope.js';
-import { scorecardRisk } from '../../../shared/vendorScore.js';
+import { saveVendorScorecard } from '../services/vendorScorecard.service.js';
 import { requireProcurement } from '../procurement.authz.js';
-import { captureBefore } from '../../../middlewares/captureBefore.js';
 
 const router = express.Router();
 const cid = req => companyOf(req);
@@ -40,102 +36,111 @@ router.get('/registrations', requireProcurement('view'), async (req, res) => {
 // ── GET /vendor-portal/registrations/:id ─────────────────────────────────────
 router.get('/registrations/:id', requireProcurement('view'), async (req, res) => {
   try {
-    const { rows: [vr] } = await pool.query(`SELECT * FROM vendor_registrations WHERE id=$1`, [req.params.id]);
+    const { rows: [vr] } = await pool.query(`SELECT * FROM vendor_registrations WHERE id=$1 AND ($2::int IS NULL OR company_id=$2 OR company_id IS NULL)`, [req.params.id, cid(req) ?? null]);
     if (!vr) return res.status(404).json({ error: 'Not found' });
     res.json(vr);
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// ── POST /vendor-portal/registrations (self-registration — no auth required) ──
+// ── POST /vendor-portal/registrations — THE way staff add a vendor ──────────
+// 14 Dec 26 (owner): Vendor Center had two ways in. Master "+ Add Vendor" wrote
+// straight into `vendors` as active with no review (all 15 live vendors came in
+// that way, none through approval), beside this registration, which goes
+// SCM → Quality → Finance → Management. Now there is one: both buttons open the
+// same form, it lands here, and the vendor reaches the master only when
+// management approves (vendor-approval.routes → management-review). So this
+// accepts the full field set the Master form used to write, and applies the
+// same GSTIN/PAN checks POST /procurement/vendors did.
+const REG_WRITABLE = [
+  'vendor_name', 'vendor_type', 'category', 'products_services',
+  'gstin', 'pan', 'msme_status', 'udyam_number', 'iec', 'cin',
+  'bank_name', 'account_number', 'ifsc',
+  'address', 'city', 'state', 'country', 'pincode',
+  'contact_person', 'email', 'phone', 'website',
+  'iso_certificates', 'quality_docs_link', 'nda_signed',
+  'technical_capability', 'annual_turnover', 'num_employees', 'year_established',
+  'lead_time_days', 'credit_limit', 'payment_terms_days',
+];
+const REG_NUMERIC = new Set(['annual_turnover', 'num_employees', 'year_established', 'lead_time_days', 'credit_limit', 'payment_terms_days']);
+const REG_BOOL = new Set(['msme_status', 'nda_signed']);
+const GSTIN_RE = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
+const PAN_RE   = /^[A-Z]{5}[0-9]{4}[A-Z]$/;
+
 router.post('/registrations', requireProcurement('add'), async (req, res) => {
   try {
-    const {
-      vendor_name, vendor_type, products_services,
-      gstin, pan, msme_status, udyam_number,
-      bank_name, account_number, ifsc,
-      address, city, state, pincode,
-      contact_person, email, phone, website,
-      iso_certificates, quality_docs_link, nda_signed,
-      technical_capability, annual_turnover, num_employees, year_established,
-    } = req.body;
-    if (!vendor_name || !email) return res.status(400).json({ error: 'vendor_name and email are required' });
+    const body = req.body || {};
+    const f = {};
+    for (const col of REG_WRITABLE) {
+      let v = body[col];
+      if (typeof v === 'string') v = v.trim();
+      if (v === '' || v === undefined) v = null;
+      if (v !== null && REG_NUMERIC.has(col)) { const n = Number(v); v = Number.isFinite(n) ? n : null; }
+      if (REG_BOOL.has(col)) v = v === true || v === 'true';
+      if ((col === 'gstin' || col === 'pan') && v) v = String(v).toUpperCase();
+      f[col] = v;
+    }
+    // The Master form called it postal_code; the registration calls it pincode.
+    if (!f.pincode && body.postal_code) f.pincode = String(body.postal_code).trim() || null;
+
+    if (!f.vendor_name) return res.status(400).json({ error: 'Vendor name is required.' });
+    if (!f.email) return res.status(400).json({ error: 'Vendor e-mail is required — purchase orders and RFQs are sent to it.' });
+    if (f.gstin && !GSTIN_RE.test(f.gstin)) {
+      return res.status(400).json({ error: 'GSTIN must be 15 characters in the format 22AAAAA0000A1Z5. Leave it blank if the supplier is unregistered.' });
+    }
+    if (f.pan && !PAN_RE.test(f.pan)) {
+      return res.status(400).json({ error: 'PAN must be 10 characters in the format AAAAA0000A. Leave it blank if it is not known.' });
+    }
 
     const companyId = cid(req);
-    const { rows: [vr] } = await pool.query(`
-      INSERT INTO vendor_registrations
-        (vendor_name, vendor_type, products_services,
-         gstin, pan, msme_status, udyam_number,
-         bank_name, account_number, ifsc,
-         address, city, state, pincode,
-         contact_person, email, phone, website,
-         iso_certificates, quality_docs_link, nda_signed,
-         technical_capability, annual_turnover, num_employees, year_established,
-         status, company_id)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,'Submitted',$26)
-      RETURNING *
-    `, [vendor_name, vendor_type, products_services,
-        gstin, pan, msme_status||false, udyam_number,
-        bank_name, account_number, ifsc,
-        address, city, state, pincode,
-        contact_person, email, phone, website,
-        iso_certificates, quality_docs_link, nda_signed||false,
-        technical_capability, annual_turnover||null, num_employees||null, year_established||null,
-        companyId]);
-    res.status(201).json({ message: 'Registration submitted successfully', id: vr.id });
+
+    // One supplier, one record: refuse a second registration for a vendor that
+    // is already in the master or already waiting in the approval queue.
+    const { rows: dupV } = await pool.query(`
+      SELECT id, vendor_name, gstin FROM vendors
+       WHERE deleted_at IS NULL AND ($1::int IS NULL OR company_id = $1 OR company_id IS NULL)
+         AND ((($2)::text IS NOT NULL AND UPPER(gstin) = $2) OR LOWER(TRIM(vendor_name)) = LOWER($3))
+       LIMIT 1`, [companyId, f.gstin, f.vendor_name]);
+    if (dupV.length) {
+      return res.status(409).json({
+        error: `${dupV[0].vendor_name} is already in the vendor master${dupV[0].gstin && dupV[0].gstin === f.gstin ? ` with GSTIN ${f.gstin}` : ''}. Edit that vendor instead.`,
+        code: 'VENDOR_EXISTS', vendor_id: dupV[0].id,
+      });
+    }
+    const { rows: dupR } = await pool.query(`
+      SELECT id, vendor_name, status FROM vendor_registrations
+       WHERE ($1::int IS NULL OR company_id = $1 OR company_id IS NULL)
+         AND status NOT IN ('Approved', 'Rejected')
+         AND ((($2)::text IS NOT NULL AND UPPER(gstin) = $2) OR LOWER(TRIM(vendor_name)) = LOWER($3))
+       LIMIT 1`, [companyId, f.gstin, f.vendor_name]);
+    if (dupR.length) {
+      return res.status(409).json({
+        error: `${dupR[0].vendor_name} is already waiting for approval (${dupR[0].status}).`,
+        code: 'REGISTRATION_PENDING', registration_id: dupR[0].id,
+      });
+    }
+
+    const cols = [...REG_WRITABLE, 'status', 'company_id', 'submitted_by'];
+    const vals = [...REG_WRITABLE.map(c => f[c]), 'Submitted', companyId, uid(req)];
+    const { rows: [vr] } = await pool.query(
+      `INSERT INTO vendor_registrations (${cols.join(', ')})
+       VALUES (${cols.map((_, i) => `$${i + 1}`).join(', ')}) RETURNING *`,
+      vals,
+    );
+    res.status(201).json({ message: 'Sent for approval — SCM review is next.', id: vr.id, status: vr.status });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// ── PUT /vendor-portal/registrations/:id/review (stage-based approval) ───────
-router.put('/registrations/:id/review', requireProcurement('approve', 'finance', 'finance_manager', 'qc_manager'), captureBefore('vendor_registrations'), async (req, res) => {
-  try {
-    const { stage, status, remarks } = req.body;
-    // stage: 'scm' | 'quality' | 'finance' | 'management'
-    const actorId = uid(req);
-    const now = new Date().toISOString();
-
-    const colMap = {
-      scm:        { by: 'scm_reviewed_by',    at: 'scm_reviewed_at',    rem: 'scm_remarks' },
-      quality:    { by: 'quality_reviewed_by', at: 'quality_reviewed_at',rem: 'quality_remarks' },
-      finance:    { by: 'finance_reviewed_by', at: 'finance_reviewed_at',rem: 'finance_remarks' },
-      management: { by: 'mgmt_approved_by',   at: 'mgmt_approved_at',   rem: 'mgmt_remarks' },
-    };
-    const cols = colMap[stage];
-    if (!cols) return res.status(400).json({ error: 'Invalid stage' });
-
-    let newStatus = 'Under Review';
-    if (status === 'Rejected') newStatus = 'Rejected';
-    else if (stage === 'management' && status === 'Approved') newStatus = 'Approved';
-    else if (status === 'Approved') {
-      const stageOrder = ['scm','quality','finance','management'];
-      const nextStage = stageOrder[stageOrder.indexOf(stage) + 1];
-      newStatus = nextStage ? `Pending ${nextStage.charAt(0).toUpperCase() + nextStage.slice(1)} Review` : 'Approved';
-    }
-
-    const { rows: [vr] } = await pool.query(`
-      UPDATE vendor_registrations
-      SET ${cols.by}=$1, ${cols.at}=$2, ${cols.rem}=$3, status=$4, updated_at=NOW()
-      WHERE id=$5 RETURNING *
-    `, [actorId, now, remarks, newStatus, req.params.id]);
-
-    // Auto-create vendor master on management approval
-    if (stage === 'management' && status === 'Approved' && !vr.vendor_id) {
-      const { rows: [vendor] } = await pool.query(`
-        INSERT INTO vendors (vendor_name, category, gstin, pan, bank_name, account_number, ifsc,
-          contact_person, email, phone, city, state, address, status, company_id)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'Active',$14)
-        RETURNING id
-      `, [vr.vendor_name, vr.vendor_type||'General', vr.gstin, vr.pan,
-          vr.bank_name, vr.account_number, vr.ifsc,
-          vr.contact_person, vr.email, vr.phone,
-          vr.city, vr.state, vr.address, vr.company_id]);
-      await pool.query(`UPDATE vendor_registrations SET vendor_id=$1 WHERE id=$2`, [vendor.id, vr.id]);
-      vr.vendor_id = vendor.id;
-    }
-
-    logAudit({ userId: actorId, module: 'vendor_portal', recordId: vr.id, recordType: 'vendor_registration',
-      action: `review_${stage}`, newData: { status, remarks } });
-    res.json(vr);
-  } catch (err) { res.status(500).json({ error: err.message }); }
+// ── PUT /vendor-portal/registrations/:id/review — RETIRED 10 Dec 26 ─────────
+// This was a second approval path beside Vendor Center → Registrations (the
+// 4-stage review in vendor-approval.routes). The caller CHOSE the stage, so
+// anyone with approve rights could pick 'management' first and create the
+// vendor having passed no SCM/Quality/Finance check; it also had no company
+// filter and no row lock. It now refuses and points at the real path.
+router.put('/registrations/:id/review', requireProcurement('view'), (req, res) => {
+  res.status(410).json({
+    error: 'Registrations are reviewed in Vendor Center → Registrations, one stage at a time (SCM → Quality → Finance → Management).',
+    code: 'USE_VENDOR_APPROVAL',
+  });
 });
 
 // ── Vendor Scorecard CRUD ─────────────────────────────────────────────────────
@@ -164,38 +169,15 @@ router.get('/scorecards', requireProcurement('view', 'qc_manager', 'qc_engineer'
 
 router.post('/scorecards', requireProcurement('edit', 'qc_manager', 'qc_engineer'), async (req, res) => {
   try {
-    const {
-      vendor_id, period_year, period_quarter,
-      quality_score, delivery_score, cost_score,
-      support_score, compliance_score, documentation_score,
-      remarks,
-    } = req.body;
-    const actorId = uid(req);
-    const companyId = cid(req);
-    const overall = ((Number(quality_score||0) + Number(delivery_score||0) + Number(cost_score||0) +
-                      Number(support_score||0) + Number(compliance_score||0) + Number(documentation_score||0)) / 6).toFixed(2);
-    const risk = scorecardRisk(overall);
-
-    const { rows: [sc] } = await pool.query(`
-      INSERT INTO vendor_scorecards
-        (vendor_id, period_year, period_quarter,
-         quality_score, delivery_score, cost_score,
-         support_score, compliance_score, documentation_score,
-         overall_score, risk_rating, remarks, evaluated_by, company_id)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-      ON CONFLICT (vendor_id, period_year, period_quarter)
-      DO UPDATE SET
-        quality_score=$4, delivery_score=$5, cost_score=$6,
-        support_score=$7, compliance_score=$8, documentation_score=$9,
-        overall_score=$10, risk_rating=$11, remarks=$12, evaluated_by=$13,
-        updated_at=NOW()
-      RETURNING *
-    `, [vendor_id, period_year, period_quarter,
-        quality_score, delivery_score, cost_score,
-        support_score, compliance_score, documentation_score,
-        overall, risk, remarks, actorId, companyId]);
+    // 10 Dec 26: one writer, one weighted formula (vendorScorecard.service.js) —
+    // shared with Vendor 360, which used to overwrite this row with its own maths.
+    const b = req.body || {};
+    const sc = await saveVendorScorecard({
+      companyId: cid(req), vendorId: b.vendor_id, year: b.period_year, quarter: b.period_quarter,
+      scores: b, remarks: b.remarks, userId: uid(req),
+    });
     res.status(201).json(sc);
-  } catch (err) { res.status(500).json({ error: err.message }); }
+  } catch (err) { res.status(err.status || 500).json({ error: err.message }); }
 });
 
 // ── Top vendors by score (for CEO dashboard) ──────────────────────────────────

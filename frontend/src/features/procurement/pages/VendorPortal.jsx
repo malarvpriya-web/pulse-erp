@@ -3,6 +3,11 @@ import api from '@/services/api/client';
 import { useToast } from '@/context/ToastContext';
 import { Plus, X, Search, CheckCircle, Clock, AlertCircle, Building2, FileCheck, ChevronRight } from 'lucide-react';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import AddVendorDialog from '../components/AddVendorDialog';
+
+// 14 Dec 26: 'Register Vendor' and Master's 'Add Vendor' were two ways in; the
+// Master one skipped approval. Both now open AddVendorDialog, which sends the
+// vendor through SCM → Quality → Finance → Management.
 
 const STAGES = ['Submitted','Pending SCM Review','Pending Quality Review','Pending Finance Review','Pending Management Review','Approved','Rejected'];
 
@@ -24,30 +29,14 @@ const APPROVAL_FLOW = [
   { key:'management', label:'Management Approval', col:'mgmt_approved_at' },
 ];
 
-const EMPTY_REG = {
-  vendor_name:'', vendor_type:'Manufacturer', products_services:'',
-  gstin:'', pan:'', msme_status:false, udyam_number:'',
-  bank_name:'', account_number:'', ifsc:'',
-  address:'', city:'', state:'', pincode:'',
-  contact_person:'', email:'', phone:'', website:'',
-  iso_certificates:'', quality_docs_link:'', nda_signed:false,
-  technical_capability:'', annual_turnover:'', num_employees:'', year_established:'',
-};
-
-const VENDOR_TYPES = ['Manufacturer','Distributor','Service Provider','Contractor','Consultant','Trading'];
-
-export default function VendorPortal({ setPage }) {
+export default function VendorPortal({ setPage, onOpenApproval }) {
   const toast = useToast();
   const [registrations, setRegistrations] = useState([]);
   const [loading, setLoading] = useState(true);
   const [showRegForm, setShowRegForm] = useState(false);
-  const [form, setForm] = useState(EMPTY_REG);
-  const [saving, setSaving] = useState(false);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('All');
   const [selected, setSelected] = useState(null);
-  const [reviewing, setReviewing] = useState(false);
-  const [reviewData, setReviewData] = useState({ stage:'', status:'Approved', remarks:'' });
 
   const load = () => {
     setLoading(true);
@@ -57,33 +46,6 @@ export default function VendorPortal({ setPage }) {
       .finally(() => setLoading(false));
   };
   useEffect(() => { load(); }, []);
-
-  const fld = (key, val) => setForm(p => ({ ...p, [key]: val }));
-
-  const handleRegister = async () => {
-    if (!form.vendor_name || !form.email) { toast.error('Vendor Name and Email are required'); return; }
-    setSaving(true);
-    try {
-      await api.post('/vendor-portal/registrations', { ...form, annual_turnover: Number(form.annual_turnover)||null, num_employees: Number(form.num_employees)||null, year_established: Number(form.year_established)||null });
-      setShowRegForm(false); setForm(EMPTY_REG); load();
-      toast.success('Registration submitted! Awaiting SCM review.');
-    } catch (err) { toast.error(err.response?.data?.error || 'Submit failed'); }
-    finally { setSaving(false); }
-  };
-
-  const handleReview = async () => {
-    if (!reviewData.stage) { toast.error('Select approval stage'); return; }
-    setSaving(true);
-    try {
-      await api.put(`/vendor-portal/registrations/${selected.id}/review`, reviewData);
-      toast.success('Review submitted');
-      setReviewing(false);
-      load();
-      const { data } = await api.get(`/vendor-portal/registrations/${selected.id}`);
-      setSelected(data);
-    } catch (err) { toast.error(err.response?.data?.error || 'Review failed'); }
-    finally { setSaving(false); }
-  };
 
   const filtered = registrations.filter(r => {
     const matchStatus = statusFilter === 'All' || r.status === statusFilter || (statusFilter === 'Pending' && r.status?.includes('Pending'));
@@ -99,22 +61,16 @@ export default function VendorPortal({ setPage }) {
     rejected: registrations.filter(r => r.status === 'Rejected').length,
   };
 
-  const inputStyle = { width:'100%', padding:'9px 12px', border:'1px solid #e5e7eb', borderRadius:8, fontSize:13, outline:'none', boxSizing:'border-box' };
-  const labelStyle = { display:'block', fontSize:12, fontWeight:600, color:'#374151', marginBottom:5 };
-
   return (
     <PageShell dock={
       <PageHero
         icon={Building2}
         eyebrow="Procurement"
-        title="Vendor Registration Portal"
-        subtitle="Manage vendor onboarding, approval workflow, and master creation"
+        title="Vendor Registrations"
+        subtitle="Every new vendor is added here and tracked through SCM → Quality → Finance → Management approval"
         actions={<>
-          <button className="plh-cta plh-cta--ghost" onClick={() => setPage?.('VendorScorecard')}>
-            Scorecards
-          </button>
           <button className="plh-cta" onClick={() => setShowRegForm(true)}>
-            <Plus size={15}/> Register Vendor
+            <Plus size={15}/> Add Vendor
           </button>
         </>}
       />
@@ -193,7 +149,7 @@ export default function VendorPortal({ setPage }) {
                       <span style={{ background:sc.bg, color:sc.color, padding:'3px 10px', borderRadius:20, fontSize:11, fontWeight:600 }}>{r.status}</span>
                     </td>
                     <td style={{ padding:'10px 16px' }}>
-                      <button onClick={() => { setSelected(r); setReviewing(false); }}
+                      <button onClick={() => { setSelected(r); }}
                         style={{ background:'#f5f3ff', color:'#6B3FDB', border:'none', borderRadius:6, padding:'4px 12px', cursor:'pointer', fontSize:12, fontWeight:600 }}>
                         View
                       </button>
@@ -209,11 +165,11 @@ export default function VendorPortal({ setPage }) {
       {/* Detail / Review Modal */}
       {selected && (
         <div style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.5)', zIndex:1000, display:'flex', alignItems:'center', justifyContent:'center' }}
-             onClick={e => { if (e.target === e.currentTarget) { setSelected(null); setReviewing(false); }}}>
+             onClick={e => { if (e.target === e.currentTarget) setSelected(null)}}>
           <div style={{ background:'#fff', borderRadius:16, padding:32, width:680, maxHeight:'92vh', overflowY:'auto', boxShadow:'0 20px 60px rgba(0,0,0,.2)' }}>
             <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:20 }}>
               <h2 style={{ fontSize:18, fontWeight:700, color:'#1f2937', margin:0 }}>{selected.vendor_name}</h2>
-              <button onClick={() => { setSelected(null); setReviewing(false); }} style={{ background:'none', border:'none', cursor:'pointer', color:'#9ca3af' }}><X size={20}/></button>
+              <button onClick={() => setSelected(null)} style={{ background:'none', border:'none', cursor:'pointer', color:'#9ca3af' }}><X size={20}/></button>
             </div>
 
             {/* Approval workflow progress */}
@@ -286,143 +242,24 @@ export default function VendorPortal({ setPage }) {
               </div>
             )}
 
-            {/* Review section */}
-            {!reviewing ? (
-              <button onClick={() => { setReviewing(true); setReviewData({ stage:'scm', status:'Approved', remarks:'' }); }}
-                style={{ width:'100%', padding:'10px', background:'#6B3FDB', color:'#fff', border:'none', borderRadius:8, cursor:'pointer', fontSize:13, fontWeight:600 }}>
-                Submit Review / Approval
+            {/* 10 Dec 26: decisions are taken in the approval queue only — the
+                old one-click review here skipped the 4-stage approval and the
+                API now refuses it (410 USE_VENDOR_APPROVAL). */}
+            {!['Approved', 'Rejected'].includes(selected.status) && (
+              <button onClick={() => { const r = selected; setSelected(null); onOpenApproval ? onOpenApproval(r) : setPage?.('VendorCenter'); }}
+                className="pulse-btn-primary" style={{ width:'100%', padding:'10px' }}>
+                Review in approval queue →
               </button>
-            ) : (
-              <div style={{ border:'1px solid #e9e4ff', borderRadius:10, padding:16 }}>
-                <div style={{ fontSize:13, fontWeight:700, color:'#1f2937', marginBottom:12 }}>Submit Review</div>
-                <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:12, marginBottom:12 }}>
-                  <div>
-                    <label style={labelStyle}>Review Stage</label>
-                    <select value={reviewData.stage} onChange={e => setReviewData(p => ({...p, stage:e.target.value}))}
-                      style={inputStyle}>
-                      {APPROVAL_FLOW.map(s => <option key={s.key} value={s.key}>{s.label}</option>)}
-                    </select>
-                  </div>
-                  <div>
-                    <label style={labelStyle}>Decision</label>
-                    <select value={reviewData.status} onChange={e => setReviewData(p => ({...p, status:e.target.value}))}
-                      style={inputStyle}>
-                      <option value="Approved">Approve</option>
-                      <option value="Rejected">Reject</option>
-                    </select>
-                  </div>
-                  <div style={{ gridColumn:'1/-1' }}>
-                    <label style={labelStyle}>Remarks</label>
-                    <textarea value={reviewData.remarks} onChange={e => setReviewData(p => ({...p, remarks:e.target.value}))} rows={3}
-                      placeholder="Review remarks..."
-                      style={{ ...inputStyle, resize:'vertical' }}/>
-                  </div>
-                </div>
-                <div style={{ display:'flex', gap:10 }}>
-                  <button onClick={() => setReviewing(false)}
-                    style={{ flex:1, padding:'9px', border:'1px solid #e5e7eb', borderRadius:8, background:'#fff', cursor:'pointer', fontSize:13 }}>Cancel</button>
-                  <button onClick={handleReview} disabled={saving}
-                    style={{ flex:2, padding:'9px', background: reviewData.status==='Rejected' ? '#ef4444' : '#10b981', color:'#fff', border:'none', borderRadius:8, cursor:'pointer', fontSize:13, fontWeight:600 }}>
-                    {saving ? 'Submitting...' : reviewData.status === 'Rejected' ? 'Reject' : 'Approve'}
-                  </button>
-                </div>
-              </div>
             )}
           </div>
         </div>
       )}
 
-      {/* Register Vendor Modal */}
       {showRegForm && (
-        <div style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.5)', zIndex:1000, display:'flex', alignItems:'center', justifyContent:'center' }}>
-          <div style={{ background:'#fff', borderRadius:16, padding:32, width:720, maxHeight:'93vh', overflowY:'auto', boxShadow:'0 20px 60px rgba(0,0,0,.2)' }}>
-            <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:24 }}>
-              <h2 style={{ fontSize:18, fontWeight:700, color:'#1f2937', margin:0 }}>New Vendor Registration</h2>
-              <button onClick={() => { setShowRegForm(false); setForm(EMPTY_REG); }} style={{ background:'none', border:'none', cursor:'pointer', color:'#9ca3af' }}><X size={20}/></button>
-            </div>
-
-            {[
-              { title:'Basic Info', fields:[
-                ['Vendor Name *', 'vendor_name', 'text', 'Company / trade name'],
-                ['Vendor Type', 'vendor_type', 'select', VENDOR_TYPES],
-                ['Products / Services', 'products_services', 'textarea', 'Products or services offered'],
-              ]},
-              { title:'GST & Compliance', fields:[
-                ['GSTIN', 'gstin', 'text', '27AABCU9603R1ZX'],
-                ['PAN', 'pan', 'text', 'AABCU9603R'],
-                ['MSME Registered', 'msme_status', 'checkbox'],
-                ['Udyam Number', 'udyam_number', 'text', 'UDYAM-XX-00-0000000'],
-        ]},
-              { title:'Bank Details', fields:[
-                ['Bank Name', 'bank_name', 'text', 'Bank name'],
-                ['Account Number', 'account_number', 'text', 'Account number'],
-                ['IFSC Code', 'ifsc', 'text', 'SBIN0001234'],
-              ]},
-              { title:'Contact Details', fields:[
-                ['Contact Person', 'contact_person', 'text', 'Name'],
-                ['Email *', 'email', 'email', 'email@company.com'],
-                ['Phone', 'phone', 'text', '+91 98765 43210'],
-                ['Website', 'website', 'text', 'https://company.com'],
-                ['Address', 'address', 'textarea', 'Full address'],
-                ['City', 'city', 'text', 'City'],
-                ['State', 'state', 'text', 'State'],
-                ['Pincode', 'pincode', 'text', '560001'],
-              ]},
-              { title:'Capability & Documents', fields:[
-                ['ISO Certificates', 'iso_certificates', 'text', 'ISO 9001:2015, ...'],
-                ['Quality Docs (Drive Link)', 'quality_docs_link', 'text', 'https://drive.google.com/...'],
-                ['NDA Signed', 'nda_signed', 'checkbox'],
-                ['Technical Capability', 'technical_capability', 'textarea', 'Describe technical capability...'],
-                ['Annual Turnover (₹)', 'annual_turnover', 'number', '0'],
-                ['Number of Employees', 'num_employees', 'number', '0'],
-                ['Year Established', 'year_established', 'number', '2000'],
-              ]},
-            ].map(section => (
-              <div key={section.title} style={{ marginBottom:24 }}>
-                <div style={{ fontSize:12, fontWeight:700, color:'#6B3FDB', textTransform:'uppercase', letterSpacing:'0.5px', marginBottom:12 }}>{section.title}</div>
-                <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:14 }}>
-                  {section.fields.map(([lbl, key, type, ph]) => (
-                    <div key={key} style={{ gridColumn: type==='textarea' || (type==='text' && lbl.includes('Address')) ? '1/-1' : 'auto' }}>
-                      {type === 'checkbox' ? (
-                        <label style={{ display:'flex', alignItems:'center', gap:8, fontSize:13, color:'#374151', cursor:'pointer', paddingTop:20 }}>
-                          <input type="checkbox" checked={!!form[key]} onChange={e => fld(key, e.target.checked)} style={{ accentColor:'#6B3FDB', width:14, height:14 }}/>
-                          {lbl}
-                        </label>
-                      ) : type === 'select' ? (
-                        <>
-                          <label style={labelStyle}>{lbl}</label>
-                          <select value={form[key]} onChange={e => fld(key, e.target.value)} style={inputStyle}>
-                            {ph.map(o => <option key={o}>{o}</option>)}
-                          </select>
-                        </>
-                      ) : type === 'textarea' ? (
-                        <>
-                          <label style={labelStyle}>{lbl}</label>
-                          <textarea value={form[key]} onChange={e => fld(key, e.target.value)} rows={3} placeholder={ph}
-                            style={{ ...inputStyle, resize:'vertical' }}/>
-                        </>
-                      ) : (
-                        <>
-                          <label style={labelStyle}>{lbl}</label>
-                          <input type={type} value={form[key]} onChange={e => fld(key, e.target.value)} placeholder={ph} style={inputStyle}/>
-                        </>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            ))}
-
-            <div style={{ display:'flex', gap:12, justifyContent:'flex-end' }}>
-              <button onClick={() => { setShowRegForm(false); setForm(EMPTY_REG); }}
-                style={{ padding:'9px 20px', border:'1px solid #e5e7eb', borderRadius:8, background:'#fff', cursor:'pointer', fontSize:13, color:'#374151' }}>Cancel</button>
-              <button onClick={handleRegister} disabled={saving}
-                style={{ padding:'9px 20px', background:'#6B3FDB', color:'#fff', border:'none', borderRadius:8, cursor:'pointer', fontSize:13, fontWeight:600, opacity:saving?0.6:1 }}>
-                {saving ? 'Submitting...' : 'Submit Registration'}
-              </button>
-            </div>
-          </div>
-        </div>
+        <AddVendorDialog
+          onClose={() => setShowRegForm(false)}
+          onSubmitted={() => { setShowRegForm(false); load(); toast.success('Sent for approval — SCM review is next.'); }}
+        />
       )}
     </PageShell>
   );

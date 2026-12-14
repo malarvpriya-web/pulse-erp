@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { Search, Plus, RefreshCw, X, ShoppingCart, FileText, CheckCircle, Send, Package, XCircle, Truck, AlertTriangle, Download } from 'lucide-react';
+import { Plus, RefreshCw, X, ShoppingCart, FileText, CheckCircle, Send, Package, XCircle, Truck, AlertTriangle, Download, Printer, Mail, History, PenLine } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import api from '@/services/api/client';
 import { Stat } from '@/components/pulse-ui';
@@ -9,6 +9,7 @@ import './PurchaseOrders.css';
 import { PageHero, PageShell } from '@/components/pulse-ui';
 import LinkedSignatures from '@/features/documents/components/LinkedSignatures';
 import BudgetCheckNotice from '@/features/finance/components/BudgetCheckNotice';
+import ListFilters, { useListFilters } from '../components/ListFilters';
 
 const fmtFull = n =>
   `₹${parseFloat(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -52,7 +53,10 @@ const itemLabel = it =>
   [it?.item_code, it?.item_name || it?.name].filter(Boolean).join(' — ')
   || `Item #${it?.id ?? '?'}`;
 
-const emptyLine = () => ({ item_id: '', item_name: '', quantity: 1, unit_price: '', gst_rate: 18, taxable_amount: 0, gst_amount: 0, amount: 0 });
+const emptyLine = () => ({ item_id: '', item_name: '', quantity: 1, unit_price: '', gst_rate: 18, rate_contract_id: '', taxable_amount: 0, gst_amount: 0, amount: 0 });
+const AMENDABLE = new Set(['approved', 'sent', 'partial']);
+const MAILABLE = new Set(['approved', 'sent', 'partial', 'received']);
+const STATUS_LABEL = s => (s ? s.charAt(0).toUpperCase() + s.slice(1).replace(/_/g, ' ') : '—');
 const emptyForm = () => ({
   supplier_id: '', supplier_name: '', order_date: new Date().toISOString().slice(0, 10),
   expected_date: '', notes: '', lines: [emptyLine()],
@@ -69,8 +73,7 @@ export default function PurchaseOrders() {
   const [invItems,  setInvItems]  = useState([]);
   const [loading,   setLoading]   = useState(false);
   // ?q= pre-fills the search (Budget Management links an open PO here, 1 Dec 26).
-  const [search,    setSearch]    = useState(() => { try { return new URLSearchParams(window.location.search).get('q') || ''; } catch { return ''; } });
-  const [fStatus,   setFStatus]   = useState('');
+  const [search]                 = useState(() => { try { return new URLSearchParams(window.location.search).get('q') || ''; } catch { return ''; } });
   const [drawer,   setDrawer]    = useState(null);   // null | 'create' | po-obj
   const [detail,    setDetail]    = useState(null);
   const [form,      setForm]      = useState(emptyForm());
@@ -79,6 +82,11 @@ export default function PurchaseOrders() {
   const [editingId, setEditingId] = useState(null);   // set while the form edits a draft
   const [stats,     setStats]     = useState(null);
   const [busyId,    setBusyId]    = useState(null);
+  const [contracts, setContracts] = useState({});      // item_id → active rate contract for the chosen supplier
+  const [preview,   setPreview]   = useState(null);    // { url, title, filename }
+  const [revisions, setRevisions] = useState(null);
+  const [amend,     setAmend]     = useState(null);    // amend form
+  const previewFrame = useRef(null);
   const navigate = useNavigate();
 
   const isMounted = useRef(true);
@@ -87,6 +95,24 @@ export default function PurchaseOrders() {
     return () => { isMounted.current = false; };
   }, []);
 
+  // ?new=1&vendor=<id> opens a new PO with that supplier picked (Vendor 360 →
+  // "Create PO", 14 Dec 26). Waits for the supplier list so the name fills in;
+  // runs once, then strips the params so a reload does not reopen the form.
+  const prefillDone = useRef(false);
+  useEffect(() => {
+    if (prefillDone.current || readOnly || !suppliers.length) return;
+    const sp = new URLSearchParams(window.location.search);
+    if (sp.get('new') !== '1') return;
+    prefillDone.current = true;
+    const sup = suppliers.find(s => String(s.id) === String(sp.get('vendor') || ''));
+    setForm({ ...emptyForm(), ...(sup ? { supplier_id: String(sup.id), supplier_name: sup.name || '' } : {}) });
+    setEditingId(null);
+    setDrawer('create');
+    ['new', 'vendor'].forEach(k => sp.delete(k));
+    const qs = sp.toString();
+    window.history.replaceState(window.history.state, '', window.location.pathname + (qs ? `?${qs}` : ''));
+  }, [suppliers, readOnly]);
+
   const showToast = (msg, type = 'success') => {
     setToast({ msg, type });
     setTimeout(() => setToast(null), 3000);
@@ -94,14 +120,11 @@ export default function PurchaseOrders() {
 
   const load = useCallback(async () => {
     setLoading(true);
-    const params = {};
-    if (fStatus) params.status = fStatus;
-    if (search)  params.search = search;
     api.get('/procurement/purchase-orders/stats')
       .then(r => { if (isMounted.current) setStats(r.data || null); })
       .catch(() => {});
     const [posRes, suppRes, itemsRes, chargeRes] = await Promise.allSettled([
-      api.get('/procurement/purchase-orders', { params }),
+      api.get('/procurement/purchase-orders'),
       api.get('/procurement/vendors'),
       api.get('/inventory/items'),
       api.get('/procurement/charge-targets'),
@@ -125,7 +148,7 @@ export default function PurchaseOrders() {
     });
 
     setLoading(false);
-  }, [fStatus, search]);
+  }, []);
 
   useEffect(() => { load(); }, [load]);
 
@@ -136,6 +159,85 @@ export default function PurchaseOrders() {
       setDetail(r.data.order || r.data);
     } catch { if (!isMounted.current) return; setDetail(po); }
     setDrawer('detail');
+    setRevisions(null);
+    api.get(`/procurement/purchase-orders/${po.id}/revisions`)
+      .then(r => { if (isMounted.current) setRevisions(r.data || null); })
+      .catch(() => { if (isMounted.current) setRevisions(null); });
+  };
+
+  // ── Print / preview / download / e-mail ────────────────────────────────
+  const fetchPdf = async (path) => {
+    const r = await api.get(path, { responseType: 'blob' });
+    return URL.createObjectURL(new Blob([r.data], { type: 'application/pdf' }));
+  };
+  const openPreview = async (po, rev) => {
+    try {
+      const path = rev ? `/procurement/purchase-orders/${po.id}/revisions/${rev}/pdf` : `/procurement/purchase-orders/${po.id}/pdf`;
+      const url = await fetchPdf(path);
+      if (!isMounted.current) return;
+      setPreview({ url, title: rev ? `${po.po_number} — before revision ${rev}` : po.po_number, filename: `${po.po_number}${rev ? `-before-rev${rev}` : ''}.pdf` });
+    } catch (e) { showToast(e.response?.status === 404 ? 'Order not found' : 'Could not build the PDF', 'error'); }
+  };
+  const closePreview = () => { if (preview?.url) URL.revokeObjectURL(preview.url); setPreview(null); };
+  const printPreview = () => { try { previewFrame.current?.contentWindow?.print(); } catch { window.open(preview.url, '_blank'); } };
+  const downloadPdf = async (po) => {
+    try {
+      const url = await fetchPdf(`/procurement/purchase-orders/${po.id}/pdf`);
+      const a = Object.assign(document.createElement('a'), { href: url, download: `${po.po_number}.pdf` });
+      a.click(); setTimeout(() => URL.revokeObjectURL(url), 2000);
+    } catch { showToast('Could not download the PDF', 'error'); }
+  };
+  const emailVendor = async (po) => {
+    const to = window.prompt(`E-mail ${po.po_number} to the vendor at:`, po.supplier_email || '');
+    if (to === null) return;
+    setBusyId(po.id);
+    try {
+      await api.post(`/procurement/purchase-orders/${po.id}/email`, to.trim() ? { to: to.trim() } : {});
+      showToast(`${po.po_number} e-mailed to ${to.trim() || 'the vendor'}`);
+    } catch (e) { showToast(e.response?.data?.error || 'E-mail failed', 'error'); }
+    finally { if (isMounted.current) setBusyId(null); }
+  };
+
+  // ── Amend an issued order ──────────────────────────────────────────────
+  const openAmend = po => {
+    setAmend({
+      po,
+      reason: '', email_vendor: true,
+      expected_delivery_date: (expectedOf(po) || '').slice(0, 10),
+      terms_conditions: po.terms_conditions || '', notes: po.notes || '',
+      items: (po.items || po.lines || []).map(l => ({
+        id: l.id, item_id: l.item_id ? String(l.item_id) : '', item_label: [l.item_code, l.item_name].filter(Boolean).join(' — '),
+        quantity: parseFloat(l.quantity) || 0, rate: l.rate ?? l.unit_price ?? '', tax_rate: parseFloat(l.tax_rate ?? l.gst_rate ?? 0) || 0,
+        received: parseFloat(l.received_quantity) || 0, rate_contract_id: l.rate_contract_id || '', contract_number: l.contract_number || '',
+      })),
+    });
+  };
+  const setAmendLine = (i, k, v) => setAmend(a => ({ ...a, items: a.items.map((l, j) => (j === i ? { ...l, [k]: v } : l)) }));
+  const amendTotal = amend ? amend.items.reduce((t, l) => {
+    const base = (parseFloat(l.quantity) || 0) * (parseFloat(l.rate) || 0);
+    return t + base + base * (parseFloat(l.tax_rate) || 0) / 100;
+  }, 0) : 0;
+  const saveAmend = async () => {
+    if ((amend.reason || '').trim().length < 5) return showToast('Say why the order is being amended (at least 5 characters)', 'error');
+    if (amend.items.some(l => !l.item_id)) return showToast('Pick an item on every line', 'error');
+    const short = amend.items.find(l => l.id && (parseFloat(l.quantity) || 0) < l.received);
+    if (short) return showToast(`${short.item_label || 'A line'}: ${short.received} already received — the quantity cannot go below that`, 'error');
+    setSubmitting(true);
+    try {
+      const { data } = await api.post(`/procurement/purchase-orders/${amend.po.id}/amend`, {
+        reason: amend.reason.trim(), email_vendor: amend.email_vendor,
+        expected_delivery_date: amend.expected_delivery_date || null,
+        terms_conditions: amend.terms_conditions, notes: amend.notes,
+        items: amend.items.map(l => ({ id: l.id, item_id: Number(l.item_id), quantity: Number(l.quantity), rate: Number(l.rate), tax_rate: Number(l.tax_rate), rate_contract_id: l.rate_contract_id || null })),
+      });
+      if (!isMounted.current) return;
+      showToast(`${amend.po.po_number} amended — revision ${data.revision_no}${data.emailed ? ', vendor e-mailed' : ''}`);
+      const po = amend.po;
+      setAmend(null);
+      load();
+      openDetail(po);
+    } catch (e) { showToast(e.response?.data?.error || 'Amendment failed', 'error'); }
+    finally { if (isMounted.current) setSubmitting(false); }
   };
 
   const updateLine = (idx, field, value) => {
@@ -144,6 +246,25 @@ export default function PurchaseOrders() {
       return { ...f, lines };
     });
   };
+
+  // Active rate contracts for this supplier — offered on each line; a line that
+  // uses one is priced from it (the server enforces the rate and the cap).
+  const lineItemKey = form.lines.map(l => l.item_id).filter(Boolean).join(',');
+  useEffect(() => {
+    if (drawer !== 'create' || !form.supplier_id || !lineItemKey) { setContracts({}); return; }
+    api.get('/procurement/rate-contracts/lookup', { params: { vendor_id: form.supplier_id, item_ids: lineItemKey } })
+      .then(r => {
+        if (!isMounted.current) return;
+        const map = {};
+        (Array.isArray(r.data) ? r.data : []).forEach(c => { if (!map[c.item_id]) map[c.item_id] = c; });
+        setContracts(map);
+      })
+      .catch(() => { if (isMounted.current) setContracts({}); });
+  }, [drawer, form.supplier_id, lineItemKey]);
+  const applyContract = (idx, c) => setForm(f => ({
+    ...f, lines: f.lines.map((l, i) => (i === idx ? calcLine({ ...l, unit_price: c.rate, gst_rate: Number(c.tax_rate ?? l.gst_rate), rate_contract_id: c.id }) : l)),
+  }));
+  const dropContract = idx => updateLine(idx, 'rate_contract_id', '');
 
   const addLine = () => setForm(f => ({ ...f, lines: [...f.lines, emptyLine()] }));
   const removeLine = idx => setForm(f => ({ ...f, lines: f.lines.filter((_, i) => i !== idx) }));
@@ -229,6 +350,7 @@ export default function PurchaseOrders() {
         item_id: l.item_id ? String(l.item_id) : '', item_name: l.item_name || '',
         quantity: parseFloat(l.quantity) || 1, unit_price: l.rate ?? l.unit_price ?? '',
         gst_rate: parseFloat(l.tax_rate ?? l.gst_rate ?? 18) || 0,
+        rate_contract_id: l.rate_contract_id || '',
       })),
     });
     setEditingId(po.id);
@@ -260,7 +382,7 @@ export default function PurchaseOrders() {
 
   const exportCSV = async () => {
     try {
-      const r = await api.get('/procurement/purchase-orders/export', { params: fStatus ? { status: fStatus } : {}, responseType: 'blob' });
+      const r = await api.get('/procurement/purchase-orders/export', { params: f.sel.status ? { status: f.sel.status } : {}, responseType: 'blob' });
       const url = URL.createObjectURL(new Blob([r.data], { type: 'text/csv' }));
       const a = Object.assign(document.createElement('a'), { href: url, download: `purchase-orders-${new Date().toISOString().slice(0, 10)}.csv` });
       a.click();
@@ -279,6 +401,7 @@ export default function PurchaseOrders() {
         {s === 'draft' && <button className={cls} disabled={busyId === po.id} onClick={() => runAction(po, 'approve', 'approved')}>Approve</button>}
         {s === 'approved' && <button className={cls} disabled={busyId === po.id} onClick={() => runAction(po, 'send', 'sent to supplier')}>Send to Supplier</button>}
         {RECEIVABLE.has(s) && <button className={ghost} onClick={handleReceive}>Receive (GRN)</button>}
+        {AMENDABLE.has(s) && big && <button className={ghost} onClick={() => openAmend(po)}><PenLine size={13} /> Amend</button>}
         {(s === 'draft' || s === 'approved' || s === 'sent') && big && (
           <button className={ghost} disabled={busyId === po.id} onClick={() => runAction(po, 'cancel', 'cancelled')}>Cancel PO</button>
         )}
@@ -286,11 +409,21 @@ export default function PurchaseOrders() {
     );
   };
 
-  const displayed = pos.filter(p => {
-    const q = search.toLowerCase();
-    return (!q || p.po_number?.toLowerCase().includes(q) || p.supplier_name?.toLowerCase().includes(q))
-        && (!fStatus || p.status?.toLowerCase() === fStatus.toLowerCase());
+  const f = useListFilters(pos, {
+    search: p => [p.po_number, p.supplier_name, p.notes],
+    selects: [
+      { key: 'status', label: 'Status', plural: 'statuses', get: p => (p.status || '').toLowerCase(), labelOf: STATUS_LABEL,
+        options: STATUS_FILTERS.map(v => ({ value: v, label: STATUS_LABEL(v) })) },
+      { key: 'supplier', label: 'Supplier', get: p => p.supplier_name || '' },
+      { key: 'amended', label: 'Amended', plural: 'orders', get: p => (Number(p.revision_no) > 0 ? 'yes' : 'no'),
+        options: [{ value: 'yes', label: 'Amended only' }, { value: 'no', label: 'Never amended' }] },
+    ],
+    date: p => p.order_date,
   });
+  // ?q= from Budget Management pre-fills the search once.
+  useEffect(() => { if (search) f.setQ(search); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  const displayed = f.rows;
+  const setFStatus = v => f.setSel('status', v);
 
   return (
     <PageShell dock={
@@ -328,22 +461,7 @@ export default function PurchaseOrders() {
         </div>
       )}
 
-      {/* filters */}
-      <div className="po-filters">
-        <div className="po-search">
-          <Search size={14} />
-          <input placeholder="Search PO number or supplier…" value={search} onChange={e => setSearch(e.target.value)} />
-        </div>
-        <select className="po-select" value={fStatus} onChange={e => setFStatus(e.target.value)}>
-          <option value="">All Status</option>
-          {STATUS_FILTERS.map(s => <option key={s} value={s}>{s.charAt(0).toUpperCase() + s.slice(1)}</option>)}
-        </select>
-        {(search || fStatus) && (
-          <button className="po-clear-btn" onClick={() => { setSearch(''); setFStatus(''); }}>
-            <X size={12} /> Clear
-          </button>
-        )}
-      </div>
+      <ListFilters f={f} placeholder="Search PO number, supplier, notes…" />
 
       {/* table */}
       {loading ? (
@@ -367,7 +485,7 @@ export default function PurchaseOrders() {
                 const c = sc(po.status);
                 return (
                   <tr key={po.id} className="po-row" onClick={() => openDetail(po)}>
-                    <td className="po-mono">{po.po_number}</td>
+                    <td className="po-mono">{po.po_number}{Number(po.revision_no) > 0 && <span title={`Amended — revision ${po.revision_no}`} style={{ marginLeft: 6, fontSize: 10, fontWeight: 700, color: '#5b21b6', background: '#ede9fe', borderRadius: 8, padding: '1px 6px' }}>Rev {po.revision_no}</span>}</td>
                     <td className="po-supplier">{po.supplier_name || <span style={{ color: '#b45309' }}>No supplier</span>}</td>
                     <td>{fmtD(po.order_date)}</td>
                     <td>{fmtD(expectedOf(po))}</td>
@@ -476,9 +594,23 @@ export default function PurchaseOrders() {
                           </select>
                         </td>
                         <td><input type="number" min="1" value={line.quantity} onChange={e => updateLine(idx, 'quantity', e.target.value)} className="po-line-input" style={{ width: 60 }} /></td>
-                        <td><input type="number" min="0" step="0.01" value={line.unit_price} onChange={e => updateLine(idx, 'unit_price', e.target.value)} className="po-line-input" style={{ width: 80 }} /></td>
                         <td>
-                          <select value={line.gst_rate} onChange={e => updateLine(idx, 'gst_rate', e.target.value)} className="po-line-select">
+                          <input type="number" min="0" step="0.01" value={line.unit_price} disabled={!!line.rate_contract_id}
+                            title={line.rate_contract_id ? 'Priced from the rate contract' : undefined}
+                            onChange={e => updateLine(idx, 'unit_price', e.target.value)} className="po-line-input" style={{ width: 80 }} />
+                          {line.rate_contract_id ? (
+                            <div style={{ fontSize: 10, color: '#15803d', marginTop: 2 }}>
+                              {contracts[line.item_id]?.contract_number || 'Rate contract'} · <button type="button" onClick={() => dropContract(idx)} style={{ border: 'none', background: 'none', color: '#6b7280', cursor: 'pointer', padding: 0, fontSize: 10, textDecoration: 'underline' }}>don't use</button>
+                            </div>
+                          ) : contracts[line.item_id] ? (
+                            <button type="button" onClick={() => applyContract(idx, contracts[line.item_id])}
+                              style={{ display: 'block', marginTop: 2, border: 'none', background: 'none', color: 'var(--color-primary, #6B3FDB)', cursor: 'pointer', padding: 0, fontSize: 10, fontWeight: 600 }}>
+                              Use {contracts[line.item_id].contract_number} @ {fmtFull(contracts[line.item_id].rate)}
+                            </button>
+                          ) : null}
+                        </td>
+                        <td>
+                          <select value={line.gst_rate} disabled={!!line.rate_contract_id} onChange={e => updateLine(idx, 'gst_rate', e.target.value)} className="po-line-select">
                             {[0,5,12,18,28].map(r => <option key={r}>{r}</option>)}
                           </select>
                         </td>
@@ -598,6 +730,14 @@ export default function PurchaseOrders() {
                 <span className="po-badge" style={{ background: sc(detail.status).bg, color: sc(detail.status).color }}>{detail.status}</span>
                 <span className="po-meta-item">Order: {fmtD(detail.order_date)}</span>
                 <span className="po-meta-item">Expected: {fmtD(expectedOf(detail))}</span>
+                {Number(detail.revision_no) > 0 && <span className="po-meta-item">Revision {detail.revision_no}{detail.last_amended_at ? ` · ${fmtD(detail.last_amended_at)}` : ''}</span>}
+              </div>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button className="po-btn-outline" onClick={() => openPreview(detail)}><FileText size={13} /> Preview / Print</button>
+                <button className="po-btn-outline" onClick={() => downloadPdf(detail)}><Download size={13} /> Download PDF</button>
+                {MAILABLE.has((detail.status || '').toLowerCase()) && !readOnly && (
+                  <button className="po-btn-outline" disabled={busyId === detail.id} onClick={() => emailVendor(detail)}><Mail size={13} /> E-mail vendor</button>
+                )}
               </div>
               {detail.notes && <p className="po-detail-notes">{detail.notes}</p>}
 
@@ -610,7 +750,7 @@ export default function PurchaseOrders() {
                     <tbody>
                       {(detail.lines || detail.items || []).map((l, i) => (
                         <tr key={i}>
-                          <td>{[l.item_code, l.item_name || l.name].filter(Boolean).join(' — ') || '—'}</td>
+                          <td>{[l.item_code, l.item_name || l.name].filter(Boolean).join(' — ') || '—'}{l.contract_number && <div style={{ fontSize: 10, color: '#15803d' }}>Rate contract {l.contract_number}</div>}</td>
                           <td>{parseFloat(l.quantity) || 0}{l.received_quantity != null && parseFloat(l.received_quantity) > 0 ? ` (rcvd ${parseFloat(l.received_quantity)})` : ''}</td>
                           <td>{fmtFull(l.rate ?? l.unit_price)}</td>
                           <td>{parseFloat(l.tax_rate ?? l.gst_rate ?? 0)}%</td>
@@ -628,6 +768,30 @@ export default function PurchaseOrders() {
                 </div>
               </div>
 
+              {revisions?.revisions?.length > 0 && (
+                <div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 700, color: '#374151', marginBottom: 6 }}><History size={14} /> Amendment history</div>
+                  {revisions.revisions.map(r => (
+                    <div key={r.revision_no} style={{ border: '1px solid #f0f0f4', borderRadius: 8, padding: '8px 12px', marginBottom: 6, fontSize: 12 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                        <strong>Revision {r.revision_no}</strong>
+                        <span style={{ color: '#6b7280' }}>{fmtD(r.created_at)}{r.amended_by_name ? ` · ${r.amended_by_name}` : ''}</span>
+                      </div>
+                      <div style={{ color: '#374151', margin: '3px 0' }}>{r.reason}</div>
+                      {Array.isArray(r.changes) && r.changes.length > 0 && (
+                        <ul style={{ margin: '2px 0 4px', paddingLeft: 16, color: '#6b7280' }}>
+                          {r.changes.map((c, i) => <li key={i}>{typeof c === 'string' ? c : c.text || JSON.stringify(c)}</li>)}
+                        </ul>
+                      )}
+                      <button type="button" onClick={() => openPreview(detail, r.revision_no)}
+                        style={{ border: 'none', background: 'none', color: 'var(--color-primary, #6B3FDB)', cursor: 'pointer', padding: 0, fontSize: 12, fontWeight: 600 }}>
+                        PDF as it was before this revision{r.previous_total != null ? ` (total ${fmtFull(r.previous_total)})` : ''}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               {/* Vendor signs the PO (owner 26 Nov 26 — documents go for e-sign from their own page). */}
               {!['draft', 'cancelled', 'rejected', 'pending_approval'].includes(detail.status) && (
                 <div style={{ marginTop: 14 }}>
@@ -639,6 +803,112 @@ export default function PurchaseOrders() {
             <div className="po-drawer-ft">
               {actionButtons(detail, true)}
               <button className="po-btn-outline" onClick={() => { setDrawer(null); setDetail(null); }}>Close</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── PDF preview (print from here) ── */}
+      {preview && (
+        <div className="po-overlay" onClick={closePreview}>
+          <div className="po-drawer" style={{ width: 900, height: 'calc(100vh - 48px)' }} onClick={e => e.stopPropagation()}>
+            <div className="po-drawer-hd">
+              <h3>{preview.title}</h3>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button className="po-btn-outline" onClick={printPreview}><Printer size={13} /> Print</button>
+                <a className="po-btn-outline" href={preview.url} download={preview.filename} style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 4 }}><Download size={13} /> Download</a>
+                <button className="po-icon-btn" onClick={closePreview}><X size={16} /></button>
+              </div>
+            </div>
+            <iframe ref={previewFrame} title={preview.title} src={preview.url} style={{ flex: 1, border: 'none', width: '100%', minHeight: 500 }} />
+          </div>
+        </div>
+      )}
+
+      {/* ── Amend an issued order ── */}
+      {amend && (
+        <div className="po-overlay" onClick={() => setAmend(null)}>
+          <div className="po-drawer po-drawer-wide" style={{ width: 820 }} onClick={e => e.stopPropagation()}>
+            <div className="po-drawer-hd">
+              <div>
+                <span className="po-mono">{amend.po.po_number}</span>
+                <h3 style={{ margin: '4px 0 0', fontSize: 16 }}>Amend order — becomes revision {Number(amend.po.revision_no || 0) + 1}</h3>
+              </div>
+              <button className="po-icon-btn" onClick={() => setAmend(null)}><X size={16} /></button>
+            </div>
+            <div className="po-drawer-body">
+              <p style={{ margin: 0, fontSize: 12, color: '#6b7280' }}>
+                The order as it stands now is kept as a snapshot. Lines already received cannot be removed, change item, or go below what was received.
+                A higher total is checked against your approval limit.
+              </p>
+              <div className="po-lines-wrap">
+                <table className="po-lines-table">
+                  <thead><tr><th>Item</th><th>Received</th><th>Qty</th><th>Rate (₹)</th><th>GST %</th><th>Total</th><th></th></tr></thead>
+                  <tbody>
+                    {amend.items.map((l, i) => {
+                      const base = (parseFloat(l.quantity) || 0) * (parseFloat(l.rate) || 0);
+                      const locked = l.received > 0;
+                      return (
+                        <tr key={l.id || `n${i}`}>
+                          <td>
+                            <select value={l.item_id} disabled={locked} onChange={e => setAmendLine(i, 'item_id', e.target.value)}
+                              style={{ width: 170, padding: '4px 6px', border: '1px solid #e5e7eb', borderRadius: 6, fontSize: 12 }}>
+                              <option value="">Select…</option>
+                              {invItems.map(it => <option key={it.id} value={it.id}>{itemLabel(it)}</option>)}
+                            </select>
+                            {l.contract_number && <div style={{ fontSize: 10, color: '#15803d' }}>Rate contract {l.contract_number}</div>}
+                          </td>
+                          <td style={{ color: locked ? '#5b21b6' : '#9ca3af' }}>{l.received || '—'}</td>
+                          <td><input type="number" min={l.received || 0} value={l.quantity} onChange={e => setAmendLine(i, 'quantity', e.target.value)} className="po-line-input" style={{ width: 70 }} /></td>
+                          <td><input type="number" min="0" step="0.01" value={l.rate} disabled={!!l.rate_contract_id} onChange={e => setAmendLine(i, 'rate', e.target.value)} className="po-line-input" style={{ width: 90 }} /></td>
+                          <td>
+                            <select value={l.tax_rate} disabled={!!l.rate_contract_id} onChange={e => setAmendLine(i, 'tax_rate', e.target.value)} className="po-line-select">
+                              {[0, 5, 12, 18, 28].map(r => <option key={r} value={r}>{r}</option>)}
+                            </select>
+                          </td>
+                          <td className="po-line-amt po-line-total">{fmtFull(base + base * (parseFloat(l.tax_rate) || 0) / 100)}</td>
+                          <td>{!locked && amend.items.length > 1 && (
+                            <button className="po-del-line" title="Remove line" onClick={() => setAmend(a => ({ ...a, items: a.items.filter((_, j) => j !== i) }))}><X size={12} /></button>
+                          )}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <div>
+                <button className="po-add-line-btn" onClick={() => setAmend(a => ({ ...a, items: [...a.items, { id: null, item_id: '', item_label: '', quantity: 1, rate: '', tax_rate: 18, received: 0, rate_contract_id: '' }] }))}><Plus size={13} /> Add Line</button>
+              </div>
+              <div className="po-totals">
+                <div className="po-total-row"><span>Current total</span><span>{fmtFull(amend.po.total_amount)}</span></div>
+                <div className="po-total-row po-grand-total"><span>Amended total</span><span>{fmtFull(amendTotal)}</span></div>
+              </div>
+              <div className="po-row2">
+                <div className="po-field">
+                  <label>Expected Delivery</label>
+                  <input type="date" value={amend.expected_delivery_date} onChange={e => setAmend(a => ({ ...a, expected_delivery_date: e.target.value }))} />
+                </div>
+                <div className="po-field">
+                  <label>Notes</label>
+                  <input value={amend.notes} onChange={e => setAmend(a => ({ ...a, notes: e.target.value }))} />
+                </div>
+              </div>
+              <div className="po-field">
+                <label>Terms &amp; conditions</label>
+                <textarea rows={2} value={amend.terms_conditions} onChange={e => setAmend(a => ({ ...a, terms_conditions: e.target.value }))} />
+              </div>
+              <div className="po-field">
+                <label>Reason for the amendment *</label>
+                <input value={amend.reason} placeholder="e.g. Vendor cannot supply 200 before March — quantity cut to 120" onChange={e => setAmend(a => ({ ...a, reason: e.target.value }))} />
+              </div>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+                <input type="checkbox" checked={amend.email_vendor} onChange={e => setAmend(a => ({ ...a, email_vendor: e.target.checked }))} />
+                E-mail the amended order to the vendor
+              </label>
+            </div>
+            <div className="po-drawer-ft">
+              <button className="po-btn-outline" onClick={() => setAmend(null)}>Cancel</button>
+              <button className="po-btn-primary" onClick={saveAmend} disabled={submitting}>{submitting ? 'Saving…' : 'Save amendment'}</button>
             </div>
           </div>
         </div>

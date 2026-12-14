@@ -85,7 +85,7 @@ export const Vendor360Controller = {
       );
       res.status(201).json(entry);
     } catch (err) {
-      res.status(500).json({ error: err.message });
+      res.status(err.status || 500).json({ error: err.message });
     }
   },
 
