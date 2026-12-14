@@ -282,6 +282,7 @@ async function run(client, {
     const fromOpportunity = opp && !so ? {
       project_name: opp.opportunity_name,
       customer_name: opp.customer_name || null,
+      account_id: opp.account_id ?? null,
       budget_amount: opp.expected_value || 0,
       description: `Converted from opportunity ${opp.opportunity_number || opp.id}`,
     } : {};

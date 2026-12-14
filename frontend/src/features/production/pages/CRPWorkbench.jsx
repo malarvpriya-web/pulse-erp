@@ -2,7 +2,8 @@
 //
 // Capacity Requirements Planning workbench. Drives /crp:
 //   run CRP → work-centre × time-bucket load heatmap (available vs required),
-//   drill into overloaded cells, and maintain work-centre capacity attributes.
+//   drill into overloaded cells. Work-centre capacity is edited on the Work
+//   Centres tab (one editor, not two).
 import { useState, useEffect, useCallback } from 'react';
 import { Factory } from 'lucide-react';
 import { useToast } from '@/context/ToastContext';
@@ -38,8 +39,10 @@ function KPI({ label, value, tint = PURPLE }) {
 
 export default function CRPWorkbench() {
   const toast = useToast();
-  const [tab, setTab] = useState('load');
   const [horizon, setHorizon] = useState(84);
+  const [runLimit, setRunLimit] = useState(30);
+  const [wcQ, setWcQ] = useState('');
+  const [overOnly, setOverOnly] = useState(false);
   const [bucketDays, setBucketDays] = useState(7);
   const [incPlanned, setIncPlanned] = useState(true);
   const [running, setRunning] = useState(false);
@@ -48,10 +51,8 @@ export default function CRPWorkbench() {
   const [load, setLoad] = useState([]);
   const [runs, setRuns] = useState([]);
   const [detail, setDetail] = useState(null);       // clicked cell
-  const [wcs, setWcs] = useState([]);
 
-  const loadRuns = useCallback(async () => { try { setRuns((await api.get('/crp/runs')).data || []); } catch { /* */ } }, []);
-  const loadWCs = useCallback(async () => { try { setWcs((await api.get('/crp/work-centre-capacity')).data || []); } catch { /* */ } }, []);
+  const loadRuns = useCallback(async () => { try { setRuns((await api.get('/crp/runs', { params: { limit: runLimit } })).data || []); } catch { /* */ } }, [runLimit]);
 
   const hydrate = useCallback((runObj, loadRows) => {
     setRun(runObj);
@@ -66,13 +67,15 @@ export default function CRPWorkbench() {
     catch { toast.error('Failed to load run'); }
   }, [hydrate, toast]);
 
-  useEffect(() => { loadRuns(); loadWCs(); }, [loadRuns, loadWCs]);
+  useEffect(() => { loadRuns(); }, [loadRuns]);
+  // Open on the latest run instead of an empty page.
+  useEffect(() => { if (!run && runs.length) loadRunDetail(runs[0].id); }, [runs]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const runCRP = async () => {
     setRunning(true);
     try {
       const { data } = await api.post('/crp/run', { horizon_days: Number(horizon), bucket_days: Number(bucketDays), include_planned: incPlanned });
-      hydrate(data.run, data.load || []); setTab('load'); loadRuns();
+      hydrate(data.run, data.load || []); loadRuns();
       toast.success(`CRP done — ${data.summary.overloaded_buckets} overloaded bucket(s), peak ${Number(data.summary.peak_load_pct)}%`);
     } catch (e) { toast.error(e.response?.data?.error || 'CRP run failed'); }
     finally { setRunning(false); }
@@ -86,21 +89,16 @@ export default function CRPWorkbench() {
     seen.get(r.work_centre_id).cells[r.bucket_index] = r;
   });
 
-  const saveWc = async (wc, patch) => {
-    try { const { data } = await api.put(`/crp/work-centre-capacity/${wc.id}`, patch); setWcs(list => list.map(x => x.id === wc.id ? { ...x, ...data } : x)); toast.success(`${wc.name} updated`); }
-    catch (e) { toast.error(e.response?.data?.error || 'Save failed'); }
-  };
-
-  const Tab = ({ id, label }) => (
-    <button onClick={() => setTab(id)} style={{ background: tab === id ? PURPLE : 'transparent', color: tab === id ? '#fff' : INK, border: 'none', borderRadius: 8, padding: '8px 14px', cursor: 'pointer', fontWeight: 700, fontSize: 13 }}>{label}</button>
-  );
+  const shownRows = wcRows.filter(wc =>
+    (!wcQ || String(wc.name || '').toLowerCase().includes(wcQ.trim().toLowerCase())) &&
+    (!overOnly || Object.values(wc.cells).some(c => c.is_overloaded || Number(c.load_pct) > 100)));
 
   return (
     <PageShell dock={
       <PageHero
         icon={Factory}
         eyebrow="Production"
-        title="📊 Capacity Planning (CRP)"
+        title="Capacity Planning (CRP)"
         subtitle="Work-centre load vs available capacity across the planning horizon"
       />
     }>
@@ -135,20 +133,27 @@ export default function CRPWorkbench() {
           <div style={{ ...card, flex: '1 1 160px', minWidth: 140 }}>
             <div style={{ fontSize: 12, color: MUT }}>Run</div>
             <div style={{ fontWeight: 700, color: HEAD, fontSize: 13 }}>{run.run_no}</div>
-            <select value={run.id} onChange={e => loadRunDetail(e.target.value)} style={{ marginTop: 6, width: '100%', padding: '5px 8px', border: '1px solid #e9e4ff', borderRadius: 7, fontSize: 12 }}>
-              {runs.map(r => <option key={r.id} value={r.id}>{r.run_no} · {fmtDate(r.created_at)}</option>)}
+            <select aria-label="Run" value={run.id} onChange={e => loadRunDetail(e.target.value)} style={{ marginTop: 6, width: '100%', padding: '5px 8px', border: '1px solid #e9e4ff', borderRadius: 7, fontSize: 12 }}>
+              {!runs.some(r => String(r.id) === String(run.id)) && <option value={run.id}>{run.run_no}</option>}
+              {runs.map(r => <option key={r.id} value={r.id}>{r.run_no} · {fmtDate(r.created_at)}{Number(r.overloaded_count) ? ` · ${r.overloaded_count} over` : ''}</option>)}
             </select>
+            {runs.length >= runLimit && (
+              <button onClick={() => setRunLimit(l => Math.min(l + 50, 200))} style={{ marginTop: 4, background: 'none', border: 'none', color: PURPLE, fontSize: 11, cursor: 'pointer', padding: 0 }}>Show older runs</button>
+            )}
           </div>
         </div>
       )}
 
-      <div style={{ display: 'flex', gap: 6, marginBottom: 12, flexWrap: 'wrap' }}>
-        <Tab id="load" label="Load Heatmap" />
-        <Tab id="capacity" label="Work-Centre Capacity" />
+      <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap', alignItems: 'center' }}>
+        <input value={wcQ} onChange={e => setWcQ(e.target.value)} placeholder="Filter work centres…" style={{ padding: '6px 10px', border: '1px solid #e9e4ff', borderRadius: 7, fontSize: 13, minWidth: 200 }} />
+        <label style={{ fontSize: 12, color: INK, display: 'flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
+          <input type="checkbox" checked={overOnly} onChange={e => setOverOnly(e.target.checked)} />Overloaded only
+        </label>
+        <span style={{ marginLeft: 'auto', fontSize: 12, color: MUT }}>Capacity figures come from Planning → Work Centres.</span>
       </div>
 
       {/* HEATMAP */}
-      {tab === 'load' && (
+      {(
         <div style={card}>
           {load.length === 0 ? (
             <div style={{ color: MUT, fontSize: 13 }}>No load data. Run CRP to compute capacity load.</div>
@@ -167,7 +172,8 @@ export default function CRPWorkbench() {
                     {buckets.map(b => <th key={b.index} style={{ ...th, textAlign: 'center' }}>{fmtDate(b.start)}</th>)}
                   </tr></thead>
                   <tbody>
-                    {wcRows.map(wc => (
+                    {shownRows.length === 0 && <tr><td style={{ ...td, color: MUT }} colSpan={buckets.length + 1}>No work centre matches the filter.</td></tr>}
+                    {shownRows.map(wc => (
                       <tr key={wc.id}>
                         <td style={{ ...td, fontWeight: 600, position: 'sticky', left: 0, background: '#fff' }}>{wc.name}</td>
                         {buckets.map(b => {
@@ -216,43 +222,7 @@ export default function CRPWorkbench() {
           )}
         </div>
       )}
-
-      {/* CAPACITY EDITOR */}
-      {tab === 'capacity' && (
-        <div style={card}>
-          <p style={{ margin: '0 0 10px', fontSize: 12, color: MUT }}>Available hours per bucket = capacity/day × working days × efficiency × machines.</p>
-          <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-              <thead><tr>{['Work Centre', 'Capacity (h/day)', 'Efficiency %', 'Days/Week', 'Machines', 'Cost/hr', ''].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
-              <tbody>
-                {wcs.map(wc => <WcRow key={wc.id} wc={wc} onSave={saveWc} />)}
-                {wcs.length === 0 && <tr><td style={{ ...td, color: MUT }} colSpan={7}>No work centres.</td></tr>}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
     </PageShell>
   );
 }
 
-function WcRow({ wc, onSave }) {
-  const base = { capacity_hours_per_day: wc.capacity_hours_per_day, efficiency_pct: wc.efficiency_pct, working_days_per_week: wc.working_days_per_week, num_machines: wc.num_machines, cost_per_hour: wc.cost_per_hour };
-  const [f, setF] = useState(base);
-  const inp = { padding: '4px 6px', border: '1px solid #e9e4ff', borderRadius: 6, fontSize: 12, width: 70 };
-  const set = (k) => (e) => setF(s => ({ ...s, [k]: e.target.value }));
-  const dirty = JSON.stringify(f) !== JSON.stringify(base);
-  const td2 = { padding: '8px 10px', fontSize: 13, color: '#374151', borderBottom: '1px solid #f3f0ff' };
-  return (
-    <tr>
-      <td style={{ ...td2, fontWeight: 600 }}>{wc.name}</td>
-      <td style={td2}><input type="number" value={f.capacity_hours_per_day} onChange={set('capacity_hours_per_day')} style={inp} /></td>
-      <td style={td2}><input type="number" value={f.efficiency_pct} onChange={set('efficiency_pct')} style={inp} /></td>
-      <td style={td2}><input type="number" min={1} max={7} value={f.working_days_per_week} onChange={set('working_days_per_week')} style={{ ...inp, width: 54 }} /></td>
-      <td style={td2}><input type="number" min={1} value={f.num_machines} onChange={set('num_machines')} style={{ ...inp, width: 54 }} /></td>
-      <td style={td2}><input type="number" value={f.cost_per_hour} onChange={set('cost_per_hour')} style={inp} /></td>
-      <td style={td2}><button disabled={!dirty} style={{ background: '#ede9fe', color: '#6B3FDB', border: 'none', borderRadius: 8, padding: '6px 12px', cursor: 'pointer', fontWeight: 600, fontSize: 12, opacity: dirty ? 1 : 0.4 }}
-        onClick={() => onSave(wc, { capacity_hours_per_day: Number(f.capacity_hours_per_day), efficiency_pct: Number(f.efficiency_pct), working_days_per_week: Number(f.working_days_per_week), num_machines: Number(f.num_machines), cost_per_hour: Number(f.cost_per_hour) })}>Save</button></td>
-    </tr>
-  );
-}

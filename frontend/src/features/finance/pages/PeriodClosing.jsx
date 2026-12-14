@@ -167,7 +167,10 @@ export default function PeriodClosing({ embedded = false }) {
   const [reopenModal,   setReopenModal]   = useState(null); // { id, label }
   const [toast,         setToast]         = useState(null);
   const [closing,       setClosing]       = useState(false);
-  const [activeTab,     setActiveTab]     = useState('checklist'); // checklist | history | locked
+  const [activeTab,     setActiveTab]     = useState('checklist'); // checklist | history
+  // Periods list filters (History and the old Locked grid were merged, 2 Dec 26).
+  const [histFy,        setHistFy]        = useState('');
+  const [histStatus,    setHistStatus]    = useState('all');
   const [periods,       setPeriods]       = useState([]);
 
   const [summary,       setSummary]       = useState(null);
@@ -243,14 +246,6 @@ export default function PeriodClosing({ embedded = false }) {
     const [s, e] = closingType === 'year' ? fyRange(selectedYear) : monthRange(selectedYear, selectedMonth);
     return periods.find(p => ymd(p.start_date) === s && ymd(p.end_date) === e);
   }, [periods, selectedYear, selectedMonth, closingType]);
-  // The status of a calendar month = the period(s) covering it.
-  const monthStatus = (y, m0) => {
-    const [s, e] = monthRange(y, m0);
-    const covering = periods.filter(p => ymd(p.start_date) <= s && ymd(p.end_date) >= e);
-    if (!covering.length) return { state: 'none' };
-    const closed = covering.find(p => p.status === 'closed');
-    return closed ? { state: 'closed', period: closed } : { state: 'open', period: covering[0] };
-  };
 
   // Summary follows whichever period the month/year selectors resolve to. When
   // no accounting period exists for that month there is nothing to summarise,
@@ -522,11 +517,7 @@ export default function PeriodClosing({ embedded = false }) {
         </button>
         <button className={`pc-tab${activeTab==='history'?' active':''}`}
           onClick={()=>setActiveTab('history')}>
-          <Clock size={14}/> Period History
-        </button>
-        <button className={`pc-tab${activeTab==='locked'?' active':''}`}
-          onClick={()=>setActiveTab('locked')}>
-          <Lock size={14}/> Locked Periods
+          <Lock size={14}/> Periods
         </button>
       </div>
 
@@ -542,7 +533,7 @@ export default function PeriodClosing({ embedded = false }) {
                 <strong>{summary.unreconciledTxns} unreconciled transaction{summary.unreconciledTxns === 1 ? '' : 's'}</strong> found.
                 Please reconcile before closing the period.
               </span>
-              <button className="pc-warning-action" onClick={() => navigate('/BankAccounts')}>
+              <button className="pc-warning-action" onClick={() => navigate('/BankCash?tab=bank')}>
                 View Transactions
               </button>
             </div>
@@ -678,9 +669,25 @@ export default function PeriodClosing({ embedded = false }) {
         </div>
       )}
 
-      {/* ── HISTORY TAB ────────────────────────────────────────── */}
-      {activeTab === 'history' && (
+      {/* ── PERIODS TAB — every period, open or closed; was History + Locked ── */}
+      {activeTab === 'history' && (() => {
+        const fyOf = (p) => { const d = new Date(String(p.start_date).slice(0, 10) + 'T00:00:00'); const y = d.getMonth() >= 3 ? d.getFullYear() : d.getFullYear() - 1; return `${y}-${String((y + 1) % 100).padStart(2, '0')}`; };
+        const fys = [...new Set(periods.map(fyOf))].sort().reverse();
+        const rows = periods.filter(p => (!histFy || fyOf(p) === histFy) && (histStatus === 'all' || p.status === histStatus));
+        return (
         <div className="pc-history-wrap">
+          <div style={{ display: 'flex', gap: 10, marginBottom: 12, flexWrap: 'wrap', alignItems: 'center' }}>
+            <select value={histFy} onChange={e => setHistFy(e.target.value)} aria-label="Financial year"
+              style={{ border: '1px solid #e5e7eb', borderRadius: 8, padding: '7px 10px', fontSize: 13 }}>
+              <option value="">All years</option>
+              {fys.map(y => <option key={y} value={y}>FY {y}</option>)}
+            </select>
+            {[['all', 'All'], ['open', 'Open'], ['closed', 'Closed (locked)']].map(([k, l]) => (
+              <button key={k} type="button" onClick={() => setHistStatus(k)} aria-pressed={histStatus === k}
+                className={`pc-tab${histStatus === k ? ' active' : ''}`} style={{ padding: '6px 12px' }}>{l}</button>
+            ))}
+            <span style={{ fontSize: 12, color: '#6b7280' }}>A closed period is locked: no entry can be added or changed in it until it is reopened with a reason.</span>
+          </div>
           <table className="pc-table">
             <thead>
               <tr>
@@ -694,16 +701,15 @@ export default function PeriodClosing({ embedded = false }) {
               </tr>
             </thead>
             <tbody>
-              {periods.filter(p => p.status === 'closed').length === 0 ? (
+              {rows.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="pc-empty-row">
-                    No periods have been closed yet. Closed periods will be listed here.
-                  </td>
+                  <td colSpan={7} className="pc-empty-row">No periods match these filters.</td>
                 </tr>
               ) : (
-                periods.filter(p => p.status === 'closed').map(p => {
+                rows.map(p => {
                   const label = periodName(p);
                   const kind = periodKind(p);
+                  const closed = p.status === 'closed';
                   // net_income is written into period_summary by the close
                   // endpoint, so a closed period carries its own real figure.
                   const ni = p.period_summary?.net_income;
@@ -714,18 +720,22 @@ export default function PeriodClosing({ embedded = false }) {
                       <td className={`pc-td-profit ${ni == null ? '' : ni >= 0 ? 'green' : 'red'}`}>
                         {ni == null ? '—' : fmt(ni)}
                       </td>
-                      <td>{p.closed_by_name || (p.closed_by ? `User #${p.closed_by}` : '—')}</td>
+                      <td>{closed ? (p.closed_by_name || (p.closed_by ? `User #${p.closed_by}` : '—')) : '—'}</td>
                       <td className="pc-td-date">
-                        {p.closed_at ? new Date(p.closed_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—'}
+                        {closed && p.closed_at ? new Date(p.closed_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—'}
                       </td>
-                      <td><span className="pc-status-closed"><Lock size={11}/> Closed</span></td>
+                      <td>{closed
+                        ? <span className="pc-status-closed"><Lock size={11}/> Closed</span>
+                        : <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, color: '#7c5cf0', fontWeight: 600 }}><Play size={11}/> Open</span>}</td>
                       <td>
+                        {closed && (
                         <div className="pc-hist-actions">
                           <button className="pc-action-btn pc-reopen-btn" title="Reopen Period"
                             onClick={() => setReopenModal({ id: p.id, label })}>
                             <Unlock size={13}/>
                           </button>
                         </div>
+                        )}
                       </td>
                     </tr>
                   );
@@ -734,55 +744,8 @@ export default function PeriodClosing({ embedded = false }) {
             </tbody>
           </table>
         </div>
-      )}
-
-      {/* ── LOCKED PERIODS TAB ─────────────────────────────────── */}
-      {activeTab === 'locked' && (
-        <div className="pc-locked-wrap">
-          <div className="pc-locked-info">
-            <Shield size={20} color="#6366f1"/>
-            <div>
-              <h4>Period Lock Protection</h4>
-              <p>Locked periods prevent backdated entries and unauthorized modifications. Only a Finance Manager or the Super Admin can reopen a closed period, with a reason. The Finance Settings lock date follows these periods automatically.</p>
-            </div>
-          </div>
-          <div className="pc-locked-grid">
-            {MONTHS.map((month, idx) => {
-              // Real status from the accounting periods. This grid used to mark
-              // every month before today "Locked" whatever the books said.
-              const st = monthStatus(selectedYear, idx);
-              const isClosed = st.state === 'closed';
-              const isOpen = st.state === 'open';
-              return (
-                <div key={idx}
-                  className={`pc-locked-card ${isClosed?'pc-locked-closed':isOpen?'pc-locked-current':'pc-locked-future'}`}>
-                  <div className="pc-locked-card-header">
-                    <span className="pc-locked-month">{month}</span>
-                    <span className="pc-locked-year">{selectedYear}</span>
-                  </div>
-                  <div className="pc-locked-status">
-                    {isClosed ? (
-                      <><Lock size={14} color="#10b981"/> <span className="green">Locked</span></>
-                    ) : isOpen ? (
-                      <><Play size={14} color="#7c5cf0"/> <span className="amber">Open</span></>
-                    ) : (
-                      <><Clock size={14} color="#9ca3af"/> <span className="gray">No period</span></>
-                    )}
-                  </div>
-                  {st.period && (
-                    <div style={{ fontSize: 11, color: '#6b7280', marginTop: 4 }}>{periodName(st.period)}</div>
-                  )}
-                  {isClosed && (
-                    <button className="pc-unlock-btn" onClick={() => setReopenModal({ id: st.period.id, label: periodName(st.period) })}>
-                      <Unlock size={11}/> Reopen
-                    </button>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* ── Confirm Close Modal ─────────────────────────────────── */}
       {confirmModal && (

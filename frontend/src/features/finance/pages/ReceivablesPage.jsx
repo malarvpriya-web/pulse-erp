@@ -1,81 +1,54 @@
-import { lazy, Suspense, useState } from 'react';
-import { ReceiptIndianRupee } from 'lucide-react';
-import { PageHero, PageShell } from '@/components/pulse-ui';
+import { lazy, useEffect, useMemo, useState } from 'react';
+import { ReceiptIndianRupee, FileText, Clock, FileMinus, Link2 } from 'lucide-react';
+import { TabHub } from '@/components/pulse-ui';
+import api from '@/services/api/client';
 
-const InvoicesPanel           = lazy(() => import('./Invoices'));
-const CustomerOutstandingPanel = lazy(() => import('./CustomerOutstanding'));
-const CreditNotesPanel        = lazy(() => import('./CreditNotes'));
+/**
+ * Receivables — all money coming in (rebuilt 2 Dec 26).
+ *
+ * Was the last Finance hub with a hand-rolled tab strip whose tab was not in
+ * the address, so /CustomerOutstanding, /CreditNotes and every "open
+ * outstanding" link landed on Invoices. Now the shared TabHub with ?tab=.
+ *
+ * Online Collection (payment links) moved here from Payments — it is money
+ * coming in. It is shown only once a payment gateway is configured; until then
+ * only the super admin sees it, because that page explains how to set it up.
+ */
+const Invoices            = lazy(() => import('./Invoices'));
+const CustomerOutstanding = lazy(() => import('./CustomerOutstanding'));
+const CreditNotes         = lazy(() => import('./CreditNotes'));
+const PaymentGateway      = lazy(() => import('./PaymentGateway'));
 
-const GREEN  = '#059669';
-const LIGHT  = '#ecfdf5';
-const BORDER = '#a7f3d0';
-
-const PAGE_TABS = [
-  { key: 'invoices',     label: 'Invoices'             },
-  { key: 'outstanding',  label: 'Customer Outstanding' },
-  { key: 'credit-notes', label: 'Credit Notes'         },
+export const TABS = [
+  { id: 'invoices',     label: 'Invoices',               icon: FileText,  page: 'ReceivablesPage', Component: Invoices },
+  { id: 'outstanding',  label: 'Outstanding & Receipts', icon: Clock,     page: 'ReceivablesPage', Component: CustomerOutstanding },
+  { id: 'credit-notes', label: 'Credit Notes',           icon: FileMinus, page: 'ReceivablesPage', Component: CreditNotes },
+  { id: 'collect',      label: 'Online Collection',      icon: Link2,     page: 'PaymentGateway',  Component: PaymentGateway },
 ];
 
-const TabSuspense = ({ children }) => (
-  <Suspense fallback={
-    <div style={{ textAlign: 'center', padding: '60px 24px', color: '#9ca3af', fontSize: 14 }}>
-      Loading…
-    </div>
-  }>
-    {children}
-  </Suspense>
-);
-
 export default function ReceivablesPage({ setPage }) {
-  const initialTab = (() => {
-    try {
-      const t = new URLSearchParams(window.location.search).get('tab');
-      return PAGE_TABS.some(p => p.key === t) ? t : 'invoices';
-    } catch { return 'invoices'; }
-  })();
+  const [gatewayOn, setGatewayOn] = useState(null);
+  useEffect(() => {
+    let live = true;
+    api.get('/payments/config-status')
+      .then(r => { if (live) setGatewayOn(!!r.data?.configured); })
+      .catch(() => { if (live) setGatewayOn(false); });
+    return () => { live = false; };
+  }, []);
 
-  const [activeTab, setActiveTab] = useState(initialTab);
+  const tabs = useMemo(() => TABS.map(t => (t.id !== 'collect' ? t : {
+    ...t,
+    show: ({ hasAnyRole }) => gatewayOn === true || hasAnyRole('super_admin', 'superadmin'),
+  })), [gatewayOn]);
 
   return (
-    <PageShell dock={
-      <PageHero
-        icon={ReceiptIndianRupee}
-        eyebrow="Finance"
-        title="Receivables"
-        subtitle="Manage invoices, customer balances, and credit notes"
-      />
-    }>
-
-
-      {/* Tab bar */}
-      <div style={{ display: 'flex', gap: 6, marginBottom: 20, borderBottom: `2px solid ${BORDER}`, paddingBottom: 0 }}>
-        {PAGE_TABS.map(t => (
-          <button
-            key={t.key}
-            onClick={() => setActiveTab(t.key)}
-            style={{
-              padding: '9px 20px',
-              borderRadius: '8px 8px 0 0',
-              border: `1px solid ${activeTab === t.key ? BORDER : 'transparent'}`,
-              borderBottom: activeTab === t.key ? `2px solid ${GREEN}` : '2px solid transparent',
-              background: activeTab === t.key ? LIGHT : 'transparent',
-              color:      activeTab === t.key ? GREEN  : '#6b7280',
-              fontWeight: activeTab === t.key ? 700    : 500,
-              fontSize: 13,
-              cursor: 'pointer',
-              transition: 'all 0.15s',
-              marginBottom: -2,
-            }}
-          >
-            {t.label}
-          </button>
-        ))}
-      </div>
-
-      {/* Tab panels */}
-      {activeTab === 'invoices'     && <TabSuspense><InvoicesPanel setPage={setPage} /></TabSuspense>}
-      {activeTab === 'outstanding'  && <TabSuspense><CustomerOutstandingPanel /></TabSuspense>}
-      {activeTab === 'credit-notes' && <TabSuspense><CreditNotesPanel setPage={setPage} /></TabSuspense>}
-    </PageShell>
+    <TabHub
+      icon={ReceiptIndianRupee}
+      eyebrow="Finance"
+      title="Receivables"
+      subtitle="Invoices, who owes us and receipts, credit notes and online payment links"
+      tabs={tabs}
+      setPage={setPage}
+    />
   );
 }

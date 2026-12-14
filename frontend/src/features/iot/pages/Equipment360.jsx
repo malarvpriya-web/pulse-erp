@@ -31,7 +31,7 @@ import { useState, useEffect, useCallback } from 'react';
 import {
   Cpu, RefreshCw, AlertTriangle, Ban, Package, Ticket, Building2, FolderKanban,
   ShieldCheck, Wrench, History, IndianRupee, Plus, X, Save, ExternalLink,
-  CircleAlert, Layers, Undo2,
+  CircleAlert, Undo2, Link2, Unlink, Factory, FlaskConical, Users, Boxes,
 } from 'lucide-react';
 import api from '@/services/api/client';
 import { PageHero, PageShell } from '@/components/pulse-ui';
@@ -63,6 +63,203 @@ function MissingLink({ children }) {
       <CircleAlert size={14} style={{ flex: 'none', marginTop: 1 }} />
       <span>{children}</span>
     </div>
+  );
+}
+
+const yearsLabel = (m) => {
+  if (m == null) return '—';
+  const n = Number(m);
+  if (n >= 12 && n % 12 === 0) return `${n / 12} yr${n === 12 ? '' : 's'}`;
+  if (n >= 12) return `${(n / 12).toFixed(1)} yrs (${n} mo)`;
+  return `${n} mo`;
+};
+
+function SectionTitle({ icon: Icon, children, right }) {
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <Icon size={15} color="#6B3FDB" />
+        <span style={{ fontSize: 14, fontWeight: 700, color: '#111827' }}>{children}</span>
+      </div>
+      {right}
+    </div>
+  );
+}
+
+function Field({ label: l, children }) {
+  return (
+    <div>
+      <div style={{ color: '#9ca3af', fontSize: 10, textTransform: 'uppercase', letterSpacing: '.03em' }}>{l}</div>
+      <div style={{ fontWeight: 600, color: '#111827', fontSize: 12, marginTop: 2 }}>{children ?? '—'}</div>
+    </div>
+  );
+}
+
+const WARRANTY_COLOR = { active: '#059669', expired: '#dc2626', 'not recorded': '#6b7280' };
+
+/** Supplier-warranty cell for one component lot. */
+function SupplierWarranty({ r }) {
+  if (r.supplier_warranty_end == null) return <span style={{ color: '#b45309', fontSize: 11 }}>not recorded</span>;
+  const live = !!r.under_supplier_warranty;
+  return (
+    <div>
+      <div style={{ fontSize: 12, fontWeight: 600, color: live ? '#059669' : '#6b7280' }}>
+        {yearsLabel(r.supplier_warranty_months)} · to {fmt(r.supplier_warranty_end)}
+      </div>
+      <div style={{ fontSize: 10, color: live ? '#059669' : '#9ca3af' }}>
+        {live ? 'Under supplier warranty — claimable' : 'Supplier warranty expired'}
+      </div>
+    </div>
+  );
+}
+
+/** One table for every kind of component row: fitted, issued to unit, shared with order, removed. */
+function ComponentsTable({ rows, kind }) {
+  if (!rows.length) return <div style={{ padding: '10px 0', color: '#9ca3af', fontSize: 13 }}>None.</div>;
+  const fittedKind = kind === 'installed' || kind === 'removed';
+  return (
+    <div style={{ overflowX: 'auto' }}>
+      <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 1050 }}>
+        <thead><tr>
+          <th style={TH}>Component</th><th style={TH}>Qty</th><th style={TH}>Lot / supplier lot</th>
+          <th style={TH}>Ordered (PO)</th><th style={TH}>Received (GRN)</th><th style={TH}>Supplier</th>
+          <th style={TH}>Supplier warranty</th>
+          <th style={TH}>{fittedKind ? 'Fitted by / where / when' : 'Issued by / when'}</th>
+        </tr></thead>
+        <tbody>
+          {rows.map((r, i) => (
+            <tr key={`${kind}-${r.id || r.issue_log_id || i}`}>
+              <td style={TD}>
+                <div style={{ fontWeight: 600, color: '#111827' }}>{r.item_name || '—'}</div>
+                <div style={{ fontSize: 11, color: '#9ca3af' }}>
+                  {[r.item_code, r.manufacturer, r.manufacturer_part_no].filter(Boolean).join(' · ') || '—'}
+                </div>
+                {r.component_serial && <div style={{ fontSize: 11, color: '#6b7280' }}>SN {r.component_serial}</div>}
+                {kind === 'removed' && (
+                  <div style={{ fontSize: 11, color: '#b45309' }}>removed {fmt(r.removed_at)}{r.removal_reason ? ` — ${r.removal_reason}` : ''}</div>
+                )}
+              </td>
+              <td style={TD}>{r.quantity != null ? Number(r.quantity) : '—'} {r.unit || ''}</td>
+              <td style={TD}>
+                <div>{r.batch_number || <span style={{ color: '#b45309' }}>no lot</span>}</div>
+                <div style={{ fontSize: 11, color: r.supplier_batch_no ? '#6b7280' : '#b45309' }}>
+                  {r.supplier_batch_no ? `supplier lot ${r.supplier_batch_no}` : 'supplier lot not recorded'}
+                </div>
+              </td>
+              <td style={TD}>
+                {r.po_number
+                  ? <><div>{r.po_number}</div><div style={{ fontSize: 11, color: '#9ca3af' }}>ordered {fmt(r.po_date)}</div></>
+                  : <span style={{ color: '#b45309', fontSize: 11 }}>no PO linked</span>}
+              </td>
+              <td style={TD}>
+                {r.grn_number
+                  ? <><div>{r.grn_number}</div><div style={{ fontSize: 11, color: '#9ca3af' }}>received {fmt(r.grn_date || r.lot_received_date)}{r.iqc_status ? ` · IQC ${r.iqc_status}` : ''}</div></>
+                  : <span style={{ color: '#b45309', fontSize: 11 }}>no GRN linked</span>}
+              </td>
+              <td style={TD}>{r.supplier_name || <span style={{ color: '#b45309', fontSize: 11 }}>unknown</span>}</td>
+              <td style={TD}><SupplierWarranty r={r} /></td>
+              <td style={TD}>
+                {fittedKind ? (
+                  <>
+                    <div>{r.installed_by_name || <span style={{ color: '#b45309' }}>not recorded</span>}</div>
+                    <div style={{ fontSize: 11, color: '#9ca3af' }}>
+                      {[r.station_code || r.work_centre_name, r.operation_name].filter(Boolean).join(' · ') || '—'}
+                    </div>
+                    <div style={{ fontSize: 11, color: '#9ca3af' }}>{fmtDT(r.installed_at || r.completed_at)}</div>
+                  </>
+                ) : (
+                  <>
+                    <div>{r.issued_by_name || '—'}</div>
+                    <div style={{ fontSize: 11, color: '#9ca3af' }}>{fmtDT(r.issued_at)}</div>
+                  </>
+                )}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+// ── link-to-factory-serial dialog ─────────────────────────────────────────────
+function LinkSerialDialog({ equipmentId, currentSerialId, onClose, onDone }) {
+  const [q, setQ] = useState('');
+  const [rows, setRows] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+
+  // The list opens straight away; typing narrows it.
+  useEffect(() => {
+    setLoading(true);
+    const t = setTimeout(() => {
+      api.get(`/iot/equipment/${equipmentId}/serial-candidates`, { params: q ? { q } : {} })
+        .then(({ data }) => setRows(data.rows || []))
+        .catch((e) => setError(e?.response?.data?.error || e.message))
+        .finally(() => setLoading(false));
+    }, q ? 250 : 0);
+    return () => clearTimeout(t);
+  }, [equipmentId, q]);
+
+  const link = async (serialId) => {
+    setBusy(true); setError(null);
+    try {
+      await api.put(`/iot/equipment/${equipmentId}/serial-link`, { serial_id: serialId });
+      onDone?.(); onClose();
+    } catch (e) {
+      setError(e?.response?.data?.error || e.message);
+    } finally { setBusy(false); }
+  };
+
+  return (
+    <>
+      <div onClick={onClose} style={{ position: 'fixed', inset: 0, background: 'rgba(17,24,39,.35)', zIndex: 1199 }} />
+      <div style={{
+        position: 'fixed', top: '50%', left: '50%', transform: 'translate(-50%, -50%)', maxHeight: 'calc(100vh - 48px)',
+        borderRadius: 12, maxWidth: 'calc(100vw - 32px)', width: 640, background: '#fff',
+        boxShadow: '0 20px 60px rgba(0,0,0,.18)', zIndex: 1200, overflowY: 'auto', padding: 18,
+      }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+          <span style={{ fontSize: 15, fontWeight: 700 }}>Link to factory serial</span>
+          <button onClick={onClose} style={{ ...btn, border: 'none' }}><X size={16} /></button>
+        </div>
+        <p style={{ margin: '0 0 12px', fontSize: 12, color: '#6b7280' }}>
+          Pick the serial this unit was built as in production. That link is what brings in its components,
+          lots, purchase orders, suppliers, assemblers and tests.
+        </p>
+        <input style={input} placeholder="Search serial, product or production order…" value={q} onChange={(e) => setQ(e.target.value)} autoFocus />
+        {error && <div style={{ marginTop: 10, background: '#fef2f2', border: '1px solid #fecaca', borderRadius: 8, padding: 10, fontSize: 12, color: '#991b1b' }}>{error}</div>}
+        <div style={{ marginTop: 10, border: '1px solid #f0f0f4', borderRadius: 8, maxHeight: 360, overflowY: 'auto' }}>
+          {loading ? <div style={{ padding: 16, color: '#9ca3af', fontSize: 13 }}>Loading…</div>
+            : !rows.length ? <div style={{ padding: 16, color: '#9ca3af', fontSize: 13 }}>No unlinked factory serials found.</div>
+            : rows.map((s) => (
+              <button key={s.id} disabled={busy} onClick={() => link(s.id)}
+                style={{
+                  display: 'flex', width: '100%', justifyContent: 'space-between', gap: 10, textAlign: 'left',
+                  padding: '9px 12px', border: 'none', borderBottom: '1px solid #f9f9fb', cursor: 'pointer',
+                  background: s.id === currentSerialId ? '#f5f3ff' : '#fff',
+                }}>
+                <span>
+                  <span style={{ fontWeight: 600, fontSize: 13, color: '#111827' }}>{s.serial_number}</span>
+                  <span style={{ display: 'block', fontSize: 11, color: '#6b7280' }}>
+                    {s.item_name || '—'}{s.production_order_no ? ` · ${s.production_order_no}` : ''}
+                  </span>
+                </span>
+                <span style={{ fontSize: 11, color: '#9ca3af', whiteSpace: 'nowrap' }}>
+                  {s.id === currentSerialId ? 'linked' : `built ${fmt(s.manufactured_date)}`}
+                </span>
+              </button>
+            ))}
+        </div>
+        <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 12 }}>
+          {currentSerialId
+            ? <button onClick={() => link(null)} disabled={busy} style={{ ...btn, color: '#b45309' }}><Unlink size={12} /> Unlink</button>
+            : <span />}
+          <button onClick={onClose} style={{ ...btn, padding: '7px 14px' }}>Close</button>
+        </div>
+      </div>
+    </>
   );
 }
 
@@ -270,6 +467,8 @@ export default function Equipment360() {
   const [state, setState] = useState('LOADING');
   const [error, setError] = useState(null);
   const [showIssue, setShowIssue] = useState(false);
+  const [showLink, setShowLink] = useState(false);
+  const [compTab, setCompTab] = useState(null);
 
   // Deep link from the Fleet Monitor / Alert Centre: ?equipment=<id>
   useEffect(() => {
@@ -334,8 +533,8 @@ export default function Equipment360() {
       />
     }>
       <p style={{ margin: '0 0 14px', color: '#6b7280', fontSize: 13 }}>
-        One unit from the customer that owns it to the last component fitted — identity, as-built genealogy,
-        telemetry, incidents, service jobs, parts consumed and lifetime cost.
+        One unit from the customer that owns it to the last component fitted — factory build, every component with its lot,
+        purchase order, supplier and supplier warranty, who assembled and tested it, product warranty, service jobs, parts and lifetime cost.
       </p>
 
       {state === 'LOADING' && <div style={{ ...CARD, color: '#9ca3af', textAlign: 'center', padding: 28 }}>Loading…</div>}
@@ -394,8 +593,9 @@ export default function Equipment360() {
               <span style={{ ...btn, cursor: 'default', color: String(device.amc_status).toLowerCase() === 'active' ? '#059669' : '#6b7280' }}>
                 <ShieldCheck size={12} /> AMC: {device.amc_status || 'none'}
               </span>
-              <span style={{ ...btn, cursor: 'default', color: String(device.warranty_status).toLowerCase() === 'active' ? '#2563eb' : '#6b7280' }}>
-                Warranty: {device.warranty_status || 'none'}
+              <span style={{ ...btn, cursor: 'default', color: WARRANTY_COLOR[gen.warranty?.status] || '#6b7280' }}>
+                <ShieldCheck size={12} /> Warranty: {gen.warranty?.status || 'not recorded'}
+                {gen.warranty?.end ? ` · to ${fmt(gen.warranty.end)}` : ''}
               </span>
               <a href={`/iot/fleet-monitor?device=${device.id}`} style={{ ...btn, textDecoration: 'none' }}>
                 Live telemetry <ExternalLink size={11} />
@@ -403,23 +603,71 @@ export default function Equipment360() {
             </div>
           </div>
 
-          {/* 2. as-built genealogy */}
+          {/* 2. factory build: serial, production order, stages */}
           <div style={CARD}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
-              <Layers size={15} color="#6d28d9" />
-              <span style={{ fontSize: 14, fontWeight: 700, color: '#111827' }}>As-built genealogy</span>
-            </div>
+            <SectionTitle icon={Factory} right={
+              <button onClick={() => setShowLink(true)} style={btn}>
+                <Link2 size={12} /> {gen.serial ? 'Change factory serial' : 'Link to factory serial'}
+              </button>
+            }>Factory build</SectionTitle>
+
+            {gen.serial_link?.note && <div style={{ marginBottom: 10 }}><MissingLink>{gen.serial_link.note}</MissingLink></div>}
 
             {gen.serial ? (
               <>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 12, fontSize: 12 }}>
-                  <div><div style={{ color: '#9ca3af', fontSize: 10, textTransform: 'uppercase' }}>Serial</div><b>{gen.serial.serial_number}</b></div>
-                  <div><div style={{ color: '#9ca3af', fontSize: 10, textTransform: 'uppercase' }}>Product</div><b>{gen.serial.item_name || '—'}</b></div>
-                  <div><div style={{ color: '#9ca3af', fontSize: 10, textTransform: 'uppercase' }}>Batch</div><b>{gen.serial.batch_number || 'not batched'}</b></div>
-                  <div><div style={{ color: '#9ca3af', fontSize: 10, textTransform: 'uppercase' }}>Production order</div><b>{gen.serial.production_order_id || '—'}</b></div>
-                  <div><div style={{ color: '#9ca3af', fontSize: 10, textTransform: 'uppercase' }}>Manufactured</div><b>{fmt(gen.serial.manufactured_date)}</b></div>
-                  <div><div style={{ color: '#9ca3af', fontSize: 10, textTransform: 'uppercase' }}>Status</div><b>{gen.serial.status || '—'}</b></div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 12 }}>
+                  <Field label="Factory serial">{gen.serial.serial_number}</Field>
+                  <Field label="Product">{gen.serial.item_name || '—'}</Field>
+                  <Field label="Batch">{gen.serial.batch_number || 'not batched'}</Field>
+                  <Field label="Production order">
+                    {gen.production_order?.production_order_no
+                      || (gen.serial.production_order_id
+                        ? <span style={{ color: '#b45309' }}>order #{gen.serial.production_order_id} not found</span>
+                        : 'not recorded')}
+                  </Field>
+                  <Field label="Manufactured">{fmt(gen.serial.manufactured_date || gen.production_order?.actual_end_at)}</Field>
+                  <Field label="Status">{gen.serial.status || '—'}</Field>
+                  <Field label="Sales order">
+                    {gen.production_order?.sales_order_number
+                      ? `${gen.production_order.sales_order_number} · ${fmt(gen.production_order.sales_order_date)}`
+                      : 'not linked'}
+                  </Field>
+                  <Field label="Project">{gen.production_order?.project_code || gen.production_order?.project_name || 'not linked'}</Field>
+                  <Field label="Build started">{fmt(gen.production_order?.actual_start_at || gen.production_order?.planned_start_date)}</Field>
+                  <Field label="Build finished">{fmt(gen.production_order?.actual_end_at)}</Field>
+                  <Field label="Released by">{gen.production_order?.released_by_name || '—'}</Field>
+                  <Field label="Shipped">{fmt(gen.serial.shipped_at)}</Field>
                 </div>
+
+                {gen.operations?.length > 0 && (
+                  <div style={{ marginTop: 14 }}>
+                    <div style={{ fontSize: 12, fontWeight: 700, color: '#374151', marginBottom: 6 }}>Production stages ({gen.operations.length})</div>
+                    <div style={{ overflowX: 'auto' }}>
+                      <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 720 }}>
+                        <thead><tr>
+                          <th style={TH}>#</th><th style={TH}>Stage</th><th style={TH}>Work centre</th>
+                          <th style={TH}>Done by</th><th style={TH}>Started</th><th style={TH}>Completed</th><th style={TH}>Status</th>
+                        </tr></thead>
+                        <tbody>
+                          {gen.operations.map((o) => (
+                            <tr key={o.id}>
+                              <td style={TD}>{o.step_no ?? '—'}</td>
+                              <td style={TD}>
+                                {o.operation}{o.is_inspection ? <span style={{ fontSize: 10, color: '#6B3FDB', marginLeft: 6 }}>inspection</span> : null}
+                                {!o.this_unit_only && <div style={{ fontSize: 10, color: '#9ca3af' }}>whole order</div>}
+                              </td>
+                              <td style={TD}>{o.work_centre_name || '—'}</td>
+                              <td style={{ ...TD, color: o.assigned_to_name ? '#111827' : '#b45309' }}>{o.assigned_to_name || 'not recorded'}</td>
+                              <td style={{ ...TD, whiteSpace: 'nowrap' }}>{fmtDT(o.started_at)}</td>
+                              <td style={{ ...TD, whiteSpace: 'nowrap' }}>{fmtDT(o.completed_at)}</td>
+                              <td style={TD}>{o.status || '—'}{o.quality_status ? ` · QC ${o.quality_status}` : ''}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
 
                 {gen.production_events.length > 0 && (
                   <div style={{ marginTop: 14 }}>
@@ -436,6 +684,7 @@ export default function Equipment360() {
                             padding: '1px 7px', borderRadius: 7, fontSize: 10, fontWeight: 600, height: 'fit-content',
                           }}>{e.event_type}</span>
                           <span style={{ flex: 1, minWidth: 0, color: '#374151' }}>{e.description || '—'}</span>
+                          <span style={{ flex: 'none', color: '#6b7280' }}>{e.performed_by_name || ''}</span>
                         </div>
                       ))}
                     </div>
@@ -447,11 +696,175 @@ export default function Equipment360() {
             )}
           </div>
 
-          {/* 3. service parts — the §74 chain, visible */}
+          {/* 3. components → lot → PO → GRN → supplier → supplier warranty */}
+          {gen.serial && gen.components && (() => {
+            const c = gen.components;
+            const tabs = [
+              ['installed', 'Fitted to this unit', c.installed],
+              ['issued_to_unit', 'Issued to this unit', c.issued_to_unit],
+              ['shared_with_order', `Shared with order (${c.units_on_order} units)`, c.shared_with_order],
+              ['removed', 'Removed', c.removed],
+            ].filter(([, , rows], i) => i === 0 || rows.length);
+            const active = tabs.find(([k]) => k === compTab) ? compTab : (tabs.find(([, , r]) => r.length)?.[0] || 'installed');
+            const rows = tabs.find(([k]) => k === active)?.[2] || [];
+            const g = c.gaps || {};
+            return (
+              <div style={CARD}>
+                <SectionTitle icon={Boxes} right={
+                  <a href="/TraceabilityHub" style={{ ...btn, textDecoration: 'none' }}>Recall / where-used <ExternalLink size={11} /></a>
+                }>Components &amp; raw materials</SectionTitle>
+                {c.note && <div style={{ marginBottom: 10 }}><MissingLink>{c.note}</MissingLink></div>}
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
+                  {tabs.map(([k, l, r]) => (
+                    <button key={k} onClick={() => setCompTab(k)} style={{
+                      ...btn, background: active === k ? '#6B3FDB' : '#fff', color: active === k ? '#fff' : '#374151',
+                      borderColor: active === k ? '#6B3FDB' : '#e5e7eb',
+                    }}>{l} · {r.length}</button>
+                  ))}
+                </div>
+                <ComponentsTable rows={rows} kind={active} />
+                <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', marginTop: 10, fontSize: 11, color: '#6b7280' }}>
+                  <span style={{ color: c.under_supplier_warranty ? '#059669' : '#6b7280' }}>
+                    {c.under_supplier_warranty} lot line(s) still under supplier warranty
+                  </span>
+                  {g.without_supplier_lot > 0 && <span style={{ color: '#b45309' }}>{g.without_supplier_lot} without supplier lot no.</span>}
+                  {g.without_po > 0 && <span style={{ color: '#b45309' }}>{g.without_po} not traceable to a PO</span>}
+                  {g.without_supplier_warranty > 0 && <span style={{ color: '#b45309' }}>{g.without_supplier_warranty} without supplier warranty</span>}
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* 4. who built and tested it */}
+          {gen.serial && (
+            <div style={CARD}>
+              <SectionTitle icon={Users}>Built &amp; tested by</SectionTitle>
+              {gen.built_by?.length ? (
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  {gen.built_by.map((p) => (
+                    <span key={p.name} style={{ background: '#f5f3ff', border: '1px solid #ddd6fe', borderRadius: 8, padding: '6px 10px', fontSize: 12 }}>
+                      <b style={{ color: '#111827' }}>{p.name}</b>
+                      <span style={{ color: '#6b7280' }}> — {p.roles.join(', ')}</span>
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <MissingLink>No assembler, stage operator or tester is recorded for this unit.</MissingLink>
+              )}
+
+              <div style={{ fontSize: 12, fontWeight: 700, color: '#374151', margin: '16px 0 6px', display: 'flex', alignItems: 'center', gap: 6 }}>
+                <FlaskConical size={13} color="#6B3FDB" /> Tests on this serial ({gen.tests?.length || 0})
+              </div>
+              {gen.tests?.length ? (
+                <div style={{ overflowX: 'auto' }}>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 820 }}>
+                    <thead><tr>
+                      <th style={TH}>Run</th><th style={TH}>Stage / type</th><th style={TH}>Station</th>
+                      <th style={TH}>Tested by</th><th style={TH}>Approved by</th><th style={TH}>When</th>
+                      <th style={TH}>Readings</th><th style={TH}>Result</th>
+                    </tr></thead>
+                    <tbody>
+                      {gen.tests.map((t) => {
+                        const pass = String(t.overall_result || '').toLowerCase() === 'pass';
+                        return (
+                          <tr key={t.id}>
+                            <td style={TD}>{t.run_number || `#${t.id}`}{t.test_spec_revision ? <div style={{ fontSize: 10, color: '#9ca3af' }}>spec {t.test_spec_revision}</div> : null}</td>
+                            <td style={TD}>{[t.test_stage, t.test_type].filter(Boolean).join(' · ') || '—'}</td>
+                            <td style={TD}>{t.station_name || '—'}</td>
+                            <td style={{ ...TD, color: t.executed_by_name ? '#111827' : '#b45309' }}>{t.executed_by_name || 'not recorded'}</td>
+                            <td style={TD}>{t.approved_by_name || '—'}{t.approved_at ? <div style={{ fontSize: 10, color: '#9ca3af' }}>{fmt(t.approved_at)}</div> : null}</td>
+                            <td style={{ ...TD, whiteSpace: 'nowrap' }}>{fmtDT(t.completed_at || t.started_at)}</td>
+                            <td style={TD}>
+                              {t.measurement_count}
+                              {t.failed_measurements > 0 && <span style={{ color: '#dc2626' }}> · {t.failed_measurements} failed</span>}
+                              <div style={{ fontSize: 10, color: '#9ca3af' }}>{t.instrumented_count} with calibrated instrument</div>
+                            </td>
+                            <td style={TD}>
+                              <span style={{ fontWeight: 700, fontSize: 11, color: pass ? '#059669' : t.overall_result ? '#dc2626' : '#6b7280', textTransform: 'uppercase' }}>
+                                {t.overall_result || 'pending'}
+                              </span>
+                              {t.customer_witness && <div style={{ fontSize: 10, color: '#9ca3af' }}>witness {t.customer_witness}</div>}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <MissingLink>{gen.tests_note || 'No test run is linked to this serial.'}</MissingLink>
+              )}
+            </div>
+          )}
+
+          {/* 5. product warranty */}
+          {gen.warranty && (
+            <div style={CARD}>
+              <SectionTitle icon={ShieldCheck} right={
+                <a href="/WarrantyManagement" style={{ ...btn, textDecoration: 'none' }}>Warranty register <ExternalLink size={11} /></a>
+              }>Product warranty</SectionTitle>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 12 }}>
+                <Field label="Status">
+                  <span style={{ color: WARRANTY_COLOR[gen.warranty.status] || '#111827', textTransform: 'capitalize' }}>{gen.warranty.status}</span>
+                </Field>
+                <Field label="Period">{yearsLabel(gen.warranty.months)}</Field>
+                <Field label="Starts">{fmt(gen.warranty.start)}</Field>
+                <Field label="Ends">{fmt(gen.warranty.end)}</Field>
+                <Field label={gen.warranty.days_left != null && gen.warranty.days_left < 0 ? 'Expired' : 'Days left'}>
+                  {gen.warranty.days_left == null ? '—' : gen.warranty.days_left < 0 ? `${-gen.warranty.days_left} days ago` : gen.warranty.days_left}
+                </Field>
+                <Field label="Recorded on">{{ registration: 'Warranty registration', equipment: 'Equipment record', serial: 'Factory serial' }[gen.warranty.source] || '—'}</Field>
+              </div>
+              {gen.warranty.stored_status && gen.warranty.end
+                && String(gen.warranty.stored_status).toLowerCase() !== gen.warranty.status && (
+                <div style={{ marginTop: 10 }}>
+                  <MissingLink>
+                    The equipment record still says “{gen.warranty.stored_status}”, but the end date ({fmt(gen.warranty.end)}) says {gen.warranty.status}. The status shown here is worked out from the date.
+                  </MissingLink>
+                </div>
+              )}
+              {gen.warranty.note && <div style={{ marginTop: 10 }}><MissingLink>{gen.warranty.note}</MissingLink></div>}
+              {gen.warranty.registrations?.length > 0 && (
+                <div style={{ overflowX: 'auto', marginTop: 12 }}>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 720 }}>
+                    <thead><tr>
+                      <th style={TH}>Warranty no.</th><th style={TH}>Type</th><th style={TH}>Period</th>
+                      <th style={TH}>Start → end</th><th style={TH}>Covers</th><th style={TH}>Status</th>
+                    </tr></thead>
+                    <tbody>
+                      {gen.warranty.registrations.map((w) => (
+                        <tr key={w.id}>
+                          <td style={TD}>{w.warranty_number || `#${w.id}`}</td>
+                          <td style={TD}>{w.warranty_type || '—'}</td>
+                          <td style={TD}>
+                            {yearsLabel(w.warranty_months)}
+                            {(w.manufacturer_warranty_months || w.extended_warranty_months) ? (
+                              <div style={{ fontSize: 10, color: '#9ca3af' }}>
+                                {w.manufacturer_warranty_months ? `standard ${yearsLabel(w.manufacturer_warranty_months)}` : ''}
+                                {w.extended_warranty_months ? ` + extended ${yearsLabel(w.extended_warranty_months)}` : ''}
+                              </div>
+                            ) : null}
+                          </td>
+                          <td style={{ ...TD, whiteSpace: 'nowrap' }}>{fmt(w.warranty_start)} → {fmt(w.warranty_end)}</td>
+                          <td style={TD}>
+                            {[w.coverage_parts && 'parts', w.coverage_labour && 'labour', w.coverage_travel && 'travel'].filter(Boolean).join(', ') || '—'}
+                            {w.exclusions ? <div style={{ fontSize: 10, color: '#9ca3af' }}>excl. {w.exclusions}</div> : null}
+                          </td>
+                          <td style={TD}>{w.status || '—'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 6. service parts — the §74 chain, visible */}
           <div style={{ ...CARD, padding: 0, overflow: 'hidden' }}>
             <div style={{ padding: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <Package size={15} color="#6d28d9" />
+                <Package size={15} color="#6B3FDB" />
                 <span style={{ fontSize: 14, fontWeight: 700, color: '#111827' }}>Parts consumed</span>
               </div>
               <button onClick={() => setShowIssue(true)} style={btn}>
@@ -540,10 +953,10 @@ export default function Equipment360() {
             )}
           </div>
 
-          {/* 4. incidents and service jobs */}
+          {/* 7. incidents and service jobs */}
           <div style={{ ...CARD, padding: 0, overflow: 'hidden' }}>
             <div style={{ padding: 16, display: 'flex', alignItems: 'center', gap: 8 }}>
-              <Wrench size={15} color="#6d28d9" />
+              <Wrench size={15} color="#6B3FDB" />
               <span style={{ fontSize: 14, fontWeight: 700, color: '#111827' }}>Incidents and service jobs</span>
             </div>
             {device.alerts?.length ? (
@@ -582,10 +995,10 @@ export default function Equipment360() {
             )}
           </div>
 
-          {/* 5. device event history */}
+          {/* 8. device event history */}
           <div style={CARD}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
-              <History size={15} color="#6d28d9" />
+              <History size={15} color="#6B3FDB" />
               <span style={{ fontSize: 14, fontWeight: 700, color: '#111827' }}>Equipment history</span>
             </div>
             {device.events?.length ? (
@@ -608,6 +1021,15 @@ export default function Equipment360() {
             )}
           </div>
         </div>
+      )}
+
+      {showLink && selected && (
+        <LinkSerialDialog
+          equipmentId={selected}
+          currentSerialId={gen?.serial?.id ?? null}
+          onClose={() => setShowLink(false)}
+          onDone={load}
+        />
       )}
 
       {showIssue && selected && (

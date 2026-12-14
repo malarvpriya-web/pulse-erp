@@ -40,7 +40,11 @@ function daysLeft(endDate) {
 const inputStyle = { width: '100%', padding: '9px 12px', border: '1px solid #e5e7eb', borderRadius: 8, fontSize: 13, outline: 'none', boxSizing: 'border-box' };
 const labelStyle = { display: 'block', fontSize: 12, fontWeight: 600, color: '#374151', marginBottom: 4 };
 
-export default function AMCManagement() {
+// `projectId` (Projects → Lifecycle) shows this same register filtered to one
+// project and links new records to it; `embedded` when mounted inside a hub
+// (a nested PageShell's sticky dock otherwise swallows the hub's tab clicks).
+export default function AMCManagement({ projectId = null, embedded = false } = {}) {
+  const projectEmpty = (base) => (projectId ? { ...base, project_id: projectId } : base);
   // ?contract=<id> narrows the table to one contract, so a CEO Intelligence AMC
   // alert can open the contract it is about. Those alerts often resolve to no
   // customer (amc_contracts carries no customer_id — the party is reached through
@@ -50,7 +54,7 @@ export default function AMCManagement() {
   const [contracts,    setContracts]    = useState([]);
   const [loading,      setLoading]      = useState(false);
   const [showForm,     setShowForm]     = useState(false);
-  const [form,         setForm]         = useState(EMPTY_FORM);
+  const [form,         setForm]         = useState(() => projectEmpty(EMPTY_FORM));
   const [saving,       setSaving]       = useState(false);
   const [editingId,    setEditingId]    = useState(null);
   const [statusFilter, setStatusFilter] = useState('All');
@@ -70,13 +74,34 @@ export default function AMCManagement() {
     setLoading(true);
     const params = {};
     if (statusFilter !== 'All') params.status = statusFilter;
+    if (projectId) params.project_id = projectId;
     api.get('/lifecycle/amc-contracts', { params })
       .then(r => { if (isMounted.current) setContracts(Array.isArray(r.data) ? r.data : []); })
       .catch(() => { if (isMounted.current) setContracts([]); })
       .finally(() => { if (isMounted.current) setLoading(false); });
   };
 
-  useEffect(() => { load(); }, [statusFilter]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { load(); }, [statusFilter, projectId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Warranties ending within 90 days (or ended in the last 60) with no AMC —
+  // the hand-over from warranty to paid service.
+  const [amcDue, setAmcDue] = useState([]);
+  const [offering, setOffering] = useState({});
+  const loadDue = () => {
+    api.get('/lifecycle/amc-due', { params: { days: 90 } })
+      .then(r => { if (isMounted.current) setAmcDue(r.data?.rows || []); })
+      .catch(() => { if (isMounted.current) setAmcDue([]); });
+  };
+  useEffect(() => { loadDue(); }, []);
+  const createFromWarranty = async (w) => {
+    setOffering(p => ({ ...p, [w.id]: true }));
+    try {
+      const r = await api.post(`/lifecycle/amc-contracts/from-warranty/${w.id}`, { months: 12 });
+      toast.success(`AMC ${r.data.contract_number} created for ${w.serial_number || w.warranty_number} — set its value before invoicing`);
+      loadDue(); load();
+    } catch (e) { toast.error(e.response?.data?.error || 'Could not create the AMC'); }
+    finally { if (isMounted.current) setOffering(p => ({ ...p, [w.id]: false })); }
+  };
 
   const handleSave = async () => {
     if (!form.start_date || !form.end_date) { toast.error('Start date and end date are required'); return; }
@@ -98,7 +123,7 @@ export default function AMCManagement() {
         await api.post('/lifecycle/amc-contracts', payload);
         toast.success('AMC contract created');
       }
-      setShowForm(false); setForm(EMPTY_FORM); setEditingId(null);
+      setShowForm(false); setForm(projectEmpty(EMPTY_FORM)); setEditingId(null);
       load();
     } catch (e) {
       toast.error(e.response?.data?.error || 'Save failed');
@@ -151,7 +176,7 @@ export default function AMCManagement() {
     try {
       const r = await api.post(`/lifecycle/amc-contracts/${id}/generate-invoice`);
       const inv = r.data.invoice;
-      toast.success(`Invoice created — ${fmt(inv.billing_amount)} due ${inv.due_date}`);
+      toast.success(`Invoice ${inv.invoice_number || ''} created — ${fmt(inv.total_amount)} due ${String(inv.due_date || '').slice(0, 10)}`);
     } catch (e) { toast.error(e.response?.data?.error || 'Invoice generation failed'); }
     finally { setInvoicing(p => ({ ...p, [id]: false })); }
   };
@@ -202,7 +227,7 @@ export default function AMCManagement() {
   const totalARR = contracts.filter(c => c.status === 'active').reduce((s, c) => s + Number(c.contract_value || 0), 0);
 
   return (
-    <PageShell dock={
+    <PageShell embedded={embedded} dock={
       <PageHero
         icon={LifeBuoy}
         eyebrow="Operations"
@@ -212,7 +237,7 @@ export default function AMCManagement() {
           <button className="plh-cta plh-cta--ghost" onClick={handleExport}>
             <Download size={14} /> Export
           </button>
-          <button className="plh-cta" onClick={() => { setShowForm(true); setEditingId(null); setForm(EMPTY_FORM); }}>
+          <button className="plh-cta" onClick={() => { setShowForm(true); setEditingId(null); setForm(projectEmpty(EMPTY_FORM)); }}>
             <Plus size={15} /> New AMC Contract
           </button>
         </>}
@@ -246,6 +271,46 @@ export default function AMCManagement() {
           </div>
         ))}
       </div>
+
+      {/* Warranty → AMC: machines whose warranty is ending with no AMC yet. */}
+      {amcDue.length > 0 && (
+        <div style={{ background: '#fff', borderRadius: 12, border: '1px solid #f0f0f4', padding: '16px 20px', marginBottom: 24 }}>
+          <div style={{ fontSize: 14, fontWeight: 700, color: '#1f2937', marginBottom: 4 }}>Warranty ending — offer AMC ({amcDue.length})</div>
+          <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 12 }}>Warranties ending in the next 90 days, or ended in the last 60, with no AMC contract on the machine.</div>
+          <div style={{ overflowX: 'auto' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+              <thead>
+                <tr style={{ textAlign: 'left', color: '#6b7280', fontSize: 12 }}>
+                  <th style={{ padding: '6px 8px' }}>Warranty</th><th style={{ padding: '6px 8px' }}>Machine</th>
+                  <th style={{ padding: '6px 8px' }}>Customer</th><th style={{ padding: '6px 8px' }}>Order</th>
+                  <th style={{ padding: '6px 8px' }}>Warranty ends</th><th style={{ padding: '6px 8px' }} />
+                </tr>
+              </thead>
+              <tbody>
+                {amcDue.map(w => {
+                  const left = Number(w.days_left);
+                  return (
+                    <tr key={w.id} style={{ borderTop: '1px solid #f3f4f6' }}>
+                      <td style={{ padding: '8px' }}>{w.warranty_number}</td>
+                      <td style={{ padding: '8px' }}>{w.serial_number || '—'}{w.product_name ? ` · ${w.product_name}` : ''}</td>
+                      <td style={{ padding: '8px' }}>{w.customer_name || '—'}</td>
+                      <td style={{ padding: '8px' }}>{w.order_number || '—'}</td>
+                      <td style={{ padding: '8px', color: left < 0 ? 'var(--color-danger)' : left <= 30 ? 'var(--color-warning)' : undefined }}>
+                        {w.warranty_end ? new Date(`${String(w.warranty_end).slice(0, 10)}T00:00:00`).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—'} · {left < 0 ? `ended ${-left}d ago` : `${left}d left`}
+                      </td>
+                      <td style={{ padding: '8px', textAlign: 'right' }}>
+                        <button className="pulse-btn-primary" disabled={!!offering[w.id]} onClick={() => createFromWarranty(w)}>
+                          {offering[w.id] ? 'Creating…' : 'Create AMC'}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {/* Filter tabs */}
       <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
@@ -296,7 +361,7 @@ export default function AMCManagement() {
           <div style={{ padding: 60, textAlign: 'center', color: '#9ca3af' }}>
             <FileText size={36} color="#d1d5db" style={{ display: 'block', margin: '0 auto 12px' }} />
             <p style={{ margin: '0 0 16px' }}>No AMC contracts found</p>
-            <button onClick={() => { setShowForm(true); setEditingId(null); setForm(EMPTY_FORM); }}
+            <button onClick={() => { setShowForm(true); setEditingId(null); setForm(projectEmpty(EMPTY_FORM)); }}
               style={{ padding: '9px 20px', background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8, cursor: 'pointer', fontSize: 13, fontWeight: 600 }}>
               Create First Contract
             </button>

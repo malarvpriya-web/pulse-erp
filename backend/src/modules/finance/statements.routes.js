@@ -10,6 +10,7 @@ import { requirePermission } from '../../middlewares/auth.middleware.js';
 import { companyOf } from '../../shared/scope.js';
 import { computeBalanceSheet } from './services/balanceSheet.service.js';
 import { toCsvObjects } from '../../shared/csv.js';
+import { breakEven } from './services/breakEven.service.js';
 
 const router = Router();
 
@@ -383,76 +384,37 @@ function inrLite(v) { return `₹${Math.round(v).toLocaleString('en-IN')}`; }
 // GET /statements/breakeven-analysis
 // ────────────────────────────────────────────────────────────────────────────
 router.get('/breakeven-analysis', requirePermission('finance', 'view'), async (req, res) => {
+  // 10 Dec 26: now the ONE break-even (breakEven.service.js — ledger, Fixed /
+  // Variable tags from Chart of Accounts). It used to assume 40 % of cost was
+  // fixed and left salaries and rent out. Same response shape as before.
   try {
-    const { fyStart, fyEnd } = fyRange(req.query);
-    const cid = companyOf(req);
-
-    const [revRow, expRow, cogsRow] = await Promise.all([
-      q1(`SELECT COALESCE(SUM(CASE WHEN status NOT IN ('draft','cancelled') THEN total_amount ELSE 0 END),0) AS revenue
-          FROM invoices WHERE DATE(invoice_date) BETWEEN $1 AND $2 AND company_id = $3`, [fyStart, fyEnd, cid]),
-      q1(`SELECT
-            COALESCE(SUM(amount),0) AS total_exp
-          FROM expense_claims
-          WHERE COALESCE(expense_date, claim_date, DATE(created_at)) BETWEEN $1 AND $2 AND status IN ('Mgmt Approved','Paid') AND borne_by = 'company' AND deleted_at IS NULL AND company_id = $3`, [fyStart, fyEnd, cid]),
-      q1(`SELECT COALESCE(SUM(jl.debit - jl.credit), 0) AS cogs
-          FROM journal_lines jl
-          JOIN journal_entries je ON je.id = jl.entry_id
-          JOIN chart_of_accounts coa ON coa.id = jl.account_id
-          WHERE je.status = 'posted'
-            AND DATE(je.entry_date) BETWEEN $1 AND $2
-            AND (coa.sub_type = 'cogs' OR coa.code = '5001')
-            AND jl.company_id = $3`, [fyStart, fyEnd, cid]),
-    ]);
-
-    const revenue      = n(revRow.revenue);
-    const totalExpense = n(expRow.total_exp);
-
-    // Cost base is actual: posted GL COGS + approved expense claims. Only the
-    // fixed/variable split is modelled — break-even needs one and the ledger
-    // does not record cost behaviour. The assumption is returned in the payload
-    // as `assumptions` so the caller can show it rather than imply it is booked.
-    const FIXED_SHARE = 0.40;
-    const cogs         = n(cogsRow.cogs);
-    const totalCost    = cogs + totalExpense;
-    const fixedCost    = totalCost * FIXED_SHARE;
-    const variableCost = totalCost * (1 - FIXED_SHARE);
-    const contribution = revenue - variableCost;
-    const cmRatio      = pct(contribution, revenue);
-    const breakevenRevenue = cmRatio > 0 ? parseFloat((fixedCost / (cmRatio / 100)).toFixed(0)) : 0;
-    const marginOfSafety   = revenue > 0 && breakevenRevenue > 0
-      ? parseFloat(((revenue - breakevenRevenue) / revenue * 100).toFixed(1))
-      : 0;
-    const operatingLeverage = contribution > 0
-      ? parseFloat((contribution / (contribution - fixedCost)).toFixed(2))
-      : null;
-
-    // Generate chart data: 0% to 160% of breakeven revenue
-    const bep = breakevenRevenue || revenue || 100000;
-    const chartData = [0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4, 1.6].map(factor => {
-      const rev  = Math.round(bep * factor);
-      const vc   = cmRatio > 0 ? Math.round(rev * (1 - cmRatio / 100)) : Math.round(rev * 0.6);
-      return {
-        revenue:   rev,
-        totalCost: Math.round(fixedCost + vc),
-        fixedCost: Math.round(fixedCost),
-      };
-    });
-
+    // The FY that holds fyStart (default: today's FY — fyRange's default is
+    // wrong from January to March).
+    const now = new Date();
+    const d = /^\d{4}-\d{2}/.test(String(req.query.fyStart || '')) ? String(req.query.fyStart) : null;
+    const y = d ? Number(d.slice(0, 4)) - (Number(d.slice(5, 7)) < 4 ? 1 : 0) : (now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1);
+    const r = await breakEven({ companyId: companyOf(req), financialYear: `${y}-${y + 1}` });
+    const c = r.company;
+    const bep = c.break_even_pm || c.revenue_pm || 100000;
     res.json({
-      revenue,
-      fixedCost:      Math.round(fixedCost),
-      variableCost:   Math.round(variableCost),
-      contribution:   Math.round(contribution),
-      cmRatio,
-      breakevenRevenue,
-      marginOfSafety,
-      operatingLeverage,
-      chartData,
-      // Stated so the caller can label this a model, not a booked figure.
+      revenue: r.totals.revenue,
+      fixedCost: Math.round(r.totals.fixed),
+      variableCost: Math.round(r.totals.variable),
+      contribution: Math.round(r.totals.revenue - r.totals.variable),
+      cmRatio: c.cm_ratio ?? 0,
+      breakevenRevenue: c.break_even_pm == null ? 0 : Math.round(c.break_even_pm * r.basis.count),
+      breakevenMonthly: c.break_even_pm,
+      marginOfSafety: c.margin_of_safety_pct ?? 0,
+      operatingLeverage: c.operating_leverage,
+      chartData: [0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4, 1.6].map(k => ({
+        revenue: Math.round(bep * k),
+        totalCost: Math.round(c.fixed_pm + bep * k * (c.variable_ratio ?? 60) / 100),
+        fixedCost: Math.round(c.fixed_pm),
+      })),
       assumptions: {
-        cost_basis: 'Posted GL COGS + approved expense claims',
-        fixed_share: FIXED_SHARE,
-        note: 'Fixed/variable split is an assumption; the ledger does not record cost behaviour.',
+        cost_basis: 'Posted ledger: Revenue, and Expense accounts by their Fixed / Variable tag in Chart of Accounts',
+        months: r.basis.months,
+        note: 'chartData is per month. Full detail: GET /finance/analysis/break-even.',
       },
     });
   } catch (e) {

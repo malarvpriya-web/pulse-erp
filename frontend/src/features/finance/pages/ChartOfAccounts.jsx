@@ -24,6 +24,11 @@ const TYPE_META = {
 
 // Sub-types the posting engine reads. Cash / Bank make an account appear in the
 // Contra voucher and Cash/Bank Book (no screen could set them before, 1 Dec 26).
+const COST_GROUPS = [
+  ['salaries', 'Salaries & staff'], ['production', 'Production (direct)'],
+  ['administration', 'Administration (rent, repairs, utilities, office)'], ['selling', 'Selling, travel & marketing'],
+  ['finance', 'Finance cost (interest, bank)'], ['depreciation', 'Depreciation'], ['tax', 'Tax'],
+];
 const SUB_TYPES = [
   { value: '', label: '— None —' },
   { value: 'cash', label: 'Cash' },
@@ -267,6 +272,8 @@ export default function ChartOfAccounts({ embedded = false }) {
       parent_id: account.parent_id || '',
       description: account.description || '',
       is_active: account.is_active,
+      cost_group: account.cost_group || '',
+      cost_behaviour: account.cost_behaviour || '',
     });
     setDrawer(account);
   };
@@ -620,6 +627,27 @@ export default function ChartOfAccounts({ embedded = false }) {
                 </select>
                 <span className="coa-field-hint">Choose Cash or Bank for accounts that hold money.</span>
               </div>
+
+              {/* Cost group / behaviour (3 Dec 26): how Cost Analysis reads an expense. */}
+              {form.account_type === 'Expense' && (
+                <div className="coa-field-row" style={{ gap: 12 }}>
+                  <div className="coa-field" style={{ flex: 1 }}>
+                    <label>Cost group</label>
+                    <select value={form.cost_group || ''} onChange={e => setForm(f => ({ ...f, cost_group: e.target.value }))}>
+                      <option value="">Work it out from the name</option>
+                      {COST_GROUPS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                    </select>
+                  </div>
+                  <div className="coa-field" style={{ flex: 1 }}>
+                    <label>Fixed or variable</label>
+                    <select value={form.cost_behaviour || ''} onChange={e => setForm(f => ({ ...f, cost_behaviour: e.target.value }))}>
+                      <option value="">Work it out</option>
+                      <option value="fixed">Fixed (same every month: rent, salaries)</option>
+                      <option value="variable">Variable (moves with work: travel, power)</option>
+                    </select>
+                  </div>
+                </div>
+              )}
 
               {/* Active toggle */}
               <div className="coa-field-row">

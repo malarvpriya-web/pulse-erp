@@ -98,6 +98,7 @@ async function sweep() {
     // reads as "the suite is broken" rather than "the sweep needs one more table".
     // Same convention as integration.crmCustomerIntegrity.test.js.
     await pool.query(`DELETE FROM interview_questions WHERE company_id = $1`, [id]).catch(() => {});
+    await pool.query(`DELETE FROM permissions WHERE user_id IN (SELECT id FROM users WHERE company_id = $1)`, [id]).catch(() => {});
     await pool.query(`DELETE FROM users WHERE company_id = $1`, [id]);
     await pool.query(`DELETE FROM companies WHERE id = $1`, [id]);
   }
@@ -169,20 +170,28 @@ describe('§12.1 — POST /settings/:module is no longer a generic ungated write
   });
 
   it('PAIRED POSITIVE: the role that owns a module can still read and write its settings', async () => {
-    // finance_manager holds finance:edit — the gate must not lock out the role the
-    // page exists for, which is the failure mode documented at server.js:884.
+    // Since 2 Dec 26 Finance settings are their own permission (finance_settings,
+    // super admin by default): the finance manager READS them but cannot write
+    // them until granted. Granted here (user-level, as the super admin would from
+    // "Who can do what in Finance"), the owning permission writes and reads them.
     const auth = `Bearer ${token(ids.financeA, ids.companyA)}`;
+    const before = await request(app).post('/api/settings/finance').set('Authorization', auth).send({ gst_rounding: 'ceil' });
+    expect(before.status).toBe(403);
+    await pool.query(
+      `INSERT INTO permissions (user_id, module, can_view, can_edit) VALUES ($1, 'finance_settings', true, true)
+       ON CONFLICT (user_id, module) DO UPDATE SET can_view = true, can_edit = true`, [ids.financeA]);
     const write = await request(app).post('/api/settings/finance').set('Authorization', auth)
-      .send({ default_currency: 'INR', fy_start_month: 4 });
+      // Live keys only since 2 Dec 26 (integration.financeSettings20261202.test.js).
+      .send({ gst_rounding: 'ceil', require_narration: true });
     expect(write.status).toBe(200);
 
     const read = await request(app).get('/api/settings/finance').set('Authorization', auth);
     expect(read.status).toBe(200);
-    expect(read.body.default_currency).toBe('INR');
+    expect(read.body.gst_rounding).toBe('ceil');
 
     const { rows } = await pool.query(
       `SELECT settings FROM company_settings WHERE company_id = $1 AND module = 'finance'`, [ids.companyA]);
-    expect(rows[0].settings.fy_start_month).toBe(4);
+    expect(rows[0].settings.require_narration).toBe(true);
   });
 
   it('an admin can still write the modules the setup wizard drives', async () => {

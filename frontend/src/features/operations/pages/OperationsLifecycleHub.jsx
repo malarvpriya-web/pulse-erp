@@ -34,7 +34,7 @@ export default function OperationsLifecycleHub() {
         actions={TABS.map(({ id, label, icon: Icon }) => {
             const on = active === id;
             return (
-              <button className="plh-cta" key={id} onClick={() => go(id)}>
+              <button className={`plh-cta${on ? '' : ' plh-cta--ghost'}`} aria-pressed={on} key={id} onClick={() => go(id)}>
                 <Icon size={14} />{label}
               </button>
             );
@@ -43,9 +43,9 @@ export default function OperationsLifecycleHub() {
     }>
 
       <div>
-        {active === 'commissioning' && <CommissioningReports />}
-        {active === 'amc'           && <AMCManagement />}
-        {active === 'warranty'      && <WarrantyManagement />}
+        {active === 'commissioning' && <CommissioningReports embedded />}
+        {active === 'amc'           && <AMCManagement embedded />}
+        {active === 'warranty'      && <WarrantyManagement embedded />}
       </div>
     </PageShell>
   );

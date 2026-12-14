@@ -64,7 +64,9 @@ const TEAM_SQL = (n) => {
   const p = `$${n}`;
   return `(${p}::int IS NULL OR (e.id <> ${p} AND (e.reporting_manager_id = ${p}
      OR EXISTS (SELECT 1 FROM project_members tm JOIN projects tp ON tp.id = tm.project_id
-                 WHERE tm.employee_id = e.id AND tp.project_manager_id = ${p} AND tp.deleted_at IS NULL))))`;
+                 WHERE tm.employee_id = e.id AND tp.project_manager_id = ${p} AND tp.deleted_at IS NULL)
+     OR EXISTS (SELECT 1 FROM timesheet_entries ct JOIN marketing_campaigns cc ON cc.id = ct.campaign_id
+                 WHERE ct.employee_id = e.id AND cc.owner_id = ${p} AND ct.deleted_at IS NULL))))`;
 };
 
 /** People who should be on the report for [from, to]: on an active project, or booked hours. */
@@ -172,8 +174,9 @@ export async function weeklyReport(companyId, weekStart, { managerId = null } = 
     db.query(
       `SELECT te.employee_id, te.status, te.is_billable, te.hours_worked::float AS hours,
               EXTRACT(ISODOW FROM te.work_date)::int AS dow, te.submitted_at, te.rejection_reason,
-              p.project_name
+              COALESCE(p.project_name, 'Campaign: ' || mc.name) AS project_name
          FROM timesheet_entries te LEFT JOIN projects p ON p.id = te.project_id
+         LEFT JOIN marketing_campaigns mc ON mc.id = te.campaign_id
         WHERE te.deleted_at IS NULL AND te.work_date BETWEEN $1::date AND $2::date
           AND ($3::int IS NULL OR te.company_id = $3)
           AND te.employee_id = ANY($4::int[])`, [w.week_start, w.week_end, companyId ?? null, people.map(p => p.id)]),

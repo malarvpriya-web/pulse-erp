@@ -253,11 +253,11 @@ export default function SalesCommandCenter() {
           {/* Top KPI Cards */}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 14 }}>
             <KpiCard label="Annual Target"    value={fmtCr(summary.total_target)}    icon={Target}      color={C.primary} sub={fyLabel(fyYear)} />
-            <KpiCard label="Revenue Achieved" value={fmtCr(summary.achieved_revenue)} icon={IndianRupee}  color={C.green}   sub={`${summary.achieved_orders} orders`} />
+            <KpiCard label="Revenue Achieved" value={fmtCr(summary.achieved_revenue)} icon={IndianRupee}  color={C.green}   sub={`${summary.achieved_orders} orders · before GST`} />
             <KpiCard label="Achievement %"    value={fmtPct(summary.achievement_pct)} icon={Award}       color={summary.achievement_pct >= 100 ? C.green : summary.achievement_pct >= 70 ? C.amber : C.red} sub={`Gap: ${fmtCr(summary.gap_value)}`} />
             <KpiCard label="Pipeline Value"   value={fmtCr(summary.pipeline_value)}   icon={Activity}    color={C.blue}    sub={`${summary.open_opportunities} open deals`} />
             <KpiCard label="Forecast (Wtd)"   value={fmtCr(summary.forecast_value)}   icon={TrendingUp}  color="#8b5cf6"   sub="Probability-weighted" />
-            <KpiCard label="Win Rate"         value={fmtPct(summary.win_rate)}         icon={Users}       color={summary.win_rate >= 30 ? C.green : C.amber} sub="Opportunities" />
+            <KpiCard label="Win Rate"         value={fmtPct(summary.win_rate)}         icon={Users}       color={summary.win_rate >= 30 ? C.green : C.amber} sub={summary.won_deals != null ? `${summary.won_deals} won · ${summary.lost_deals} lost this FY` : "Opportunities"} />
           </div>
 
           {/* Gauge + Funnel summary */}

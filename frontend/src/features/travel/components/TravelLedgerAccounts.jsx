@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { BookOpen } from 'lucide-react';
 import api from '@/services/api/client';
 import { useToast } from '@/context/ToastContext';
@@ -11,7 +12,9 @@ import { Field, ErrorBox, inputStyle, btn, apiError } from './travelUi';
  * Paying a claim and paying out / refunding an advance post journal entries
  * (backend travelGl.service.js). Which accounts is Finance's decision, so
  * nothing posts — and payment is refused — until Finance saves them here.
- * Shown at the top of Travel Audit; read-only for anyone but Finance / admin.
+ * Edited in Finance → Settings → Posting accounts (2 Dec 26, one place for
+ * Finance settings); Travel Audit shows it `compact` — status plus a link.
+ * Read-only for anyone but Finance / admin.
  */
 const ROLES = [
   { key: 'travel_expense_account_code', label: 'Travel expense', type: 'Expense', required: true, hint: 'Claims are charged here (e.g. Travelling & Conveyance)' },
@@ -28,8 +31,9 @@ const SUGGESTED = {
   gst_input_account_code: '1022',           // Input IGST Receivable
 };
 
-export default function LedgerAccounts() {
+export default function LedgerAccounts({ compact = false }) {
   const toast = useToast();
+  const navigate = useNavigate();
   const [m, setM] = useState(null);
   const [codes, setCodes] = useState({});
   const [editing, setEditing] = useState(false);
@@ -66,7 +70,8 @@ export default function LedgerAccounts() {
             </div>
           </div>
         </div>
-        {m.can_edit && !editing && <button style={btn(ok ? undefined : 'primary')} onClick={() => {
+        {compact && <button style={btn(ok ? undefined : 'primary')} onClick={() => navigate('/FinanceSettings?open=travelmap')}>{ok ? 'View in Finance Settings' : 'Set in Finance Settings'}</button>}
+        {!compact && m.can_edit && !editing && <button style={btn(ok ? undefined : 'primary')} onClick={() => {
           // First time: pre-fill the usual accounts (only those that exist in
           // this chart). Finance still reviews and saves — nothing is assumed.
           if (!ok) setCodes(c => {
@@ -78,7 +83,7 @@ export default function LedgerAccounts() {
         }}>{ok ? 'Change' : 'Choose accounts'}</button>}
       </div>
 
-      {!editing && ok && (
+      {!compact && !editing && ok && (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 10, marginTop: 12, fontSize: 12 }}>
           {ROLES.map(r => <div key={r.key}><span style={{ color: '#9ca3af' }}>{r.label}:</span> <b>{codes[r.key] ? `${codes[r.key]} ${nameOf(codes[r.key])}` : '—'}</b></div>)}
         </div>

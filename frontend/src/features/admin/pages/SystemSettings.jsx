@@ -118,7 +118,7 @@ const CATEGORIES = [
     id: 'quality', label: 'Quality', icon: CheckSquare, color: '#10b981',
     desc: 'Quality inspection, test reports, and compliance tracking',
     items: [
-      { label: 'Quality Management',   page: 'QualityManagement',   desc: 'IQC, IPQC, OQC inspection setups',     status: 'configured' },
+      { label: 'Quality Management',   page: 'InspectionCenter',    desc: 'IQC, IPQC, OQC inspection setups',     status: 'configured' },
       { label: 'Document Master',      page: 'DocumentMaster',      desc: 'QMS document control and versioning',   status: 'configured' },
     ],
     wizard: null,
@@ -127,7 +127,7 @@ const CATEGORIES = [
     id: 'crm', label: 'CRM & Sales', icon: TrendingUp, color: '#0ea5e9',
     desc: 'Pipeline stages, lead scoring, email sequences, and pricing',
     items: [
-      { label: 'Pipeline Automation',  page: 'PipelineAutomation',  desc: 'Stage rules, auto-assignment, scoring', status: 'configured' },
+      { label: 'CRM Settings',         page: 'CRMSettings',         desc: 'Pipeline stages, auto-assignment, scoring, win/loss', status: 'configured' },
       { label: 'Pricing Engine',       page: 'PricingEngine',       desc: 'Price lists, discount tiers, promos',   status: 'configured' },
       { label: 'Commission Plans',     page: 'CommissionManagement', desc: 'Sales incentive structures',           status: 'partial' },
       { label: 'Sales Targets',        page: 'SalesTargets',        desc: 'Regional and rep-level quotas',         status: 'partial' },

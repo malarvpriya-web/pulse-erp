@@ -3,6 +3,7 @@
 // 9-dimension scoring model, early-warning system, segmentation, risk prediction.
 
 import pool from '../../config/db.js';
+import { sqlSalesOrderBooked } from '../../shared/statusSets.js';
 
 // ── Cache (TTL 5 min per customer, 2 min for aggregates) ─────────────────────
 const _cache = new Map();
@@ -51,9 +52,25 @@ async function calcRevenueScore(customerId, companyId) {
       [customerId]
     );
     const d = r.rows[0];
-    const rev12m   = parseFloat(d.revenue_12m || 0);
-    const prevRev  = parseFloat(d.revenue_prev_12m || 0);
-    const orders12 = parseInt(d.orders_12m || 0);
+    // Booked sales orders count too (8 Dec 26). Customers whose business sits
+    // on orders that are not invoiced yet (Tata Projects: 9 orders, 0 invoices)
+    // scored 0 for revenue. Paid invoices win where they exist; orders fill in.
+    const so = (await pool.query(
+      `SELECT COALESCE(SUM(total_amount) FILTER (WHERE COALESCE(order_date, created_at::date) >= CURRENT_DATE - 365), 0) AS rev_12m,
+              COALESCE(SUM(total_amount) FILTER (WHERE COALESCE(order_date, created_at::date) <  CURRENT_DATE - 365
+                                                   AND COALESCE(order_date, created_at::date) >= CURRENT_DATE - 730), 0) AS rev_prev,
+              COALESCE(SUM(total_amount), 0) AS rev_all,
+              COUNT(*) FILTER (WHERE COALESCE(order_date, created_at::date) >= CURRENT_DATE - 365)::int AS n_12m,
+              COUNT(*)::int AS n_all
+         FROM sales_orders
+        WHERE customer_id = $1 AND ${sqlSalesOrderBooked('order_status')}`,
+      [customerId]
+    )).rows[0];
+    const rev12m   = Math.max(parseFloat(d.revenue_12m || 0), parseFloat(so.rev_12m || 0));
+    const prevRev  = Math.max(parseFloat(d.revenue_prev_12m || 0), parseFloat(so.rev_prev || 0));
+    const orders12 = Math.max(parseInt(d.orders_12m || 0), so.n_12m || 0);
+    d.revenue    = Math.max(parseFloat(d.revenue || 0), parseFloat(so.rev_all || 0));
+    d.paid_count = Math.max(parseInt(d.paid_count || 0), so.n_all || 0);
 
     details = {
       total_revenue:     parseFloat(d.revenue || 0),
@@ -439,25 +456,37 @@ async function calcEngagementScore(customerId, companyId) {
       visits = r.rows[0]?.cnt || 0;
     } catch (_) {}
 
-    // CRM emails / meetings
+    // CRM e-mails. crm_emails.account_id is the MAILBOX the mail went out
+    // from; the customer is crm_account_id (8 Dec 26) — the old join counted
+    // e-mails whose mailbox id happened to equal this customer's account id.
     let emails = 0;
     try {
       const r = await pool.query(
         `SELECT COUNT(*)::int AS cnt FROM crm_emails ce
-         JOIN accounts a ON a.id = ce.account_id AND a.deleted_at IS NULL
-         WHERE a.party_id=$1 AND ce.sent_at >= NOW()-INTERVAL '12 months'`,
+         JOIN accounts a ON a.id = ce.crm_account_id AND a.deleted_at IS NULL
+         WHERE a.party_id=$1 AND ce.status IN ('sent','received')
+           AND COALESCE(ce.sent_at, ce.received_at) >= NOW()-INTERVAL '12 months'`,
         [customerId]
       );
       emails = r.rows[0]?.cnt || 0;
     } catch (_) {}
 
-    // CRM activities (calls, meetings)
+    // CRM activities — logged on the customer itself, or on any of its
+    // enquiries / deals / contacts (only the first counted before 8 Dec 26).
     let activities = 0;
     try {
       const r = await pool.query(
-        `SELECT COUNT(*)::int AS cnt FROM crm_activities ca
-         JOIN accounts a ON a.id = ca.account_id AND a.deleted_at IS NULL
-         WHERE a.party_id=$1 AND ca.created_at >= NOW()-INTERVAL '12 months'`,
+        `SELECT COUNT(DISTINCT ca.id)::int AS cnt
+           FROM crm_activities ca
+           JOIN accounts a ON a.party_id = $1 AND a.deleted_at IS NULL
+          WHERE ca.deleted_at IS NULL
+            AND ca.activity_type <> 'email'
+            AND COALESCE(ca.status, 'completed') = 'completed'
+            AND COALESCE(ca.activity_date, ca.created_at) >= NOW()-INTERVAL '12 months'
+            AND (ca.account_id = a.id
+                 OR ca.opportunity_id IN (SELECT id FROM opportunities WHERE account_id = a.id)
+                 OR ca.lead_id IN (SELECT id FROM leads WHERE account_id = a.id)
+                 OR ca.contact_id IN (SELECT id FROM contacts WHERE account_id = a.id))`,
         [customerId]
       );
       activities = r.rows[0]?.cnt || 0;
@@ -811,13 +840,27 @@ export async function calculateAndStore(customerId, companyId) {
   const total = revenue.score + collection.score + margin.score + project.score +
                 quality.score + service.score + amc.score + engagement.score + riskDim.score;
 
-  const status   = classify(total);
+  // A customer with nothing to judge — no order, invoice, quotation, deal or
+  // ticket — is 'No history', not 'Watchlist' (8 Dec 26: the dimensions that
+  // start from full marks gave every such customer exactly 50).
+  let hasHistory = true;
+  try {
+    const { rows: [h] } = await pool.query(
+      `SELECT (EXISTS (SELECT 1 FROM sales_orders WHERE customer_id = $1)
+            OR EXISTS (SELECT 1 FROM invoices     WHERE customer_id = $1)
+            OR EXISTS (SELECT 1 FROM quotations   WHERE customer_id = $1)
+            OR EXISTS (SELECT 1 FROM opportunities o JOIN accounts a ON a.id = o.account_id
+                        WHERE a.party_id = $1 AND o.deleted_at IS NULL)) AS any`,
+      [customerId]);
+    hasHistory = !!h?.any;
+  } catch (_) {}
+  const status   = hasHistory ? classify(total) : 'No history';
   const segment  = determineSegment(total, revenue.details);
   const risks    = buildRiskPredictions(
     { revenue: revenue.score, collection: collection.score },
     dimensions
   );
-  const alerts   = buildAlerts(customerId, customerName, companyId, { total }, dimensions, prevScore);
+  const alerts   = hasHistory ? buildAlerts(customerId, customerName, companyId, { total }, dimensions, prevScore) : [];
 
   // Upsert health score
   try {
@@ -898,7 +941,21 @@ export async function calculateAndStore(customerId, companyId) {
     );
   } catch (_) {}
 
-  // Persist new alerts (deduplicate — only insert if no unresolved alert of same type exists today)
+  // An open alert whose condition no longer holds is closed (8 Dec 26): an
+  // overdue-payment alert stayed open after the invoice was paid or removed.
+  try {
+    await pool.query(
+      `UPDATE customer_health_alerts
+          SET is_resolved = TRUE, resolved_at = NOW()
+        WHERE company_id = $1 AND customer_id = $2 AND is_resolved = FALSE
+          AND NOT (alert_type = ANY($3::text[]))`,
+      [companyId, customerId, alerts.map(a => a.alert_type)]
+    );
+  } catch (_) {}
+
+  // Persist new alerts — one open alert per customer and type. The old guard
+  // looked back only 7 days, so a standing condition raised a fresh copy every
+  // week (9 copies each for three customers by 8 Dec 26).
   for (const alert of alerts) {
     try {
       await pool.query(
@@ -910,7 +967,6 @@ export async function calculateAndStore(customerId, companyId) {
            SELECT 1 FROM customer_health_alerts
            WHERE company_id=$1 AND customer_id=$2 AND alert_type=$4
              AND is_resolved=FALSE
-             AND triggered_at >= NOW()-INTERVAL '7 days'
          )`,
         [
           alert.company_id, alert.customer_id, alert.customer_name,
@@ -996,7 +1052,7 @@ export async function getCEODashboard(companyId) {
   const cached = cacheGet(cacheKey);
   if (cached) return cached;
 
-  let distribution = { Excellent: 0, Good: 0, Watchlist: 0, Critical: 0 };
+  let distribution = { Excellent: 0, Good: 0, Watchlist: 0, Critical: 0, 'No history': 0 };
   let customers = [];
 
   try {
@@ -1040,6 +1096,7 @@ export async function getCEODashboard(companyId) {
     good_customers:       customers.filter(c => c.health_status === 'Good'),
     watchlist_customers:  customers.filter(c => c.health_status === 'Watchlist'),
     critical_customers:   customers.filter(c => c.health_status === 'Critical'),
+    no_history_customers: customers.filter(c => c.health_status === 'No history'),
     all_customers:        customers,
     trend,
     generated_at:         new Date().toISOString(),

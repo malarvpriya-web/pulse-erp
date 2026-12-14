@@ -2,7 +2,7 @@ import { useReducer, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import { Zap, FolderOpen } from 'lucide-react';
-import { FaTachometerAlt, FaIdCard } from 'react-icons/fa';
+import { FaTachometerAlt, FaIdCard, FaFileInvoiceDollar } from 'react-icons/fa';
 
 // Icons for the HR rows an employee-only login sees as top-level rows.
 const EMPLOYEE_HR_ROW_ICONS = {
@@ -10,6 +10,7 @@ const EMPLOYEE_HR_ROW_ICONS = {
   MyEmployeeRecord:  <FaIdCard />,
   MyGatePasses:      <FaDoorOpen />,
   MyLearning:        <FaGraduationCap />,
+  PayslipViewer:     <FaFileInvoiceDollar />,
 };
 import {
   FaTags, FaBalanceScale, FaBroadcastTower, FaFlask, FaGavel, FaDoorOpen, FaGraduationCap,
@@ -245,6 +246,13 @@ export default function Sidebar() {
     // employee whose roles hold no Leaves menu (sales_exec, store_keeper,
     // qc_engineer …) still gets its own three rows — the same pages Layout
     // opens for it (OWN_LEAVE_PAGES in menuCatalog.js).
+    // A department head with no Finance rights still gets Budgets → Department
+    // Budget, and only that (owner, 2-3 Dec 26). The server decides who is a head.
+    if (rawItem.name === 'Budgets' && !isMenuVisible(rawItem) && reviewer.is_head === true && Array.isArray(rawItem.submenu)) {
+      const own = rawItem.submenu.filter(sub => sub.departmentHeadOnly);
+      if (own.length) acc.push(own.length === 1 ? { name: own[0].name, icon: rawItem.icon, page: own[0].page } : { ...rawItem, submenu: own });
+      return acc;
+    }
     if (!isMenuVisible(rawItem)) {
       if (rawItem.name === 'Leaves' && user?.employee_id != null && menuAccess('Leaves') !== 'hidden' && Array.isArray(rawItem.submenu)) {
         acc.push({ ...rawItem, submenu: rawItem.submenu.filter(sub => !sub.separator && OWN_LEAVE_PAGES.has(sub.page)) });
@@ -262,6 +270,11 @@ export default function Sidebar() {
     }
 
     let item = rawItem;
+    // Head-only rows (Finance → Department Budget): a current head, and the super
+    // admin, who picks any department to see it as its head does (3 Dec 26).
+    if (Array.isArray(item.submenu) && item.submenu.some(sub => sub.departmentHeadOnly) && reviewer.is_head !== true && !hasAnyRole('super_admin')) {
+      item = { ...item, submenu: item.submenu.filter(sub => !sub.departmentHeadOnly) };
+    }
 
     // Super-admin-only pages (roles/users/security/system tooling) are hidden
     // from EVERY role except super_admin — admin included.

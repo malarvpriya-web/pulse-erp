@@ -25,7 +25,7 @@ function ProgressBar({ value, max, color = P }) {
   );
 }
 
-export default function ProjectRevenueSummary({ setPage }) {
+export default function ProjectRevenueSummary({ setPage, embedded = false }) {
   const toast = useToast();
   const [projects, setProjects]       = useState([]);
   const [selectedId, setSelectedId]   = useState('');
@@ -37,6 +37,8 @@ export default function ProjectRevenueSummary({ setPage }) {
   const [allSummaries, setAllSummaries] = useState([]);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [tab, setTab] = useState('Portfolio');
+  const [q, setQ] = useState('');
+  const [fStatus, setFStatus] = useState('');
 
   const loadProjects = useCallback(async () => {
     setLoading(true);
@@ -94,6 +96,9 @@ export default function ProjectRevenueSummary({ setPage }) {
     } finally { setSaving(false); }
   };
 
+  const shownSummaries = allSummaries.filter(p =>
+    (!q || `${p.project_code || ''} ${p.project_name || ''} ${p.customer_name || ''}`.toLowerCase().includes(q.toLowerCase()))
+    && (!fStatus || p.status === fStatus));
   const totalPortfolioRevenue    = allSummaries.reduce((s, p) => s + parseFloat(p.contract_value || 0), 0);
   const totalPortfolioInvoiced   = allSummaries.reduce((s, p) => s + parseFloat(p.invoiced || 0), 0);
   const totalPortfolioProfit     = allSummaries.reduce((s, p) => s + parseFloat(p.profit || 0), 0);
@@ -101,7 +106,7 @@ export default function ProjectRevenueSummary({ setPage }) {
   if (loading) return <div style={{ padding: 40, textAlign: 'center', color: '#6b7280' }}>Loading revenue data…</div>;
 
   return (
-    <PageShell dock={
+    <PageShell embedded={embedded} dock={
       <PageHero
         icon={ShoppingCart}
         eyebrow="Projects"
@@ -147,17 +152,27 @@ export default function ProjectRevenueSummary({ setPage }) {
       {/* ── Portfolio View ── */}
       {tab === 'Portfolio' && (
         <div style={{ background: '#fff', border: `1px solid ${BORDER}`, borderRadius: 12, overflow: 'hidden' }}>
+          <div style={{ display: 'flex', gap: 8, padding: 12, borderBottom: `1px solid ${BORDER}`, flexWrap: 'wrap' }}>
+            <input aria-label="Search projects" placeholder="Search project, code or customer…" value={q} onChange={e => setQ(e.target.value)}
+              style={{ padding: '7px 10px', border: `1px solid ${BORDER}`, borderRadius: 8, fontSize: 13, minWidth: 260 }} />
+            <select aria-label="Status" value={fStatus} onChange={e => setFStatus(e.target.value)}
+              style={{ padding: '7px 10px', border: `1px solid ${BORDER}`, borderRadius: 8, fontSize: 13 }}>
+              <option value="">All statuses</option>
+              {[...new Set(allSummaries.map(p => p.status).filter(Boolean))].map(st => <option key={st} value={st}>{st.replace(/_/g, ' ')}</option>)}
+            </select>
+            <span style={{ fontSize: 12, color: '#6b7280', alignSelf: 'center' }}>{shownSummaries.length} of {allSummaries.length}</span>
+          </div>
           <div style={{ overflowX: 'auto' }}>
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
               <thead>
                 <tr style={{ background: '#fafafa', borderBottom: `1px solid ${BORDER}` }}>
-                  {['Project','Customer','Contract Value','Invoiced','Billing %','Profit','Margin','Status'].map(h => (
+                  {['Project','Customer','Contract Value','Revenue','Cost','Invoiced','Billing %','Profit','Margin','Status'].map(h => (
                     <th key={h} style={{ padding: '10px 12px', textAlign: h === 'Project' || h === 'Customer' || h === 'Status' ? 'left' : 'right', fontWeight: 600, color: '#374151', whiteSpace: 'nowrap' }}>{h}</th>
                   ))}
                 </tr>
               </thead>
               <tbody>
-                {allSummaries.map((p, i) => {
+                {shownSummaries.map((p, i) => {
                   const billingPct = parseFloat(p.contract_value || 0) > 0
                     ? (parseFloat(p.invoiced || 0) / parseFloat(p.contract_value || 0)) * 100
                     : 0;
@@ -171,6 +186,8 @@ export default function ProjectRevenueSummary({ setPage }) {
                       <td style={{ padding: '9px 12px', fontWeight: 600, color: P }}>{p.project_code} — {p.project_name}</td>
                       <td style={{ padding: '9px 12px', color: '#374151' }}>{p.customer_name}</td>
                       <td style={{ padding: '9px 12px', textAlign: 'right' }}>{cr(p.contract_value)}</td>
+                      <td style={{ padding: '9px 12px', textAlign: 'right' }} title="Contract value + AMC">{cr(p.revenue ?? p.contract_value)}</td>
+                      <td style={{ padding: '9px 12px', textAlign: 'right' }}>{cr(p.total_cost)}</td>
                       <td style={{ padding: '9px 12px', textAlign: 'right' }}>{cr(p.invoiced)}</td>
                       <td style={{ padding: '9px 12px', textAlign: 'right' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6, justifyContent: 'flex-end' }}>

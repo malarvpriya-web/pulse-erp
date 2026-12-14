@@ -7,7 +7,7 @@ import { CLOSED_PROJECT_STATUSES } from '../../projects/projectStatus.js';
 import { respondError } from '../../../shared/pgErrors.js';
 import { notifyWorkflowEvent } from '../../../services/WorkflowNotificationService.js';
 import { requirePermission, permissionFor, rolesOf } from '../../../middlewares/auth.middleware.js';
-import { getWeek, saveWeek, onAProject, TimesheetError } from '../autoTimesheet.service.js';
+import { getWeek, saveWeek, onAProject, onACampaign, campaignsFor, TimesheetError } from '../autoTimesheet.service.js';
 import { todayIST } from '../../payroll/payroll.service.js';
 import { utilization, weeklyReport as buildWeeklyReport, remindWeek } from '../teamReports.service.js';
 
@@ -132,6 +132,39 @@ async function taskProblem(req, taskId, projectId) {
 }
 
 /**
+ * A campaign time may be booked to (8 Dec 26 — Marketing hours live here
+ * now): same company, not a draft or cancelled, the date inside its run, and
+ * the marketing task (if any) one of that campaign's. Returns an error
+ * response description, or null when fine.
+ */
+async function campaignProblem(req, a, employeeId, campaignId, marketingTaskId, workDate) {
+  const { rows: [c] } = await pool.query(
+    `SELECT name, status, to_char(start_date, 'YYYY-MM-DD') AS s, to_char(end_date, 'YYYY-MM-DD') AS e
+       FROM marketing_campaigns WHERE id = $1 AND ($2::int IS NULL OR company_id = $2)`,
+    [campaignId, cid(req)]);
+  if (!c) return { status: 400, error: 'Campaign not found in your company' };
+  if (['draft', 'cancelled'].includes(c.status)) return { status: 400, error: `Cannot log time — campaign is ${c.status}` };
+  const d = workDate ? String(workDate).slice(0, 10) : null;
+  if (d && ((c.s && d < c.s) || (c.e && d > c.e))) return { status: 400, error: `${c.name} was not running on ${d}` };
+  if (marketingTaskId) {
+    const { rows: [t] } = await pool.query(
+      `SELECT campaign_id FROM marketing_tasks WHERE id::text = $1 AND ($2::int IS NULL OR company_id = $2)`,
+      [String(marketingTaskId), cid(req)]);
+    if (!t) return { status: 400, error: 'Marketing task not found in your company' };
+    if (Number(t.campaign_id) !== Number(campaignId)) return { status: 400, error: 'That task belongs to a different campaign' };
+  }
+  // Like project allocation: a non-reviewer books only campaigns they own or
+  // have a task on (the same list My Timesheet offers).
+  if (!a.reviewer) {
+    const mine = await campaignsFor(employeeId, cid(req), d || '1900-01-01', d || '2999-12-31');
+    if (!mine.some(m => Number(m.id) === Number(campaignId))) {
+      return { status: 403, error: 'You can book time only to campaigns you own or have a task on' };
+    }
+  }
+  return null;
+}
+
+/**
  * The employee a self-service write acts for: the body's employee_id when it is
  * the caller, or someone else only for a reviewer holding `grant`.
  * Returns { target } or { status, error }.
@@ -161,8 +194,8 @@ const fail = (res, p) => res.status(p.status).json({ error: p.error });
 router.get('/timesheets', requireTenant, async (req, res) => {
   try {
     const a = await accessOf(req);
-    const { project_id, status, start_date, end_date } = req.query;
-    const filters = { company_id: cid(req), project_id, status, start_date, end_date };
+    const { project_id, campaign_id, kind, status, start_date, end_date } = req.query;
+    const filters = { company_id: cid(req), project_id, campaign_id, kind, status, start_date, end_date };
     if (a.reviewer) {
       if (req.query.employee_id) filters.employee_id = req.query.employee_id;
     } else {
@@ -221,11 +254,13 @@ router.get('/timesheets/my-timesheet', requireTenant, async (req, res) => {
 router.get('/timesheets/all', requireTenant, async (req, res) => {
   try {
     const a = await accessOf(req);
-    const { start_date, end_date, status, employee_id: qEid, project_id, department } = req.query;
+    const { start_date, end_date, status, employee_id: qEid, project_id, campaign_id, kind, department } = req.query;
 
     const filters = { company_id: cid(req), start_date, end_date };
     if (status) filters.status = status;
     if (toId(project_id)) filters.project_id = toId(project_id);
+    if (toId(campaign_id)) filters.campaign_id = toId(campaign_id);
+    if (kind === 'project' || kind === 'campaign') filters.kind = kind;
     if (department) filters.department = String(department);
 
     if (a.reviewer) {
@@ -259,14 +294,17 @@ router.get('/timesheets/approvals', requireTenant, (req, res, next) => requireTi
         `SELECT te.*, to_char(te.work_date, 'YYYY-MM-DD') AS work_date,
             e.first_name || ' ' || COALESCE(e.last_name,'') AS employee_name,
             e.office_id, e.department,
-            p.project_name, p.project_code
+            p.project_name, p.project_code,
+            mc.name AS campaign_name, mc.campaign_code, mtk.title AS marketing_task_title
          FROM timesheet_entries te
          JOIN employees e ON te.employee_id = e.id
          LEFT JOIN projects p ON te.project_id = p.id
+         LEFT JOIN marketing_campaigns mc ON mc.id = te.campaign_id
+         LEFT JOIN marketing_tasks mtk ON mtk.id = te.marketing_task_id
          WHERE te.status = 'submitted'
            AND te.deleted_at IS NULL
            AND te.employee_id <> $1
-           AND (p.project_manager_id = $1 OR e.reporting_manager_id = $1)
+           AND (p.project_manager_id = $1 OR mc.owner_id = $1 OR e.reporting_manager_id = $1)
            AND ($2::int IS NULL OR te.company_id = $2)
          ORDER BY te.submitted_at ASC`,
         [a.me, company_id]
@@ -335,12 +373,18 @@ router.put('/timesheets/my-week', requireTenant, async (req, res) => {
   } catch (e) { sendTsError(res, e); }
 });
 
-// Drives the menu: My Timesheet is shown to an employee only while they are on
-// an active project (Sidebar.jsx). Never an error — false on any doubt.
+// Drives the menu: My Timesheet is shown to an employee only while they have
+// something to book to — an active project or a running campaign (8 Dec 26).
+// `on_project` keeps its name for the Sidebar and means "may book time".
+// Never an error — false on any doubt.
 router.get('/timesheets/eligibility', requireTenant, async (req, res) => {
   try {
     const a = await accessOf(req);
-    res.json({ on_project: await onAProject(a.me, cid(req), todayIST()).catch(() => false) });
+    const [project, campaign] = await Promise.all([
+      onAProject(a.me, cid(req), todayIST()).catch(() => false),
+      onACampaign(a.me, cid(req), todayIST()).catch(() => false),
+    ]);
+    res.json({ on_project: project || campaign, on_a_project: project, on_campaign: campaign });
   } catch { res.json({ on_project: false }); }
 });
 
@@ -361,14 +405,22 @@ router.post('/timesheets', requireTenant, async (req, res) => {
     const t = await resolveTarget(req, a, req.body.employee_id, 'can_add');
     if (t.error) return fail(res, t);
 
-    const { project_id, task_id, work_date, hours_worked, description, is_billable, status } = req.body;
+    const { project_id, task_id, campaign_id, marketing_task_id, work_date, hours_worked, description, is_billable, status } = req.body;
     const projectId = toId(project_id);
+    const campaignId = toId(campaign_id);
+    if (projectId && campaignId) return fail(res, { status: 400, error: 'Book an entry to a project or a campaign, not both' });
+    if (marketing_task_id && !campaignId) return fail(res, { status: 400, error: 'A marketing task needs its campaign' });
     if (projectId) {
       const p = await projectProblem(req, a, projectId, t.target);
       if (p) return fail(res, p);
     }
+    if (campaignId) {
+      const p = await campaignProblem(req, a, t.target, campaignId, marketing_task_id || null, work_date);
+      if (p) return fail(res, p);
+    }
     const taskId = toId(task_id);
     if (taskId) {
+      if (campaignId) return fail(res, { status: 400, error: 'Project tasks go with a project; use marketing_task_id for a campaign task' });
       const p = await taskProblem(req, taskId, projectId);
       if (p) return fail(res, p);
     }
@@ -379,10 +431,12 @@ router.post('/timesheets', requireTenant, async (req, res) => {
       employee_id: t.target,
       project_id: projectId,
       task_id: taskId,
+      campaign_id: campaignId,
+      marketing_task_id: campaignId ? (marketing_task_id || null) : null,
       work_date,
       hours_worked,
       description,
-      is_billable,
+      is_billable: campaignId ? false : is_billable,
       status: OWNER_STATUSES.includes(status) ? status : 'draft',
       company_id: cid(req),
     });
@@ -392,7 +446,7 @@ router.post('/timesheets', requireTenant, async (req, res) => {
   }
 });
 
-const EDITABLE_FIELDS = ['work_date', 'hours_worked', 'description', 'is_billable', 'project_id', 'task_id', 'status'];
+const EDITABLE_FIELDS = ['work_date', 'hours_worked', 'description', 'is_billable', 'project_id', 'task_id', 'campaign_id', 'marketing_task_id', 'status'];
 
 router.put('/timesheets/:id', requireTenant, async (req, res) => {
   try {
@@ -422,6 +476,27 @@ router.put('/timesheets/:id', requireTenant, async (req, res) => {
     if (changes.task_id !== undefined && changes.task_id !== null) {
       const p = await taskProblem(req, toId(changes.task_id), changes.project_id ?? current.project_id);
       if (p) return fail(res, p);
+    }
+    // Project or campaign, as the entry will be after the edit (8 Dec 26).
+    {
+      if (changes.campaign_id === '') changes.campaign_id = null;
+      if (changes.marketing_task_id === '') changes.marketing_task_id = null;
+      if (changes.project_id) changes.campaign_id = changes.campaign_id ?? null;
+      if (changes.campaign_id) { changes.project_id = changes.project_id ?? null; changes.task_id = changes.task_id ?? null; }
+      const after = {
+        project_id: changes.project_id !== undefined ? changes.project_id : current.project_id,
+        campaign_id: changes.campaign_id !== undefined ? changes.campaign_id : current.campaign_id,
+        marketing_task_id: changes.marketing_task_id !== undefined ? changes.marketing_task_id : current.marketing_task_id,
+        work_date: changes.work_date ?? current.work_date,
+      };
+      if (after.project_id && after.campaign_id) return fail(res, { status: 400, error: 'Book an entry to a project or a campaign, not both' });
+      if (!after.campaign_id) { if (after.marketing_task_id) changes.marketing_task_id = null; }
+      else {
+        const p = await campaignProblem(req, a, current.employee_id, toId(after.campaign_id), after.marketing_task_id || null,
+          after.work_date instanceof Date ? after.work_date.toLocaleDateString('en-CA') : after.work_date);
+        if (p) return fail(res, p);
+        changes.is_billable = false;
+      }
     }
 
     const timesheet = await timesheetRepository.update(current.id, changes, cid(req));
@@ -536,10 +611,12 @@ async function reviewTargets(req, a) {
 
   const { rows } = await pool.query(
     `SELECT te.id, te.employee_id, te.status, te.hours_worked, te.project_id,
-            e.reporting_manager_id, p.project_manager_id, p.project_name
+            e.reporting_manager_id, p.project_manager_id, mc.owner_id AS campaign_owner_id,
+            COALESCE(p.project_name, mc.name) AS project_name
        FROM timesheet_entries te
        LEFT JOIN employees e ON e.id = te.employee_id
        LEFT JOIN projects  p ON p.id = te.project_id
+       LEFT JOIN marketing_campaigns mc ON mc.id = te.campaign_id
       WHERE te.id = ANY($1::int[]) AND te.deleted_at IS NULL
         AND ($2::int IS NULL OR te.company_id = $2)`,
     [ids, cid(req)]
@@ -550,7 +627,8 @@ async function reviewTargets(req, a) {
   }
   if (!a.companyWide) {
     const outside = rows.filter(r => !(a.me != null
-      && (Number(r.reporting_manager_id) === a.me || Number(r.project_manager_id) === a.me)));
+      && (Number(r.reporting_manager_id) === a.me || Number(r.project_manager_id) === a.me
+          || Number(r.campaign_owner_id) === a.me)));
     if (outside.length) return { status: 403, error: 'You can only review timesheets of your team' };
   }
   if (rows.some(r => r.status !== 'submitted')) {
@@ -572,7 +650,8 @@ const requireTimesheetReviewer = async (req, res, next) => {
     if (!a.me) return res.status(403).json({ error: 'Forbidden', code: 'PERMISSION_DENIED' });
     const { rows } = await pool.query(
       `SELECT 1 FROM employees WHERE reporting_manager_id = $1
-       UNION ALL SELECT 1 FROM projects WHERE project_manager_id = $1 LIMIT 1`, [a.me]);
+       UNION ALL SELECT 1 FROM projects WHERE project_manager_id = $1
+       UNION ALL SELECT 1 FROM marketing_campaigns WHERE owner_id = $1 LIMIT 1`, [a.me]);
     if (!rows.length) return res.status(403).json({ error: 'Forbidden', code: 'PERMISSION_DENIED' });
     next();
   } catch (e) { res.status(500).json({ error: e.message }); }

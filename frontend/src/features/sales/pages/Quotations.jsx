@@ -11,7 +11,8 @@ import { useToast } from '@/context/ToastContext';
 import ConfirmDialog from '@/components/core/ConfirmDialog';
 import { usePageAccess } from '@/hooks/usePageAccess';
 import ReadOnlyBanner from '@/components/ReadOnlyBanner';
-import { PageHero, PageShell } from '@/components/pulse-ui';
+import { PageHero, PageShell, RecordDialog } from '@/components/pulse-ui';
+import useOpenRecord from '@/hooks/useOpenRecord';
 
 // ── Constants ────────────────────────────────────────────────────────────────
 const STATUS_META = {
@@ -341,6 +342,11 @@ const Quotations = ({ setPage, urlParams } = {}) => {
   const [convertingId, setConvertingId] = useState(null);
   const [historyDrawer, setHistoryDrawer] = useState({ open: false, quotationId: null });
   const [pendingSalesOrderNav, setPendingSalesOrderNav] = useState(null);
+  // null = the form makes a new quotation; otherwise the one being opened.
+  // A draft is edited in place; anything past draft opens read-only and is
+  // changed through Revise (a new version), so the issued version survives.
+  const [editing, setEditing] = useState(null);
+  const viewOnly = !!editing && String(editing.status || '').toLowerCase() !== 'draft';
   const isMounted = useRef(true);
 
   useEffect(() => {
@@ -356,6 +362,9 @@ const Quotations = ({ setPage, urlParams } = {}) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const [openOpps, setOpenOpps] = useState([]);
+  const [allOpps, setAllOpps] = useState([]);
+  const [campaignList, setCampaignList] = useState([]);
   const [formData, setFormData] = useState({
     quotation_number: '',
     customer_id: '',
@@ -365,6 +374,8 @@ const Quotations = ({ setPage, urlParams } = {}) => {
     notes: '',
     tax_rate: 18,
     discount: 0,
+    opportunity_id: '',
+    campaign_id: '',
   });
 
   // ── Data fetching ──
@@ -393,11 +404,19 @@ const Quotations = ({ setPage, urlParams } = {}) => {
   useEffect(() => {
     const loadLookups = async () => {
       try {
-        const [cRes, pRes] = await Promise.allSettled([
+        const [cRes, pRes, oRes, mRes] = await Promise.allSettled([
           api.get('/finance/parties?type=customer'),
           api.get('/inventory/items'),
+          api.get('/crm/opportunities'),
+          api.get('/marketing/campaigns'),
         ]);
         if (!isMounted.current) return;
+        // Open deals without a quotation yet — what a new quotation can answer.
+        if (oRes.status === 'fulfilled' && Array.isArray(oRes.value.data)) {
+          setAllOpps(oRes.value.data);
+          setOpenOpps(oRes.value.data.filter(o => !['won', 'lost', 'shelved'].includes(String(o.stage || '').toLowerCase()) && !o.quotation_id));
+        }
+        if (mRes.status === 'fulfilled' && Array.isArray(mRes.value.data)) setCampaignList(mRes.value.data);
         if (cRes.status === 'fulfilled') setCustomers(cRes.value.data || []);
         if (pRes.status === 'fulfilled') setProducts(pRes.value.data || []);
       } catch { /* non-critical */ }
@@ -407,21 +426,30 @@ const Quotations = ({ setPage, urlParams } = {}) => {
 
   const handleNewQuotation = async () => {
     try {
-      const res = await api.get('/sales/quotations/next-number');
+      // Sales Settings supply the validity period and the tax rate (3 Dec 26).
+      const [res, st] = await Promise.all([
+        api.get('/sales/quotations/next-number'),
+        api.get('/sales/settings').catch(() => ({ data: {} })),
+      ]);
       if (!isMounted.current) return;
+      const days = Number(st.data?.quotation_validity_days) || 30;
+      const localDay = d => d.toLocaleDateString('en-CA');
       setFormData({
         quotation_number: res.data.number || '',
         customer_id: '',
-        quotation_date: new Date().toISOString().split('T')[0],
+        quotation_date: localDay(new Date()),
         validity_date: (() => {
-          const d = new Date(); d.setDate(d.getDate() + 30);
-          return d.toISOString().split('T')[0];
+          const d = new Date(); d.setDate(d.getDate() + days);
+          return localDay(d);
         })(),
         status: 'draft',
         notes: '',
-        tax_rate: 18,
+        tax_rate: st.data?.default_tax_rate != null ? Number(st.data.default_tax_rate) : 18,
         discount: 0,
+        opportunity_id: '',
+        campaign_id: '',
       });
+      setEditing(null);
     } catch {
       if (!isMounted.current) return;
       setFormData(f => ({ ...f, quotation_number: '' }));
@@ -435,20 +463,50 @@ const Quotations = ({ setPage, urlParams } = {}) => {
   const addProduct    = () => setSelectedProducts(p => [...p, { product_id: '', quantity: 1, unit_price: 0, item_description: '' }]);
   const removeProduct = (i) => setSelectedProducts(p => p.filter((_, idx) => idx !== i));
 
+  // Price list (7 Dec 26): a picked item starts at the customer's price-list
+  // price (priceLookup.service.js); the list price and minimum are shown so a
+  // price below the minimum is visible — it sends the quotation for approval.
+  const priceLine = async (index, productId, customerId) => {
+    if (!productId) return;
+    try {
+      const qty = selectedProducts[index]?.quantity;
+      const { data } = await api.get('/pricing/item-price', { params: { item_id: productId, customer_id: customerId || undefined, qty: qty || undefined } });
+      if (!isMounted.current) return;
+      setSelectedProducts(prev => prev.map((l, i) => {
+        if (i !== index || String(l.product_id) !== String(productId)) return l;
+        if (!data?.price_list_id) return { ...l, list_price: null, min_price: null, price_list_name: null, promotion: null };
+        // A running promotion (Pricing Engine → Promotions) starts the line at its offer price.
+        const start = data.offer_price ?? data.list_price;
+        return { ...l, unit_price: l.price_touched ? l.unit_price : (start ?? l.unit_price),
+                 list_price: data.list_price, min_price: data.min_price, price_list_name: data.price_list_name,
+                 promotion: data.promotion || null };
+      }));
+    } catch { /* no price list — keep the typed price */ }
+  };
+
   const updateProduct = (index, field, value) => {
     setSelectedProducts(prev => {
       const updated = [...prev];
       updated[index] = { ...updated[index], [field]: value };
+      if (field === 'unit_price') updated[index].price_touched = true;
       if (field === 'product_id') {
         const p = products.find(p => String(p.id) === String(value));
+        updated[index].price_touched = false;
         if (p) {
           updated[index].unit_price = p.unit_price || p.rate || 0;
           updated[index].item_description = p.item_name || p.name || '';
+          updated[index].item_code = p.item_code || null;
         }
       }
       return updated;
     });
+    if (field === 'product_id') priceLine(index, value, formData.customer_id);
   };
+  // A different customer can have a different price list: re-price the lines
+  // whose price was not typed by hand.
+  useEffect(() => {
+    selectedProducts.forEach((l, i) => { if (l.product_id && !l.price_touched) priceLine(i, l.product_id, formData.customer_id); });
+  }, [formData.customer_id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const calculateTotals = () => {
     const subtotal = selectedProducts.reduce((s, i) => s + (parseFloat(i.quantity || 0) * parseFloat(i.unit_price || 0)), 0);
@@ -458,14 +516,100 @@ const Quotations = ({ setPage, urlParams } = {}) => {
     return { subtotal, discount, tax, total: taxable + tax };
   };
 
+  // Open a quotation from its row (or ?open=<id>): header + lines into the form.
+  const openQuotation = useCallback(async (q) => {
+    if (!q?.id) return;
+    setFormError('');
+    try {
+      const { data } = await api.get(`/sales/quotations/${q.id}/items`);
+      if (!isMounted.current) return;
+      const items = Array.isArray(data) ? data : [];
+      const day = v => (v ? String(v).slice(0, 10) : '');
+      setFormData({
+        quotation_number: q.quotation_number || '',
+        customer_id:      q.customer_id || '',
+        quotation_date:   day(q.quotation_date),
+        validity_date:    day(q.validity_date),
+        status:           q.status || 'draft',
+        notes:            q.notes || '',
+        tax_rate:         items[0]?.tax_percentage != null ? Number(items[0].tax_percentage) : 18,
+        discount:         q.discount_pct != null ? Number(q.discount_pct) : 0,
+        opportunity_id:   q.opportunity_id ? String(q.opportunity_id) : 'direct',
+        campaign_id:      q.campaign_id ? String(q.campaign_id) : '',
+      });
+      setSelectedProducts(items.map(i => ({
+        product_id: i.item_id ? String(i.item_id) : '', item_description: i.item_description || '',
+        item_code: i.item_code || null, quantity: Number(i.quantity) || 1, unit_price: Number(i.rate) || 0,
+        list_price: i.list_price, min_price: i.min_price, price_touched: true,
+      })));
+      setEditing({ id: q.id, status: q.status, number: q.quotation_number });
+      setShowForm(true);
+    } catch (err) {
+      toast.error?.(err.response?.data?.error || 'Could not open the quotation');
+    }
+  }, [toast]);
+
+  useOpenRecord(quotations, openQuotation, {
+    fetchOne: id => api.get(`/sales/quotations/${id}`).then(r => r.data?.data || r.data),
+  });
+
+  const lineBody = it => ({
+    item_id:          it.product_id || null,
+    item_code:        it.item_code || null,
+    item_description: it.item_description || '',
+    quantity:         parseFloat(it.quantity || 1),
+    rate:             parseFloat(it.unit_price || 0),
+    tax_percentage:   parseFloat(formData.tax_rate ?? 18),
+  });
+
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (viewOnly) return;
+    // A quotation answers a deal, or is knowingly direct — the choice is
+    // required, so conversion and forecast figures stop undercounting (only 1
+    // of 9 quotations carried its opportunity).
+    if (!formData.opportunity_id) {
+      setFormError('Pick the opportunity this quotation answers, or choose "Direct quote".');
+      return;
+    }
+    const oppId = formData.opportunity_id === 'direct' ? null : formData.opportunity_id;
     setSubmitting(true);
     setFormError('');
+    if (editing) {
+      try {
+        const totals = calculateTotals();
+        await api.put(`/sales/quotations/${editing.id}`, {
+          customer_id:    formData.customer_id || null,
+          customer_name:  customers.find(c => String(c.id) === String(formData.customer_id))?.name || undefined,
+          quotation_date: formData.quotation_date || null,
+          validity_date:  formData.validity_date || null,
+          notes:          formData.notes || null,
+          opportunity_id: oppId,
+          campaign_id:    formData.campaign_id || null,
+          discount_pct:   parseFloat(formData.discount || 0),
+          subtotal: totals.subtotal, tax_amount: totals.tax, total_amount: totals.total,
+        });
+        await api.put(`/sales/quotations/${editing.id}/items`, {
+          items: selectedProducts.filter(it => it.product_id || it.item_description).map(lineBody),
+        });
+        if (!isMounted.current) return;
+        toast.success?.(`${editing.number} saved`);
+        setShowForm(false);
+        setEditing(null);
+        fetchData();
+      } catch (err) {
+        if (isMounted.current) setFormError(err.response?.data?.error || err.message || 'Could not save the quotation.');
+      } finally {
+        if (isMounted.current) setSubmitting(false);
+      }
+      return;
+    }
     try {
       const totals = calculateTotals();
       const quotation = await api.post('/sales/quotations', {
         ...formData,
+        opportunity_id: oppId,
+        campaign_id:  formData.campaign_id || null,
         subtotal:     totals.subtotal,
         tax_amount:   totals.tax,
         total_amount: totals.total,
@@ -481,6 +625,8 @@ const Quotations = ({ setPage, urlParams } = {}) => {
         selectedProducts
           .filter(it => it.product_id || it.item_description)
           .map(it => api.post(`/sales/quotations/${qId}/items`, {
+            item_id:          it.product_id || null,
+            item_code:        it.item_code || null,
             item_description: it.item_description || '',
             quantity:         parseFloat(it.quantity || 1),
             rate:             parseFloat(it.unit_price || 0),
@@ -497,6 +643,22 @@ const Quotations = ({ setPage, urlParams } = {}) => {
       setFormError(err.response?.data?.error || err.message || 'Error creating quotation.');
     } finally {
       if (isMounted.current) setSubmitting(false);
+    }
+  };
+
+  // Reject asks why (9 Dec 26) — the reason is kept on the quotation.
+  const [rejecting, setRejecting] = useState(null);
+  const [rejectReason, setRejectReason] = useState('');
+  const confirmReject = async () => {
+    if (!rejecting) return;
+    if (!rejectReason.trim()) { toast.error?.('Say why the customer rejected it.'); return; }
+    try {
+      await api.put(`/sales/quotations/${rejecting.id}`, { status: 'rejected', reject_reason: rejectReason.trim() });
+      if (!isMounted.current) return;
+      setRejecting(null);
+      fetchData();
+    } catch (err) {
+      if (isMounted.current) toast.error(err?.response?.data?.error || err.message || 'Could not reject');
     }
   };
 
@@ -875,7 +1037,11 @@ const Quotations = ({ setPage, urlParams } = {}) => {
                   <tr key={q.id}>
                     <td>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <span className="sq-quot-num">{q.quotation_number}</span>
+                        <button type="button" className="sq-quot-num" onClick={() => openQuotation(q)}
+                          title={String(q.status || '').toLowerCase() === 'draft' ? 'Open and edit this draft' : 'Open this quotation'}
+                          style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', textDecoration: 'underline', textUnderlineOffset: 2 }}>
+                          {q.quotation_number}
+                        </button>
                         {ver > 1 && <span className="sq-ver-badge">v{ver}</span>}
                         {revCount > 1 && (
                           <button className="sq-rev-count-btn" onClick={() => setHistoryDrawer({ open: true, quotationId: q.id })} title="View revision history">
@@ -892,7 +1058,10 @@ const Quotations = ({ setPage, urlParams } = {}) => {
                     </td>
                     <td><strong>₹{fmt(q.total_amount)}</strong></td>
                     <td>
-                      <span className="sq-badge" style={{ background: s.bg, color: s.color }}>{s.label}</span>
+                      <span className="sq-badge" style={{ background: s.bg, color: s.color }} title={q.reject_reason || undefined}>{s.label}</span>
+                      {q.status === 'rejected' && q.reject_reason && (
+                        <div style={{ marginTop: 4, fontSize: 11, color: '#6b7280', maxWidth: 180 }}>{q.reject_reason}</div>
+                      )}
                       {q.discount_approval_status === 'pending' && (
                         <div style={{ marginTop: 4 }}>
                           <span className="sq-badge" style={{ background: '#ede9fe', color: '#5b21b6', fontSize: 10 }} title="Discount exceeds the approval threshold; conversion is blocked until a sales manager decides">
@@ -917,7 +1086,7 @@ const Quotations = ({ setPage, urlParams } = {}) => {
                             <button className="sq-act-btn sq-act-blue" onClick={() => sendQuotation(q.id)} title="Mark as Sent">
                               <Send size={10} /> Send
                             </button>
-                            <button className="sq-act-btn sq-act-red" onClick={() => updateStatus(q.id, 'rejected')} title="Reject">
+                            <button className="sq-act-btn sq-act-red" onClick={() => { setRejecting({ id: q.id, number: q.quotation_number }); setRejectReason(''); }} title="Reject">
                               <X size={10} /> Reject
                             </button>
                           </>
@@ -936,7 +1105,7 @@ const Quotations = ({ setPage, urlParams } = {}) => {
                             <button className="sq-act-btn sq-act-green" onClick={() => updateStatus(q.id, 'accepted')} title="Mark Accepted">
                               <CheckCircle size={10} /> Accept
                             </button>
-                            <button className="sq-act-btn sq-act-red" onClick={() => updateStatus(q.id, 'rejected')} title="Mark Rejected">
+                            <button className="sq-act-btn sq-act-red" onClick={() => { setRejecting({ id: q.id, number: q.quotation_number }); setRejectReason(''); }} title="Mark Rejected">
                               <X size={10} /> Reject
                             </button>
                           </>
@@ -1000,21 +1169,27 @@ const Quotations = ({ setPage, urlParams } = {}) => {
               <div className="sq-modal-hd-l">
                 <div className="sq-modal-icon"><FileText size={16} /></div>
                 <div>
-                  <div className="sq-modal-title">New Quotation</div>
+                  <div className="sq-modal-title">{editing ? (viewOnly ? `Quotation · ${editing.status}` : 'Edit Quotation') : 'New Quotation'}</div>
                   <div className="sq-modal-sub">{formData.quotation_number}</div>
                 </div>
               </div>
-              <button className="sq-close-btn" onClick={() => { setShowForm(false); setFormError(''); }}><X size={16} /></button>
+              <button className="sq-close-btn" onClick={() => { setShowForm(false); setFormError(''); setEditing(null); }}><X size={16} /></button>
             </div>
 
             <div className="sq-modal-body">
               <form onSubmit={handleSubmit}>
+                {viewOnly && (
+                  <div style={{ marginBottom: 16, padding: '10px 14px', background: 'var(--color-info-bg, #eff6ff)', border: '1px solid #bfdbfe', borderRadius: 8, fontSize: 13 }}>
+                    This quotation is <b>{editing.status}</b>, so it is shown as issued. To change it, use <b>Revise</b> — that makes a new draft version and keeps this one.
+                  </div>
+                )}
                 {formError && (
                   <div style={{ marginBottom: 16, padding: '10px 14px', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: 8, color: '#dc2626', fontSize: 13 }}>
                     {formError}
                   </div>
                 )}
 
+                <fieldset disabled={viewOnly || readOnly} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
                 <div className="sq-section">
                   <div className="sq-section-title">Customer Details</div>
                   <div className="sq-form-grid">
@@ -1023,6 +1198,27 @@ const Quotations = ({ setPage, urlParams } = {}) => {
                       <select value={formData.customer_id} onChange={e => setFormData({ ...formData, customer_id: e.target.value })} required>
                         <option value="">Select customer…</option>
                         {customers.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                      </select>
+                    </div>
+                    <div className="sq-field">
+                      <label>Opportunity *</label>
+                      <select value={formData.opportunity_id} onChange={e => setFormData({ ...formData, opportunity_id: e.target.value })} required>
+                        <option value="">Select the deal this answers…</option>
+                        <option value="direct">— Direct quote (no opportunity) —</option>
+                        {(() => {
+                          // The quotation's own deal stays listed even though it already has a quotation.
+                          const cur = formData.opportunity_id && formData.opportunity_id !== 'direct'
+                            && !openOpps.some(o => String(o.id) === String(formData.opportunity_id))
+                            ? allOpps.filter(o => String(o.id) === String(formData.opportunity_id)) : [];
+                          return [...cur, ...openOpps].map(o => <option key={o.id} value={o.id}>{[o.opportunity_number, o.opportunity_name, o.company_name].filter(Boolean).join(' · ')}</option>);
+                        })()}
+                      </select>
+                    </div>
+                    <div className="sq-field">
+                      <label>Campaign</label>
+                      <select value={formData.campaign_id} onChange={e => setFormData({ ...formData, campaign_id: e.target.value })}>
+                        <option value="">{formData.opportunity_id && formData.opportunity_id !== 'direct' ? '— From the opportunity —' : '— None —'}</option>
+                        {campaignList.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
                       </select>
                     </div>
                     <div className="sq-field">
@@ -1075,6 +1271,13 @@ const Quotations = ({ setPage, urlParams } = {}) => {
                         <div className="sq-field sq-field-sm">
                           <label>Unit Price (₹)</label>
                           <input type="number" min="0" step="0.01" value={item.unit_price} onChange={e => updateProduct(idx, 'unit_price', e.target.value)} />
+                          {item.price_list_name && (
+                            <small style={{ display: 'block', marginTop: 2, color: item.min_price != null && Number(item.unit_price) < Number(item.min_price) ? 'var(--color-danger, #dc2626)' : 'var(--color-text-secondary, #6b7280)' }}>
+                              {item.price_list_name}: ₹{fmt(item.list_price)}{item.min_price != null ? ` · min ₹${fmt(item.min_price)}` : ''}
+                              {item.min_price != null && Number(item.unit_price) < Number(item.min_price) ? ' — below minimum, needs approval' : ''}
+                              {item.promotion ? ` · ${item.promotion.name} −${item.promotion.discount_pct}%` : ''}
+                            </small>
+                          )}
                         </div>
                         <div className="sq-item-line">
                           <span className="sq-item-line-label">Line Total</span>
@@ -1108,16 +1311,36 @@ const Quotations = ({ setPage, urlParams } = {}) => {
                   </div>
                 </div>
 
+                </fieldset>
+
                 <div className="sq-modal-actions">
-                  <button type="button" className="sq-cancel-btn" onClick={() => { setShowForm(false); setFormError(''); }}>Cancel</button>
-                  <button type="submit" className="sq-submit-btn" disabled={submitting}>
-                    {submitting ? 'Creating…' : <><ChevronRight size={14} /> Create Quotation</>}
-                  </button>
+                  <button type="button" className="sq-cancel-btn" onClick={() => { setShowForm(false); setFormError(''); setEditing(null); }}>{viewOnly ? 'Close' : 'Cancel'}</button>
+                  {viewOnly ? (
+                    <button type="button" className="sq-submit-btn" onClick={() => { const id = editing.id; setShowForm(false); setEditing(null); setHistoryDrawer({ open: true, quotationId: id }); }}>
+                      <GitBranch size={14} /> Revise
+                    </button>
+                  ) : !readOnly && (
+                    <button type="submit" className="sq-submit-btn" disabled={submitting}>
+                      {submitting ? (editing ? 'Saving…' : 'Creating…') : <><ChevronRight size={14} /> {editing ? 'Save changes' : 'Create Quotation'}</>}
+                    </button>
+                  )}
                 </div>
               </form>
             </div>
           </div>
         </div>
+      )}
+      {rejecting && (
+        <RecordDialog title={`Reject ${rejecting.number || 'quotation'}`} subtitle="Why did the customer turn it down?" onClose={() => setRejecting(null)} width={460}
+          actions={<>
+            <button type="button" className="sq-cancel-btn" onClick={() => setRejecting(null)}>Cancel</button>
+            <button type="button" className="sq-act-btn sq-act-red" style={{ padding: '7px 14px', fontSize: 13 }} onClick={confirmReject}>Reject</button>
+          </>}>
+          <textarea autoFocus rows={3} value={rejectReason} onChange={e => setRejectReason(e.target.value)}
+            placeholder="e.g. Price too high, went with a competitor, project postponed"
+            aria-label="Reason"
+            style={{ width: '100%', padding: '8px 10px', border: '1px solid #e5e7eb', borderRadius: 8, fontSize: 13, boxSizing: 'border-box', resize: 'vertical' }} />
+        </RecordDialog>
       )}
     </PageShell>
   );

@@ -87,10 +87,7 @@ function PctBar({ value, max = 100, color = C.primary }) {
   );
 }
 
-const TABS = ['Funnel Overview', 'Salesperson Analytics', 'Win / Loss Analysis', 'Monthly Trends', 'Customer Analytics', 'Product Analytics'];
-const FY_YEARS = (() => { const y = new Date().getFullYear(); return [y-1, y-2, y].sort((a,b) => b-a); })();
-
-const PRODUCT_COLORS = ['#6B3FDB','#2563eb','#16a34a','#6d28d9','#ef4444','#06b6d4','#8b5cf6'];
+const TABS = ['Funnel Overview', 'Monthly Trends'];
 
 /**
  * `embedded` — rendered as a tab inside SalesIntelligence, which already owns
@@ -103,10 +100,7 @@ export default function SalesConversionAnalytics({ embedded = false }) {
   const [tab, setTab]               = useState('Funnel Overview');
   const [ratios, setRatios]         = useState(null);
   const [monthly, setMonthly]       = useState([]);
-  const [spPerf, setSPPerf]         = useState([]);
   const [wonLost, setWonLost]       = useState(null);
-  const [customers, setCustomers]   = useState(null);
-  const [products, setProducts]     = useState([]);
   const [loading, setLoading]       = useState(true);
   // Which panels came back broken. allSettled means a rejected request leaves
   // its panel's state null and the tab renders its "no data yet" empty state —
@@ -114,7 +108,6 @@ export default function SalesConversionAnalytics({ embedded = false }) {
   // named. Every one of these endpoints was returning a silent zero until
   // 2026-08-27; an unreported fetch failure is the same bug one layer up.
   const [failed, setFailed]         = useState([]);
-  const [fyYear, setFyYear]         = useState(FY_YEARS[0]);
   const mountedRef = useRef(true);
   // Re-arm on mount, do not just disarm on unmount. StrictMode mounts, unmounts
   // and remounts every component in dev: the cleanup set this to false and
@@ -131,29 +124,23 @@ export default function SalesConversionAnalytics({ embedded = false }) {
       const panels = [
         ['Funnel Overview',        () => api.get('/sales-funnel/conversion-ratios')],
         ['Monthly Trends',         () => api.get('/sales-funnel/monthly', { params: { months: 12 } })],
-        ['Salesperson Analytics',  () => api.get('/sales-funnel/salesperson-performance', { params: { fy_year: fyYear } })],
-        ['Win / Loss Analysis',    () => api.get('/sales-funnel/won-lost-analysis')],
-        ['Customer Analytics',     () => api.get('/sales-command-center/customer-analytics')],
-        ['Product Analytics',      () => api.get('/sales-command-center/product-analytics')],
+        ['Win rate',               () => api.get('/sales-funnel/won-lost-analysis')],
       ];
-      const [ratiosRes, monthlyRes, spRes, wlRes, custRes, prodRes] =
+      const [ratiosRes, monthlyRes, wlRes] =
         await Promise.allSettled(panels.map(([, run]) => run()));
       if (!mountedRef.current) return;
       const arr = r => (Array.isArray(r.value.data) ? r.value.data : []);
       if (ratiosRes.status === 'fulfilled')  setRatios(ratiosRes.value.data);
       if (monthlyRes.status === 'fulfilled') setMonthly(arr(monthlyRes));
-      if (spRes.status === 'fulfilled')      setSPPerf(arr(spRes));
       if (wlRes.status === 'fulfilled')      setWonLost(wlRes.value.data);
-      if (custRes.status === 'fulfilled')    setCustomers(custRes.value.data);
-      if (prodRes.status === 'fulfilled')    setProducts(arr(prodRes));
 
-      setFailed([ratiosRes, monthlyRes, spRes, wlRes, custRes, prodRes]
+      setFailed([ratiosRes, monthlyRes, wlRes]
         .map((r, i) => (r.status === 'rejected'
           ? { tab: panels[i][0], message: r.reason?.response?.data?.error || r.reason?.message || 'Request failed' }
           : null))
         .filter(Boolean));
     } finally { if (mountedRef.current) setLoading(false); }
-  }, [fyYear]);
+  }, []);
 
   useEffect(() => { load(); }, [load]);
 
@@ -199,7 +186,7 @@ export default function SalesConversionAnalytics({ embedded = false }) {
           marginBottom: 16, padding: '12px 16px', borderRadius: 10,
           background: '#fef2f2', border: '1px solid #fecaca', color: '#991b1b', fontSize: 13,
         }}>
-          <strong>{failed.length} of 6 panels failed to load.</strong> The figures below exclude them.
+          <strong>{failed.length} of 3 panels failed to load.</strong> The figures below exclude them.
           <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
             {failed.map(f => <li key={f.tab}>{f.tab} — {f.message}</li>)}
           </ul>
@@ -360,194 +347,6 @@ export default function SalesConversionAnalytics({ embedded = false }) {
       )}
 
       {/* ── Salesperson Analytics ────────────────────────────────────────────── */}
-      {tab === 'Salesperson Analytics' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-            <label style={{ fontSize: 13, color: '#374151', fontWeight: 500 }}>Financial Year:</label>
-            <select value={fyYear} onChange={e => setFyYear(parseInt(e.target.value))}
-              style={{ padding: '6px 12px', border: `1px solid ${C.border}`, borderRadius: 8, fontSize: 13 }}>
-              {FY_YEARS.map(y => <option key={y} value={y}>FY {y}-{String(y+1).slice(2)}</option>)}
-            </select>
-          </div>
-
-          {spPerf.length > 0 ? (
-            <>
-              {/* Bar chart */}
-              <div style={{ ...C.card, padding: 20 }}>
-                <h3 style={{ margin: '0 0 16px', fontSize: 15, fontWeight: 600 }}>Revenue Achieved per Salesperson</h3>
-                <ResponsiveContainer width="100%" height={220}>
-                  <BarChart data={spPerf.slice(0, 8)} layout="vertical" margin={{ left: 0, right: 20 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#f0f0f4" horizontal={false} />
-                    <XAxis type="number" tickFormatter={fmtINR} tick={{ fontSize: 11 }} />
-                    <YAxis type="category" dataKey="salesperson_name" tick={{ fontSize: 11 }} width={110} />
-                    <Tooltip formatter={v => fmtINR(v)} />
-                    <Bar dataKey="achieved" name="Achieved" radius={[0,4,4,0]}>
-                      {spPerf.slice(0, 8).map((_, i) => <Cell key={i} fill={`hsl(${260 + i * 20}, 65%, ${55 + i * 3}%)`} />)}
-                    </Bar>
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-
-              {/* Table */}
-              <div style={{ ...C.card, overflow: 'hidden' }}>
-                <div style={{ overflowX: 'auto' }}>
-                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
-                    <thead style={{ background: C.light }}>
-                      <tr>
-                        {['Salesperson', 'Target', 'Achieved', 'Achievement %', 'Orders Won', 'Quotes Sent', 'Win Rate'].map(h => (
-                          <th key={h} style={{ padding: '10px 14px', textAlign: ['Target','Achieved','Achievement %','Orders Won','Quotes Sent','Win Rate'].includes(h) ? 'right' : 'left', fontWeight: 600, color: '#374151', fontSize: 12 }}>{h}</th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {spPerf.map((s, i) => {
-                        // null = no annual target on file. `|| 0` printed a red
-                        // "0.0%" bar against people who had simply never been
-                        // given a number to hit.
-                        const achPct  = typeof s.achievement_pct === 'number' ? s.achievement_pct : null;
-                        const achCol  = achPct === null ? '#9ca3af' : achPct >= 100 ? C.green : achPct >= 70 ? C.amber : C.red;
-                        const winRate = s.quotes_sent > 0 ? (s.orders_won / s.quotes_sent) * 100 : null;
-                        return (
-                          <tr key={i} style={{ borderBottom: '1px solid #f9f9fb', background: s.unattributed ? '#fffbeb' : undefined }}>
-                            <td style={{ padding: '10px 14px', fontWeight: 600, color: s.unattributed ? '#92400e' : '#111827' }}>
-                              {s.salesperson_name}
-                              {s.unattributed && (
-                                <div style={{ fontWeight: 400, fontSize: 11, color: '#b45309' }}>
-                                  booked orders whose creator has no employee record
-                                </div>
-                              )}
-                            </td>
-                            <td style={{ padding: '10px 14px', textAlign: 'right', color: '#374151' }}>{s.unattributed ? '—' : fmtINR(s.annual_target)}</td>
-                            <td style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 600 }}>{fmtINR(s.achieved)}</td>
-                            <td style={{ padding: '10px 14px', textAlign: 'right' }}>
-                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8 }}>
-                                <div style={{ width: 60, background: '#f3f4f6', borderRadius: 4, height: 6 }}>
-                                  {achPct !== null && (
-                                    <div style={{ width: `${Math.min(achPct, 100)}%`, background: achCol, height: 6, borderRadius: 4 }} />
-                                  )}
-                                </div>
-                                <span style={{ fontSize: 12, fontWeight: 700, color: achCol, minWidth: 36 }}>
-                                  {achPct === null ? '—' : fmtPct(achPct)}
-                                </span>
-                              </div>
-                            </td>
-                            <td style={{ padding: '10px 14px', textAlign: 'right' }}>{s.orders_won}</td>
-                            <td style={{ padding: '10px 14px', textAlign: 'right' }}>{s.quotes_sent || '—'}</td>
-                            <td style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 600, color: winRate === null ? '#9ca3af' : winRate >= 30 ? C.green : C.amber }}>
-                              {winRate === null ? '—' : fmtPct(winRate)}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </>
-          ) : (
-            <div style={{ ...C.card, padding: 48, textAlign: 'center', color: '#9ca3af' }}>
-              <div style={{ fontSize: 36, marginBottom: 12 }}>📊</div>
-              <div style={{ fontWeight: 600, color: '#374151' }}>No salesperson targets set for FY {fyYear}</div>
-              <div style={{ fontSize: 13, marginTop: 6 }}>Go to Sales → Sales Targets to assign individual targets.</div>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* ── Win / Loss Analysis ──────────────────────────────────────────────── */}
-      {tab === 'Win / Loss Analysis' && wonLost && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-          {/* Summary cards */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 14 }}>
-            <KpiCard label="Opportunities Won" value={wonLost.won} sub={fmtINR(wonLost.won_value)} color={C.green} />
-            <KpiCard label="Opportunities Lost" value={wonLost.lost} sub={fmtINR(wonLost.lost_value)} color={C.red} />
-            {/* Win rate is over CLOSED deals only — the old "All opportunities"
-                sub-label described a denominator this number never used, and
-                the open pipeline it implied is now its own card. */}
-            <KpiCard
-              label="Win Rate"
-              value={winRate === null ? '—' : fmtPct(winRate)}
-              sub={winRate === null ? 'nothing closed yet' : `of ${totalWon + totalLost} closed deals`}
-              color={winRate === null ? '#9ca3af' : winRate >= 30 ? C.green : C.amber}
-            />
-            <KpiCard label="Still Open" value={totalOpen} sub="not yet won or lost" color={C.primary} />
-          </div>
-
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 20 }}>
-            {/* Lost Reasons */}
-            <div style={{ ...C.card, padding: 20 }}>
-              <h3 style={{ margin: '0 0 16px', fontSize: 15, fontWeight: 600, color: C.red }}>Lost Deal Analysis</h3>
-              {wonLost.lost_reasons?.length === 0
-                ? <div style={{ color: '#9ca3af', textAlign: 'center', paddingTop: 24 }}>No lost deal data yet</div>
-                : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                    {wonLost.lost_reasons?.map((r, i) => (
-                      <div key={i}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
-                          <span style={{ fontSize: 13, color: '#374151', fontWeight: 500 }}>{r.reason}</span>
-                          <span style={{ fontSize: 12, color: '#6b7280' }}>{r.count} deals · {fmtINR(r.value)}</span>
-                        </div>
-                        <PctBar
-                          value={wonLost.lost > 0 ? (r.count / wonLost.lost) * 100 : null}
-                          color={C.red}
-                        />
-                      </div>
-                    ))}
-                  </div>
-                )
-              }
-            </div>
-
-            {/* Salesperson Win Rates */}
-            <div style={{ ...C.card, padding: 20 }}>
-              <h3 style={{ margin: '0 0 16px', fontSize: 15, fontWeight: 600 }}>Win Rate by Salesperson</h3>
-              {wonLost.salesperson_win_rates?.length === 0
-                ? <div style={{ color: '#9ca3af', textAlign: 'center', paddingTop: 24 }}>No opportunity data yet</div>
-                : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                    {wonLost.salesperson_win_rates?.map((s, i) => (
-                      <div key={i}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
-                          <span style={{ fontSize: 13, color: '#374151', fontWeight: 600 }}>{s.salesperson}</span>
-                          <div style={{ display: 'flex', gap: 12, fontSize: 12, color: '#6b7280' }}>
-                            <span style={{ color: C.green }}>✓ {s.won}</span>
-                            <span style={{ color: C.red }}>✗ {s.lost}</span>
-                            <span style={{ fontWeight: 700, color: '#374151' }}>{fmtINR(s.revenue)}</span>
-                          </div>
-                        </div>
-                        <PctBar value={s.win_rate ?? null} color={s.win_rate >= 40 ? C.green : s.win_rate >= 20 ? C.amber : C.red} />
-                      </div>
-                    ))}
-                  </div>
-                )
-              }
-            </div>
-          </div>
-
-          {/* Won vs Lost bar chart */}
-          {(wonLost.won > 0 || wonLost.lost > 0) && (
-            <div style={{ ...C.card, padding: 20 }}>
-              <h3 style={{ margin: '0 0 16px', fontSize: 15, fontWeight: 600 }}>Revenue: Won vs Lost Opportunities</h3>
-              <ResponsiveContainer width="100%" height={160}>
-                <BarChart data={[
-                  { name: 'Won', value: wonLost.won_value, fill: '#16a34a' },
-                  { name: 'Lost', value: wonLost.lost_value, fill: '#dc2626' },
-                ]}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#f0f0f4" />
-                  <XAxis dataKey="name" />
-                  <YAxis tickFormatter={fmtINR} width={75} />
-                  <Tooltip formatter={v => fmtINR(v)} />
-                  <Bar dataKey="value" radius={[6,6,0,0]}>
-                    {[{ fill: '#16a34a' }, { fill: '#dc2626' }].map((e, i) => <Cell key={i} fill={e.fill} />)}
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* ── Monthly Trends ────────────────────────────────────────────────────── */}
       {tab === 'Monthly Trends' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
           {monthly.length > 0 ? (
@@ -624,130 +423,12 @@ export default function SalesConversionAnalytics({ embedded = false }) {
       )}
 
       {/* ── Customer Analytics ───────────────────────────────────────────────── */}
-      {tab === 'Customer Analytics' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-          {!customers ? (
-            <div style={{ ...C.card, padding: 48, textAlign: 'center', color: '#9ca3af' }}>
-              <div style={{ fontSize: 36, marginBottom: 12 }}>👥</div>
-              <div style={{ fontWeight: 600, color: '#374151' }}>No customer data yet</div>
-            </div>
-          ) : (
-            <>
-              {/* Repeat business */}
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 14 }}>
-                <KpiCard label="Total Customers" value={(customers.repeat_business?.total_customers || 0).toLocaleString()} color={C.blue} />
-                <KpiCard label="Repeat Customers" value={(customers.repeat_business?.repeat_customers || 0).toLocaleString()} color={C.green}
-                  sub={`${parseFloat(customers.repeat_business?.repeat_pct || 0).toFixed(1)}% repeat rate`} />
-                <KpiCard label="Top Customer Rev" value={fmtINR(customers.top_customers?.[0]?.total_revenue || 0)} color={C.primary}
-                  sub={customers.top_customers?.[0]?.customer_name} />
-              </div>
-
-              {/* Top customers table */}
-              <div style={{ ...C.card, overflow: 'hidden' }}>
-                <div style={{ padding: '14px 20px', borderBottom: '1px solid #f0f0f4', fontSize: 14, fontWeight: 700, color: '#374151' }}>Top Customers by Revenue</div>
-                <div style={{ overflowX: 'auto' }}>
-                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
-                    <thead style={{ background: C.light }}>
-                      <tr>
-                        {['#','Customer','City','Revenue','Margin %','Orders','Win Rate'].map(h => (
-                          <th key={h} style={{ padding: '10px 14px', textAlign: ['#','Customer','City'].includes(h) ? 'left' : 'right', fontWeight: 600, color: '#374151', fontSize: 11 }}>{h}</th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {(customers.top_customers || []).slice(0, 15).map((c, i) => (
-                        <tr key={i} style={{ borderBottom: '1px solid #f9f9fb' }}>
-                          <td style={{ padding: '9px 14px', color: '#9ca3af', fontWeight: 700 }}>{i + 1}</td>
-                          <td style={{ padding: '9px 14px', fontWeight: 600, color: '#1f2937' }}>{c.customer_name || '—'}</td>
-                          <td style={{ padding: '9px 14px', color: '#6b7280' }}>{c.city || '—'}</td>
-                          <td style={{ padding: '9px 14px', textAlign: 'right', fontWeight: 700, color: C.green }}>{fmtINR(c.total_revenue)}</td>
-                          <td
-                            title={c.margin_pct === null
-                              ? `No margin recorded: none of this customer's ${c.total_orders} orders trace back to an opportunity`
-                              : undefined}
-                            style={{ padding: '9px 14px', textAlign: 'right', color: c.margin_pct === null ? '#9ca3af' : c.margin_pct >= 15 ? C.green : C.amber }}
-                          >{fmtPct(c.margin_pct)}</td>
-                          <td style={{ padding: '9px 14px', textAlign: 'right' }}>{c.total_orders}</td>
-                          <td
-                            title={c.win_rate === null ? `${c.customer_name || 'This customer'} has no closed opportunities` : undefined}
-                            style={{ padding: '9px 14px', textAlign: 'right', fontWeight: 600, color: c.win_rate === null ? '#9ca3af' : c.win_rate >= 30 ? C.green : C.amber }}
-                          >{fmtPct(c.win_rate)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </>
-          )}
-        </div>
-      )}
-
-      {/* ── Product Analytics ────────────────────────────────────────────────── */}
-      {tab === 'Product Analytics' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-          {products.length === 0 ? (
-            <div style={{ ...C.card, padding: 48, textAlign: 'center', color: '#9ca3af' }}>
-              <div style={{ fontSize: 36, marginBottom: 12 }}>📦</div>
-              <div style={{ fontWeight: 600, color: '#374151' }}>No product line data yet</div>
-              <div style={{ fontSize: 13, marginTop: 6 }}>Tag your opportunities, quotations, and orders with a product line (HVDC, STATCOM, SST, Automation, Services, AMC…)</div>
-            </div>
-          ) : (
-            <>
-              {/* Revenue bar */}
-              <div style={{ ...C.card, padding: 20 }}>
-                <div style={{ fontSize: 14, fontWeight: 700, color: '#374151', marginBottom: 14 }}>Revenue by Product Line</div>
-                <ResponsiveContainer width="100%" height={200}>
-                  <BarChart data={products.slice(0, 8)} layout="vertical">
-                    <CartesianGrid strokeDasharray="3 3" stroke="#f0f0f4" horizontal={false} />
-                    <XAxis type="number" tickFormatter={fmtINR} tick={{ fontSize: 11 }} />
-                    <YAxis type="category" dataKey="product_line" tick={{ fontSize: 11 }} width={110} />
-                    <Tooltip formatter={v => fmtINR(v)} />
-                    <Bar dataKey="revenue" name="Revenue" radius={[0, 4, 4, 0]}>
-                      {products.slice(0, 8).map((_, i) => (
-                        <Cell key={i} fill={PRODUCT_COLORS[i % PRODUCT_COLORS.length]} />
-                      ))}
-                    </Bar>
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-
-              {/* Product table */}
-              <div style={{ ...C.card, overflow: 'hidden' }}>
-                <div style={{ overflowX: 'auto' }}>
-                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
-                    <thead style={{ background: C.light }}>
-                      <tr>
-                        {['Product Line','Revenue','Orders','Won','Lost','Win Rate','Pipeline (Wtd)'].map(h => (
-                          <th key={h} style={{ padding: '10px 14px', textAlign: h === 'Product Line' ? 'left' : 'right', fontWeight: 600, color: '#374151', fontSize: 11, whiteSpace: 'nowrap' }}>{h}</th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {products.map((p, i) => (
-                        <tr key={p.product_line} style={{ borderBottom: '1px solid #f9f9fb', background: i % 2 === 0 ? '#fff' : '#fafafa' }}>
-                          <td style={{ padding: '10px 14px', fontWeight: 600, color: '#1f2937' }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                              <div style={{ width: 10, height: 10, borderRadius: '50%', background: PRODUCT_COLORS[i % PRODUCT_COLORS.length], flexShrink: 0 }} />
-                              {p.product_line}
-                            </div>
-                          </td>
-                          <td style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 700, color: C.green }}>{fmtINR(p.revenue)}</td>
-                          <td style={{ padding: '10px 14px', textAlign: 'right' }}>{p.orders}</td>
-                          <td style={{ padding: '10px 14px', textAlign: 'right', color: C.green }}>{p.won}</td>
-                          <td style={{ padding: '10px 14px', textAlign: 'right', color: C.red }}>{p.lost}</td>
-                          <td style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 600, color: parseFloat(p.win_rate) >= 30 ? C.green : C.amber }}>{fmtPct(p.win_rate)}</td>
-                          <td style={{ padding: '10px 14px', textAlign: 'right', color: C.primary }}>{fmtINR(p.pipeline_weighted)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </>
-          )}
-        </div>
-      )}
+      {/* Salesperson, Win / Loss, Customer and Product analysis live on Command
+          Center (9 Dec 26 — the same figures were shown twice, here without the
+          year filter, so the two pages disagreed). */}
+      <p style={{ fontSize: 12, color: '#6b7280', marginTop: 24 }}>
+        Salesperson scorecards, lost deals, customers and products: <a href="/SalesCommandCenter" style={{ color: C.primary, fontWeight: 600 }}>Sales → Command Center</a>.
+      </p>
     </>
   );
 

@@ -10,12 +10,12 @@ const projectRepository = {
   async create(data, db = pool) {
     const { project_code, project_name, customer_name, start_date, end_date, project_manager_id, status, budget_amount, description, created_by, company_id, opportunity_id,
       project_type, zone, site_address, site_city, site_state, latitude, longitude,
-      target_date, forecast_date, product_type, product_line_id, billing_type, sales_order_ref } = data;
+      target_date, forecast_date, product_type, product_line_id, billing_type, sales_order_ref, account_id } = data;
     const result = await db.query(
       `INSERT INTO projects (project_code, project_name, customer_name, start_date, end_date, project_manager_id, status, budget_amount, description, created_by, company_id, opportunity_id,
          project_type, zone, site_address, site_city, site_state, latitude, longitude,
-         production_stage, target_date, forecast_date, product_type, product_line_id, billing_type, sales_order_ref)
-       VALUES ($1, $2, $3, COALESCE($4::date, CURRENT_DATE), $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26) RETURNING *`,
+         production_stage, target_date, forecast_date, product_type, product_line_id, billing_type, sales_order_ref, account_id)
+       VALUES ($1, $2, $3, COALESCE($4::date, CURRENT_DATE), $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27) RETURNING *`,
       [project_code, project_name, customer_name || null, start_date || null, end_date || null, project_manager_id || null, status, budget_amount || null, description || null, created_by || null, company_id || null, opportunity_id || null,
         project_type || 'EPC', zone || null, site_address || null, site_city || null, site_state || null,
         (latitude === '' || latitude === undefined ? null : latitude),
@@ -27,7 +27,8 @@ const projectRepository = {
         // and reads COALESCE the two. Both are accepted so older callers still work.
         product_type || null,
         (product_line_id === '' || product_line_id === undefined ? null : product_line_id),
-        billing_type || 'fixed', sales_order_ref || null]
+        billing_type || 'fixed', sales_order_ref || null,
+        (account_id === '' || account_id === undefined ? null : account_id)]
     );
     return result.rows[0];
   },
@@ -212,6 +213,7 @@ const projectRepository = {
       WHERE t.due_date < CURRENT_DATE
         AND t.status NOT IN ('done')
         AND t.deleted_at IS NULL
+        AND p.deleted_at IS NULL
         AND ($1::int IS NULL OR p.company_id = $1)
     `, [cid]);
 

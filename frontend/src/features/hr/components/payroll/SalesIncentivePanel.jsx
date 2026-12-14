@@ -6,13 +6,14 @@ import api from '@/services/api/client';
  * Payroll Processing → Yearly sales incentive.
  *
  * Each salesperson's yearly target (Sales → Targets), what they achieved (from
- * their sales orders), the slab it falls in (Settings → Sales incentive) and the
+ * their sales orders), the commission rule (Sales → Settings → Commission rules) and the
  * amount. After 31 March, "Add to <month>" puts each amount into the selected
  * payroll month as a one-time earning "Sales incentive FY 2026-27", which then
  * goes through that month's approval. Anyone already given it is skipped.
  */
 const fmt = (n) => `₹${Math.round(Number(n || 0)).toLocaleString('en-IN')}`;
 const fyStartOf = (d = new Date()) => (d.getMonth() + 1 >= 4 ? d.getFullYear() : d.getFullYear() - 1);
+const howText = (r) => (r.variable ? `${r.variable.variable_pct}% variable = ${fmt(r.variable.variable)}` : slabText(r.slab));
 const slabText = (s) => {
   if (!s) return '—';
   const range = `${s.from_pct}%${s.to_pct != null ? ` to ${s.to_pct}%` : ' and above'}`;
@@ -50,7 +51,7 @@ export default function SalesIncentivePanel({ month, year, period, canEdit = fal
   const rows = data?.rows || [];
   const payable = rows.filter((r) => r.amount > 0 && !r.added_to_payroll);
   const total = payable.reduce((s, r) => s + r.amount, 0);
-  const noSlabs = data && !(data.rule?.slabs || []).length;
+  const noSlabs = data && data.rule_set === false;
   const thisFy = fyStartOf();
   const years = [thisFy - 2, thisFy - 1, thisFy];
 
@@ -70,23 +71,23 @@ export default function SalesIncentivePanel({ month, year, period, canEdit = fal
               </select>
             </label>
             <span style={{ color: '#6b7280' }}>
-              Targets come from Sales → Targets; achieved is from each person&apos;s sales orders (value before GST). Slabs are in Settings → Sales incentive.
+              Targets come from Sales → Targets; achieved is from each person&apos;s sales orders (value before GST). The rules are set by Sales in Sales → Settings → Commission rules.
             </span>
           </div>
-          {noSlabs && <p style={{ fontSize: 12, color: '#92400e', margin: '0 0 8px' }}>No incentive slabs are set yet, so every amount is ₹0. Enter them in Payroll Center → Settings → Sales incentive.</p>}
+          {noSlabs && <p style={{ fontSize: 12, color: '#92400e', margin: '0 0 8px' }}>No commission rules are set yet, so every amount is ₹0. Sales sets them in Sales → Settings → Commission rules.</p>}
           {data && !data.year_closed && <p style={{ fontSize: 12, color: '#6b7280', margin: '0 0 8px' }}>{data.fy_label} is still running: these are the figures so far. It can be added to payroll after 31 March.</p>}
           {data === null && !error ? <p style={{ fontSize: 12 }}>Loading…</p> : rows.length === 0 ? (
             !error && <p style={{ fontSize: 12, color: '#6b7280' }}>No salesperson has a yearly target for {data?.fy_label}. Set targets in Sales → Targets (period: Annual).</p>
           ) : (
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12, marginBottom: 12 }}>
-              <thead><tr style={{ background: '#f9fafb' }}>{['Salesperson', 'Yearly target', 'Achieved', '%', 'Slab', 'Incentive', 'In payroll'].map((h) => <th key={h} style={{ textAlign: 'left', padding: 6 }}>{h}</th>)}</tr></thead>
+              <thead><tr style={{ background: '#f9fafb' }}>{['Salesperson', 'Yearly target', 'Achieved', '%', 'Rule', 'Incentive', 'In payroll'].map((h) => <th key={h} style={{ textAlign: 'left', padding: 6 }}>{h}</th>)}</tr></thead>
               <tbody>{rows.map((r) => (
                 <tr key={r.employee_id} style={{ borderTop: '1px solid #f3f4f6' }}>
                   <td style={{ padding: 6 }}>{r.name} <span style={{ color: '#9ca3af' }}>{r.employee_code}</span>{r.status && !/^(active|probation)$/i.test(r.status) && <span style={{ color: '#92400e' }}> · {r.status}</span>}</td>
                   <td style={{ padding: 6 }}>{fmt(r.target)}</td>
                   <td style={{ padding: 6 }}>{fmt(r.achieved)}</td>
                   <td style={{ padding: 6, fontWeight: 600 }}>{r.pct == null ? '—' : `${r.pct}%`}</td>
-                  <td style={{ padding: 6 }}>{slabText(r.slab)}</td>
+                  <td style={{ padding: 6 }}>{howText(r)}</td>
                   <td style={{ padding: 6 }} title={r.basis}>{fmt(r.amount)}</td>
                   <td style={{ padding: 6, color: '#6b7280' }}>{r.added_to_payroll ? `Added ${r.added_to_payroll.month}/${r.added_to_payroll.year}` : '—'}</td>
                 </tr>

@@ -28,7 +28,7 @@ if (!process.env.DATABASE_URL) {
 const { default: pool }             = await import('../config/db.js');
 const { verifyToken }               = await import('../middlewares/auth.middleware.js');
 const { buildApp }                  = await import('./helpers/testApp.js');
-const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser, paymentApprovalOff } = await import('./helpers/isolatedCompany.js');
+const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser, grantFinanceSettings, paymentApprovalOff } = await import('./helpers/isolatedCompany.js');
 const { default: financeRoutes }    = await import('../modules/finance/routes/extended.routes.js');
 const { default: accountingRoutes } = await import('../modules/finance/accounting.routes.js');
 const { default: settingsRoutes }   = await import('../modules/admin/settings-status.routes.js');
@@ -134,6 +134,7 @@ beforeAll(async () => {
   ({ rows: [{ d: today }] } = await pool.query(`SELECT CURRENT_DATE::text AS d`));
   U.maker = await addUser(pool, co, { label: 'maker', roleCode: 'accounts_exec' });
   U.checker = await addUser(pool, co, { label: 'checker', roleCode: 'finance_manager' });
+  await grantFinanceSettings(pool, U.checker);   // account mappings are a Finance setting (2 Dec 26)
   U.processor = await addUser(pool, co, { label: 'processor', roleCode: 'finance_manager' });
   U.fmB = await addUser(pool, other, { label: 'fm', roleCode: 'finance_manager' });
   A.vendor = (await verifiedVendorFixture(pool, co.companyId)).vendorId;

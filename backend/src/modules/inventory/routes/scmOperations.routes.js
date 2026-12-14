@@ -161,11 +161,12 @@ router.get('/near-expiry', requirePermission('inventory', 'view'), async (req, r
    Stock that has left one place and not arrived at the next. It is real
    inventory the company owns and had no representation at all: inbound is a
    dispatched purchase order not yet received, outbound is a dispatched shipment
-   not yet delivered. */
+   not yet delivered, between_stores is a store-to-store transfer dispatched
+   and not yet received (it has left one store's balance and is in no other). */
 router.get('/in-transit', requirePermission('inventory', 'view'), async (req, res) => {
   try {
     const companyId = cid(req);
-    const [inbound, outbound] = await Promise.all([
+    const [inbound, outbound, between] = await Promise.all([
       pool.query(`
         SELECT po.po_number AS reference, v.vendor_name AS counterparty,
                ii.id AS item_id, ii.item_code, ii.item_name,
@@ -196,11 +197,29 @@ router.get('/in-transit', requirePermission('inventory', 'view'), async (req, re
            AND LOWER(COALESCE(s.status,'')) IN ('in_transit','dispatched','shipped')
            AND s.actual_delivery IS NULL
          ORDER BY s.expected_delivery NULLS LAST`, [companyId]),
+      pool.query(`
+        SELECT wt.transfer_number AS reference,
+               CONCAT(COALESCE(wf.warehouse_name, wf.name), ' → ', COALESCE(wto.warehouse_name, wto.name)) AS counterparty,
+               ii.id AS item_id, ii.item_code, ii.item_name,
+               COALESCE((li->>'qty')::numeric, (li->>'quantity')::numeric) AS quantity,
+               wt.transfer_date AS due_date,
+               (COALESCE((li->>'qty')::numeric, (li->>'quantity')::numeric)
+                 * COALESCE((li->>'unit_cost')::numeric, ii.standard_cost, 0))::numeric AS value,
+               (wt.transfer_date < CURRENT_DATE - 2) AS overdue
+          FROM warehouse_transfers wt
+          CROSS JOIN LATERAL jsonb_array_elements(COALESCE(wt.items, '[]'::jsonb)) li
+          LEFT JOIN inventory_items ii ON ii.id = (li->>'item_id')::int
+          LEFT JOIN warehouses wf  ON wf.id  = wt.from_warehouse_id
+          LEFT JOIN warehouses wto ON wto.id = wt.to_warehouse_id
+         WHERE ($1::int IS NULL OR wt.company_id = $1)
+           AND wt.deleted_at IS NULL AND wt.status = 'in-transit'
+         ORDER BY wt.transfer_date`, [companyId]),
     ]);
     const total = (rows) => Math.round(rows.reduce((s, r) => s + num(r.value), 0) * 100) / 100;
     res.json({
       inbound:  { lines: inbound.rows.length,  value: total(inbound.rows),  items: inbound.rows },
       outbound: { lines: outbound.rows.length, value: total(outbound.rows), items: outbound.rows },
+      between_stores: { lines: between.rows.length, value: total(between.rows), items: between.rows },
     });
   } catch (e) { console.error('[scm/in-transit]', e); res.status(500).json({ error: e.message }); }
 });

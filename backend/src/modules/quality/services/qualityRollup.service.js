@@ -42,12 +42,23 @@ import grnService from '../../procurement/services/grn.service.js';
 export async function rollupQualityStatus({ grn_id, operation_id }) {
   const bucket = async (idCol, idVal, table, statusCol) => {
     if (!idVal) return null;
+    // A GRN's verdict also counts its incoming inspections (Quality →
+    // Inspections, 12 Dec 26): a completed inspection whose lot was rejected is
+    // a failure, an accepted or conditionally accepted lot is a pass, an open
+    // one is still pending. Cancelled / deleted inspections do not count.
+    const inspections = idCol === 'grn_id'
+      ? `UNION ALL
+         SELECT CASE WHEN overall_result = 'fail' THEN 'fail' ELSE 'pass' END AS result,
+                CASE WHEN status = 'completed' THEN 'completed' ELSE 'pending' END AS status
+           FROM inspection_reports
+          WHERE grn_id = $1 AND deleted_at IS NULL AND COALESCE(status, '') <> 'cancelled'`
+      : '';
     const { rows } = await pool.query(
       `SELECT
          COUNT(*) FILTER (WHERE result='fail') AS failed,
          COUNT(*) FILTER (WHERE status='completed') AS done,
          COUNT(*) AS total
-       FROM quality_tests WHERE ${idCol}=$1`, [idVal]);
+       FROM (SELECT result, status FROM quality_tests WHERE ${idCol}=$1 ${inspections}) src`, [idVal]);
     const r = rows[0];
     let status;
     if (parseInt(r.total) === 0)        status = 'not_required';

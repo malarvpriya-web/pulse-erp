@@ -124,7 +124,6 @@ export default function WarehouseOperations() {
 
       <Tabs value={tab} onChange={setTab} tabs={[
         { key: 'putaway', label: 'Put-away', count: taskRows.length },
-        { key: 'bins',    label: 'Bins', count: binRows.length },
         { key: 'loads',   label: 'Unit loads', count: loadRows.length },
         { key: 'mhe',     label: 'Equipment', count: mheRows.length },
         { key: 'rfid',    label: 'RFID' },
@@ -179,20 +178,7 @@ export default function WarehouseOperations() {
         </>
       )}
 
-      {tab === 'bins' && (
-        <Panel loading={bins.loading} error={bins.error} empty={!binRows.length}
-               emptyHint="No storage bins defined.">
-          <DataTable rows={binRows} columns={[
-            { key: 'warehouse_name', label: 'Store' },
-            { key: 'label', label: 'Bin', render: b => b.label || b.bin_code },
-            { key: 'item_code', label: 'Holding', render: b => b.item_code || '—' },
-            { key: 'current_qty', label: 'Qty', align: 'right', render: b => fmt(b.current_qty, 2) },
-            { key: 'capacity', label: 'Capacity', align: 'right', render: b => fmt(b.capacity, 2) },
-            { key: 'batch_count', label: 'Lots', align: 'right' },
-            { key: 'status', label: 'Status', render: b => <Pill tone={b.status === 'active' ? 'ok' : 'mute'}>{b.status || 'active'}</Pill> },
-          ]} />
-        </Panel>
-      )}
+      {/* Bins are kept (and edited) in Stores & Warehouse -> Bin layout; the put-away picker above lists them. */}
 
       {tab === 'loads' && (
         <Panel loading={loads.loading} error={loads.error} empty={!loadRows.length}

@@ -123,7 +123,10 @@ export async function runCRP({ companyId, horizonDays = 84, bucketDays = 7,
       const { rows: [lastMrp] } = explicitMrpRunId
         ? { rows: [{ id: explicitMrpRunId }] }
         : await client.query(
-            `SELECT id FROM mrp_runs WHERE ${scope()} ORDER BY created_at DESC LIMIT 1`);
+            // Skip finished what-if runs. During a scenario its own MRP run is
+            // not tagged yet (tagging happens after both engines), so the
+            // scenario's CRP still reads the scenario's MRP.
+            `SELECT id FROM mrp_runs WHERE ${scope()} AND scenario_id IS NULL ORDER BY created_at DESC LIMIT 1`);
       if (lastMrp) {
         mrpRunId = lastMrp.id;
         const { rows: planned } = await client.query(`
@@ -162,7 +165,8 @@ export async function runCRP({ companyId, horizonDays = 84, bucketDays = 7,
         SELECT work_centre_id, start_at, end_at, COALESCE(hours_lost,0) AS hours_lost,
                COALESCE(probability_pct,100) AS probability_pct
           FROM work_centre_downtime
-         WHERE ${scope()} AND end_at >= $1 AND start_at <= $2`,
+         WHERE ${scope()} AND end_at >= $1 AND start_at <= $2
+           AND COALESCE(status,'booked') <> 'cancelled'`,
         [today.toISOString(), horizonEnd.toISOString()]);
       for (const d of dts) {
         const b = bucketOf(d.start_at);

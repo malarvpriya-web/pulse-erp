@@ -79,10 +79,14 @@ describe('POST /api/sales/quotations — create quotation', () => {
   });
 
   it('201 creates a new quotation', async () => {
-    // Include quotation_number to bypass the nextval() DB call.
-    pool.query
-      .mockResolvedValueOnce({ rows: [mockQuotation] }) // INSERT quotation
-      .mockResolvedValue({ rows: [] });                 // logAudit etc.
+    // The number is always taken from the sequence now (9 Dec 26 — the form's
+    // number is only a preview), so the mock answers by statement.
+    pool.query.mockImplementation(async (sql) => {
+      const q = String(sql);
+      if (/nextval/i.test(q)) return { rows: [{ n: 1 }] };
+      if (/INSERT INTO quotations/i.test(q)) return { rows: [mockQuotation] };
+      return { rows: [] };
+    });
 
     const res = await request(app).post('/api/sales/quotations')
       .set('Authorization', `Bearer ${adminToken()}`)
@@ -126,10 +130,13 @@ describe('POST /api/sales/orders — create sales order', () => {
   });
 
   it('creates sales order', async () => {
-    // Include order_number to bypass nextval(). No quotation_id to skip update.
-    pool.query
-      .mockResolvedValueOnce({ rows: [mockOrder] }) // INSERT orders
-      .mockResolvedValue({ rows: [] });             // fallback
+    // Number from the sequence (see the quotation test). No quotation_id to skip update.
+    pool.query.mockImplementation(async (sql) => {
+      const q = String(sql);
+      if (/nextval/i.test(q)) return { rows: [{ n: 1 }] };
+      if (/INSERT INTO sales_orders/i.test(q)) return { rows: [mockOrder] };
+      return { rows: [] };
+    });
 
     const res = await request(app).post('/api/sales/orders')
       .set('Authorization', `Bearer ${adminToken()}`)

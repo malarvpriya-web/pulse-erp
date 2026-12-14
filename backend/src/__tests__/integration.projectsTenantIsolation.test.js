@@ -289,9 +289,15 @@ describe('project cost detail is scoped', () => {
   });
 
   it('serves the owning tenant its own cost figures', async () => {
+    // Since 14 Dec 26 /costs recalculates the project before answering, so the
+    // owner gets the cost engine's figure (the seeded 33333 is replaced by the
+    // real roll-up). What matters here: it is project B's own stored figure.
     const res = await request(B).get(`/api/projects/projects/${ids.projectB}/costs`);
     expect(res.status).toBe(200);
-    expect(Number(res.body.total_cost)).toBe(33333);
+    const { rows: [pcs] } = await pool.query(
+      `SELECT total_cost FROM project_cost_summary WHERE project_id = $1`, [ids.projectB]);
+    expect(Number(res.body.total_cost)).toBe(Number(pcs.total_cost));
+    expect(res.body.project_id).toBe(ids.projectB);
   });
 });
 

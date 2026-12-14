@@ -9,36 +9,20 @@ import { rollupQualityStatus } from './services/qualityRollup.service.js';
 import { captureBefore } from '../../middlewares/captureBefore.js';
 import { toCsvObjects } from '../../shared/csv.js';
 import { finalInspectionReadiness } from '../warehouse/pickListWorkflow.service.js';
+import inspectionsRouter from './inspections.routes.js';
+import planningRouter from './planning.routes.js';
+import auditsRouter from './audits.routes.js';
+import {
+  getSettings, vendorOfGrn, holdProductionOrderOnQcFail, refreshCalibrationStatus, ncrCloseBlocker,
+  normStage, STAGES, STAGE_LABEL,
+} from './services/qualityCore.js';
+
 
 const router = Router();
 router.use(verifyToken);
 
 const cid = (req) => req.scope?.company_id ?? null;
 const uid = (req) => req.user?.userId ?? req.user?.id ?? null;
-
-/**
- * The supplier a receipt came from, for attributing an NCR raised against it.
- *
- * ⚠ `goods_receipt_notes` has NO vendor_id column. Every attempt in this file to
- * read one silently returned nothing (the writes were wrapped in `.catch(() => {})`),
- * which is why `ncr_reports.vendor_id` was NULL on every one of the 8 rows in the
- * live database and Vendor 360's NCR panel — `WHERE vendor_id = $1` — was empty
- * for every supplier. Identity bridges through the order: grn.po_id → po.supplier_id.
- *
- * Returns null for a receipt with no order behind it (direct/unlinked GRN) rather
- * than guessing. An NCR nobody can attribute is better than one attributed wrongly:
- * it costs a supplier 5–15 points of quality score on the scorecard.
- */
-async function vendorOfGrn(grnId) {
-  if (!grnId) return null;
-  const { rows } = await pool.query(
-    `SELECT po.supplier_id, po.id AS po_id
-       FROM goods_receipt_notes g
-       JOIN purchase_orders po ON po.id = g.po_id
-      WHERE g.id = $1`, [grnId]
-  ).catch(() => ({ rows: [] }));
-  return rows[0] ? { vendor_id: rows[0].supplier_id ?? null, po_id: rows[0].po_id ?? null } : null;
-}
 
 // Role guards — codes must match `roles.code` (see phase42_security_roles migration).
 // qc_engineer can view/create, qc_manager can approve/close/delete; production_manager
@@ -48,23 +32,6 @@ const canView   = allowRoles('admin','super_admin','manager','qc_manager','qc_en
 const canCreate = allowRoles('admin','super_admin','manager','qc_manager','qc_engineer','production_manager');
 const canManage = allowRoles('admin','super_admin','manager','qc_manager','production_manager');
 const canAdmin  = allowRoles('admin','super_admin');
-
-// A failed quality check must stop the batch, not just paper-trail it — put the
-// parent production order on hold so non-conforming product can't keep moving.
-async function holdProductionOrderOnQcFail(referenceType, referenceId) {
-  if (!referenceId) return;
-  let poId = null;
-  if (referenceType === 'production_order') poId = referenceId;
-  else if (referenceType === 'production_operation') {
-    const op = await pool.query('SELECT production_order_id FROM production_operations WHERE id=$1', [referenceId]).catch(() => ({ rows: [] }));
-    poId = op.rows[0]?.production_order_id || null;
-  }
-  if (!poId) return;
-  await pool.query(
-    `UPDATE production_orders SET status='on_hold', updated_at=NOW() WHERE id=$1 AND status NOT IN ('completed','cancelled','on_hold')`,
-    [poId]
-  ).catch(() => {});
-}
 
 // Delegates to the shared writer, which additionally neutralises values a
 // spreadsheet would EVALUATE as formulas (a leading = + - @). See shared/csv.js.
@@ -78,27 +45,27 @@ const seedData = async () => {
     if (parseInt(rows[0].n) > 0) return;
     await pool.query(`
       INSERT INTO inspection_checklists (name, type, items) VALUES
-      ('Inward Raw Material Check','inward','[
+      ('Inward Raw Material Check','IQC','[
         {"step":1,"criteria":"Check packing condition","measurement_type":"pass_fail"},
         {"step":2,"criteria":"Verify quantity matches PO","measurement_type":"pass_fail"},
         {"step":3,"criteria":"Check certificate of conformity","measurement_type":"pass_fail"},
         {"step":4,"criteria":"Dimensional check (sample)","measurement_type":"numeric","min":9.8,"max":10.2,"unit":"mm"},
         {"step":5,"criteria":"Surface finish / visual defects","measurement_type":"pass_fail"}
       ]'),
-      ('In-Process Weld Inspection','in-process','[
+      ('In-Process Weld Inspection','IPQC','[
         {"step":1,"criteria":"Pre-heat temperature","measurement_type":"numeric","min":150,"max":200,"unit":"C"},
         {"step":2,"criteria":"Weld bead continuity","measurement_type":"pass_fail"},
         {"step":3,"criteria":"Penetration check","measurement_type":"pass_fail"},
         {"step":4,"criteria":"Distortion check","measurement_type":"numeric","min":0,"max":2,"unit":"mm"}
       ]'),
-      ('Final Assembly QC','final','[
+      ('Final Assembly QC','FQC','[
         {"step":1,"criteria":"Functional test - power on","measurement_type":"pass_fail"},
         {"step":2,"criteria":"Dimensional verification","measurement_type":"pass_fail"},
         {"step":3,"criteria":"Label and marking check","measurement_type":"pass_fail"},
         {"step":4,"criteria":"Packaging integrity","measurement_type":"pass_fail"},
         {"step":5,"criteria":"Load test","measurement_type":"numeric","min":95,"max":105,"unit":"%"}
       ]'),
-      ('HVDC Factory Acceptance Test','fat','[
+      ('HVDC Factory Acceptance Test','FAT','[
         {"step":1,"criteria":"Visual inspection - cabinet wiring","measurement_type":"pass_fail"},
         {"step":2,"criteria":"Insulation resistance test (>1 GOhm)","measurement_type":"numeric","min":1000,"max":null,"unit":"MOhm"},
         {"step":3,"criteria":"Hi-Pot test (2.5kV AC, 1 min)","measurement_type":"pass_fail"},
@@ -110,7 +77,7 @@ const seedData = async () => {
         {"step":9,"criteria":"Temperature rise at full load","measurement_type":"numeric","min":0,"max":40,"unit":"C"},
         {"step":10,"criteria":"Emergency stop function","measurement_type":"pass_fail"}
       ]'),
-      ('STATCOM Factory Acceptance Test','fat','[
+      ('STATCOM Factory Acceptance Test','FAT','[
         {"step":1,"criteria":"Control board power-up","measurement_type":"pass_fail"},
         {"step":2,"criteria":"Reactive power output - rated","measurement_type":"numeric","min":98,"max":102,"unit":"% rated"},
         {"step":3,"criteria":"Response time (0-100% step)","measurement_type":"numeric","min":0,"max":20,"unit":"ms"},
@@ -149,232 +116,66 @@ if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
   setTimeout(seedData, 2000).unref();
 }
 
-/* ── INSPECTION CHECKLISTS ────────────────────────────────────────────────── */
-router.get('/checklists', requirePermission('quality', 'view'), canView, async (req, res) => {
-  try {
-    const { type } = req.query;
-    const params = [];
-    let q = 'SELECT * FROM inspection_checklists WHERE TRUE';
-    if (type) { params.push(type); q += ` AND type=$${params.length}`; }
-    q += ' ORDER BY name';
-    const { rows } = await pool.query(q, params);
-    res.json({ success: true, data: rows });
-  } catch (e) { res.status(500).json({ success: false, error: e.message }); }
-});
+/* ── Inspections (4 stages), planning and audits live in their own files ────
+   (12 Dec 26). They share this router's prefix and verifyToken. */
+router.use(inspectionsRouter);
+router.use(planningRouter);
+router.use(auditsRouter);
 
-router.post('/checklists', requirePermission('quality', 'add'), canManage, async (req, res) => {
-  try {
-    const { name, type = 'inward', items = [] } = req.body;
-    if (!name) return res.status(400).json({ success: false, error: 'name is required' });
-    const { rows } = await pool.query(
-      'INSERT INTO inspection_checklists (name, type, items) VALUES ($1,$2,$3) RETURNING *',
-      [name, type, JSON.stringify(items)]
-    );
-    res.status(201).json({ success: true, data: rows[0] });
-  } catch (e) { res.status(500).json({ success: false, error: e.message }); }
-});
-
-router.put('/checklists/:id', requirePermission('quality', 'edit'), canManage, captureBefore('inspection_checklists'), async (req, res) => {
-  try {
-    const { name, type, items } = req.body;
-    const { rows } = await pool.query(
-      `UPDATE inspection_checklists SET name=COALESCE($1,name), type=COALESCE($2,type),
-       items=COALESCE($3::jsonb,items) WHERE id=$4 RETURNING *`,
-      [name, type, items ? JSON.stringify(items) : null, req.params.id]
-    );
-    if (!rows.length) return res.status(404).json({ success: false, error: 'Not found' });
-    res.json({ success: true, data: rows[0] });
-  } catch (e) { res.status(500).json({ success: false, error: e.message }); }
-});
-
-/* ── INSPECTIONS (IQC / IPQC / FQC) ─────────────────────────────────────── */
-router.get('/inspect', requirePermission('quality', 'view'), canView, async (req, res) => {
-  try {
-    const { status, type, stage, reference_type, grn_id, production_order_id, limit = 50, offset = 0 } = req.query;
-    const companyId = cid(req);
-    const params = [companyId];
-    let q = `SELECT r.*, c.name as checklist_name, c.type as inspection_type, v.name as vendor_name
-      FROM inspection_reports r
-      LEFT JOIN inspection_checklists c ON c.id = r.checklist_id
-      LEFT JOIN goods_receipt_notes g ON g.id = r.grn_id
-      LEFT JOIN purchase_orders po ON po.id = g.po_id
-      LEFT JOIN vendors v ON v.id = po.supplier_id
-      WHERE ($1::int IS NULL OR r.company_id = $1)`;
-    if (status)              { params.push(status);              q += ` AND r.status=$${params.length}`; }
-    if (type || stage)       { params.push(type || stage);       q += ` AND c.type=$${params.length}`; }
-    if (reference_type)      { params.push(reference_type);      q += ` AND r.reference_type=$${params.length}`; }
-    if (grn_id)              { params.push(grn_id);              q += ` AND r.grn_id=$${params.length}`; }
-    if (production_order_id) { params.push(production_order_id); q += ` AND r.reference_id=$${params.length} AND r.reference_type='production_order'`; }
-    params.push(parseInt(limit));  q += ` ORDER BY r.inspected_at DESC LIMIT $${params.length}`;
-    params.push(parseInt(offset)); q += ` OFFSET $${params.length}`;
-    const { rows } = await pool.query(q, params);
-    const count = await pool.query(
-      'SELECT COUNT(*) FROM inspection_reports WHERE ($1::int IS NULL OR company_id=$1)', [companyId]
-    );
-    res.json({ success: true, data: rows, total: parseInt(count.rows[0].count) });
-  } catch (e) { res.status(500).json({ success: false, error: e.message }); }
-});
-
-router.get('/inspect/:id', requirePermission('quality', 'view'), canView, async (req, res) => {
-  try {
-    const { rows } = await pool.query(
-      `SELECT r.*, c.name as checklist_name, c.type as inspection_type, c.type as stage, c.items as checklist_items
-       FROM inspection_reports r LEFT JOIN inspection_checklists c ON c.id = r.checklist_id WHERE r.id=$1`,
-      [req.params.id]
-    );
-    if (!rows.length) return res.status(404).json({ success: false, error: 'Not found' });
-    const r = rows[0];
-    const checklistItems = r.checklist_items || [];
-    const storedResults = r.results || {};
-    const items = checklistItems.map((item, idx) => {
-      const key = item.step || String(idx);
-      const stored = storedResults[key] || {};
-      return { id: key, description: item.description || item.step || `Step ${idx+1}`, specification: item.specification || item.criteria || '', result: stored.result ?? '', actual_value: stored.actual_value ?? '', notes: stored.notes ?? '' };
-    });
-    res.json({ success: true, data: { ...r, items } });
-  } catch (e) { res.status(500).json({ success: false, error: e.message }); }
-});
-
-router.put('/inspect/:id', requirePermission('quality', 'edit'), canCreate, captureBefore('inspection_reports'), async (req, res) => {
-  try {
-    const { item_results, overall_result, status } = req.body;
-    const existing = await pool.query('SELECT * FROM inspection_reports WHERE id=$1', [req.params.id]);
-    if (!existing.rows.length) return res.status(404).json({ success: false, error: 'Not found' });
-    const before = existing.rows[0];
-    const merged = before.results || {};
-    if (Array.isArray(item_results)) {
-      for (const r of item_results) { merged[r.item_id] = { result: r.result, actual_value: r.actual_value, notes: r.notes }; }
-    }
-    const { rows } = await pool.query(
-      `UPDATE inspection_reports
-       SET results=$1, status=COALESCE($2,status), overall_result=COALESCE($3,overall_result), updated_at=NOW()
-       WHERE id=$4 RETURNING id, status, overall_result, results`,
-      [JSON.stringify(merged), status || null, overall_result || null, req.params.id]
-    );
-    const updated = rows[0];
-    // Auto-raise NCR + hold the parent production order on a fresh fail (mirrors POST /inspect)
-    let autoNcr = null;
-    if (updated.overall_result === 'fail' && before.overall_result !== 'fail') {
-      await holdProductionOrderOnQcFail(before.reference_type, before.reference_id);
-      const settings = await pool.query('SELECT iqc_auto_ncr_on_fail, ncr_auto_number_prefix FROM quality_settings WHERE company_id=$1', [before.company_id]).catch(() => ({ rows: [] }));
-      if (settings.rows[0]?.iqc_auto_ncr_on_fail) {
-        const prefix = settings.rows[0]?.ncr_auto_number_prefix || 'NCR';
-        const ncrNum = `${prefix}-${new Date().getFullYear()}-${String(Date.now()).slice(-5)}`;
-        // Attribute it to the supplier that shipped the goods, or the scorecard
-        // never sees it — see vendorOfGrn().
-        const src = await vendorOfGrn(before.grn_id);
-        const nr = await pool.query(
-          `INSERT INTO ncr_reports (title, description, ncr_number, detected_by, reference_type, reference_id, grn_id, po_id, vendor_id, severity, source, company_id)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'major','quality',$10) RETURNING *`,
-          [`Auto NCR - Inspection Fail`, 'Inspection failed', ncrNum, before.inspector_name, before.reference_type, before.reference_id, before.grn_id || null, src?.po_id ?? null, src?.vendor_id ?? null, before.company_id]
-        ).catch(() => ({ rows: [] }));
-        autoNcr = nr.rows[0] || null;
-      }
-    }
-    res.json({ success: true, data: updated, auto_ncr: autoNcr });
-  } catch (e) { res.status(500).json({ success: false, error: e.message }); }
-});
-
-router.post('/inspect', requirePermission('quality', 'add'), canCreate, async (req, res) => {
-  try {
-    const {
-      checklist_id, reference_type, reference_id, grn_id,
-      inspector_id, inspector_name, results = {}, remarks, notes,
-      stage = 'IQC', reference_number, production_order_id,
-    } = req.body;
-    if (!checklist_id) return res.status(400).json({ success: false, error: 'checklist_id required' });
-    const checklist = await pool.query('SELECT * FROM inspection_checklists WHERE id=$1', [checklist_id]);
-    if (!checklist.rows.length) return res.status(404).json({ success: false, error: 'Checklist not found' });
-    const items = checklist.rows[0]?.items || [];
-    let status = 'pending';
-    for (const item of items) {
-      const result = results[item.step];
-      if (item.measurement_type === 'pass_fail' && result === false) { status = 'fail'; break; }
-      if (item.measurement_type === 'numeric') {
-        const val = parseFloat(result);
-        if (!isNaN(val) && item.min != null && val < item.min) { status = 'fail'; break; }
-        if (!isNaN(val) && item.max != null && val > item.max) { status = 'fail'; break; }
-      }
-    }
-    const resolvedRefType = reference_type || (production_order_id ? 'production_order' : null);
-    const resolvedRefId   = reference_id   || production_order_id  || null;
-    const companyId = cid(req);
-    const { rows } = await pool.query(
-      `INSERT INTO inspection_reports
-         (checklist_id, reference_type, reference_id, grn_id, inspector_id, inspector_name, status, results, remarks, company_id, stage)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
-      [checklist_id, resolvedRefType, resolvedRefId, grn_id || null, inspector_id, inspector_name, status, JSON.stringify(results), remarks || notes || reference_number || null, companyId, stage]
-    );
-    logAudit({ userId: uid(req), module: 'quality', recordId: rows[0].id, recordType: 'inspection_report', action: 'create', newData: { reference_type, reference_id, status }, req });
-    // Auto-NCR + hold on fail
-    let autoNcr = null;
-    if (status === 'fail') {
-      await holdProductionOrderOnQcFail(resolvedRefType, resolvedRefId);
-      const settings = await pool.query('SELECT iqc_auto_ncr_on_fail, ncr_auto_number_prefix FROM quality_settings WHERE company_id=$1', [companyId]).catch(() => ({ rows: [] }));
-      if (settings.rows[0]?.iqc_auto_ncr_on_fail) {
-        const prefix = settings.rows[0]?.ncr_auto_number_prefix || 'NCR';
-        const ncrNum = `${prefix}-${new Date().getFullYear()}-${String(Date.now()).slice(-5)}`;
-        const src = await vendorOfGrn(grn_id);
-        const nr = await pool.query(
-          `INSERT INTO ncr_reports (title, description, ncr_number, detected_by, reference_type, reference_id, grn_id, po_id, vendor_id, severity, source, company_id)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'major','quality',$10) RETURNING *`,
-          [`Auto NCR - Inspection Fail (${checklist.rows[0].name})`, remarks || 'Inspection failed', ncrNum, inspector_name, resolvedRefType, resolvedRefId, grn_id || null, src?.po_id ?? null, src?.vendor_id ?? null, companyId]
-        );
-        autoNcr = nr.rows[0];
-      }
-    }
-    res.status(201).json({ success: true, data: rows[0], auto_ncr: autoNcr });
-  } catch (e) { res.status(500).json({ success: false, error: e.message }); }
-});
-
-// Alias used by QualityManagement.jsx → Inspection Reports tab
-router.get('/reports', requirePermission('quality', 'view'), canView, async (req, res) => {
-  try {
-    const { status, type, limit = 50 } = req.query;
-    const companyId = cid(req);
-    const params = [companyId];
-    let q = `SELECT r.*, c.name as checklist_name, c.type as inspection_type FROM inspection_reports r
-      LEFT JOIN inspection_checklists c ON c.id = r.checklist_id WHERE ($1::int IS NULL OR r.company_id=$1)`;
-    if (status) { params.push(status); q += ` AND r.status=$${params.length}`; }
-    if (type)   { params.push(type);   q += ` AND c.type=$${params.length}`; }
-    params.push(parseInt(limit)); q += ` ORDER BY r.inspected_at DESC LIMIT $${params.length}`;
-    const { rows } = await pool.query(q, params);
-    res.json({ success: true, data: rows });
-  } catch (e) { res.status(500).json({ success: false, error: e.message }); }
-});
 
 /* ── NCR — UNIFIED (source: quality|procurement|production|service) ──────── */
+const NCR_SELECT = `
+  SELECT n.*, e_app.name AS approver_name_resolved, v.vendor_name, g.grn_number, po.po_number, pj.project_name,
+         (SELECT COUNT(*)::int FROM capa_actions WHERE ncr_id = n.id) AS capa_count,
+         (SELECT COUNT(*)::int FROM capa_actions WHERE ncr_id = n.id AND status IN ('completed','verified')) AS capa_closed,
+         (SELECT COUNT(*)::int FROM capa_actions WHERE ncr_id = n.id AND status = 'verified') AS capa_verified
+    FROM ncr_reports n
+    LEFT JOIN employees e_app ON e_app.id = n.approver_id
+    LEFT JOIN vendors v ON v.id = n.vendor_id
+    LEFT JOIN goods_receipt_notes g ON g.id = n.grn_id
+    LEFT JOIN purchase_orders po ON po.id = n.po_id
+    LEFT JOIN projects pj ON pj.id = n.project_id`;
+const withDaysOpen = r => ({ ...r, days_open: r.status !== 'closed' ? Math.floor((Date.now() - new Date(r.detected_at || r.created_at)) / 86400000) : null });
+const NCR_SEVERITIES = ['critical', 'major', 'minor'];
+const NCR_SOURCES = ['quality', 'procurement', 'production', 'service'];
+const NCR_DISPOSITIONS = ['use-as-is', 'rework', 'return-to-vendor', 'scrap', 're-inspect'];
+
+async function loadNcr(id, companyId) {
+  const { rows } = await pool.query(`${NCR_SELECT} WHERE n.id = $1 AND ($2::int IS NULL OR n.company_id = $2)`, [id, companyId]);
+  return rows[0] || null;
+}
+
 router.get('/ncr', requirePermission('quality', 'view'), canView, async (req, res) => {
   try {
-    const { status, severity, source, vendor_id, limit = 100, offset = 0, export: doExport } = req.query;
-    const companyId = cid(req);
-    const params = [companyId];
-    let q = `SELECT n.*, e_app.name as approver_name_resolved, v.name as vendor_name,
-      (SELECT COUNT(*) FROM capa_actions WHERE ncr_id=n.id) as capa_count,
-      (SELECT COUNT(*) FROM capa_actions WHERE ncr_id=n.id AND status='completed') as capa_closed
-      FROM ncr_reports n
-      LEFT JOIN employees e_app ON e_app.id = n.approver_id
-      LEFT JOIN vendors v ON v.id = n.vendor_id
-      WHERE ($1::int IS NULL OR n.company_id=$1)`;
-    if (status)    { params.push(status);    q += ` AND n.status=$${params.length}`; }
-    if (severity)  { params.push(severity);  q += ` AND n.severity=$${params.length}`; }
-    if (source)    { params.push(source);    q += ` AND n.source=$${params.length}`; }
-    if (vendor_id) { params.push(vendor_id); q += ` AND n.vendor_id=$${params.length}`; }
+    const { status, severity, source, vendor_id, type, from, to, q: text, limit = 500, offset = 0, export: doExport } = req.query;
+    const params = [cid(req)];
+    let q = `${NCR_SELECT} WHERE ($1::int IS NULL OR n.company_id = $1)`;
+    const add = (v, expr) => { params.push(v); q += ` AND ${expr.replaceAll('?', `$${params.length}`)}`; };
+    if (status)    add(status, 'n.status = ?');
+    if (severity)  add(severity, 'n.severity = ?');
+    if (source)    add(source, 'n.source = ?');
+    if (type)      add(type, 'n.type = ?');
+    if (vendor_id) add(vendor_id, 'n.vendor_id = ?');
+    if (from)      add(from, 'n.created_at >= ?::date');
+    if (to)        add(to, "n.created_at < ?::date + INTERVAL '1 day'");
+    if (text)      add(`%${text}%`, '(n.ncr_number ILIKE ? OR n.title ILIKE ? OR n.description ILIKE ?)');
     q += ' ORDER BY n.created_at DESC';
     if (!doExport) {
-      params.push(parseInt(limit));  q += ` LIMIT $${params.length}`;
-      params.push(parseInt(offset)); q += ` OFFSET $${params.length}`;
+      params.push(Math.min(parseInt(limit) || 500, 2000)); q += ` LIMIT $${params.length}`;
+      params.push(parseInt(offset) || 0); q += ` OFFSET $${params.length}`;
     }
     const { rows } = await pool.query(q, params);
-    const now = Date.now();
-    const data = rows.map(r => ({
-      ...r,
-      days_open: r.status !== 'closed' ? Math.floor((now - new Date(r.detected_at || r.created_at)) / 86400000) : null
-    }));
+    const data = rows.map(withDaysOpen);
     if (doExport === 'csv') {
       res.setHeader('Content-Type', 'text/csv');
       res.setHeader('Content-Disposition', 'attachment; filename="ncr_report.csv"');
-      return res.send(toCSV(data));
+      return res.send(toCSV(data.map(r => ({
+        ncr_number: r.ncr_number, title: r.title, severity: r.severity, status: r.status, source: r.source, type: r.type,
+        supplier: r.vendor_name, grn: r.grn_number, po: r.po_number, project: r.project_name, defect_type: r.defect_type,
+        quantity_rejected: r.quantity_rejected, detected_by: r.detected_by, raised_on: r.created_at, days_open: r.days_open,
+        containment_action: r.containment_action, root_cause: r.root_cause, disposition: r.disposition,
+        capas: r.capa_count, capas_done: r.capa_closed, approved_by: r.approved_by_name, resolved_at: r.resolved_at,
+      }))));
     }
     res.json({ success: true, data, total: data.length });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
@@ -382,16 +183,16 @@ router.get('/ncr', requirePermission('quality', 'view'), canView, async (req, re
 
 router.get('/ncr/:id', requirePermission('quality', 'view'), canView, async (req, res) => {
   try {
-    const { rows } = await pool.query(
-      `SELECT n.*, e_app.name as approver_name_resolved, v.name as vendor_name,
-        (SELECT json_agg(a ORDER BY a.created_at) FROM capa_actions a WHERE a.ncr_id=n.id) as capas
-       FROM ncr_reports n
-       LEFT JOIN employees e_app ON e_app.id = n.approver_id
-       LEFT JOIN vendors v ON v.id = n.vendor_id WHERE n.id=$1`,
-      [req.params.id]
-    );
-    if (!rows.length) return res.status(404).json({ success: false, error: 'Not found' });
-    res.json({ success: true, data: rows[0] });
+    const n = await loadNcr(req.params.id, cid(req));
+    if (!n) return res.status(404).json({ success: false, error: 'Not found' });
+    const { rows: capas } = await pool.query(
+      `SELECT a.*, e.name AS employee_name, ev.name AS verifier_name FROM capa_actions a
+         LEFT JOIN employees e ON e.id = a.employee_id LEFT JOIN employees ev ON ev.id = a.verifier_id
+        WHERE a.ncr_id = $1 ORDER BY a.created_at`, [n.id]);
+    const { rows: inspections } = await pool.query(
+      `SELECT id, inspection_no, stage, overall_result, lot_qty, sample_qty, rejected_qty FROM inspection_reports
+        WHERE ncr_id = $1 AND deleted_at IS NULL`, [n.id]).catch(() => ({ rows: [] }));
+    res.json({ success: true, data: { ...withDaysOpen(n), capas, inspections } });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
@@ -399,49 +200,62 @@ router.post('/ncr', requirePermission('quality', 'add'), canCreate, async (req, 
   try {
     const {
       title, description, detected_by, reference_type, reference_id,
-      severity = 'major', source = 'quality', grn_id, vendor_id,
-      project_id, type = 'general', containment_action
+      severity = 'major', source = 'quality', grn_id, vendor_id, po_id,
+      project_id, type = 'general', containment_action, defect_type, quantity_rejected,
     } = req.body;
     if (!title) return res.status(400).json({ success: false, error: 'title is required' });
+    if (!NCR_SEVERITIES.includes(severity)) return res.status(422).json({ success: false, error: `Severity must be ${NCR_SEVERITIES.join(', ')}.` });
+    if (!NCR_SOURCES.includes(source)) return res.status(422).json({ success: false, error: `Source must be ${NCR_SOURCES.join(', ')}.` });
     const companyId = cid(req);
-    const settings = await pool.query('SELECT ncr_auto_number_prefix FROM quality_settings WHERE company_id=$1', [companyId]).catch(() => ({ rows: [] }));
-    const prefix = settings.rows[0]?.ncr_auto_number_prefix || 'NCR';
+    const settings = await getSettings(companyId);
+    const prefix = settings.ncr_auto_number_prefix || 'NCR';
     const ncr_number = `${prefix}-${new Date().getFullYear()}-${String(Date.now()).slice(-5)}`;
     // A caller that named the receipt but not the supplier still gets attributed:
     // the order behind the GRN knows who shipped it. An explicit vendor_id wins.
     const src = vendor_id ? null : await vendorOfGrn(grn_id);
     const resolvedVendorId = vendor_id || src?.vendor_id || null;
     const { rows } = await pool.query(
-      `INSERT INTO ncr_reports (title, description, ncr_number, detected_by, reference_type, reference_id, severity, source, grn_id, po_id, vendor_id, project_id, type, containment_action, company_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING *`,
-      [title, description, ncr_number, detected_by, reference_type, reference_id, severity, source, grn_id || null, src?.po_id ?? null, resolvedVendorId, project_id || null, type, containment_action || null, companyId]
+      `INSERT INTO ncr_reports (title, description, ncr_number, detected_by, reference_type, reference_id, severity, source, grn_id, po_id, vendor_id, project_id, type, containment_action, defect_type, quantity_rejected, company_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING *`,
+      [title, description, ncr_number, detected_by, reference_type, reference_id, severity, source, grn_id || null,
+       po_id || src?.po_id || null, resolvedVendorId, project_id || null, type, containment_action || null,
+       defect_type || null, quantity_rejected === '' || quantity_rejected == null ? null : Number(quantity_rejected), companyId]
     );
     logAudit({ userId: uid(req), module: 'quality', recordId: rows[0].id, recordType: 'ncr_report', action: 'create', newData: { ncr_number, title, severity, source }, req });
-    // ⚠ REMOVED: an `UPDATE vendors SET defect_rate = (… FROM goods_receipt_notes
-    // WHERE vendor_id=$1 …)` used to run here. goods_receipt_notes HAS NO vendor_id
-    // COLUMN, so it threw on every NCR ever raised and the `.catch(() => {})` ate it
-    // — vendors.defect_rate was never once written by this path. It was also a second,
-    // different definition of defect rate (all-time NCR count over receipt count)
-    // competing with the scorecard's (rejected qty over received qty, 12-month window).
-    // vendorHealth.computeAndSave() is the single publisher of vendors.defect_rate and
-    // vendors.on_time_pct; the nightly recalc picks this NCR up.
+    // vendors.defect_rate is published by vendorHealth.computeAndSave() only (one
+    // definition); the nightly recalc picks this NCR up.
     res.status(201).json({ success: true, data: rows[0] });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
-router.put('/ncr/:id', requirePermission('quality', 'edit'), canCreate, async (req, res) => {
+const NCR_EDITABLE = ['title', 'description', 'severity', 'type', 'source', 'root_cause', 'disposition', 'containment_action',
+  'vendor_id', 'grn_id', 'po_id', 'project_id', 'defect_type', 'quantity_rejected', 'detected_by'];
+router.put('/ncr/:id', requirePermission('quality', 'edit'), canCreate, captureBefore('ncr_reports'), async (req, res) => {
   try {
-    const { rows: [old] } = await pool.query('SELECT * FROM ncr_reports WHERE id=$1', [req.params.id]);
+    const old = await loadNcr(req.params.id, cid(req));
     if (!old) return res.status(404).json({ success: false, error: 'Not found' });
-    const { status, root_cause, disposition, description, containment_action, severity, title, type } = req.body;
-    const { rows } = await pool.query(
-      `UPDATE ncr_reports SET status=COALESCE($1,status), root_cause=COALESCE($2,root_cause), disposition=COALESCE($3,disposition),
-       description=COALESCE($4,description), containment_action=COALESCE($5,containment_action),
-       severity=COALESCE($6,severity), title=COALESCE($7,title), type=COALESCE($8,type), updated_at=NOW() WHERE id=$9 RETURNING *`,
-      [status, root_cause, disposition, description, containment_action, severity, title, type, req.params.id]
-    );
-    logAudit({ userId: uid(req), module: 'quality', recordId: req.params.id, recordType: 'ncr_report', action: 'update', oldData: { status: old.status }, newData: { status }, req });
-    res.json({ success: true, data: rows[0] });
+    if (old.status === 'closed') return res.status(409).json({ success: false, error: 'A closed NCR cannot be edited.' });
+    const b = req.body || {};
+    if (b.status === 'closed') return res.status(409).json({ success: false, error: 'Use Close NCR — closing checks the disposition and CAPAs.' });
+    if (b.status && !['open', 'under-review', 'resolved'].includes(b.status)) return res.status(422).json({ success: false, error: 'Status must be open, under-review or resolved.' });
+    if (b.severity && !NCR_SEVERITIES.includes(b.severity)) return res.status(422).json({ success: false, error: `Severity must be ${NCR_SEVERITIES.join(', ')}.` });
+    if (b.source && !NCR_SOURCES.includes(b.source)) return res.status(422).json({ success: false, error: `Source must be ${NCR_SOURCES.join(', ')}.` });
+    if (b.disposition && !NCR_DISPOSITIONS.includes(b.disposition)) return res.status(422).json({ success: false, error: `Disposition must be ${NCR_DISPOSITIONS.join(', ')}.` });
+    const sets = ['updated_at = NOW()']; const params = [];
+    for (const k of NCR_EDITABLE) {
+      if (b[k] === undefined) continue;
+      params.push(b[k] === '' ? null : b[k]); sets.push(`${k} = $${params.length}`);
+    }
+    if (b.grn_id && b.vendor_id === undefined) {
+      const src = await vendorOfGrn(b.grn_id);
+      if (src?.vendor_id) { params.push(src.vendor_id); sets.push(`vendor_id = $${params.length}`); }
+      if (src?.po_id && b.po_id === undefined) { params.push(src.po_id); sets.push(`po_id = $${params.length}`); }
+    }
+    if (b.status) { params.push(b.status); sets.push(`status = $${params.length}`); }
+    params.push(old.id);
+    await pool.query(`UPDATE ncr_reports SET ${sets.join(', ')} WHERE id = $${params.length}`, params);
+    logAudit({ userId: uid(req), module: 'quality', recordId: old.id, recordType: 'ncr_report', action: 'update', oldData: { status: old.status }, newData: b, req });
+    res.json({ success: true, data: withDaysOpen(await loadNcr(old.id, cid(req))) });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
@@ -451,8 +265,8 @@ router.patch('/ncr/:id/resolve', requirePermission('quality', 'edit'), canCreate
     const { resolution } = req.body;
     const { rows } = await pool.query(
       `UPDATE ncr_reports SET status='resolved', resolution=COALESCE($1,resolution),
-       resolved_at=NOW(), updated_at=NOW() WHERE id=$2 RETURNING *`,
-      [resolution || null, req.params.id]
+       resolved_at=NOW(), updated_at=NOW() WHERE id=$2 AND ($3::int IS NULL OR company_id=$3) AND status <> 'closed' RETURNING *`,
+      [resolution || null, req.params.id, cid(req)]
     );
     if (!rows.length) return res.status(404).json({ success: false, error: 'Not found' });
     logAudit({ userId: uid(req), module: 'quality', recordId: req.params.id, recordType: 'ncr_report', action: 'resolve', newData: { status: 'resolved', resolution }, req });
@@ -462,15 +276,23 @@ router.patch('/ncr/:id/resolve', requirePermission('quality', 'edit'), canCreate
 
 router.post('/ncr/:id/approve', requirePermission('quality', 'add'), canManage, async (req, res) => {
   try {
-    const { remarks } = req.body;
-    const empRow = await pool.query('SELECT name FROM employees WHERE id=$1', [uid(req)]).catch(() => ({ rows: [] }));
-    const approverName = empRow.rows[0]?.name || req.user?.name || 'Unknown';
+    const companyId = cid(req);
+    const ncr = await loadNcr(req.params.id, companyId);
+    if (!ncr) return res.status(404).json({ success: false, error: 'Not found' });
+    if (ncr.status === 'closed') return res.status(409).json({ success: false, error: 'This NCR is already closed.' });
+    const { remarks, root_cause, containment_action } = req.body || {};
+    const settings = await getSettings(companyId);
+    const containment = containment_action ?? ncr.containment_action;
+    if (settings.ncr_containment_required && ['major', 'critical'].includes(ncr.severity) && !String(containment || '').trim()) {
+      return res.status(422).json({ success: false, code: 'CONTAINMENT_REQUIRED', error: 'Record the containment action before approving a major or critical NCR (Quality Settings).' });
+    }
+    const empRow = await pool.query('SELECT name FROM employees WHERE id = (SELECT employee_id FROM users WHERE id = $1)', [uid(req)]).catch(() => ({ rows: [] }));
+    const approverName = empRow.rows[0]?.name || req.user?.name || req.user?.email || 'Unknown';
     const { rows } = await pool.query(
-      `UPDATE ncr_reports SET status='under-review', approver_id=$1, approved_at=NOW(), approved_by_name=$2,
-       root_cause=COALESCE($3,root_cause), updated_at=NOW() WHERE id=$4 RETURNING *`,
-      [uid(req), approverName, remarks, req.params.id]
+      `UPDATE ncr_reports SET status='under-review', approver_id=(SELECT employee_id FROM users WHERE id = $1), approved_at=NOW(), approved_by_name=$2,
+       root_cause=COALESCE($3,root_cause), containment_action=COALESCE($4, containment_action), updated_at=NOW() WHERE id=$5 RETURNING *`,
+      [uid(req), approverName, root_cause || remarks || null, containment_action || null, ncr.id]
     );
-    if (!rows.length) return res.status(404).json({ success: false, error: 'Not found' });
     logAudit({ userId: uid(req), module: 'quality', recordId: req.params.id, recordType: 'ncr_report', action: 'approve', newData: { approved_by: approverName }, req });
     res.json({ success: true, data: rows[0] });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
@@ -478,30 +300,26 @@ router.post('/ncr/:id/approve', requirePermission('quality', 'add'), canManage, 
 
 router.post('/ncr/:id/close', requirePermission('quality', 'add'), canManage, async (req, res) => {
   try {
+    const companyId = cid(req);
     const { disposition, root_cause } = req.body;
     if (!disposition) return res.status(400).json({ success: false, error: 'disposition required' });
-    const capaCheck = await pool.query(
-      `SELECT COUNT(*) as open FROM capa_actions WHERE ncr_id=$1 AND status NOT IN ('completed','verified')`,
-      [req.params.id]
-    );
-    if (parseInt(capaCheck.rows[0].open) > 0) {
-      return res.status(400).json({ success: false, error: `${capaCheck.rows[0].open} CAPA(s) still open — close all CAPAs first` });
-    }
+    if (!NCR_DISPOSITIONS.includes(disposition)) return res.status(422).json({ success: false, error: `Disposition must be ${NCR_DISPOSITIONS.join(', ')}.` });
+    const ncr = await loadNcr(req.params.id, companyId);
+    if (!ncr) return res.status(404).json({ success: false, error: 'Not found' });
+    if (ncr.status === 'closed') return res.status(409).json({ success: false, error: 'This NCR is already closed.' });
+    const blocker = await ncrCloseBlocker(ncr, companyId);
+    if (blocker) return res.status(400).json({ success: false, ...blocker });
     const { rows } = await pool.query(
-      `UPDATE ncr_reports SET status='closed', disposition=$1, root_cause=COALESCE($2,root_cause), updated_at=NOW() WHERE id=$3 RETURNING *`,
-      [disposition, root_cause, req.params.id]
+      `UPDATE ncr_reports SET status='closed', disposition=$1, root_cause=COALESCE($2,root_cause), resolved_at=COALESCE(resolved_at, NOW()), updated_at=NOW() WHERE id=$3 RETURNING *`,
+      [disposition, root_cause, ncr.id]
     );
-    if (!rows.length) return res.status(404).json({ success: false, error: 'Not found' });
 
     // 'use-as-is' means Quality is accepting the nonconforming material into
     // stock despite the failed test. grn.service.js's holdForIqc withheld this
     // GRN's accepted quantity from inventory_items.current_stock at receipt,
-    // and rollupQualityStatus() only ever releases it when every test on the
-    // GRN passes — a GRN stuck at quality_status='failed' had no other path
-    // to release, so "use as is" material sat unusable forever even though
-    // the business decision was to accept it. releaseGrnStock() is idempotent
-    // (checks the stock_ledger's own grn reference), so this is safe to call
-    // regardless of the GRN's quality_status.
+    // and rollupQualityStatus() only releases it when every test passes — a GRN
+    // stuck at 'failed' had no other path to release. releaseGrnStock() is
+    // idempotent (checks the stock_ledger's own grn reference).
     if (disposition === 'use-as-is' && rows[0].grn_id) {
       await grnService.releaseGrnStock(rows[0].grn_id);
     }
@@ -511,33 +329,48 @@ router.post('/ncr/:id/close', requirePermission('quality', 'add'), canManage, as
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
+
 /* ── CAPA — employee FK, verifier, company scope ─────────────────────────── */
+const CAPA_SELECT = `
+  SELECT a.*, n.title AS ncr_title, n.ncr_number, n.severity, n.status AS ncr_status,
+         e.name AS employee_name, ev.name AS verifier_name, v.vendor_name
+    FROM capa_actions a
+    LEFT JOIN ncr_reports n ON n.id = a.ncr_id
+    LEFT JOIN employees e ON e.id = a.employee_id
+    LEFT JOIN employees ev ON ev.id = a.verifier_id
+    LEFT JOIN vendors v ON v.id = COALESCE(a.vendor_id, n.vendor_id)`;
+const CAPA_TYPES = ['corrective', 'preventive', 'improvement'];
+const withOverdue = r => ({ ...r, overdue: !['completed', 'verified'].includes(r.status) && !!r.due_date && new Date(r.due_date) < new Date(new Date().toDateString()) });
+
+async function loadCapa(id, companyId) {
+  const { rows } = await pool.query(`${CAPA_SELECT} WHERE a.id = $1 AND ($2::int IS NULL OR a.company_id = $2)`, [id, companyId]);
+  return rows[0] || null;
+}
+
 router.get('/capa', requirePermission('quality', 'view'), canView, async (req, res) => {
   try {
-    const { status, ncr_id, overdue, export: doExport } = req.query;
-    const companyId = cid(req);
-    const params = [companyId];
-    let q = `SELECT a.*, n.title as ncr_title, n.ncr_number, n.severity,
-      e.name as employee_name, ev.name as verifier_name
-      FROM capa_actions a
-      LEFT JOIN ncr_reports n ON n.id = a.ncr_id
-      LEFT JOIN employees e ON e.id = a.employee_id
-      LEFT JOIN employees ev ON ev.id = a.verifier_id
-      WHERE ($1::int IS NULL OR a.company_id=$1)`;
-    if (status)           { params.push(status); q += ` AND a.status=$${params.length}`; }
-    if (ncr_id)           { params.push(ncr_id); q += ` AND a.ncr_id=$${params.length}`; }
-    if (overdue === 'true') q += ` AND a.status NOT IN ('completed','verified') AND a.due_date < NOW()`;
-    q += ' ORDER BY a.due_date ASC NULLS LAST';
+    const { status, ncr_id, overdue, action_type, employee_id, q: text, export: doExport } = req.query;
+    const params = [cid(req)];
+    let q = `${CAPA_SELECT} WHERE ($1::int IS NULL OR a.company_id = $1)`;
+    const add = (v, expr) => { params.push(v); q += ` AND ${expr.replaceAll('?', `$${params.length}`)}`; };
+    if (status)      add(status, 'a.status = ?');
+    if (ncr_id)      add(ncr_id, 'a.ncr_id = ?');
+    if (action_type) add(action_type, 'a.action_type = ?');
+    if (employee_id) add(employee_id, 'a.employee_id = ?');
+    if (text)        add(`%${text}%`, '(a.description ILIKE ? OR n.ncr_number ILIKE ? OR a.capa_number ILIKE ?)');
+    if (overdue === 'true') q += ` AND a.status NOT IN ('completed','verified') AND a.due_date < CURRENT_DATE`;
+    q += ' ORDER BY a.due_date ASC NULLS LAST, a.id DESC';
     const { rows } = await pool.query(q, params);
-    const now = new Date();
-    const data = rows.map(r => ({
-      ...r,
-      overdue: !['completed','verified'].includes(r.status) && r.due_date && new Date(r.due_date) < now
-    }));
+    const data = rows.map(withOverdue);
     if (doExport === 'csv') {
       res.setHeader('Content-Type', 'text/csv');
       res.setHeader('Content-Disposition', 'attachment; filename="capa_report.csv"');
-      return res.send(toCSV(data));
+      return res.send(toCSV(data.map(r => ({
+        capa_number: r.capa_number, ncr: r.ncr_number, type: r.action_type, description: r.description, root_cause: r.root_cause,
+        action_plan: r.action_plan, assigned_to: r.employee_name || r.assigned_to, verifier: r.verifier_name, due_date: r.due_date,
+        status: r.status, overdue: r.overdue ? 'yes' : 'no', completed_on: r.completion_date, verified_by: r.verified_by_name,
+        effectiveness_rating: r.effectiveness_rating, supplier: r.vendor_name,
+      }))));
     }
     res.json({ success: true, data });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
@@ -545,117 +378,203 @@ router.get('/capa', requirePermission('quality', 'view'), canView, async (req, r
 
 router.post('/capa', requirePermission('quality', 'add'), canCreate, async (req, res) => {
   try {
-    const { ncr_id, action_type, description, assigned_to, employee_id, verifier_id, due_date } = req.body;
+    const { ncr_id, action_type = 'corrective', description, assigned_to, employee_id, verifier_id, due_date, root_cause, action_plan, verification_method } = req.body;
     if (!ncr_id || !description) return res.status(400).json({ success: false, error: 'ncr_id and description required' });
+    if (!CAPA_TYPES.includes(action_type)) return res.status(422).json({ success: false, error: `Type must be ${CAPA_TYPES.join(', ')}.` });
     const companyId = cid(req);
+    const ncr = await loadNcr(ncr_id, companyId);
+    if (!ncr) return res.status(404).json({ success: false, error: 'NCR not found' });
+    if (ncr.status === 'closed') return res.status(409).json({ success: false, error: 'That NCR is closed — raise a new NCR instead.' });
+    const settings = await getSettings(companyId);
+    const due = due_date || new Date(Date.now() + (Number(settings.capa_default_due_days) || 14) * 86400000).toISOString().slice(0, 10);
     const { rows } = await pool.query(
-      `INSERT INTO capa_actions (ncr_id, action_type, description, assigned_to, employee_id, verifier_id, due_date, company_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
-      [ncr_id, action_type, description, assigned_to, employee_id || null, verifier_id || null, due_date, companyId]
+      `INSERT INTO capa_actions (ncr_id, action_type, description, assigned_to, employee_id, verifier_id, due_date, company_id, vendor_id, root_cause, action_plan, verification_method, status)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'open') RETURNING *`,
+      [ncr.id, action_type, description, assigned_to || null, employee_id || null, verifier_id || null, due, companyId,
+       ncr.vendor_id || null, root_cause || null, action_plan || null, verification_method || null]
     );
-    if (employee_id) {
+    await pool.query(`UPDATE capa_actions SET capa_number = 'CAPA-' || to_char(NOW(), 'YYYY') || '-' || LPAD(id::text, 4, '0') WHERE id = $1 AND capa_number IS NULL`, [rows[0].id]);
+    if (employee_id && settings.capa_auto_notify_assignee) {
+      // The notification's user is the assignee's login, reached through users.employee_id.
       pool.query(
-        // The frontend router is one segment of PascalCase page key — the old
-        // '/quality/capa' resolved to nothing, so clicking this notification
-        // went nowhere (see frontend notificationTarget.js).
         `INSERT INTO notifications (user_id, notification_type, title, message, module_name, reference_id, link)
-         VALUES ($1,'task','CAPA Assigned',$2,'quality',$3,'/CAPAManagement')`,
-        [employee_id, `CAPA assigned: ${String(description).slice(0, 100)}`, rows[0].id]
+         SELECT u.id, 'task', 'CAPA Assigned', $2, 'quality', $3, '/CAPAManagement' FROM users u WHERE u.employee_id = $1 AND u.is_active`,
+        [employee_id, `CAPA assigned for ${ncr.ncr_number}: ${String(description).slice(0, 100)} (due ${due})`, rows[0].id]
       ).catch(() => {});
     }
-    res.status(201).json({ success: true, data: rows[0] });
+    logAudit({ userId: uid(req), module: 'quality', recordId: rows[0].id, recordType: 'capa_action', action: 'create', newData: { ncr_id: ncr.id, action_type }, req });
+    res.status(201).json({ success: true, data: await loadCapa(rows[0].id, companyId) });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
+const CAPA_EDITABLE = ['action_type', 'description', 'employee_id', 'verifier_id', 'due_date', 'root_cause', 'action_plan', 'verification_method', 'assigned_to', 'completion_date', 'effectiveness_rating'];
 router.put('/capa/:id', requirePermission('quality', 'edit'), canCreate, captureBefore('capa_actions'), async (req, res) => {
   try {
-    const { status, completion_date, effectiveness_rating, description, due_date } = req.body;
-    const { rows } = await pool.query(
-      `UPDATE capa_actions SET status=COALESCE($1,status), completion_date=COALESCE($2,completion_date),
-       effectiveness_rating=COALESCE($3,effectiveness_rating), description=COALESCE($4,description),
-       due_date=COALESCE($5,due_date), updated_at=NOW() WHERE id=$6 RETURNING *`,
-      [status, completion_date, effectiveness_rating, description, due_date, req.params.id]
-    );
-    if (!rows.length) return res.status(404).json({ success: false, error: 'Not found' });
-    res.json({ success: true, data: rows[0] });
+    const companyId = cid(req);
+    const cur = await loadCapa(req.params.id, companyId);
+    if (!cur) return res.status(404).json({ success: false, error: 'Not found' });
+    if (cur.status === 'verified') return res.status(409).json({ success: false, error: 'A verified CAPA is closed and cannot be edited.' });
+    const b = req.body || {};
+    if (b.status && !['open', 'in-progress', 'completed'].includes(b.status)) {
+      return res.status(422).json({ success: false, error: b.status === 'verified' ? 'Use Verify to record effectiveness.' : 'Status must be open, in-progress or completed.' });
+    }
+    if (b.action_type && !CAPA_TYPES.includes(b.action_type)) return res.status(422).json({ success: false, error: `Type must be ${CAPA_TYPES.join(', ')}.` });
+    const sets = ['updated_at = NOW()']; const params = [];
+    for (const k of CAPA_EDITABLE) {
+      if (b[k] === undefined) continue;
+      params.push(b[k] === '' ? null : b[k]); sets.push(`${k} = $${params.length}`);
+    }
+    if (b.status) {
+      params.push(b.status); sets.push(`status = $${params.length}`);
+      if (b.status === 'completed' && b.completion_date === undefined) sets.push('completion_date = COALESCE(completion_date, CURRENT_DATE)');
+      if (b.status !== 'completed') sets.push('completion_date = NULL');
+    }
+    params.push(cur.id);
+    await pool.query(`UPDATE capa_actions SET ${sets.join(', ')} WHERE id = $${params.length}`, params);
+    res.json({ success: true, data: withOverdue(await loadCapa(cur.id, companyId)) });
+  } catch (e) { res.status(500).json({ success: false, error: e.message }); }
+});
+
+router.delete('/capa/:id', requirePermission('quality', 'delete'), canManage, captureBefore('capa_actions'), async (req, res) => {
+  try {
+    const cur = await loadCapa(req.params.id, cid(req));
+    if (!cur) return res.status(404).json({ success: false, error: 'Not found' });
+    if (['completed', 'verified'].includes(cur.status)) return res.status(409).json({ success: false, error: 'A completed CAPA is evidence for its NCR and cannot be deleted.' });
+    await pool.query('DELETE FROM capa_actions WHERE id = $1', [cur.id]);
+    logAudit({ userId: uid(req), module: 'quality', recordId: cur.id, recordType: 'capa_action', action: 'delete', req });
+    res.json({ success: true });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
 router.post('/capa/:id/verify', requirePermission('quality', 'add'), canManage, async (req, res) => {
   try {
-    const { effectiveness_rating } = req.body;
-    const empRow = await pool.query('SELECT name FROM employees WHERE id=$1', [uid(req)]).catch(() => ({ rows: [] }));
-    const verifierName = empRow.rows[0]?.name || req.user?.name || 'Unknown';
+    const cur = await loadCapa(req.params.id, cid(req));
+    if (!cur) return res.status(404).json({ success: false, error: 'Not found' });
+    if (cur.status !== 'completed') return res.status(409).json({ success: false, error: 'Only a completed CAPA can be verified.' });
+    const rating = Number(req.body?.effectiveness_rating);
+    if (!(rating >= 1 && rating <= 5)) return res.status(422).json({ success: false, error: 'Rate effectiveness 1–5.' });
+    const empRow = await pool.query('SELECT e.id, e.name FROM users u JOIN employees e ON e.id = u.employee_id WHERE u.id = $1', [uid(req)]).catch(() => ({ rows: [] }));
+    const verifierName = empRow.rows[0]?.name || req.user?.name || req.user?.email || 'Unknown';
     const { rows } = await pool.query(
-      `UPDATE capa_actions SET status='verified', verifier_id=$1, verified_at=NOW(), verified_by_name=$2,
-       effectiveness_rating=COALESCE($3,effectiveness_rating), updated_at=NOW() WHERE id=$4 RETURNING *`,
-      [uid(req), verifierName, effectiveness_rating, req.params.id]
+      `UPDATE capa_actions SET status='verified', verifier_id=COALESCE(verifier_id, $1), verified_at=NOW(), verified_by_name=$2,
+       effectiveness_rating=$3, updated_at=NOW() WHERE id=$4 RETURNING *`,
+      [empRow.rows[0]?.id || null, verifierName, rating, cur.id]
     );
-    if (!rows.length) return res.status(404).json({ success: false, error: 'Not found' });
-    logAudit({ userId: uid(req), module: 'quality', recordId: req.params.id, recordType: 'capa_action', action: 'verify', newData: { verified_by: verifierName, effectiveness_rating }, req });
+    logAudit({ userId: uid(req), module: 'quality', recordId: req.params.id, recordType: 'capa_action', action: 'verify', newData: { verified_by: verifierName, effectiveness_rating: rating }, req });
     res.json({ success: true, data: rows[0] });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
+
 /* ── CALIBRATION EQUIPMENT (ISO 9001 §7.1.5) ────────────────────────────── */
+// Status follows the calendar (qualityCore.refreshCalibrationStatus): overdue
+// past the due date, due inside the alert window, expired after a failed
+// calibration until a passing record is added.
+const EQ_SELECT = `
+  SELECT e.*, o.name AS owner_name_resolved,
+         (e.next_calibration_date::date - CURRENT_DATE) AS days_left,
+         (SELECT r.result FROM calibration_records r WHERE r.equipment_id = e.id ORDER BY r.calibration_date DESC, r.id DESC LIMIT 1) AS last_result,
+         (SELECT COUNT(*)::int FROM calibration_records r WHERE r.equipment_id = e.id) AS record_count
+    FROM calibration_equipment e LEFT JOIN employees o ON o.id = e.owner_id`;
+const EQ_STATUSES = ['active', 'out_of_service', 'scrapped'];
+
 router.get('/calibration/equipment', requirePermission('quality', 'view'), canView, async (req, res) => {
   try {
-    const { status, department, due_within_days, export: doExport } = req.query;
     const companyId = cid(req);
+    await refreshCalibrationStatus(companyId);
+    const { status, calibration_status, department, category, due_within_days, export: doExport } = req.query;
     const params = [companyId];
-    let q = `SELECT e.*, o.name as owner_name_resolved FROM calibration_equipment e
-      LEFT JOIN employees o ON o.id = e.owner_id
-      WHERE ($1::int IS NULL OR e.company_id=$1) AND e.deleted_at IS NULL`;
-    if (status)     { params.push(status);     q += ` AND e.calibration_status=$${params.length}`; }
+    let q = `${EQ_SELECT} WHERE ($1::int IS NULL OR e.company_id=$1) AND e.deleted_at IS NULL`;
+    if (calibration_status) { params.push(calibration_status); q += ` AND e.calibration_status=$${params.length}`; }
+    if (status)     { params.push(status);     q += ` AND e.status=$${params.length}`; }
     if (department) { params.push(department); q += ` AND e.department=$${params.length}`; }
+    if (category)   { params.push(category);   q += ` AND e.category=$${params.length}`; }
     if (due_within_days) {
       params.push(parseInt(due_within_days));
-      q += ` AND e.next_calibration_date <= (CURRENT_DATE + ($${params.length} || ' days')::INTERVAL)`;
+      q += ` AND e.next_calibration_date <= (CURRENT_DATE + ($${params.length} * INTERVAL '1 day'))`;
     }
     q += ' ORDER BY e.next_calibration_date ASC NULLS LAST';
     const { rows } = await pool.query(q, params);
     if (doExport === 'csv') {
       res.setHeader('Content-Type', 'text/csv');
       res.setHeader('Content-Disposition', 'attachment; filename="calibration_equipment.csv"');
-      return res.send(toCSV(rows));
+      return res.send(toCSV(rows.map(r => ({
+        equipment_id: r.equipment_id, name: r.name, category: r.category, make: r.make, model: r.model, serial_number: r.serial_number,
+        location: r.location, department: r.department, range: [r.range_min, r.range_max].filter(v => v != null).join(' – '), unit: r.unit,
+        accuracy_class: r.accuracy_class, frequency_days: r.calibration_frequency_days, last_calibrated: r.last_calibration_date,
+        next_due: r.next_calibration_date, calibration_status: r.calibration_status, equipment_status: r.status,
+        certificate_number: r.certificate_number, owner: r.owner_name_resolved,
+      }))));
     }
     res.json({ success: true, data: rows });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
+function cleanEquipment(b) {
+  const n = v => (v === '' || v == null ? null : Number(v));
+  const out = {
+    equipment_id: b.equipment_id != null ? String(b.equipment_id).trim() : undefined,
+    name: b.name != null ? String(b.name).trim() : undefined,
+    description: b.description, make: b.make ?? b.manufacturer, model: b.model, serial_number: b.serial_number,
+    location: b.location, department: b.department, category: b.category,
+    range_min: b.range_min !== undefined ? n(b.range_min) : undefined, range_max: b.range_max !== undefined ? n(b.range_max) : undefined,
+    unit: b.unit, accuracy_class: b.accuracy_class,
+    calibration_frequency_days: b.calibration_frequency_days !== undefined ? n(b.calibration_frequency_days) : undefined,
+    next_calibration_date: b.next_calibration_date === '' ? null : b.next_calibration_date,
+    status: b.status, owner_id: b.owner_id === '' ? null : b.owner_id, notes: b.notes,
+  };
+  if (out.calibration_frequency_days != null && !(out.calibration_frequency_days > 0)) return { error: 'Frequency must be more than 0 days.' };
+  if (out.range_min != null && out.range_max != null && out.range_min > out.range_max) return { error: 'Range minimum is above the maximum.' };
+  if (out.status && !EQ_STATUSES.includes(out.status)) return { error: `Equipment status must be ${EQ_STATUSES.join(', ')}.` };
+  return out;
+}
+
 router.post('/calibration/equipment', requirePermission('quality', 'add'), canManage, async (req, res) => {
   try {
-    const { equipment_id, name, description, make, manufacturer, model, serial_number, location, department, category, range_min, range_max, unit, accuracy_class, calibration_frequency_days = 365, owner_id, notes, next_calibration_date } = req.body;
-    if (!name || !equipment_id) return res.status(400).json({ success: false, error: 'name and equipment_id required' });
+    const e = cleanEquipment(req.body || {});
+    if (e.error) return res.status(422).json({ success: false, error: e.error });
+    if (!e.name || !e.equipment_id) return res.status(400).json({ success: false, error: 'name and equipment_id required' });
     const companyId = cid(req);
     const { rows } = await pool.query(
-      `INSERT INTO calibration_equipment (company_id, equipment_id, name, description, make, model, serial_number, location, department, category, range_min, range_max, unit, accuracy_class, calibration_frequency_days, owner_id, notes, calibration_status, next_calibration_date)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,'due',$18) RETURNING *`,
-      [companyId, equipment_id, name, description, make || manufacturer, model, serial_number, location, department, category, range_min || null, range_max || null, unit, accuracy_class, calibration_frequency_days, owner_id || null, notes, next_calibration_date || null]
+      `INSERT INTO calibration_equipment (company_id, equipment_id, name, description, make, model, serial_number, location, department, category, range_min, range_max, unit, accuracy_class, calibration_frequency_days, owner_id, notes, calibration_status, next_calibration_date, status)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,'due',$18,$19) RETURNING *`,
+      [companyId, e.equipment_id, e.name, e.description || null, e.make || null, e.model || null, e.serial_number || null, e.location || null,
+       e.department || null, e.category || null, e.range_min ?? null, e.range_max ?? null, e.unit || null, e.accuracy_class || null,
+       e.calibration_frequency_days || 365, e.owner_id || null, e.notes || null, e.next_calibration_date || null, e.status || 'active']
     );
+    await refreshCalibrationStatus(companyId);
     res.status(201).json({ success: true, data: rows[0] });
-  } catch (e) { res.status(500).json({ success: false, error: e.message }); }
+  } catch (e) {
+    if (e.code === '23505') return res.status(409).json({ success: false, error: 'That equipment ID is already registered.' });
+    res.status(500).json({ success: false, error: e.message });
+  }
 });
 
 router.put('/calibration/equipment/:id', requirePermission('quality', 'edit'), canManage, captureBefore('calibration_equipment'), async (req, res) => {
   try {
-    const f = req.body;
+    const companyId = cid(req);
+    const e = cleanEquipment(req.body || {});
+    if (e.error) return res.status(422).json({ success: false, error: e.error });
+    const sets = ['updated_at = NOW()']; const params = [];
+    for (const [k, v] of Object.entries(e)) {
+      if (v === undefined) continue;
+      if ((k === 'name' || k === 'equipment_id') && !v) return res.status(422).json({ success: false, error: `${k === 'name' ? 'Name' : 'Equipment ID'} cannot be empty.` });
+      params.push(v === '' ? null : v); sets.push(`${k} = $${params.length}`);
+    }
+    params.push(req.params.id, companyId);
     const { rows } = await pool.query(
-      `UPDATE calibration_equipment SET name=COALESCE($1,name), make=COALESCE($2,make), model=COALESCE($3,model),
-       serial_number=COALESCE($4,serial_number), location=COALESCE($5,location), department=COALESCE($6,department),
-       category=COALESCE($7,category), calibration_frequency_days=COALESCE($8,calibration_frequency_days),
-       status=COALESCE($9,status), owner_id=COALESCE($10,owner_id), notes=COALESCE($11,notes), updated_at=NOW()
-       WHERE id=$12 AND deleted_at IS NULL RETURNING *`,
-      [f.name, f.make, f.model, f.serial_number, f.location, f.department, f.category, f.calibration_frequency_days, f.status, f.owner_id, f.notes, req.params.id]
-    );
+      `UPDATE calibration_equipment SET ${sets.join(', ')} WHERE id = $${params.length - 1} AND ($${params.length}::int IS NULL OR company_id = $${params.length}) AND deleted_at IS NULL RETURNING *`, params);
     if (!rows.length) return res.status(404).json({ success: false, error: 'Not found' });
+    await refreshCalibrationStatus(companyId);
     res.json({ success: true, data: rows[0] });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
-router.delete('/calibration/equipment/:id', requirePermission('quality', 'delete'), canAdmin, captureBefore('calibration_equipment'), async (req, res) => {
+router.delete('/calibration/equipment/:id', requirePermission('quality', 'delete'), canManage, captureBefore('calibration_equipment'), async (req, res) => {
   try {
-    await pool.query('UPDATE calibration_equipment SET deleted_at=NOW() WHERE id=$1', [req.params.id]);
+    const { rows } = await pool.query(
+      'UPDATE calibration_equipment SET deleted_at=NOW() WHERE id=$1 AND ($2::int IS NULL OR company_id=$2) AND deleted_at IS NULL RETURNING id', [req.params.id, cid(req)]);
+    if (!rows.length) return res.status(404).json({ success: false, error: 'Not found' });
     res.json({ success: true });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
@@ -664,13 +583,12 @@ router.delete('/calibration/equipment/:id', requirePermission('quality', 'delete
 router.get('/calibration/records', requirePermission('quality', 'view'), canView, async (req, res) => {
   try {
     const { equipment_id, result } = req.query;
-    const companyId = cid(req);
-    const params = [companyId];
+    const params = [cid(req)];
     let q = `SELECT r.*, e.name as equipment_name, e.equipment_id as equipment_code, e.serial_number, e.location, e.department
       FROM calibration_records r JOIN calibration_equipment e ON e.id = r.equipment_id WHERE ($1::int IS NULL OR r.company_id=$1)`;
     if (equipment_id) { params.push(equipment_id); q += ` AND r.equipment_id=$${params.length}`; }
     if (result)       { params.push(result);       q += ` AND r.result=$${params.length}`; }
-    q += ' ORDER BY r.calibration_date DESC';
+    q += ' ORDER BY r.calibration_date DESC, r.id DESC';
     const { rows } = await pool.query(q, params);
     res.json({ success: true, data: rows });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
@@ -680,44 +598,58 @@ router.post('/calibration/records', requirePermission('quality', 'add'), canCrea
   try {
     const { equipment_id, calibration_date, next_due_date, performed_by, performed_by_id, calibrating_lab, certificate_number, certificate_url, standard_used, traceability, result = 'pass', as_found_condition, as_left_condition, remarks } = req.body;
     if (!equipment_id || !calibration_date) return res.status(400).json({ success: false, error: 'equipment_id and calibration_date required' });
+    if (!['pass', 'fail', 'conditional'].includes(result)) return res.status(422).json({ success: false, error: 'Result must be pass, fail or conditional.' });
+    if (new Date(calibration_date) > new Date()) return res.status(422).json({ success: false, error: 'Calibration date cannot be in the future.' });
     const companyId = cid(req);
+    const { rows: [eq] } = await pool.query(`SELECT * FROM calibration_equipment WHERE id=$1 AND ($2::int IS NULL OR company_id=$2) AND deleted_at IS NULL`, [equipment_id, companyId]);
+    if (!eq) return res.status(404).json({ success: false, error: 'Equipment not found' });
+    // Next due defaults to calibration date + the instrument's frequency.
+    const nextDue = next_due_date || new Date(new Date(calibration_date).getTime() + (Number(eq.calibration_frequency_days) || 365) * 86400000).toISOString().slice(0, 10);
+    if (nextDue <= String(calibration_date).slice(0, 10)) return res.status(422).json({ success: false, error: 'Next due date must be after the calibration date.' });
     const { rows } = await pool.query(
       `INSERT INTO calibration_records (company_id, equipment_id, calibration_date, next_due_date, performed_by, performed_by_id, calibrating_lab, certificate_number, certificate_url, standard_used, traceability, result, as_found_condition, as_left_condition, remarks)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING *`,
-      [companyId, equipment_id, calibration_date, next_due_date || null, performed_by, performed_by_id || null, calibrating_lab, certificate_number, certificate_url, standard_used, traceability, result, as_found_condition, as_left_condition, remarks]
+      [companyId, eq.id, calibration_date, nextDue, performed_by || null, performed_by_id || null, calibrating_lab || null, certificate_number || null,
+       certificate_url || null, standard_used || null, traceability || null, result, as_found_condition || null, as_left_condition || null, remarks || null]
     );
-    const newStatus = result === 'pass' ? 'calibrated' : 'expired';
+    const newStatus = result === 'fail' ? 'expired' : 'calibrated';
     await pool.query(
-      'UPDATE calibration_equipment SET last_calibration_date=$1, next_calibration_date=$2, calibration_status=$3, certificate_number=$4, updated_at=NOW() WHERE id=$5',
-      [calibration_date, next_due_date, newStatus, certificate_number, equipment_id]
+      'UPDATE calibration_equipment SET last_calibration_date=$1, next_calibration_date=$2, calibration_status=$3, certificate_number=COALESCE($4, certificate_number), updated_at=NOW() WHERE id=$5',
+      [calibration_date, nextDue, newStatus, certificate_number || null, eq.id]
     );
-    logAudit({ userId: uid(req), module: 'quality', recordId: rows[0].id, recordType: 'calibration_record', action: 'create', newData: { equipment_id, result, calibration_date }, req });
+    await refreshCalibrationStatus(companyId);
+    logAudit({ userId: uid(req), module: 'quality', recordId: rows[0].id, recordType: 'calibration_record', action: 'create', newData: { equipment_id: eq.id, result, calibration_date }, req });
     res.status(201).json({ success: true, data: rows[0] });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
 router.get('/calibration/due-alerts', requirePermission('quality', 'view'), canView, async (req, res) => {
   try {
-    const { days = 30 } = req.query;
     const companyId = cid(req);
+    await refreshCalibrationStatus(companyId);
+    const settings = await getSettings(companyId);
+    const days = parseInt(req.query.days) || Number(settings.calibration_alert_days) || 30;
     const { rows } = await pool.query(
-      `SELECT e.*, o.name as owner_name FROM calibration_equipment e LEFT JOIN employees o ON o.id=e.owner_id
+      `SELECT e.*, o.name as owner_name, (e.next_calibration_date::date - CURRENT_DATE) AS days_left
+         FROM calibration_equipment e LEFT JOIN employees o ON o.id=e.owner_id
        WHERE ($1::int IS NULL OR e.company_id=$1) AND e.deleted_at IS NULL AND e.status='active'
-       AND e.next_calibration_date IS NOT NULL
-       AND e.next_calibration_date <= (CURRENT_DATE + ($2 || ' days')::INTERVAL)
-       ORDER BY e.next_calibration_date ASC`,
-      [companyId, parseInt(days)]
+       AND (e.calibration_status = 'expired' OR (e.next_calibration_date IS NOT NULL
+       AND e.next_calibration_date <= (CURRENT_DATE + ($2 * INTERVAL '1 day'))))
+       ORDER BY e.next_calibration_date ASC NULLS FIRST`,
+      [companyId, days]
     );
-    res.json({ success: true, data: rows, count: rows.length });
+    res.json({ success: true, data: rows, count: rows.length, days });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
+
 /* ── PUNCH POINTS (FAT/SAT) ──────────────────────────────────────────────── */
+const PUNCH_STATUSES = ['open', 'in_progress', 'closed', 'waived'];
+const PUNCH_SEVERITIES = ['minor', 'major', 'critical'];
 router.get('/punch-points', requirePermission('quality', 'view'), canView, async (req, res) => {
   try {
     const { test_run_id, status } = req.query;
-    const companyId = cid(req);
-    const params = [companyId];
+    const params = [cid(req)];
     let q = `SELECT p.*, e.name as assigned_name FROM punch_points p LEFT JOIN employees e ON e.id=p.assigned_to_id WHERE ($1::int IS NULL OR p.company_id=$1)`;
     if (test_run_id) { params.push(test_run_id); q += ` AND p.test_run_id=$${params.length}`; }
     if (status)      { params.push(status);      q += ` AND p.status=$${params.length}`; }
@@ -729,13 +661,17 @@ router.get('/punch-points', requirePermission('quality', 'view'), canView, async
 
 router.post('/punch-points', requirePermission('quality', 'add'), canCreate, async (req, res) => {
   try {
-    const { test_run_id, description, raised_by, assigned_to, assigned_to_id, severity, due_date } = req.body;
+    const { test_run_id, description, raised_by, assigned_to, assigned_to_id, severity = 'minor', due_date } = req.body;
     if (!test_run_id || !description) return res.status(400).json({ success: false, error: 'test_run_id and description required' });
+    if (!PUNCH_SEVERITIES.includes(severity)) return res.status(422).json({ success: false, error: `Severity must be ${PUNCH_SEVERITIES.join(', ')}.` });
     const companyId = cid(req);
+    const { rows: [run] } = await pool.query(`SELECT id, company_id FROM test_runs WHERE id=$1 AND ($2::int IS NULL OR company_id=$2) AND deleted_at IS NULL`, [test_run_id, companyId]);
+    if (!run) return res.status(404).json({ success: false, error: 'Test run not found' });
+    const assignee = assigned_to || (assigned_to_id ? (await pool.query('SELECT name FROM employees WHERE id=$1', [assigned_to_id]).catch(() => ({ rows: [] }))).rows[0]?.name : null);
     const { rows } = await pool.query(
       `INSERT INTO punch_points (test_run_id, company_id, description, raised_by, assigned_to, assigned_to_id, severity, due_date)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
-      [test_run_id, companyId, description, raised_by, assigned_to, assigned_to_id || null, severity || 'minor', due_date || null]
+      [run.id, run.company_id, description, raised_by || req.user?.name || null, assignee || null, assigned_to_id || null, severity, due_date || null]
     );
     res.status(201).json({ success: true, data: rows[0] });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
@@ -743,33 +679,57 @@ router.post('/punch-points', requirePermission('quality', 'add'), canCreate, asy
 
 router.put('/punch-points/:id', requirePermission('quality', 'edit'), canCreate, captureBefore('punch_points'), async (req, res) => {
   try {
-    const { status, remarks } = req.body;
-    const extra = status === 'closed' ? ', closed_at=NOW()' : '';
+    const b = req.body || {};
+    if (b.status && !PUNCH_STATUSES.includes(b.status)) return res.status(422).json({ success: false, error: `Status must be ${PUNCH_STATUSES.join(', ')}.` });
+    if (b.severity && !PUNCH_SEVERITIES.includes(b.severity)) return res.status(422).json({ success: false, error: `Severity must be ${PUNCH_SEVERITIES.join(', ')}.` });
+    const sets = ['updated_at = NOW()']; const params = [];
+    for (const k of ['status', 'remarks', 'description', 'severity', 'due_date', 'assigned_to', 'assigned_to_id']) {
+      if (b[k] === undefined) continue;
+      params.push(b[k] === '' ? null : b[k]); sets.push(`${k} = $${params.length}`);
+    }
+    if (b.status === 'closed' || b.status === 'waived') { params.push(uid(req)); sets.push(`closed_at = COALESCE(closed_at, NOW()), closed_by = $${params.length}`); }
+    else if (b.status) sets.push('closed_at = NULL');
+    params.push(req.params.id, cid(req));
     const { rows } = await pool.query(
-      `UPDATE punch_points SET status=$1${extra}, remarks=COALESCE($2,remarks), updated_at=NOW() WHERE id=$3 RETURNING *`,
-      [status, remarks, req.params.id]
-    );
+      `UPDATE punch_points SET ${sets.join(', ')} WHERE id = $${params.length - 1} AND ($${params.length}::int IS NULL OR company_id = $${params.length}) RETURNING *`, params);
     if (!rows.length) return res.status(404).json({ success: false, error: 'Not found' });
     res.json({ success: true, data: rows[0] });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
+
 /* ── TEST RUNS (FAT / SAT) ───────────────────────────────────────────────── */
+// test_runs is the ONE FAT/SAT record (12 Dec 26): the dispatch gate, the
+// project lifecycle gates and the fat_trackers / sat_trackers views read it.
+const RUN_SELECT = `
+  SELECT tr.*, e.name AS created_by_name, po.production_order_no, pj.project_name,
+         (SELECT COUNT(*)::int FROM punch_points p WHERE p.test_run_id = tr.id) AS punch_total,
+         (SELECT COUNT(*)::int FROM punch_points p WHERE p.test_run_id = tr.id AND p.status NOT IN ('closed','waived')) AS punch_open,
+         (SELECT COUNT(*)::int FROM test_run_measurements m WHERE m.test_run_id = tr.id) AS measurement_count
+    FROM test_runs tr
+    LEFT JOIN users u ON u.id = tr.created_by
+    LEFT JOIN employees e ON e.id = u.employee_id
+    LEFT JOIN production_orders po ON po.id = tr.production_order_id
+    LEFT JOIN projects pj ON pj.id = tr.project_id`;
+
 router.get('/test-runs', requirePermission('quality', 'view'), canView, async (req, res) => {
   try {
-    const companyId = cid(req);
-    const { test_type, production_order_id, limit = 50 } = req.query;
-    let q = `SELECT tr.*, e.name as created_by_name,
-               COALESCE(json_agg(pp.*) FILTER (WHERE pp.id IS NOT NULL), '[]') as punch_points
-             FROM test_runs tr
-             LEFT JOIN employees e ON e.id=tr.created_by
-             LEFT JOIN punch_points pp ON pp.test_run_id=tr.id
-             WHERE ($1::int IS NULL OR tr.company_id=$1)`;
-    const params = [companyId];
-    if (test_type) { params.push(test_type); q += ` AND tr.test_type=$${params.length}`; }
-    if (production_order_id) { params.push(production_order_id); q += ` AND tr.production_order_id=$${params.length}`; }
-    params.push(parseInt(limit) || 50);
-    q += ` GROUP BY tr.id, e.name ORDER BY tr.created_at DESC LIMIT $${params.length}`;
+    const { test_type, production_order_id, project_id, status, result, from, to, q: text, limit = 500 } = req.query;
+    const stage = req.query.stage || req.query.test_stage;
+    const params = [cid(req)];
+    let q = `${RUN_SELECT} WHERE tr.deleted_at IS NULL AND ($1::int IS NULL OR tr.company_id = $1)`;
+    const add = (v, expr) => { params.push(v); q += ` AND ${expr.replaceAll('?', `$${params.length}`)}`; };
+    if (stage)               add(String(stage).toUpperCase(), 'tr.test_stage = ?');
+    if (test_type)           add(test_type, 'tr.test_type = ?');
+    if (production_order_id) add(production_order_id, 'tr.production_order_id = ?');
+    if (project_id)          add(project_id, 'tr.project_id = ?');
+    if (status)              add(status, 'tr.status = ?');
+    if (result)              add(result, 'tr.overall_result = ?');
+    if (from)                add(from, 'tr.created_at >= ?::date');
+    if (to)                  add(to, "tr.created_at < ?::date + INTERVAL '1 day'");
+    if (text)                add(`%${text}%`, '(tr.title ILIKE ? OR tr.run_number ILIKE ? OR tr.product_name ILIKE ? OR tr.serial_number ILIKE ?)');
+    params.push(Math.min(parseInt(limit) || 500, 2000));
+    q += ` ORDER BY tr.created_at DESC LIMIT $${params.length}`;
     const { rows } = await pool.query(q, params);
     res.json({ success: true, data: rows });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
@@ -777,18 +737,14 @@ router.get('/test-runs', requirePermission('quality', 'view'), canView, async (r
 
 router.get('/test-runs/:id', requirePermission('quality', 'view'), canView, async (req, res) => {
   try {
-    const companyId = cid(req);
     const { rows } = await pool.query(
-      `SELECT tr.*, COALESCE(json_agg(pp.*) FILTER (WHERE pp.id IS NOT NULL), '[]') as punch_points,
-              (SELECT COALESCE(json_agg(m.* ORDER BY m.id), '[]') FROM test_run_measurements m WHERE m.test_run_id = tr.id) AS measurements
-       FROM test_runs tr
-       LEFT JOIN punch_points pp ON pp.test_run_id=tr.id
-       WHERE tr.id=$1 AND ($2::int IS NULL OR tr.company_id=$2)
-       GROUP BY tr.id`,
-      [req.params.id, companyId]
-    );
+      `${RUN_SELECT} WHERE tr.id = $1 AND tr.deleted_at IS NULL AND ($2::int IS NULL OR tr.company_id = $2)`, [req.params.id, cid(req)]);
     if (!rows.length) return res.status(404).json({ success: false, error: 'Not found' });
-    res.json({ success: true, data: rows[0] });
+    const [pp, m] = await Promise.all([
+      pool.query(`SELECT p.*, e.name AS assigned_name FROM punch_points p LEFT JOIN employees e ON e.id = p.assigned_to_id WHERE p.test_run_id = $1 ORDER BY p.id`, [rows[0].id]),
+      pool.query(`SELECT * FROM test_run_measurements WHERE test_run_id = $1 ORDER BY id`, [rows[0].id]),
+    ]);
+    res.json({ success: true, data: { ...rows[0], punch_points: pp.rows, measurements: m.rows } });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
@@ -796,16 +752,35 @@ router.post('/test-runs', requirePermission('quality', 'add'), canCreate, async 
   try {
     const companyId = cid(req);
     const userId = uid(req);
-    const { test_type = 'FAT', title, production_order_id, customer_witness, customer_witness_date, site_location, project_id, notes, template_id } = req.body;
-    if (!title) return res.status(400).json({ success: false, error: 'title required' });
+    const b = req.body || {};
+    const stage = String(b.test_stage || (String(b.test_type || '').toUpperCase() === 'SAT' ? 'SAT' : 'FAT')).toUpperCase();
+    if (!['FAT', 'SAT'].includes(stage)) return res.status(422).json({ success: false, error: 'Stage must be FAT or SAT.' });
+    if (!b.title) return res.status(400).json({ success: false, error: 'title required' });
+    let po = null;
+    if (b.production_order_id) {
+      po = (await pool.query(`SELECT id, product_id, product_name, serial_number, project_id FROM production_orders WHERE id = $1 AND ($2::int IS NULL OR company_id = $2)`, [b.production_order_id, companyId])).rows[0];
+      if (!po) return res.status(404).json({ success: false, error: 'Production order not found' });
+    }
+    if (b.project_id) {
+      const { rows } = await pool.query(`SELECT 1 FROM projects WHERE id = $1 AND ($2::int IS NULL OR company_id = $2)`, [b.project_id, companyId]);
+      if (!rows.length) return res.status(404).json({ success: false, error: 'Project not found' });
+    }
+    const testType = !b.test_type || ['FAT', 'SAT'].includes(String(b.test_type).toUpperCase()) ? 'Acceptance' : b.test_type;
     const { rows } = await pool.query(
-      `INSERT INTO test_runs (company_id, test_type, title, status, production_order_id, customer_witness, customer_witness_date, site_location, project_id, notes, template_id, created_by)
-       VALUES ($1,$2,$3,'pending',$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
-      [companyId, test_type, title, production_order_id || null, customer_witness || null, customer_witness_date || null, site_location || null, project_id || null, notes || null, template_id || null, userId]
+      `INSERT INTO test_runs (company_id, test_stage, test_type, title, status, overall_result, production_order_id, product_id, product_name, serial_number,
+                              customer_witness, customer_witness_date, site_location, project_id, notes, template_id, created_by)
+       VALUES ($1,$2,$3,$4,'pending','in_progress',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING *`,
+      [companyId, stage, testType, b.title, po?.id || null, po?.product_id || null, b.product_name || po?.product_name || null,
+       b.serial_number || po?.serial_number || null, b.customer_witness || null, b.customer_witness_date || null, b.site_location || null,
+       b.project_id || po?.project_id || null, b.notes || null, b.template_id || null, userId]
     );
-    res.status(201).json({ success: true, data: rows[0] });
+    await pool.query(`UPDATE test_runs SET run_number = $1 || '-' || to_char(NOW(), 'YYYY') || '-' || LPAD(id::text, 5, '0') WHERE id = $2 AND run_number IS NULL`, [stage, rows[0].id]);
+    logAudit({ userId, module: 'quality', recordId: rows[0].id, recordType: 'test_run', action: 'create', newData: { stage, title: b.title }, req });
+    const { rows: [full] } = await pool.query(`${RUN_SELECT} WHERE tr.id = $1`, [rows[0].id]);
+    res.status(201).json({ success: true, data: full });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
+
 
 /* PUT /test-runs/:id — record a test run's outcome.
    It used to write `result` and `measurements`, neither of which is a column
@@ -828,7 +803,8 @@ router.post('/test-runs', requirePermission('quality', 'add'), canCreate, async 
 const RUN_RESULTS = { passed: 'pass', failed: 'fail', 'in-progress': 'in_progress',
                       pass: 'pass', fail: 'fail', in_progress: 'in_progress', hold: 'hold' };
 const RUN_STATUSES = ['pending', 'in-progress', 'passed', 'failed', 'cancelled'];
-const RUN_FIELDS = ['status', 'result', 'measurements', 'customer_accepted', 'customer_accepted_at', 'ncr_id'];
+const RUN_TEXT_FIELDS = ['title', 'notes', 'customer_witness', 'customer_witness_date', 'site_location', 'project_id', 'production_order_id', 'serial_number', 'test_type'];
+const RUN_FIELDS = ['status', 'result', 'measurements', 'customer_accepted', 'customer_accepted_at', 'ncr_id', ...RUN_TEXT_FIELDS];
 router.put('/test-runs/:id', requirePermission('quality', 'edit'), canCreate, captureBefore('test_runs'), async (req, res) => {
   const body = req.body || {};
   const bad = (code, error, extra = {}) => res.status(422).json({ success: false, code, error, ...extra });
@@ -868,13 +844,32 @@ router.put('/test-runs/:id', requirePermission('quality', 'edit'), canCreate, ca
   try {
     await client.query('BEGIN');
     const { rows: [run] } = await client.query(
-      `SELECT id, company_id, completed_at FROM test_runs
+      `SELECT id, company_id, completed_at, test_stage, customer_accepted FROM test_runs
         WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2) FOR UPDATE`, [req.params.id, companyId]);
     if (!run) { await client.query('ROLLBACK'); return res.status(404).json({ success: false, error: 'Not found' }); }
     if (ncr_id !== undefined && ncr_id !== null) {
       const { rows: [ncr] } = await client.query(
         `SELECT id FROM ncr_reports WHERE id = $1 AND company_id IS NOT DISTINCT FROM $2`, [ncr_id, run.company_id]);
       if (!ncr) { await client.query('ROLLBACK'); return bad('NCR_NOT_FOUND', `NCR ${ncr_id} not found.`); }
+    }
+
+    if (body.project_id) {
+      const { rows: ok } = await client.query(`SELECT 1 FROM projects WHERE id = $1 AND company_id IS NOT DISTINCT FROM $2`, [body.project_id, run.company_id]);
+      if (!ok.length) { await client.query('ROLLBACK'); return bad('PROJECT_NOT_FOUND', 'Project not found.'); }
+    }
+    if (body.production_order_id) {
+      const { rows: ok } = await client.query(`SELECT 1 FROM production_orders WHERE id = $1 AND company_id IS NOT DISTINCT FROM $2`, [body.production_order_id, run.company_id]);
+      if (!ok.length) { await client.query('ROLLBACK'); return bad('PRODUCTION_ORDER_NOT_FOUND', 'Production order not found.'); }
+    }
+    // A SAT is the customer's acceptance on site: with the setting on, it can
+    // only pass once the customer has accepted it (Quality Settings).
+    if (run.test_stage === 'SAT' && result !== undefined && RUN_RESULTS[result] === 'pass') {
+      const settings = await getSettings(run.company_id);
+      const accepted = customer_accepted !== undefined ? customer_accepted : run.customer_accepted;
+      if (settings.sat_customer_signoff_req && !accepted) {
+        await client.query('ROLLBACK');
+        return bad('SAT_SIGNOFF_REQUIRED', 'Record customer acceptance before passing a SAT (Quality Settings).');
+      }
     }
 
     const fields = ['updated_at=NOW()'];
@@ -888,6 +883,7 @@ router.put('/test-runs/:id', requirePermission('quality', 'edit'), canCreate, ca
     if (customer_accepted !== undefined)    add(customer_accepted, 'customer_accepted');
     if (customer_accepted_at !== undefined) add(customer_accepted_at, 'customer_accepted_at');
     if (ncr_id !== undefined)               add(ncr_id, 'ncr_id');
+    for (const k of RUN_TEXT_FIELDS) if (body[k] !== undefined) add(body[k] === '' ? null : body[k], k);
     const { rows: [updated] } = await client.query(
       `UPDATE test_runs SET ${fields.join(',')} WHERE id = $1 RETURNING *`, params);
     for (const m of readings) {
@@ -990,173 +986,361 @@ router.get('/dispatch-readiness', requirePermission('quality', 'view'), canView,
   finally { client.release(); }
 });
 
-/* ── SUPPLIER QUALITY ────────────────────────────────────────────────────── */
+/* ── SUPPLIER QUALITY ────────────────────────────────────────────────────────
+   One figure everywhere (12 Dec 26). Quantities come from supplier (source) and
+   incoming inspections; with none recorded for a supplier, the GRN lines'
+   rejected quantity is the measure — exactly the rule the Procurement
+   scorecard (vendorHealth.computeAndSave) uses, whose saved quality / health
+   score is shown alongside. Window: last 12 months unless from/to are given. */
+const SUP_WINDOW = `($2::date IS NULL OR COALESCE(r.completed_at, r.inspected_at) >= $2::date)
+  AND ($3::date IS NULL OR COALESCE(r.completed_at, r.inspected_at) < $3::date + INTERVAL '1 day')
+  AND ($2::date IS NOT NULL OR $3::date IS NOT NULL OR COALESCE(r.completed_at, r.inspected_at) > NOW() - INTERVAL '12 months')`;
+
+function supplierFigures(r) {
+  const n = v => Number(v || 0);
+  const inspected = n(r.insp_inspected_qty), rejected = n(r.insp_rejected_qty), lot = n(r.insp_lot_qty);
+  const grnRec = n(r.grn_received_qty), grnRej = n(r.grn_rejected_qty);
+  const basis = inspected > 0 ? 'inspection' : (grnRec > 0 ? 'grn' : null);
+  const qIns = basis === 'inspection' ? inspected : grnRec;
+  const qRej = basis === 'inspection' ? rejected : grnRej;
+  const lots = n(r.lots), accepted = n(r.lots_accepted) + n(r.lots_conditional);
+  return {
+    ...r,
+    basis,
+    inspected_qty: qIns, rejected_qty: qRej,
+    rejection_pct: qIns > 0 ? +(qRej * 100 / qIns).toFixed(2) : null,
+    ppm: qIns > 0 ? Math.round(qRej * 1e6 / qIns) : null,
+    inspection_ratio_pct: lot > 0 ? +(inspected * 100 / lot).toFixed(2) : null,
+    lot_acceptance_pct: lots > 0 ? +(accepted * 100 / lots).toFixed(1) : null,
+    lot_failure_pct: lots > 0 ? +(n(r.lots_rejected) * 100 / lots).toFixed(1) : null,
+  };
+}
+
 router.get('/supplier-quality', requirePermission('quality', 'view'), canView, async (req, res) => {
   try {
-    const companyId = cid(req);
+    const params = [cid(req), req.query.from || null, req.query.to || null];
     const { rows } = await pool.query(
-      `SELECT v.id, v.vendor_name, v.vendor_code,
-        COALESCE(v.quality_rating, 0) as quality_rating,
-        COALESCE(v.delivery_rating, 0) as delivery_rating,
-        COALESCE(v.price_rating, 0) as price_rating,
-        COALESCE(v.defect_rate, 0) as defect_rate,
-        COUNT(DISTINCT n.id) as total_ncrs,
-        COUNT(DISTINCT n.id) FILTER (WHERE n.severity='critical') as critical_ncrs,
-        COUNT(DISTINCT n.id) FILTER (WHERE n.status!='closed') as open_ncrs,
-        0 as total_grns,
-        0 as ppm
-       FROM vendors v
-       LEFT JOIN ncr_reports n ON n.vendor_id=v.id AND ($1::int IS NULL OR n.company_id=$1)
-       WHERE ($1::int IS NULL OR v.company_id=$1)
-       GROUP BY v.id, v.vendor_name, v.vendor_code, v.quality_rating, v.delivery_rating, v.price_rating, v.defect_rate
-       ORDER BY total_ncrs DESC`,
-      [companyId]
-    );
-    res.json({ success: true, data: rows });
+      `SELECT v.id AS vendor_id, v.vendor_name, v.vendor_code, v.city, v.status, v.is_critical_supplier,
+              vhs.quality_score, vhs.health_score, vhs.health_status,
+              ins.lots, ins.lots_accepted, ins.lots_conditional, ins.lots_rejected,
+              ins.supplier_lots, ins.incoming_lots,
+              ins.lot_qty AS insp_lot_qty, ins.inspected_qty AS insp_inspected_qty, ins.rejected_qty AS insp_rejected_qty,
+              grn.grns, grn.received_qty AS grn_received_qty, grn.rejected_qty AS grn_rejected_qty,
+              ncr.total_ncrs, ncr.open_ncrs, ncr.critical_ncrs,
+              aud.audits, aud.last_audit_result, aud.last_audit_date
+         FROM vendors v
+         LEFT JOIN vendor_health_scores vhs ON vhs.vendor_id = v.id AND vhs.company_id IS NOT DISTINCT FROM v.company_id
+         LEFT JOIN LATERAL (
+           SELECT COUNT(*)::int AS lots,
+                  COUNT(*) FILTER (WHERE r.overall_result = 'pass')::int AS lots_accepted,
+                  COUNT(*) FILTER (WHERE r.overall_result = 'conditional')::int AS lots_conditional,
+                  COUNT(*) FILTER (WHERE r.overall_result = 'fail')::int AS lots_rejected,
+                  COUNT(*) FILTER (WHERE r.stage = 'SUPPLIER')::int AS supplier_lots,
+                  COUNT(*) FILTER (WHERE r.stage = 'IQC')::int AS incoming_lots,
+                  COALESCE(SUM(r.lot_qty), 0) AS lot_qty,
+                  COALESCE(SUM(COALESCE(r.sample_qty, r.lot_qty)), 0) AS inspected_qty,
+                  COALESCE(SUM(r.rejected_qty), 0) AS rejected_qty
+             FROM inspection_reports r
+            WHERE r.vendor_id = v.id AND r.deleted_at IS NULL AND r.status = 'completed' AND r.stage IN ('SUPPLIER','IQC')
+              AND ($1::int IS NULL OR r.company_id = $1) AND ${SUP_WINDOW}) ins ON TRUE
+         LEFT JOIN LATERAL (
+           SELECT COUNT(DISTINCT g.id)::int AS grns, COALESCE(SUM(gi.quantity_received), 0) AS received_qty, COALESCE(SUM(gi.quantity_rejected), 0) AS rejected_qty
+             FROM goods_receipt_notes g JOIN purchase_orders po ON po.id = g.po_id
+             LEFT JOIN grn_items gi ON gi.grn_id = g.id
+            WHERE po.supplier_id = v.id AND g.deleted_at IS NULL AND ($1::int IS NULL OR g.company_id = $1)
+              AND ($2::date IS NULL OR g.received_date >= $2::date) AND ($3::date IS NULL OR g.received_date <= $3::date)
+              AND ($2::date IS NOT NULL OR $3::date IS NOT NULL OR g.received_date > CURRENT_DATE - INTERVAL '12 months')) grn ON TRUE
+         LEFT JOIN LATERAL (
+           SELECT COUNT(*)::int AS total_ncrs, COUNT(*) FILTER (WHERE n.status <> 'closed')::int AS open_ncrs,
+                  COUNT(*) FILTER (WHERE n.severity = 'critical')::int AS critical_ncrs
+             FROM ncr_reports n WHERE n.vendor_id = v.id AND ($1::int IS NULL OR n.company_id = $1)
+              AND n.created_at > NOW() - INTERVAL '12 months') ncr ON TRUE
+         LEFT JOIN LATERAL (
+           SELECT COUNT(*)::int AS audits,
+                  (ARRAY_AGG(a.result ORDER BY COALESCE(a.actual_date, a.planned_date) DESC) FILTER (WHERE a.result IS NOT NULL))[1] AS last_audit_result,
+                  MAX(COALESCE(a.actual_date, a.planned_date)) AS last_audit_date
+             FROM quality_audits a WHERE a.vendor_id = v.id AND a.deleted_at IS NULL AND a.audit_type = 'supplier'
+              AND ($1::int IS NULL OR a.company_id = $1)) aud ON TRUE
+        WHERE ($1::int IS NULL OR v.company_id = $1) AND v.deleted_at IS NULL
+        ORDER BY v.vendor_name`, params);
+    res.json({ success: true, data: rows.map(supplierFigures) });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
 router.get('/supplier-quality/:vendorId', requirePermission('quality', 'view'), canView, async (req, res) => {
   try {
     const companyId = cid(req);
-    const { vendorId } = req.params;
-    const [vendorRes, ncrsRes, grnsRes] = await Promise.all([
-      pool.query('SELECT * FROM vendors WHERE id=$1', [vendorId]),
-      pool.query(`SELECT n.*, g.grn_number FROM ncr_reports n LEFT JOIN goods_receipt_notes g ON g.id=n.grn_id WHERE n.vendor_id=$1 AND ($2::int IS NULL OR n.company_id=$2) ORDER BY n.created_at DESC LIMIT 20`, [vendorId, companyId]),
-      // A GRN carries no vendor_id; the vendor is on the purchase order it
-      // receives against, so supplier quality is reached through po.supplier_id.
-      pool.query(`SELECT g.*, ir.status as inspection_status
-                    FROM goods_receipt_notes g
-                    JOIN purchase_orders po ON po.id = g.po_id
-                    LEFT JOIN inspection_reports ir ON ir.grn_id = g.id
-                   WHERE po.supplier_id::text = $1::text
-                     AND ($2::int IS NULL OR g.company_id = $2)
-                   ORDER BY g.created_at DESC LIMIT 20`, [vendorId, companyId]),
+    const vid = req.params.vendorId;
+    const { rows: [vendor] } = await pool.query(
+      `SELECT v.id, v.vendor_name, v.vendor_code, v.category, v.city, v.email, v.phone, v.status, v.is_critical_supplier, v.defect_rate, v.on_time_pct,
+              vhs.quality_score, vhs.health_score, vhs.health_status, vhs.delivery_score
+         FROM vendors v LEFT JOIN vendor_health_scores vhs ON vhs.vendor_id = v.id AND vhs.company_id IS NOT DISTINCT FROM v.company_id
+        WHERE v.id = $1 AND ($2::int IS NULL OR v.company_id = $2)`, [vid, companyId]);
+    if (!vendor) return res.status(404).json({ success: false, error: 'Vendor not found' });
+    const p = [vid, companyId];
+    const [stages, inspections, ncrs, capas, audits, trend, grns] = await Promise.all([
+      pool.query(`SELECT r.stage, COUNT(*)::int AS lots,
+                         COUNT(*) FILTER (WHERE r.overall_result = 'pass')::int AS lots_accepted,
+                         COUNT(*) FILTER (WHERE r.overall_result = 'conditional')::int AS lots_conditional,
+                         COUNT(*) FILTER (WHERE r.overall_result = 'fail')::int AS lots_rejected,
+                         COALESCE(SUM(r.lot_qty), 0) AS insp_lot_qty, COALESCE(SUM(COALESCE(r.sample_qty, r.lot_qty)), 0) AS insp_inspected_qty,
+                         COALESCE(SUM(r.rejected_qty), 0) AS insp_rejected_qty
+                    FROM inspection_reports r
+                   WHERE r.vendor_id = $1 AND ($2::int IS NULL OR r.company_id = $2) AND r.deleted_at IS NULL AND r.status = 'completed'
+                     AND r.stage IN ('SUPPLIER','IQC') AND COALESCE(r.completed_at, r.inspected_at) > NOW() - INTERVAL '12 months'
+                   GROUP BY r.stage`, p),
+      pool.query(`SELECT r.id, r.inspection_no, r.stage, r.status, r.overall_result, r.lot_qty, r.sample_qty, r.rejected_qty, r.defect_type,
+                         r.inspected_at, r.completed_at, ii.item_name, g.grn_number
+                    FROM inspection_reports r LEFT JOIN inventory_items ii ON ii.id = r.item_id LEFT JOIN goods_receipt_notes g ON g.id = r.grn_id
+                   WHERE r.vendor_id = $1 AND ($2::int IS NULL OR r.company_id = $2) AND r.deleted_at IS NULL
+                   ORDER BY r.inspected_at DESC LIMIT 25`, p),
+      pool.query(`SELECT n.id, n.ncr_number, n.title, n.severity, n.status, n.created_at, g.grn_number FROM ncr_reports n
+                    LEFT JOIN goods_receipt_notes g ON g.id = n.grn_id
+                   WHERE n.vendor_id = $1 AND ($2::int IS NULL OR n.company_id = $2) ORDER BY n.created_at DESC LIMIT 25`, p),
+      pool.query(`SELECT a.id, a.capa_number, a.description, a.status, a.due_date, n.ncr_number FROM capa_actions a
+                    LEFT JOIN ncr_reports n ON n.id = a.ncr_id
+                   WHERE (a.vendor_id = $1 OR n.vendor_id = $1) AND ($2::int IS NULL OR a.company_id = $2) ORDER BY a.id DESC LIMIT 25`, p),
+      pool.query(`SELECT id, audit_no, title, status, result, score, planned_date, actual_date FROM quality_audits
+                   WHERE vendor_id = $1 AND ($2::int IS NULL OR company_id = $2) AND deleted_at IS NULL ORDER BY COALESCE(actual_date, planned_date) DESC LIMIT 10`, p),
+      pool.query(`SELECT to_char(date_trunc('month', COALESCE(r.completed_at, r.inspected_at)), 'YYYY-MM') AS month,
+                         COUNT(*)::int AS lots, COUNT(*) FILTER (WHERE r.overall_result = 'fail')::int AS lots_rejected,
+                         COALESCE(SUM(COALESCE(r.sample_qty, r.lot_qty)), 0) AS insp_inspected_qty, COALESCE(SUM(r.rejected_qty), 0) AS insp_rejected_qty
+                    FROM inspection_reports r
+                   WHERE r.vendor_id = $1 AND ($2::int IS NULL OR r.company_id = $2) AND r.deleted_at IS NULL AND r.status = 'completed'
+                     AND r.stage IN ('SUPPLIER','IQC') AND COALESCE(r.completed_at, r.inspected_at) > NOW() - INTERVAL '12 months'
+                   GROUP BY 1 ORDER BY 1`, p),
+      pool.query(`SELECT g.id, g.grn_number, g.received_date, g.quality_status, COALESCE(SUM(gi.quantity_received), 0) AS received_qty,
+                         COALESCE(SUM(gi.quantity_rejected), 0) AS rejected_qty
+                    FROM goods_receipt_notes g JOIN purchase_orders po ON po.id = g.po_id LEFT JOIN grn_items gi ON gi.grn_id = g.id
+                   WHERE po.supplier_id = $1 AND ($2::int IS NULL OR g.company_id = $2) AND g.deleted_at IS NULL
+                   GROUP BY g.id ORDER BY g.received_date DESC NULLS LAST LIMIT 25`, p),
     ]);
-    if (!vendorRes.rows.length) return res.status(404).json({ success: false, error: 'Vendor not found' });
-    res.json({ success: true, data: { vendor: vendorRes.rows[0], ncrs: ncrsRes.rows, grns: grnsRes.rows } });
+    const byStage = Object.fromEntries(['SUPPLIER', 'IQC'].map(s => [s, supplierFigures(stages.rows.find(r => r.stage === s) || {})]));
+    const all = {};
+    for (const k of ['lots', 'lots_accepted', 'lots_conditional', 'lots_rejected', 'insp_lot_qty', 'insp_inspected_qty', 'insp_rejected_qty']) {
+      all[k] = stages.rows.reduce((a, r) => a + Number(r[k] || 0), 0);
+    }
+    all.grn_received_qty = grns.rows.reduce((a, r) => a + Number(r.received_qty || 0), 0);
+    all.grn_rejected_qty = grns.rows.reduce((a, r) => a + Number(r.rejected_qty || 0), 0);
+    res.json({ success: true, data: {
+      vendor, combined: supplierFigures(all), stages: byStage,
+      inspections: inspections.rows, ncrs: ncrs.rows, capas: capas.rows, audits: audits.rows,
+      trend: trend.rows.map(supplierFigures), grns: grns.rows,
+    } });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
-/* ── QUALITY SETTINGS ────────────────────────────────────────────────────── */
-router.get('/settings', requirePermission('quality', 'view'), canManage, async (req, res) => {
+
+/* ── QUALITY SETTINGS ────────────────────────────────────────────────────────
+   Every switch here is read by something (12 Dec 26):
+     require_iqc_before_stock      grn.service holdForIqc (GRN stock waits for IQC)
+     iqc_auto_ncr_on_fail          inspections + tests auto-raise an NCR on a fail
+     default_sampling_plan_id      sample size when no inspection plan matches
+     ncr_auto_number_prefix        NCR numbers (Quality + Procurement)
+     ncr_approval_required         NCR close needs approval first (ncrCloseBlocker)
+     ncr_containment_required      approval of a major/critical NCR needs containment
+     ncr_escalate_critical_mins    jobs/ncrEscalation.cron.js
+     capa_default_due_days         CAPA due date when none is given
+     capa_verification_required    NCR close needs VERIFIED CAPAs
+     capa_auto_notify_assignee     notification to the CAPA assignee
+     capa_overdue_notify_days      jobs/capaOverdue.cron.js
+     calibration_alert_days        calibration status window + jobs/calibrationDueAlerts.cron.js
+     calibration_overdue_blocks_inspection  inspections refuse an out-of-calibration instrument
+     fat_dispatch_gate / fat_punch_point_closure_req / fat_customer_witness_req  dispatch gate
+     sat_customer_signoff_req      a SAT passes only with customer acceptance */
+const SETTING_KEYS = ['require_iqc_before_stock', 'iqc_auto_ncr_on_fail', 'iqc_sampling_plan', 'default_sampling_plan_id',
+  'ncr_auto_number_prefix', 'ncr_approval_required', 'ncr_escalate_critical_mins', 'ncr_containment_required',
+  'capa_default_due_days', 'capa_verification_required', 'capa_auto_notify_assignee', 'capa_overdue_notify_days',
+  'calibration_alert_days', 'calibration_overdue_blocks_inspection', 'fat_customer_witness_req', 'fat_punch_point_closure_req',
+  'fat_dispatch_gate', 'sat_customer_signoff_req'];
+const SETTING_NUMBERS = { ncr_escalate_critical_mins: [5, 10080], capa_default_due_days: [1, 365], capa_overdue_notify_days: [0, 90], calibration_alert_days: [1, 365] };
+
+router.get('/settings', requirePermission('quality', 'view'), canView, async (req, res) => {
   try {
-    const companyId = cid(req);
-    const { rows } = await pool.query('SELECT * FROM quality_settings WHERE company_id=$1', [companyId]);
-    const defaults = { require_iqc_before_stock: true, iqc_auto_ncr_on_fail: true, iqc_sampling_plan: 'AQL2.5', ncr_auto_number_prefix: 'NCR', ncr_approval_required: true, ncr_escalate_critical_mins: 60, ncr_containment_required: true, capa_default_due_days: 14, capa_verification_required: true, capa_auto_notify_assignee: true, capa_overdue_notify_days: 2, calibration_alert_days: 30, fat_customer_witness_req: false, fat_punch_point_closure_req: true, fat_dispatch_gate: true, sat_customer_signoff_req: true };
-    res.json({ success: true, data: rows[0] || defaults });
+    const s = await getSettings(cid(req));
+    res.json({ success: true, data: Object.fromEntries(SETTING_KEYS.map(k => [k, s[k]])) });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
 router.put('/settings', requirePermission('quality', 'edit'), canAdmin, async (req, res) => {
   try {
     const companyId = cid(req);
-    const s = req.body;
+    if (companyId == null) return res.status(422).json({ success: false, error: 'Settings belong to a company.' });
+    const body = req.body || {};
+    const unknown = Object.keys(body).filter(k => !SETTING_KEYS.includes(k));
+    if (unknown.length) return res.status(422).json({ success: false, error: `Not a quality setting: ${unknown.join(', ')}.` });
+    const cur = await getSettings(companyId);
+    const s = {};
+    for (const k of SETTING_KEYS) s[k] = body[k] !== undefined ? body[k] : cur[k];
+    for (const [k, [lo, hi]] of Object.entries(SETTING_NUMBERS)) {
+      const v = Number(s[k]);
+      if (!Number.isInteger(v) || v < lo || v > hi) return res.status(422).json({ success: false, error: `${k.replaceAll('_', ' ')} must be a whole number from ${lo} to ${hi}.` });
+      s[k] = v;
+    }
+    if (!String(s.ncr_auto_number_prefix || '').trim() || !/^[A-Za-z0-9-]{1,10}$/.test(String(s.ncr_auto_number_prefix).trim())) {
+      return res.status(422).json({ success: false, error: 'NCR prefix: 1–10 letters, digits or dashes.' });
+    }
+    if (s.default_sampling_plan_id) {
+      const { rows } = await pool.query(`SELECT 1 FROM quality_sampling_plans WHERE id = $1 AND active AND (company_id IS NULL OR company_id = $2)`, [s.default_sampling_plan_id, companyId]);
+      if (!rows.length) return res.status(422).json({ success: false, error: 'Default sampling plan not found.' });
+    } else s.default_sampling_plan_id = null;
+    const cols = SETTING_KEYS;
+    const vals = cols.map(k => s[k]);
     const { rows } = await pool.query(
-      `INSERT INTO quality_settings (company_id,require_iqc_before_stock,iqc_auto_ncr_on_fail,iqc_sampling_plan,ncr_auto_number_prefix,ncr_approval_required,ncr_escalate_critical_mins,ncr_containment_required,capa_default_due_days,capa_verification_required,capa_auto_notify_assignee,capa_overdue_notify_days,calibration_alert_days,fat_customer_witness_req,fat_punch_point_closure_req,fat_dispatch_gate,sat_customer_signoff_req,updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,NOW())
-       ON CONFLICT (company_id) DO UPDATE SET
-         require_iqc_before_stock=EXCLUDED.require_iqc_before_stock,iqc_auto_ncr_on_fail=EXCLUDED.iqc_auto_ncr_on_fail,
-         iqc_sampling_plan=EXCLUDED.iqc_sampling_plan,ncr_auto_number_prefix=EXCLUDED.ncr_auto_number_prefix,
-         ncr_approval_required=EXCLUDED.ncr_approval_required,ncr_escalate_critical_mins=EXCLUDED.ncr_escalate_critical_mins,
-         ncr_containment_required=EXCLUDED.ncr_containment_required,capa_default_due_days=EXCLUDED.capa_default_due_days,
-         capa_verification_required=EXCLUDED.capa_verification_required,capa_auto_notify_assignee=EXCLUDED.capa_auto_notify_assignee,
-         capa_overdue_notify_days=EXCLUDED.capa_overdue_notify_days,calibration_alert_days=EXCLUDED.calibration_alert_days,
-         fat_customer_witness_req=EXCLUDED.fat_customer_witness_req,fat_punch_point_closure_req=EXCLUDED.fat_punch_point_closure_req,
-         fat_dispatch_gate=EXCLUDED.fat_dispatch_gate,sat_customer_signoff_req=EXCLUDED.sat_customer_signoff_req,updated_at=NOW()
-       RETURNING *`,
-      [companyId,s.require_iqc_before_stock??true,s.iqc_auto_ncr_on_fail??true,s.iqc_sampling_plan??'AQL2.5',s.ncr_auto_number_prefix??'NCR',s.ncr_approval_required??true,s.ncr_escalate_critical_mins??60,s.ncr_containment_required??true,s.capa_default_due_days??14,s.capa_verification_required??true,s.capa_auto_notify_assignee??true,s.capa_overdue_notify_days??2,s.calibration_alert_days??30,s.fat_customer_witness_req??false,s.fat_punch_point_closure_req??true,s.fat_dispatch_gate??true,s.sat_customer_signoff_req??true]
-    );
-    res.json({ success: true, data: rows[0] });
+      `INSERT INTO quality_settings (company_id, ${cols.join(', ')}, updated_at)
+       VALUES ($1, ${cols.map((_, i) => `$${i + 2}`).join(', ')}, NOW())
+       ON CONFLICT (company_id) DO UPDATE SET ${cols.map(k => `${k} = EXCLUDED.${k}`).join(', ')}, updated_at = NOW()
+       RETURNING *`, [companyId, ...vals]);
+    logAudit({ userId: uid(req), module: 'quality', recordId: rows[0].id, recordType: 'quality_settings', action: 'update', newData: s, req });
+    res.json({ success: true, data: Object.fromEntries(SETTING_KEYS.map(k => [k, rows[0][k]])) });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
+
 
 /* ── QUALITY DASHBOARD ───────────────────────────────────────────────────── */
 router.get('/dashboard', requirePermission('quality', 'view'), canView, async (req, res) => {
   try {
     const companyId = cid(req);
-    // Period filter (?period=… / ?from=&to=). Was hardcoded to MTD for the pass
-    // rate and a fixed 90 days for defect categories, with no way to change it.
     const range = resolveRange(req.query, { defaultPeriod: 'fytd' });
-    // $1 company, $2 range start, $3 range end (end is inclusive of the day).
     const cp = [companyId, range.from, range.to];
-    // Activity counts respect the range; open-backlog and now-relative counts
-    // (overdue CAPAs, calibration due, open punch points) are point-in-time by
-    // definition and stay unfiltered.
     const inRange = (col) => `($2::date IS NULL OR ${col}>=$2::date) AND ($3::date IS NULL OR ${col}<($3::date + INTERVAL '1 day'))`;
-    const [pr, ncrs, capas, cats, insp, cal, punch, recent] = await Promise.allSettled([
-      pool.query(`SELECT COUNT(*) FILTER (WHERE status='pass') as passed,COUNT(*) as total FROM inspection_reports WHERE ${inRange('inspected_at')} AND ($1::int IS NULL OR company_id=$1)`, cp),
-      pool.query(`SELECT severity,COUNT(*) as count FROM ncr_reports WHERE status!='closed' AND ${inRange('created_at')} AND ($1::int IS NULL OR company_id=$1) GROUP BY severity`, cp),
-      pool.query(`SELECT COUNT(*) as count FROM capa_actions WHERE status NOT IN ('completed','verified') AND due_date<NOW() AND ($1::int IS NULL OR company_id=$1)`, [companyId]),
-      pool.query(`SELECT COALESCE(type,'general') as category,COUNT(*) as count FROM ncr_reports WHERE ${inRange('created_at')} AND ($1::int IS NULL OR company_id=$1) GROUP BY type ORDER BY count DESC LIMIT 5`, cp),
-      // Lifetime total — the "Total Inspections" card is a cumulative figure,
-      // deliberately not narrowed by the period selector.
-      pool.query(`SELECT COUNT(*) as total FROM inspection_reports WHERE ($1::int IS NULL OR company_id=$1)`, [companyId]),
-      pool.query(`SELECT COUNT(*) as count FROM calibration_equipment WHERE calibration_status IN ('due','overdue','expired') AND deleted_at IS NULL AND ($1::int IS NULL OR company_id=$1)`, [companyId]),
+    await refreshCalibrationStatus(companyId);
+    const [stages, ncrs, capas, cats, open, cal, punch, recent, tests, audits] = await Promise.allSettled([
+      pool.query(`SELECT stage, COUNT(*)::int AS lots,
+                         COUNT(*) FILTER (WHERE overall_result = 'pass')::int AS passed,
+                         COUNT(*) FILTER (WHERE overall_result = 'conditional')::int AS conditional,
+                         COUNT(*) FILTER (WHERE overall_result = 'fail')::int AS failed,
+                         COALESCE(SUM(lot_qty), 0)::float AS lot_qty,
+                         COALESCE(SUM(COALESCE(sample_qty, lot_qty)), 0)::float AS inspected_qty,
+                         COALESCE(SUM(rejected_qty), 0)::float AS rejected_qty
+                    FROM inspection_reports
+                   WHERE deleted_at IS NULL AND status = 'completed' AND ${inRange('COALESCE(completed_at, inspected_at)')}
+                     AND ($1::int IS NULL OR company_id=$1) GROUP BY stage`, cp),
+      pool.query(`SELECT severity,COUNT(*) as count FROM ncr_reports WHERE status!='closed' AND ($1::int IS NULL OR company_id=$1) GROUP BY severity`, [companyId]),
+      pool.query(`SELECT COUNT(*) as count FROM capa_actions WHERE status NOT IN ('completed','verified') AND due_date<CURRENT_DATE AND ($1::int IS NULL OR company_id=$1)`, [companyId]),
+      pool.query(`SELECT COALESCE(NULLIF(TRIM(defect_type), ''), 'Not classified') AS category, COUNT(*)::int AS count, COALESCE(SUM(rejected_qty), 0)::float AS qty
+                    FROM inspection_reports WHERE deleted_at IS NULL AND status = 'completed' AND COALESCE(rejected_qty, 0) > 0
+                     AND ${inRange('COALESCE(completed_at, inspected_at)')} AND ($1::int IS NULL OR company_id=$1)
+                   GROUP BY 1 ORDER BY qty DESC LIMIT 6`, cp),
+      pool.query(`SELECT stage, COUNT(*)::int AS open FROM inspection_reports WHERE deleted_at IS NULL AND status IN ('pending','in-progress') AND ($1::int IS NULL OR company_id=$1) GROUP BY stage`, [companyId]),
+      pool.query(`SELECT COUNT(*) FILTER (WHERE calibration_status IN ('overdue','expired'))::int AS overdue, COUNT(*) FILTER (WHERE calibration_status = 'due')::int AS due
+                    FROM calibration_equipment WHERE deleted_at IS NULL AND status = 'active' AND ($1::int IS NULL OR company_id=$1)`, [companyId]),
       pool.query(`SELECT COUNT(*) as count FROM punch_points WHERE status NOT IN ('closed','waived') AND ($1::int IS NULL OR company_id=$1)`, [companyId]),
-      pool.query(`SELECT n.ncr_number,n.title,n.severity,n.status,n.created_at,v.name as vendor_name FROM ncr_reports n LEFT JOIN vendors v ON v.id=n.vendor_id WHERE ${inRange('n.created_at')} AND ($1::int IS NULL OR n.company_id=$1) ORDER BY n.created_at DESC LIMIT 5`, cp),
+      pool.query(`SELECT n.id, n.ncr_number,n.title,n.severity,n.status,n.created_at,v.vendor_name FROM ncr_reports n LEFT JOIN vendors v ON v.id=n.vendor_id WHERE ($1::int IS NULL OR n.company_id=$1) ORDER BY n.created_at DESC LIMIT 6`, [companyId]),
+      pool.query(`SELECT COUNT(*) FILTER (WHERE result = 'pending')::int AS pending FROM quality_tests WHERE ($1::int IS NULL OR company_id=$1)`, [companyId]),
+      pool.query(`SELECT COUNT(*) FILTER (WHERE status IN ('planned','in_progress'))::int AS open,
+                         (SELECT COUNT(*)::int FROM quality_audit_findings f WHERE f.status = 'open' AND ($1::int IS NULL OR f.company_id=$1)) AS open_findings
+                    FROM quality_audits WHERE deleted_at IS NULL AND ($1::int IS NULL OR company_id=$1)`, [companyId]),
     ]);
-    const p = pr.status === 'fulfilled' ? pr.value.rows[0] : { passed: 0, total: 0 };
-    const passRatePct = parseInt(p.total) > 0 ? Math.round(parseInt(p.passed) * 100 / parseInt(p.total)) : 0;
+    const ok = (p, fallback) => (p.status === 'fulfilled' ? p.value.rows : fallback);
+    const openBy = Object.fromEntries(ok(open, []).map(r => [r.stage, r.open]));
+    const stageRows = STAGES.map(s => {
+      const r = ok(stages, []).find(x => x.stage === s) || { lots: 0, passed: 0, conditional: 0, failed: 0, lot_qty: 0, inspected_qty: 0, rejected_qty: 0 };
+      return {
+        stage: s, label: STAGE_LABEL[s], open: openBy[s] || 0, ...r,
+        inspection_ratio_pct: r.lot_qty > 0 ? +(r.inspected_qty * 100 / r.lot_qty).toFixed(1) : null,
+        rejection_pct: r.inspected_qty > 0 ? +(r.rejected_qty * 100 / r.inspected_qty).toFixed(2) : null,
+        ppm: r.inspected_qty > 0 ? Math.round(r.rejected_qty * 1e6 / r.inspected_qty) : null,
+        lot_failure_pct: r.lots > 0 ? +(r.failed * 100 / r.lots).toFixed(1) : null,
+      };
+    });
+    const totals = stageRows.reduce((a, r) => ({ lots: a.lots + r.lots, passed: a.passed + r.passed + r.conditional, failed: a.failed + r.failed,
+      inspected: a.inspected + r.inspected_qty, rejected: a.rejected + r.rejected_qty }), { lots: 0, passed: 0, failed: 0, inspected: 0, rejected: 0 });
     const ncrBySeverity = { critical: 0, major: 0, minor: 0 };
-    if (ncrs.status === 'fulfilled') ncrs.value.rows.forEach(r => { ncrBySeverity[r.severity] = parseInt(r.count); });
+    ok(ncrs, []).forEach(r => { ncrBySeverity[r.severity] = parseInt(r.count); });
+    const calRow = ok(cal, [{ overdue: 0, due: 0 }])[0] || { overdue: 0, due: 0 };
+    const audRow = ok(audits, [{ open: 0, open_findings: 0 }])[0] || { open: 0, open_findings: 0 };
     res.json({
-      period: range.period,
-      period_label: range.label,
-      period_from: range.from,
-      period_to: range.to,
-      pass_rate_pct: passRatePct,
-      inspections_in_period: parseInt(p.total),
-      // Retained for any caller still reading the old key; same number, which is
-      // now the selected period rather than always month-to-date.
-      inspections_this_month: parseInt(p.total),
+      period: range.period, period_label: range.label, period_from: range.from, period_to: range.to,
+      stages: stageRows,
+      lots_in_period: totals.lots,
+      pass_rate_pct: totals.lots ? Math.round(totals.passed * 100 / totals.lots) : null,
+      rejection_pct: totals.inspected ? +(totals.rejected * 100 / totals.inspected).toFixed(2) : null,
+      ppm: totals.inspected ? Math.round(totals.rejected * 1e6 / totals.inspected) : null,
+      open_inspections: Object.values(openBy).reduce((a, b) => a + b, 0),
       open_ncrs_total: Object.values(ncrBySeverity).reduce((a, b) => a + b, 0),
       open_ncrs_by_severity: ncrBySeverity,
-      overdue_capas: parseInt(capas.status === 'fulfilled' ? capas.value.rows[0].count : 0),
-      top_defect_categories: cats.status === 'fulfilled' ? cats.value.rows : [],
-      total_inspections: parseInt(insp.status === 'fulfilled' ? insp.value.rows[0].total : 0),
-      calibration_due_count: parseInt(cal.status === 'fulfilled' ? cal.value.rows[0].count : 0),
-      open_punch_points: parseInt(punch.status === 'fulfilled' ? punch.value.rows[0].count : 0),
-      recent_ncrs: recent.status === 'fulfilled' ? recent.value.rows : [],
+      overdue_capas: parseInt(ok(capas, [{ count: 0 }])[0].count),
+      top_defect_categories: ok(cats, []),
+      calibration_overdue: calRow.overdue, calibration_due_count: calRow.due + calRow.overdue,
+      open_punch_points: parseInt(ok(punch, [{ count: 0 }])[0].count),
+      pending_tests: ok(tests, [{ pending: 0 }])[0]?.pending || 0,
+      open_audits: audRow.open, open_audit_findings: audRow.open_findings,
+      recent_ncrs: ok(recent, []),
     });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
+
 
 /* ── REPORTS ─────────────────────────────────────────────────────────────── */
 router.get('/reports/ncr-trend', requirePermission('quality', 'view'), canView, async (req, res) => {
   try {
     const companyId = cid(req);
-    const { months = 6 } = req.query;
+    const { from, to } = req.query;
+    const months = parseInt(req.query.months) || 12;
     const { rows } = await pool.query(
       `SELECT to_char(date_trunc('month',created_at),'YYYY-MM') as month,
-        COUNT(*) as total,COUNT(*) FILTER (WHERE severity='critical') as critical,
-        COUNT(*) FILTER (WHERE severity='major') as major,COUNT(*) FILTER (WHERE status='closed') as closed
-       FROM ncr_reports WHERE created_at>=NOW()-($1||' months')::INTERVAL AND ($2::int IS NULL OR company_id=$2)
+        COUNT(*)::int as total, COUNT(*) FILTER (WHERE severity='critical')::int as critical,
+        COUNT(*) FILTER (WHERE severity='major')::int as major, COUNT(*) FILTER (WHERE severity='minor')::int as minor,
+        COUNT(*) FILTER (WHERE status='closed')::int as closed,
+        COUNT(*) FILTER (WHERE vendor_id IS NOT NULL)::int as supplier
+       FROM ncr_reports
+       WHERE ($2::int IS NULL OR company_id=$2)
+         AND ($3::date IS NULL OR created_at >= $3::date) AND ($4::date IS NULL OR created_at < $4::date + INTERVAL '1 day')
+         AND ($3::date IS NOT NULL OR $4::date IS NOT NULL OR created_at >= date_trunc('month', NOW()) - ($1 * INTERVAL '1 month') + INTERVAL '1 month')
        GROUP BY date_trunc('month',created_at) ORDER BY 1`,
-      [parseInt(months), companyId]
+      [months, companyId, from || null, to || null]
     );
     res.json({ success: true, data: rows });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
+// Inspections by stage with quantities (the same figures as /inspect/metrics).
 router.get('/reports/inspection-summary', requirePermission('quality', 'view'), canView, async (req, res) => {
   try {
     const companyId = cid(req);
     const { from, to } = req.query;
-    const params = [companyId];
-    let where = 'WHERE ($1::int IS NULL OR r.company_id=$1)';
-    if (from) { params.push(from); where += ` AND r.inspected_at>=$${params.length}`; }
-    if (to)   { params.push(to);   where += ` AND r.inspected_at<=$${params.length}`; }
     const { rows } = await pool.query(
-      `SELECT c.type as inspection_type,COUNT(*) as total,COUNT(*) FILTER (WHERE r.status='pass') as passed,
-        COUNT(*) FILTER (WHERE r.status='fail') as failed,
-        ROUND(COUNT(*) FILTER (WHERE r.status='pass')*100.0/GREATEST(COUNT(*),1),1) as pass_rate
-       FROM inspection_reports r JOIN inspection_checklists c ON c.id=r.checklist_id ${where} GROUP BY c.type ORDER BY total DESC`,
-      params
-    );
-    res.json({ success: true, data: rows });
+      `SELECT r.stage, COUNT(*)::int AS total,
+              COUNT(*) FILTER (WHERE r.overall_result = 'pass')::int AS passed,
+              COUNT(*) FILTER (WHERE r.overall_result = 'conditional')::int AS conditional,
+              COUNT(*) FILTER (WHERE r.overall_result = 'fail')::int AS failed,
+              COALESCE(SUM(r.lot_qty), 0)::float AS lot_qty,
+              COALESCE(SUM(COALESCE(r.sample_qty, r.lot_qty)), 0)::float AS inspected_qty,
+              COALESCE(SUM(r.rejected_qty), 0)::float AS rejected_qty
+         FROM inspection_reports r
+        WHERE r.deleted_at IS NULL AND r.status = 'completed' AND ($1::int IS NULL OR r.company_id = $1)
+          AND ($2::date IS NULL OR COALESCE(r.completed_at, r.inspected_at) >= $2::date)
+          AND ($3::date IS NULL OR COALESCE(r.completed_at, r.inspected_at) < $3::date + INTERVAL '1 day')
+        GROUP BY r.stage`, [companyId, from || null, to || null]);
+    const data = STAGES.map(s => {
+      const r = rows.find(x => x.stage === s) || { total: 0, passed: 0, conditional: 0, failed: 0, lot_qty: 0, inspected_qty: 0, rejected_qty: 0 };
+      return { stage: s, label: STAGE_LABEL[s], ...r,
+        pass_rate: r.total ? +((r.passed + r.conditional) * 100 / r.total).toFixed(1) : null,
+        inspection_ratio_pct: r.lot_qty > 0 ? +(r.inspected_qty * 100 / r.lot_qty).toFixed(1) : null,
+        rejection_pct: r.inspected_qty > 0 ? +(r.rejected_qty * 100 / r.inspected_qty).toFixed(2) : null,
+        ppm: r.inspected_qty > 0 ? Math.round(r.rejected_qty * 1e6 / r.inspected_qty) : null };
+    });
+    res.json({ success: true, data });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
+
+// CAPA performance: on-time closure and effectiveness.
+router.get('/reports/capa-summary', requirePermission('quality', 'view'), canView, async (req, res) => {
+  try {
+    const { rows: [r] } = await pool.query(
+      `SELECT COUNT(*)::int AS total,
+              COUNT(*) FILTER (WHERE status IN ('completed','verified'))::int AS done,
+              COUNT(*) FILTER (WHERE status IN ('completed','verified') AND completion_date IS NOT NULL AND due_date IS NOT NULL AND completion_date <= due_date)::int AS on_time,
+              COUNT(*) FILTER (WHERE status NOT IN ('completed','verified') AND due_date < CURRENT_DATE)::int AS overdue,
+              ROUND(AVG(effectiveness_rating) FILTER (WHERE status = 'verified'), 1) AS avg_effectiveness
+         FROM capa_actions WHERE ($1::int IS NULL OR company_id = $1)
+          AND ($2::date IS NULL OR created_at >= $2::date) AND ($3::date IS NULL OR created_at < $3::date + INTERVAL '1 day')`,
+      [cid(req), req.query.from || null, req.query.to || null]);
+    res.json({ success: true, data: { ...r, on_time_pct: r.done ? Math.round(r.on_time * 100 / r.done) : null } });
+  } catch (e) { res.status(500).json({ success: false, error: e.message }); }
+});
+
 
 /* ── QUALITY TESTS (material-in-stores + all production levels) ──────────────
  * Flexible, N-per-source test rows. A "source" is polymorphic: a GRN (material
@@ -1197,7 +1381,11 @@ router.get('/tests', requirePermission('quality', 'view'), canView, async (req, 
              LEFT JOIN goods_receipt_notes g ON g.id = t.grn_id
              LEFT JOIN production_orders po ON po.id = t.production_order_id
              WHERE ($1::int IS NULL OR t.company_id=$1)`;
-    if (source_type)         { params.push(source_type);         q += ` AND t.source_type=$${params.length}`; }
+    if (source_type === 'production') q += ` AND t.source_type IN ('production_order','production_operation')`;
+    else if (source_type)    { params.push(source_type);         q += ` AND t.source_type=$${params.length}`; }
+    if (req.query.q)         { params.push('%' + req.query.q + '%'); q += ` AND (t.test_name ILIKE $${params.length} OR t.item_name ILIKE $${params.length} OR g.grn_number ILIKE $${params.length} OR t.batch_number ILIKE $${params.length})`; }
+    if (req.query.from)      { params.push(req.query.from);      q += ` AND t.created_at >= $${params.length}::date`; }
+    if (req.query.to)        { params.push(req.query.to);        q += ` AND t.created_at < $${params.length}::date + INTERVAL '1 day'`; }
     if (source_id)           { params.push(source_id);           q += ` AND t.source_id=$${params.length}`; }
     if (grn_id)              { params.push(grn_id);              q += ` AND t.grn_id=$${params.length}`; }
     if (production_order_id) { params.push(production_order_id); q += ` AND t.production_order_id=$${params.length}`; }
@@ -1205,7 +1393,7 @@ router.get('/tests', requirePermission('quality', 'view'), canView, async (req, 
     if (status)              { params.push(status);              q += ` AND t.status=$${params.length}`; }
     if (result)              { params.push(result);              q += ` AND t.result=$${params.length}`; }
     if (stage)               { params.push(stage);               q += ` AND t.stage=$${params.length}`; }
-    params.push(parseInt(limit)); q += ` ORDER BY t.created_at DESC LIMIT $${params.length}`;
+    params.push(Math.min(parseInt(limit) || 200, 2000)); q += ` ORDER BY t.created_at DESC LIMIT $${params.length}`;
     const { rows } = await pool.query(q, params);
     res.json({ success: true, data: rows });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
@@ -1232,6 +1420,9 @@ router.get('/tests/summary', requirePermission('quality', 'view'), canView, asyn
 async function insertQualityTest(t, companyId, userId) {
   const grn_id = t.grn_id || (t.source_type === 'grn' ? t.source_id : null) || null;
   const operation_id = t.operation_id || (t.source_type === 'production_operation' ? t.source_id : null) || null;
+  // quality_tests.stage is IQC | IPQC | FQC | PDI; a supplier-stage test is an incoming one here.
+  const rawStage = String(t.stage || '').trim().toUpperCase();
+  const stage = rawStage === 'PDI' ? 'PDI' : ({ SUPPLIER: 'IQC' }[normStage(rawStage)] || normStage(rawStage) || (t.source_type === 'grn' ? 'IQC' : 'IPQC'));
   const { rows } = await pool.query(
     `INSERT INTO quality_tests
        (company_id, source_type, source_id, grn_id, production_order_id, operation_id, item_id, item_name,
@@ -1240,7 +1431,7 @@ async function insertQualityTest(t, companyId, userId) {
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20) RETURNING *`,
     [companyId, t.source_type, t.source_id || grn_id || operation_id || null, grn_id,
      t.production_order_id || null, operation_id, t.item_id || null, t.item_name || null,
-     t.batch_number || null, t.stage || 'IQC', t.test_name, t.test_method || null, t.parameter || null,
+     t.batch_number || null, stage, t.test_name, t.test_method || null, t.parameter || null,
      t.spec_min ?? null, t.spec_max ?? null, t.unit || null, t.expected_value || null,
      t.is_mandatory !== false, t.assigned_to || null, userId]
   );
@@ -1273,7 +1464,7 @@ router.post('/tests/from-grn/:grnId', requirePermission('quality', 'add'), canCr
     const userId = uid(req);
     const grnId = parseInt(req.params.grnId, 10);
     const { assigned_to, tests: customTests } = req.body;
-    const grn = await pool.query('SELECT id, grn_number FROM goods_receipt_notes WHERE id=$1', [grnId]);
+    const grn = await pool.query('SELECT id, grn_number FROM goods_receipt_notes WHERE id=$1 AND ($2::int IS NULL OR company_id=$2)', [grnId, companyId]);
     if (!grn.rows.length) return res.status(404).json({ success: false, error: 'GRN not found' });
     const items = await pool.query(
       `SELECT gi.item_id, ii.item_name
@@ -1307,7 +1498,7 @@ router.put('/tests/:id', requirePermission('quality', 'edit'), canCreate, captur
     const userId = uid(req);
     const { actual_value, remarks, assigned_to, test_name, parameter, spec_min, spec_max, unit, expected_value, test_method, is_mandatory } = req.body;
     let { result, status } = req.body;
-    const cur = await pool.query('SELECT * FROM quality_tests WHERE id=$1', [req.params.id]);
+    const cur = await pool.query('SELECT * FROM quality_tests WHERE id=$1 AND ($2::int IS NULL OR company_id=$2)', [req.params.id, companyId]);
     if (!cur.rows.length) return res.status(404).json({ success: false, error: 'Not found' });
     const row = cur.rows[0];
     const effSpecMin = spec_min !== undefined ? spec_min : row.spec_min;
@@ -1385,7 +1576,7 @@ router.put('/tests/:id', requirePermission('quality', 'edit'), canCreate, captur
 // DELETE /quality/tests/:id
 router.delete('/tests/:id', requirePermission('quality', 'delete'), canManage, captureBefore('quality_tests'), async (req, res) => {
   try {
-    const { rows } = await pool.query('DELETE FROM quality_tests WHERE id=$1 RETURNING grn_id, operation_id', [req.params.id]);
+    const { rows } = await pool.query('DELETE FROM quality_tests WHERE id=$1 AND ($2::int IS NULL OR company_id=$2) RETURNING grn_id, operation_id', [req.params.id, cid(req)]);
     if (!rows.length) return res.status(404).json({ success: false, error: 'Not found' });
     await rollupQualityStatus({ grn_id: rows[0].grn_id, operation_id: rows[0].operation_id });
     res.json({ success: true });

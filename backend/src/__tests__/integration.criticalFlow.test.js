@@ -218,7 +218,8 @@ describe('Step 2 — Convert Lead to Opportunity', () => {
       if (/FROM leads .*FOR UPDATE/is.test(q))                return { rows: [LEAD], rowCount: 1 };
       if (/SELECT id FROM opportunities/i.test(q))            return { rows: [], rowCount: 0 };
       if (/FROM crm_settings/i.test(q))                       return { rows: [] };
-      if (/MAX\(NULLIF\(regexp_replace\(party_code/i.test(q)) return { rows: [{ mx: 7 }] };
+      // shared/docNumber.js party-code generator (one for Finance, CRM and Procurement since 02 Dec 26)
+      if (/nextval\(\$1::regclass\)/i.test(q))                return { rows: [{ n: 8 }] };
       if (/FROM parties/i.test(q))                            return { rows: [], rowCount: 0 };
       if (/INSERT INTO parties/i.test(q))                     return { rows: [PARTY] };
       if (/FROM accounts/i.test(q))                           return { rows: [], rowCount: 0 };
@@ -228,7 +229,7 @@ describe('Step 2 — Convert Lead to Opportunity', () => {
       if (/INSERT INTO opportunities/i.test(q))               return { rows: [OPPORTUNITY] };
       if (/INSERT INTO opportunity_stage_history/i.test(q))   return { rows: [] };
       if (/UPDATE leads/i.test(q))                            return { rows: [{ ...LEAD, status: 'converted' }] };
-      if (/INSERT INTO lead_activities/i.test(q))             return { rows: [] };
+      if (/INSERT INTO crm_activities/i.test(q))              return { rows: [] };   // one activity log (7 Dec 26)
       return { rows: [] };
     });
 
@@ -282,11 +283,23 @@ describe('Step 3 — Create Quotation', () => {
   });
 
   it('creates a quotation linked to the opportunity', async () => {
-    // POST /sales/quotations query order:
-    //   configPool: nextQuotationNumber calls SELECT nextval('seq_qt') via config/db.js
-    //   sharedPool: INSERT INTO quotations via quotations.repository.js (modules/shared/db.js)
-    configPool.query.mockResolvedValueOnce({ rows: [{ n: 1 }] }); // nextval → QT-0001
-    sharedPool.query.mockResolvedValueOnce({ rows: [QUOTATION] }); // INSERT quotations
+    // Answered by SQL, not by call order: the route now also reads the Sales
+    // Settings prefix and checks the opportunity is this company's (7 Dec 26),
+    // and an order-based mock list silently shifted under those extra reads.
+    // configPool (config/db.js): the route's opportunity check + nextval.
+    // sharedPool (modules/shared/db.js): the repository's prefix read + INSERT.
+    configPool.query.mockImplementation(async (sql) => {
+      const q = String(sql);
+      if (/nextval/i.test(q))                      return { rows: [{ n: 1 }] };         // → QT-0001
+      if (/SELECT id FROM opportunities/i.test(q)) return { rows: [{ id: 5 }], rowCount: 1 };
+      return { rows: [], rowCount: 0 };
+    });
+    sharedPool.query.mockImplementation(async (sql) => {
+      const q = String(sql);
+      if (/FROM sales_settings/i.test(q))         return { rows: [] };                 // no prefix → QT
+      if (/INSERT INTO quotations/i.test(q))       return { rows: [QUOTATION] };
+      return { rows: [], rowCount: 0 };
+    });
 
     const res = await request(salesApp).post('/api/sales/quotations')
       .set('Authorization', `Bearer ${adminToken()}`)
@@ -313,12 +326,14 @@ describe('Step 4 — Create Sales Order', () => {
   });
 
   it('creates a confirmed sales order', async () => {
-    // POST /sales/orders query order:
-    //   configPool: nextSalesOrderNumber calls SELECT nextval('seq_so') via config/db.js
-    //   sharedPool: INSERT INTO sales_orders via salesOrders.repository.js (modules/shared/db.js)
-    // Route wraps result in { data: order }.
-    configPool.query.mockResolvedValueOnce({ rows: [{ n: 1 }] }); // nextval → SO-0001
-    sharedPool.query.mockResolvedValueOnce({ rows: [ORDER] });     // INSERT sales_orders
+    // Answered by SQL, not by call order (the route reads the Sales Settings
+    // prefix first since 7 Dec 26). Route wraps result in { data: order }.
+    configPool.query.mockResolvedValueOnce({ rows: [{ n: 1 }] }); // nextval('seq_so')
+    sharedPool.query.mockImplementation(async (sql) => {
+      const q = String(sql);
+      if (/INSERT INTO sales_orders/i.test(q)) return { rows: [ORDER] };
+      return { rows: [], rowCount: 0 };
+    });
 
     const res = await request(salesApp).post('/api/sales/orders')
       .set('Authorization', `Bearer ${adminToken()}`)
@@ -395,6 +410,7 @@ describe('Step 6 — Create Production Order', () => {
     // Transaction on configPool.connect() → txClient
     txClient.query
       .mockResolvedValueOnce({ rows: [] })           // BEGIN
+      .mockResolvedValueOnce({ rows: [{ x: 1 }] })  // orderLinkError: sales order 42 is this company's
       .mockResolvedValueOnce({ rows: [{ n: 1 }] })  // nextProdOrderNumber (SELECT nextval)
       .mockResolvedValueOnce({ rows: [PROD_ORDER] }) // INSERT production_orders
       .mockResolvedValueOnce({ rows: [] });          // COMMIT

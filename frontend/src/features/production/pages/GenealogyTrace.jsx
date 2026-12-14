@@ -5,6 +5,7 @@
 // As-Built Physical BOM vs Planned BOM, Immediate Where-Used & Recall Impact Analysis,
 // Quality / FAT / SAT Test Runs with Measurements, and Chronological Location History.
 import { useState, useCallback} from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { 
   ScrollText, Network, Layers, ShieldAlert, CheckCircle2, 
   History, MapPin, AlertTriangle, Box, ArrowUpRight, ArrowDownRight,
@@ -78,7 +79,11 @@ function TreeNode({ n, depth = 0 }) {
 
 export default function GenealogyTrace() {
   const toast = useToast();
+  const [, setSearchParams] = useSearchParams();
+  // Open the component's own dossier on the Component tab of the Traceability hub.
+  const openDossier = (type, id) => setSearchParams(p => { const n = new URLSearchParams(p); n.set('tab', 'component'); n.set('ctype', type); n.set('cid', String(id)); return n; });
   const [q, setQ] = useState('');
+  const [resultType, setResultType] = useState('');
   const [results, setResults] = useState([]);
   const [trace, setTrace] = useState(null);
   const [anchor, setAnchor] = useState(null);
@@ -254,8 +259,8 @@ export default function GenealogyTrace() {
       <PageHero
         icon={ScrollText}
         eyebrow="Production & Quality"
-        title="🧬 Material Genealogy & Complete Traceability"
-        subtitle="End-to-end bidirectional traceability: Upstream Supplier -> In-Plant Work Order -> Downstream Customer"
+        title="Batch Genealogy"
+        subtitle="Upstream supplier → work order → downstream customer, as-built, recall impact, QC and location history"
       />
     }>
 
@@ -281,11 +286,17 @@ export default function GenealogyTrace() {
       {results.length > 0 && !trace && (
         <div style={{ ...card, marginBottom: 16 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-            <h3 style={{ margin: 0, color: HEAD, fontSize: 15, fontWeight: 700 }}>Search Matches ({results.length})</h3>
-            <span style={{ fontSize: 12, color: MUT }}>Click any record to inspect complete genealogy</span>
+            <h3 style={{ margin: 0, color: HEAD, fontSize: 15, fontWeight: 700 }}>Search Matches ({results.filter(r => !resultType || r.type === resultType).length}{resultType ? ` of ${results.length}` : ''})</h3>
+            <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+              <select aria-label="Record type" value={resultType} onChange={e => setResultType(e.target.value)} style={{ ...inp, fontSize: 12 }}>
+                <option value="">All types</option>
+                {[...new Set(results.map(r => r.type))].map(t => <option key={t} value={t}>{t.replace(/_/g, ' ')}</option>)}
+              </select>
+              <span style={{ fontSize: 12, color: MUT }}>Click any record to inspect complete genealogy</span>
+            </div>
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            {results.map((r, i) => {
+            {results.filter(r => !resultType || r.type === resultType).map((r, i) => {
               const [lbl, col] = typeChip(r.type);
               return (
                 <div 
@@ -614,6 +625,12 @@ export default function GenealogyTrace() {
                 <div style={{ ...card, padding: 32, textAlign: 'center', color: MUT }}><RefreshCw className="animate-spin" size={20} /> Computing Where-Used & Quantity Reconciliation...</div>
               ) : whereUsedData ? (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                  {whereUsedData.batch?.id && (
+                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                      <button style={btnP} onClick={() => openDossier('batch', whereUsedData.batch.id)}>Open component page for lot {whereUsedData.batch.batch_number || whereUsedData.batch.id}</button>
+                      {whereUsedData.batch.item_id && <button style={btnP} onClick={() => openDossier('item', whereUsedData.batch.item_id)}>Open item {whereUsedData.batch.item_code || ''}</button>}
+                    </div>
+                  )}
                   
                   {/* Quantity Reconciliation KPI Ribbon */}
                   <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12 }}>

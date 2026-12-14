@@ -6,11 +6,11 @@ import {
 import api from '@/services/api/client';
 import { fmtDate } from '@/utils/dateFormatter';
 import { useAuth } from '@/context/AuthContext';
-import { getProject } from '../services/projectsService';
 import { PageHero, PageShell } from '@/components/pulse-ui';
 import VocabSelect from '@/components/core/VocabSelect';
+import ProjectFormDialog from '../components/ProjectFormDialog';
 import {
-  PROJECT_STAGES, UNAVAILABLE, STAGE_META, projectStageOf, lifecycleErrorMessage,
+  PROJECT_STAGES, UNAVAILABLE, STAGE_META, projectStageOf,
 } from '../shared/projectStage';
 
 // The stage column is DERIVED by the backend from each project's lifecycle
@@ -27,18 +27,8 @@ const STAGE_FILTERS = [...PROJECT_STAGES, UNAVAILABLE];
 // /projects/product-lines — not the bare LV/MV/HV class it used to be. The class
 // still exists as product_lines.voltage_class and legacy projects fall back to it
 // (the grid's product_type column COALESCEs the two). `projects` owns product
-// line and the Service Master (IPS) grid inherits it via project_id, so this
-// picker is the only place it is set.
-const ZONES = ['North', 'South', 'East', 'West', 'Central'];
-// Billing basis — persisted to projects.billing_type.
-const BILLING_TYPES = [
-  { v: 'fixed', l: 'Fixed' },
-  { v: 'time_and_material', l: 'Time & Material' },
-  { v: 'milestone', l: 'Milestone' },
-  { v: 'unit_rate', l: 'Unit Rate' },
-  { v: 'cost_plus', l: 'Cost Plus' },
-];
-const STATUSES = ['planning', 'active', 'on_hold', 'completed', 'cancelled'];
+// line and the Service Master (IPS) grid inherits it via project_id. The New /
+// Edit form is the shared components/ProjectFormDialog.jsx (also used by Projects).
 const PAGE_SIZES = [10, 20, 50, 100];
 
 const STATUS_COLORS = {
@@ -80,14 +70,6 @@ const COLS = [
 const DATE_KEYS = new Set(['target_date', 'forecast_date', 'warranty_start_date', 'order_won_date']);
 const EXPORT_COLS = COLS.filter(c => c.key !== '_expand');
 
-const emptyForm = () => ({
-  project_code: '', project_name: '', description: '', customer_name: '',
-  opportunity_id: '', project_type: 'EPC', product_line_id: '', zone: '', billing_type: 'fixed',
-  status: 'planning', target_date: '', forecast_date: '',
-  start_date: new Date().toISOString().slice(0, 10), end_date: '',
-  budget_amount: '', project_manager_id: '',
-});
-
 const stageText = (row) => projectStageOf(row).label;
 
 export default function ProductionDeliveryTracker({ setPage }) {
@@ -117,18 +99,10 @@ export default function ProductionDeliveryTracker({ setPage }) {
   const [activeRow, setActiveRow] = useState(null);   // project_id of the selected row (Edit/Activity target)
   const [expandedId, setExpandedId] = useState(null); // project_id of the row-expanded row
 
-  // Reference lists for the New/Edit drawer.
-  const [opportunities, setOpportunities] = useState([]);
-  const [employees, setEmployees]         = useState([]);
-  const [productLines, setProductLines]   = useState([]);
-
-  // Drawer (New / Edit).
+  // New / Edit — the one shared project form (ProjectFormDialog).
   const [drawer, setDrawer]     = useState(false);
   const [editingId, setEditingId] = useState(null);
-  const [form, setForm]         = useState(emptyForm());
-  const [saving, setSaving]     = useState(false);
-  const [formError, setFormError] = useState('');
-  const [editingStage, setEditingStage] = useState(null);   // the edited row's derived stage (read-only)
+  const [editingStage, setEditingStage] = useState(null);   // the edited row (its derived stage is shown read-only)
 
   // Help + Activity modals.
   const [helpOpen, setHelpOpen] = useState(false);
@@ -156,28 +130,6 @@ export default function ProductionDeliveryTracker({ setPage }) {
 
   useEffect(() => { load(); }, [load]);
 
-  // Reference data for the drawer — fetched once, degrade gracefully on 403.
-  useEffect(() => {
-    api.get('/projects/employees')
-      .then(r => setEmployees(Array.isArray(r.data) ? r.data : []))
-      .catch(() => setEmployees([]));
-    api.get('/crm/opportunities')
-      .then(r => {
-        const d = r.data;
-        setOpportunities(Array.isArray(d) ? d : Array.isArray(d?.opportunities) ? d.opportunities : Array.isArray(d?.data) ? d.data : []);
-      })
-      .catch(() => setOpportunities([]));
-    api.get('/projects/product-lines')
-      .then(r => setProductLines(Array.isArray(r.data) ? r.data : []))
-      .catch(() => setProductLines([]));
-  }, []);
-
-  // Close the multi-select on outside click.
-  useEffect(() => {
-    const onClick = (e) => { if (stageBoxRef.current && !stageBoxRef.current.contains(e.target)) setStageOpen(false); };
-    document.addEventListener('mousedown', onClick);
-    return () => document.removeEventListener('mousedown', onClick);
-  }, []);
 
   const toggleStage = (s) =>
     setPendingStages(p => p.includes(s) ? p.filter(x => x !== s) : [...p, s]);
@@ -265,106 +217,13 @@ export default function ProductionDeliveryTracker({ setPage }) {
     w.document.close();
   };
 
-  // ── New / Edit drawer ───────────────────────────────────────────────────────
-  const openNew = async () => {
-    const f = emptyForm();
-    try { const r = await api.get('/projects/projects/next-code'); f.project_code = r.data?.code || ''; } catch { /* leave blank */ }
-    setForm(f);
-    setEditingId(null);
-    setEditingStage(null);
-    setFormError('');
-    setDrawer(true);
-  };
-
-  const openEdit = async (row) => {
+  // ── New / Edit (shared ProjectFormDialog) ────────────────────────────────────
+  const openNew = () => { setEditingId(null); setEditingStage(null); setDrawer(true); };
+  const openEdit = (row) => {
     if (!row) return;
-    setFormError('');
-    setEditingId(row.project_id);
-    setEditingStage(row);
-    // Prefill from the grid row, then hydrate the fields the grid doesn't carry.
-    setForm({
-      ...emptyForm(),
-      project_code: row.project_code || '',
-      project_name: '', description: row.description || '',
-      customer_name: row.customer_name || '',
-      opportunity_id: row.opportunity_id || '',
-      project_type: row.project_type || 'EPC',
-      // row.product_type is the resolved display string ("ASTRA - 415V"); the
-      // picker binds to the id the grid now returns alongside it.
-      product_line_id: row.product_line_id ?? '',
-      zone: row.zone || '',
-      billing_type: 'fixed',
-      target_date: row.target_date ? String(row.target_date).slice(0, 10) : '',
-      forecast_date: row.forecast_date ? String(row.forecast_date).slice(0, 10) : '',
-    });
-    setDrawer(true);
-    try {
-      const p = await getProject(row.project_id);
-      if (p) setEditingStage(st => ({ ...st, ...p }));
-      if (p) setForm(f => ({
-        ...f,
-        project_name: p.project_name || '',
-        status: p.status || 'planning',
-        start_date: p.start_date ? String(p.start_date).slice(0, 10) : f.start_date,
-        end_date: p.end_date ? String(p.end_date).slice(0, 10) : '',
-        budget_amount: p.budget_amount ?? '',
-        project_manager_id: p.project_manager_id ?? '',
-        description: p.description ?? f.description,
-        customer_name: p.customer_name ?? f.customer_name,
-        opportunity_id: p.opportunity_id ?? f.opportunity_id,
-        project_type: p.project_type ?? f.project_type,
-        product_line_id: p.product_line_id ?? f.product_line_id,
-        zone: p.zone ?? f.zone,
-        billing_type: p.billing_type ?? f.billing_type,
-        target_date: p.target_date ? String(p.target_date).slice(0, 10) : f.target_date,
-        forecast_date: p.forecast_date ? String(p.forecast_date).slice(0, 10) : f.forecast_date,
-      }));
-    } catch { /* keep the row-derived prefill */ }
+    setEditingId(row.project_id); setEditingStage(row); setDrawer(true);
   };
-
-  const setF = (k, v) => { setForm(f => ({ ...f, [k]: v })); if (formError) setFormError(''); };
-
-  const buildPayload = () => {
-    const nn = (v) => (v === '' || v === undefined ? null : v);
-    const p = {
-      project_name: form.project_name.trim(),
-      description: nn(form.description),
-      customer_name: nn(form.customer_name),
-      opportunity_id: nn(form.opportunity_id),
-      project_type: nn(form.project_type),
-      // product_line_id supersedes the legacy product_type class; reads COALESCE
-      // the two, so nothing writes product_type from here any more.
-      product_line_id: nn(form.product_line_id),
-      zone: nn(form.zone),
-      billing_type: nn(form.billing_type),
-      // No production_stage: it is derived from the lifecycle and the server
-      // ignores it, so the form never sends one.
-      status: form.status || 'planning',
-      target_date: nn(form.target_date),
-      forecast_date: nn(form.forecast_date),
-      start_date: nn(form.start_date),
-      end_date: nn(form.end_date),
-      budget_amount: nn(form.budget_amount),
-      project_manager_id: nn(form.project_manager_id),
-    };
-    if (!editingId) p.project_code = form.project_code; // create only
-    return p;
-  };
-
-  const handleSubmit = async () => {
-    if (!form.project_name.trim()) { setFormError('Project name is required.'); return; }
-    setSaving(true);
-    setFormError('');
-    try {
-      if (editingId) await api.put(`/projects/projects/${editingId}`, buildPayload());
-      else           await api.post('/projects/projects', buildPayload());
-      setDrawer(false);
-      showToast(editingId ? 'Project updated' : 'Project created');
-      load();
-    } catch (err) {
-      setFormError(lifecycleErrorMessage(err, editingId ? 'edit this project' : 'create projects'));
-    } finally { setSaving(false); }
-  };
+  const onSaved = (_data, how) => { showToast(how === 'updated' ? 'Project updated' : 'Project created'); load(); };
 
   // ── Activity log ────────────────────────────────────────────────────────────
   const openActivity = async () => {
@@ -391,8 +250,6 @@ export default function ProductionDeliveryTracker({ setPage }) {
   const primaryBtn = { padding: '7px 16px', border: 'none', borderRadius: 7, background: '#6B3FDB', color: '#fff', cursor: 'pointer', fontWeight: 600, fontSize: 13, display: 'flex', alignItems: 'center', gap: 6 };
   const disBtn = (base) => ({ ...base, opacity: 0.45, cursor: 'not-allowed' });
 
-  const fieldLbl = { display: 'block', fontSize: 12, fontWeight: 600, color: 'var(--color-text-secondary)', marginBottom: 4 };
-  const fieldInput = { width: '100%', boxSizing: 'border-box', padding: '8px 10px', border: '0.5px solid var(--color-border-tertiary)', borderRadius: 7, fontSize: 13, background: 'var(--color-background-secondary)', color: 'var(--color-text-primary)' };
 
   return (
     <PageShell dock={
@@ -598,134 +455,9 @@ export default function ProductionDeliveryTracker({ setPage }) {
         </div>
       )}
 
-      {/* New / Edit drawer */}
-      {drawer && (
-        <>
-          <div onClick={() => setDrawer(false)} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.3)', zIndex: 40 }} />
-          <div style={{ position: 'fixed', top: '50%', left: '50%', transform: 'translate(-50%, -50%)', maxHeight: 'calc(100vh - 48px)', borderRadius: 12, width: 460, maxWidth: 'calc(100vw - 32px)', background: 'var(--color-background-primary)', zIndex: 50, padding: 24, overflowY: 'auto', boxShadow: '0 20px 60px rgba(0,0,0,.18)' }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 18 }}>
-              <h3 style={{ margin: 0, color: 'var(--color-text-primary)', fontSize: 17 }}>{editingId ? 'Edit Project' : 'New Project'}</h3>
-              <button onClick={() => setDrawer(false)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--color-text-secondary)' }}><X size={20} /></button>
-            </div>
-
-            {formError && (
-              <div style={{ background: '#fef2f2', border: '1px solid #fecaca', borderRadius: 8, padding: '10px 14px', marginBottom: 14, color: '#b91c1c', fontSize: 12.5 }}>{formError}</div>
-            )}
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-              <div>
-                <label style={fieldLbl}>Project Code</label>
-                <input value={form.project_code} readOnly style={{ ...fieldInput, background: 'var(--color-background-secondary)', color: 'var(--color-text-secondary)' }} />
-              </div>
-              <div>
-                <label style={fieldLbl}>Project Name *</label>
-                <input value={form.project_name} onChange={e => setF('project_name', e.target.value)} placeholder="Project name…" style={fieldInput} />
-              </div>
-              <div>
-                <label style={fieldLbl}>Description (product code)</label>
-                <input value={form.description} onChange={e => setF('description', e.target.value)} placeholder="e.g. ASTRA-60A-415V" style={fieldInput} />
-              </div>
-              <div>
-                <label style={fieldLbl}>IPM (Pursuit)</label>
-                <select value={form.opportunity_id} onChange={e => setF('opportunity_id', e.target.value)} style={fieldInput}>
-                  <option value="">— None —</option>
-                  {opportunities.map(o => (
-                    <option key={o.id} value={o.id}>{o.opportunity_number ? `${o.opportunity_number} — ` : ''}{o.opportunity_name || o.name || `Opportunity ${o.id}`}</option>
-                  ))}
-                </select>
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-                <div>
-                  <label style={fieldLbl}>Customer</label>
-                  <input value={form.customer_name} onChange={e => setF('customer_name', e.target.value)} placeholder="Customer…" style={fieldInput} />
-                </div>
-                <div>
-                  <label style={fieldLbl}>Project Type</label>
-                  <VocabSelect vocab="project-types" value={form.project_type}
-                    onChange={v => setF('project_type', v)} selectStyle={fieldInput} />
-                </div>
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-                <div>
-                  <label style={fieldLbl}>Product Type</label>
-                  <select value={form.product_line_id} onChange={e => setF('product_line_id', e.target.value)} style={fieldInput}>
-                    <option value="">— Select —</option>
-                    {productLines.map(pl => (
-                      <option key={pl.id} value={pl.id}>{pl.display_name}</option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label style={fieldLbl}>Zone</label>
-                  <select value={form.zone} onChange={e => setF('zone', e.target.value)} style={fieldInput}>
-                    <option value="">— Select —</option>
-                    {ZONES.map(z => <option key={z} value={z}>{z}</option>)}
-                  </select>
-                </div>
-              </div>
-              <div>
-                <label style={fieldLbl}>Billing Type</label>
-                <select value={form.billing_type} onChange={e => setF('billing_type', e.target.value)} style={fieldInput}>
-                  {BILLING_TYPES.map(b => <option key={b.v} value={b.v}>{b.l}</option>)}
-                </select>
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-                <div>
-                  <span style={fieldLbl}>Production Stage</span>
-                  <div data-testid="stage-readonly" title="Set by the project's lifecycle; change it by advancing the lifecycle"
-                    style={{ ...fieldInput, color: 'var(--color-text-secondary)' }}>
-                    {editingId ? projectStageOf(editingStage).label : 'Set by the lifecycle (starts at Handover)'}
-                  </div>
-                </div>
-                <div>
-                  <label style={fieldLbl}>Status</label>
-                  <select value={form.status} onChange={e => setF('status', e.target.value)} style={fieldInput}>
-                    {STATUSES.map(s => <option key={s} value={s}>{cap(s)}</option>)}
-                  </select>
-                </div>
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-                <div>
-                  <label style={fieldLbl}>Target Date</label>
-                  <input type="date" value={form.target_date} onChange={e => setF('target_date', e.target.value)} style={fieldInput} />
-                </div>
-                <div>
-                  <label style={fieldLbl}>Forecast Date</label>
-                  <input type="date" value={form.forecast_date} onChange={e => setF('forecast_date', e.target.value)} style={fieldInput} />
-                </div>
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-                <div>
-                  <label style={fieldLbl}>Start Date</label>
-                  <input type="date" value={form.start_date} onChange={e => setF('start_date', e.target.value)} style={fieldInput} />
-                </div>
-                <div>
-                  <label style={fieldLbl}>End Date</label>
-                  <input type="date" value={form.end_date} onChange={e => setF('end_date', e.target.value)} style={fieldInput} />
-                </div>
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-                <div>
-                  <label style={fieldLbl}>Budget (₹)</label>
-                  <input type="number" value={form.budget_amount} onChange={e => setF('budget_amount', e.target.value)} placeholder="0" style={fieldInput} />
-                </div>
-                <div>
-                  <label style={fieldLbl}>Project Manager</label>
-                  <select value={form.project_manager_id} onChange={e => setF('project_manager_id', e.target.value)} style={fieldInput}>
-                    <option value="">— Select —</option>
-                    {employees.map(emp => <option key={emp.id} value={emp.id}>{`${emp.first_name || ''} ${emp.last_name || ''}`.trim() || emp.name || `#${emp.id}`}</option>)}
-                  </select>
-                </div>
-              </div>
-            </div>
-
-            <div style={{ display: 'flex', gap: 10, marginTop: 20 }}>
-              <button onClick={handleSubmit} disabled={saving} style={{ ...primaryBtn, flex: 1, justifyContent: 'center' }}>{saving ? 'Saving…' : (editingId ? 'Save Changes' : 'Create Project')}</button>
-              <button onClick={() => setDrawer(false)} style={{ flex: 1, padding: '9px 0', background: 'var(--color-background-secondary)', color: 'var(--color-text-secondary)', border: '0.5px solid var(--color-border-tertiary)', borderRadius: 7, cursor: 'pointer', fontSize: 13 }}>Cancel</button>
-            </div>
-          </div>
-        </>
-      )}
+      {/* New / Edit — the shared project form */}
+      <ProjectFormDialog open={drawer} projectId={editingId} stageSource={editingStage}
+        onClose={() => setDrawer(false)} onSaved={onSaved} />
 
       {/* Help modal */}
       {helpOpen && (

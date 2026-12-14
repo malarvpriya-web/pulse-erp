@@ -125,15 +125,61 @@ export default function GanttChart() {
   const [pxPerDayOverride, setPxPerDayOverride] = useState(null);
   const [tooltip, setTooltip] = useState(null);
   const [dragging, setDragging] = useState(null); // { taskId, startX, origEnd }
+  const [projects, setProjects] = useState([]);
+  const [employees, setEmployees] = useState([]);
+  const [projectId, setProjectId] = useState('');
+  const [newTask, setNewTask] = useState(null);       // Add Task form
+  const [addError, setAddError] = useState('');
+  const [adding, setAdding] = useState(false);
   const scrollRef = useRef(null);
   const svgRef = useRef(null);
 
-  useEffect(() => {
-    api.get('/gantt/tasks')
+  const loadTasks = useCallback(() => {
+    setLoading(true);
+    api.get('/gantt/tasks', { params: projectId ? { project_id: projectId } : {} })
       .then(res => setTasks(Array.isArray(res.data) ? res.data : []))
       .catch(() => setTasks([]))
       .finally(() => setLoading(false));
+  }, [projectId]);
+  useEffect(() => { loadTasks(); }, [loadTasks]);
+
+  useEffect(() => {
+    api.get('/projects/projects')
+      .then(r => { const d = r.data?.projects || r.data; setProjects(Array.isArray(d) ? d.filter(p => !['completed', 'cancelled'].includes(p.status)) : []); })
+      .catch(() => setProjects([]));
+    api.get('/projects/employees')
+      .then(r => setEmployees(Array.isArray(r.data) ? r.data : []))
+      .catch(() => setEmployees([]));
   }, []);
+
+  // "Add Task" used to set a flag nothing rendered. It now opens a real dialog
+  // that posts to /gantt/tasks; a task always belongs to a project.
+  const openAddTask = () => {
+    const today = new Date().toISOString().slice(0, 10);
+    setNewTask({ project_id: projectId, name: '', start_date: today, end_date: today, assignee_id: '', is_milestone: false, estimated_hours: '' });
+    setAddError('');
+    setShowAddTask(true);
+  };
+  const saveTask = async () => {
+    const t = newTask;
+    if (!t.project_id) return setAddError('Pick the project this task belongs to.');
+    if (!t.name.trim()) return setAddError('Task name is required.');
+    if (!t.start_date || !t.end_date) return setAddError('Start and end dates are required.');
+    if (t.end_date < t.start_date) return setAddError('End date cannot be before the start date.');
+    setAdding(true);
+    try {
+      await api.post('/gantt/tasks', {
+        project_id: Number(t.project_id), name: t.name.trim(), start_date: t.start_date, end_date: t.end_date,
+        assignee_id: t.assignee_id || null, is_milestone: !!t.is_milestone,
+        estimated_hours: Number(t.estimated_hours) || 0,
+      });
+      setShowAddTask(false);
+      loadTasks();
+      window.dispatchEvent(new CustomEvent('pulse:tasks-updated'));
+    } catch (err) {
+      setAddError(err?.response?.data?.message || err?.response?.data?.error || 'Could not add the task.');
+    } finally { setAdding(false); }
+  };
 
   const pxPerDay = useMemo(() => {
     if (pxPerDayOverride !== null) return pxPerDayOverride;
@@ -286,6 +332,14 @@ export default function GanttChart() {
 
         {/* TOOLBAR */}
         <div style={{ display:'flex', alignItems:'center', gap:8, padding:'12px 16px', borderBottom:'1px solid #e9e4ff', flexWrap:'wrap' }}>
+          <select aria-label="Project" value={projectId} onChange={e => setProjectId(e.target.value)}
+            style={{ padding:'5px 10px', borderRadius:6, border:'1px solid #e9e4ff', fontSize:13, minWidth:200 }}>
+            <option value="">All projects</option>
+            {projects.map(p => <option key={p.id} value={p.id}>{p.project_code} — {p.project_name}</option>)}
+          </select>
+          <button onClick={openAddTask} style={{ padding:'5px 14px', borderRadius:6, border:'none', background:'#6B3FDB', color:'#fff', cursor:'pointer', fontSize:13, fontWeight:600 }}>
+            + Add Task
+          </button>
           {/* Zoom level buttons */}
           <div style={{ display:'flex', gap:4 }}>
             {['day','week','month'].map(lvl => (
@@ -345,11 +399,11 @@ export default function GanttChart() {
           <div style={{ padding: 32 }}>
             <EmptyState
               icon={FolderKanban}
-              title="No tasks found for this project"
+              title={projectId ? "No tasks found for this project" : "No tasks found"}
               sub="Add your first task to build the project timeline."
               action={
                 <button
-                  onClick={() => setShowAddTask(true)}
+                  onClick={openAddTask}
                   style={{ padding: '8px 20px', background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 7, cursor: 'pointer', fontWeight: 600, fontSize: 13 }}
                 >
                   Add Task
@@ -609,6 +663,52 @@ export default function GanttChart() {
           </div>
         </div>
       </div>
+
+      {showAddTask && newTask && (
+        <div onClick={() => setShowAddTask(false)} style={{ position:'fixed', inset:0, background:'rgba(0,0,0,.4)', zIndex:1000, display:'flex', alignItems:'center', justifyContent:'center', padding:24 }}>
+          <div role="dialog" aria-modal="true" aria-label="Add task" onClick={e => e.stopPropagation()}
+            style={{ width:480, maxWidth:'100%', background:'#fff', borderRadius:12, padding:24, boxShadow:'0 20px 60px rgba(0,0,0,.18)' }}>
+            <h3 style={{ margin:'0 0 16px', fontSize:17 }}>Add Task</h3>
+            {addError && <div role="alert" style={{ background:'#fef2f2', border:'1px solid #fecaca', color:'#b91c1c', borderRadius:8, padding:'8px 12px', fontSize:12.5, marginBottom:12 }}>{addError}</div>}
+            {(() => {
+              const lbl = { display:'block', fontSize:12, fontWeight:600, color:'#6b7280', marginBottom:4 };
+              const inp = { width:'100%', boxSizing:'border-box', padding:'8px 10px', border:'1px solid #e5e7eb', borderRadius:7, fontSize:13 };
+              const set = (k, v) => setNewTask(f => ({ ...f, [k]: v }));
+              return (
+                <div style={{ display:'flex', flexDirection:'column', gap:12 }}>
+                  <div><label style={lbl}>Project *</label>
+                    <select value={newTask.project_id} onChange={e => set('project_id', e.target.value)} style={inp}>
+                      <option value="">— Select project —</option>
+                      {projects.map(p => <option key={p.id} value={p.id}>{p.project_code} — {p.project_name}</option>)}
+                    </select></div>
+                  <div><label style={lbl}>Task name *</label>
+                    <input value={newTask.name} onChange={e => set('name', e.target.value)} placeholder="e.g. Panel wiring" style={inp} /></div>
+                  <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:12 }}>
+                    <div><label style={lbl}>Start *</label><input type="date" value={newTask.start_date} onChange={e => set('start_date', e.target.value)} style={inp} /></div>
+                    <div><label style={lbl}>End *</label><input type="date" value={newTask.end_date} onChange={e => set('end_date', e.target.value)} style={inp} /></div>
+                  </div>
+                  <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:12 }}>
+                    <div><label style={lbl}>Assignee</label>
+                      <select value={newTask.assignee_id} onChange={e => set('assignee_id', e.target.value)} style={inp}>
+                        <option value="">— Unassigned —</option>
+                        {employees.map(emp => <option key={emp.id} value={emp.id}>{`${emp.first_name || ''} ${emp.last_name || ''}`.trim() || `#${emp.id}`}</option>)}
+                      </select></div>
+                    <div><label style={lbl}>Estimated hours</label>
+                      <input type="number" min="0" value={newTask.estimated_hours} onChange={e => set('estimated_hours', e.target.value)} style={inp} /></div>
+                  </div>
+                  <label style={{ display:'inline-flex', alignItems:'center', gap:6, fontSize:13 }}>
+                    <input type="checkbox" checked={newTask.is_milestone} onChange={e => set('is_milestone', e.target.checked)} /> This is a milestone
+                  </label>
+                </div>
+              );
+            })()}
+            <div style={{ display:'flex', justifyContent:'flex-end', gap:10, marginTop:18 }}>
+              <button className="pulse-btn-secondary" onClick={() => setShowAddTask(false)}>Cancel</button>
+              <button className="pulse-btn-primary" onClick={saveTask} disabled={adding}>{adding ? 'Saving…' : 'Add Task'}</button>
+            </div>
+          </div>
+        </div>
+      )}
     </PageShell>
   );
 }

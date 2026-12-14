@@ -220,12 +220,12 @@ describe('ux_lifecycle_open_per_project', () => {
     await makeLifecycle(co.A, { projectId: p, status: 'active' });
   });
 
-  it('leaves historical orphans alone: a lifecycle for a missing project can still be written and changed', async () => {
-    const orphan = await makeLifecycle(co.A, { projectId: MISSING_PROJECT, status: 'active' });
-    await pool.query(`UPDATE lifecycle_instances SET status = 'on_hold' WHERE id = $1`, [orphan]);
-    const { rows: [row] } = await pool.query(`SELECT status, project_id FROM lifecycle_instances WHERE id = $1`, [orphan]);
-    expect(row).toEqual({ status: 'on_hold', project_id: MISSING_PROJECT });
-    // A lifecycle with no project at all is not forbidden either.
+  it('a lifecycle can no longer point at a missing project (fk_lifecycle_project, 2 Dec 26); no project at all is fine', async () => {
+    // Migration 20261202000008 cleared the historical orphans and added the FK
+    // ON DELETE SET NULL, so "orphans stay writable" no longer applies.
+    const err = await errorOf(makeLifecycle(co.A, { projectId: MISSING_PROJECT, status: 'active' }));
+    expect(err?.constraint).toBe('fk_lifecycle_project');
+    // A lifecycle with no project at all is not forbidden.
     await makeLifecycle(co.A, { projectId: null, status: 'active' });
     await makeLifecycle(co.A, { projectId: null, status: 'active' });
   });

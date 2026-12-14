@@ -22,6 +22,7 @@
 import nodemailer from 'nodemailer';
 import { evaluateConditions, renderTemplate } from '../../../services/workflowEngine.js';
 import { resolveConfig } from '../../integrations/integrationConfig.js';
+import { sharedReplyTo, logEmailActivity } from './crmEmail.service.js';
 
 /**
  * True when a real transport is configured. Checked, never assumed.
@@ -161,23 +162,31 @@ export async function deliver(client, { enrollment, step, context, sequence }) {
   const html    = renderTemplate(step.body_html || '', context);
 
   const fromAddress = smtp.SMTP_FROM || smtp.SMTP_USER;
+  // Replies go to the shared mailbox customers reply to (8 Dec 26), so Pulse
+  // reads them back and files them on the enquiry.
+  const replyTo = await sharedReplyTo(enrollment.company_id, client).catch(() => null);
   const info = await transport(enrollment.company_id ?? null, smtp).sendMail({
     from: fromAddress,
     to, subject, html,
+    ...(replyTo ? { replyTo } : {}),
   });
 
   // The outbound record lives in crm_emails, the same table the email analytics
   // read — a journey send must be countable alongside a hand-written one.
+  // Filed on the customer too (crm_account_id, from the enquiry or contact) and
+  // on the record's trail as an 'email' activity — the same as a CRM e-mail.
   const { rows: [logged] } = await client.query(
     `INSERT INTO crm_emails
        (lead_id, contact_id, direction, subject, body_html, from_email, to_emails,
-        status, sent_at, message_id, company_id, is_draft)
-     VALUES ($1,$2,'outbound',$3,$4,$5,$6::jsonb,'sent',NOW(),$7,$8,false)
-     RETURNING id`,
+        status, sent_at, message_id, company_id, is_draft, crm_account_id)
+     VALUES ($1,$2,'outbound',$3,$4,$5,$6::jsonb,'sent',NOW(),$7,$8,false,
+             COALESCE((SELECT account_id FROM contacts WHERE id = $2), (SELECT account_id FROM leads WHERE id = $1)))
+     RETURNING *`,
     [enrollment.lead_id, enrollment.contact_id, subject, html,
      fromAddress, JSON.stringify([to]),
      info?.messageId || null, enrollment.company_id]
   );
+  await logEmailActivity(client, logged).catch(() => {});
   return { delivered: true, emailId: logged.id };
 }
 

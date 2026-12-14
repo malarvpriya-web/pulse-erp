@@ -93,7 +93,7 @@ describe('dashboard and charts follow the chosen window', () => {
   it('a posted expense this month shows in the breakdown and matches Expenses', async () => {
     const [exp, cash] = [await acc(`LOWER(account_type) = 'expense' AND COALESCE(LOWER(sub_type),'') NOT IN ('cogs','depreciation','finance','tax')`), await acc(`code = '1001'`)];
     const je = await call(owner, 'post', '/api/accounting/journal-entries').send({
-      entry_date: today, description: `${PREFIX} expense`,
+      entry_date: today, description: `${PREFIX} expense`, department: 'General',   // a manual journal names its department (2 Dec 26)
       lines: [{ account_id: exp, debit: 700, credit: 0 }, { account_id: cash, debit: 0, credit: 700 }],
     });
     expect(je.status, JSON.stringify(je.body)).toBe(201);
@@ -127,7 +127,7 @@ describe('approvals and cash source', () => {
   it('a draft journal waiting for a checker is a pending approval', async () => {
     const [exp, cash] = [await acc(`LOWER(account_type) = 'expense'`), await acc(`code = '1001'`)];
     const je = await call(maker, 'post', '/api/accounting/journal-entries').send({
-      entry_date: today, description: `${PREFIX} draft`,
+      entry_date: today, description: `${PREFIX} draft`, department: 'General',
       lines: [{ account_id: exp, debit: 5, credit: 0 }, { account_id: cash, debit: 0, credit: 5 }],
     });
     expect(je.status, JSON.stringify(je.body)).toBe(201);
@@ -135,10 +135,20 @@ describe('approvals and cash source', () => {
     expect(res.body.pending_journal_posts).toBe(1);
     expect(res.body.pending_approvals).toBe(res.body.pending_bill_approvals + 1);
   });
-  it('with no active bank account the cash source is "none"', async () => {
+  // 2 Dec 26 (Finance review): cash is THE BOOKS. This company has no bank
+  // account, but its journals above moved 1001 Cash & Bank, so the dashboard
+  // shows that ledger balance — the same figure as the Balance Sheet — instead
+  // of "none". "none" now means no bank account AND no cash posting at all.
+  it('with no bank account but cash postings, cash comes from the ledger', async () => {
     const res = await call(owner, 'get', '/api/finance/dashboard');
-    expect(res.body.cash_source).toBe('none');
     expect(res.body.active_bank_accounts).toBe(0);
+    expect(res.body.cash_source).toBe('ledger');
+    const { rows: [l] } = await pool.query(
+      `SELECT COALESCE(SUM(jl.debit - jl.credit), 0)::float AS bal FROM journal_lines jl
+         JOIN journal_entries je ON je.id = jl.entry_id JOIN chart_of_accounts c ON c.id = jl.account_id
+        WHERE je.company_id = $1 AND je.status = 'posted' AND je.deleted_at IS NULL AND je.entry_date <= CURRENT_DATE
+          AND (c.code = '1001' OR LOWER(COALESCE(c.sub_type, '')) IN ('cash', 'bank'))`, [co.companyId]);
+    expect(res.body.cash_balance).toBeCloseTo(l.bal, 2);
   });
 });
 

@@ -8,10 +8,20 @@ import salesOrdersRepository from '../repositories/salesOrders.repository.js';
 import salesTargetsRepository from '../repositories/salesTargets.repository.js';
 import pool from '../../../config/db.js';
 import * as drive from '../../../services/googleDrive.service.js';
-import { calculateCommission } from '../../../services/commissionService.js';
+// Commission is paid on the yearly target achieved (owner, 9 Dec 26): one system,
+// salesIncentive.service.js. Orders no longer create per-order commission
+// entries; clawback stays for entries made before the change.
+import { clawbackOrderCommission } from '../../../services/commissionService.js';
+import { incentiveReport, incentiveRule, businessToday } from '../services/salesIncentive.service.js';
+import { ruleValueProblems } from '../../payroll/statutoryRules.js';
+import { permissionFor as permissionOf } from '../../../middlewares/auth.middleware.js';
 import { companyOf } from '../../../shared/scope.js';
+import { resolveCampaignId } from '../../marketing/campaignLink.js';
+import { priceForItem } from '../services/priceLookup.service.js';
+import { cleanPrefix } from '../../../shared/docNumber.js';
+import partyCredit, { evaluateCredit } from '../../finance/services/partyCredit.service.js';
 import orderPromising from '../services/orderPromising.service.js';
-import { sqlEmployeeActive } from '../../../shared/statusSets.js';
+import { sqlEmployeeActive, sqlSalesOrderCounted, sqlOpportunityOpen } from '../../../shared/statusSets.js';
 import { employeeOf } from '../../../shared/scope.js';
 import invoiceService from '../../finance/services/invoice.service.js';
 import { createProductionOrderFromSalesOrder } from '../../operations/lifecycle.routes.js';
@@ -21,6 +31,11 @@ import { createInstallationRequest } from '../../servicedesk/routes/installation
 import { captureBefore } from '../../../middlewares/captureBefore.js';
 import { WorkflowError, assertFinalInspectionGate, nextDispatchRef, qcRequirementStatus } from '../../warehouse/pickListWorkflow.service.js';
 import { toCsv } from '../../../shared/csv.js';
+import { notifyApprovers } from '../services/discountApprovals.service.js';
+import { renewSubscription } from '../services/subscriptionRenewal.service.js';
+import { resolveActivityLinks } from '../../crm/services/activityLinks.js';
+import multer from 'multer';
+import { uploadFile, deleteFile } from '../../../services/StorageService.js';
 
 // SO acceptance -> lifecycle + project + production order, as ONE transaction.
 //
@@ -170,8 +185,8 @@ router.get('/quotations', requirePermission('sales', 'view'), async (req, res) =
 // Static sub-routes MUST come before /:id
 router.get('/quotations/next-number', requirePermission('sales', 'view'), async (req, res) => {
   try {
-    const number = await quotationsRepository.getNextQuotationNumber();
-    res.json({ number });
+    const number = await quotationsRepository.peekNextQuotationNumber(companyOf(req));
+    res.json({ number, preview: true });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -225,7 +240,8 @@ router.get('/quotations/export', requirePermission('sales', 'view'), async (req,
 
 router.get('/quotations/:id', requirePermission('sales', 'view'), async (req, res) => {
   try {
-    const quotation = await quotationsRepository.findById(req.params.id);
+    // Scoped to the caller's company (any company's quotation was readable by id).
+    const quotation = await quotationsRepository.findById(req.params.id, companyOf(req));
     if (!quotation) return res.status(404).json({ error: 'Quotation not found' });
     res.json(quotation);
   } catch (error) {
@@ -237,14 +253,31 @@ router.post('/quotations', requirePermission('sales', 'add'), async (req, res) =
   try {
     const userId    = req.user?.userId ?? req.user?.id;
     const companyId = companyOf(req);
-    const quotation_number = req.body.quotation_number
-      || await quotationsRepository.getNextQuotationNumber();
+    // Always taken here, never from the form (its number is a preview).
+    const quotation_number = await quotationsRepository.getNextQuotationNumber(undefined, companyOf(req));
+    // A quotation raised from Sales can name the opportunity it answers. The
+    // deal must be this company's; it then links back (opportunities.quotation_id)
+    // so the board shows it and conversion counts it. Only 1 of 9 quotations
+    // carried an opportunity before (3 Dec 26).
+    const oppId = req.body.opportunity_id || null;
+    if (oppId) {
+      const ok = await pool.query(
+        `SELECT id FROM opportunities WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2)`,
+        [oppId, companyId]);
+      if (!ok.rowCount) return res.status(400).json({ error: 'Opportunity not found' });
+    }
     const quotation = await quotationsRepository.create({
       ...req.body,
+      opportunity_id: oppId,
       quotation_number,
       company_id: companyId,
       created_by: userId,
     });
+    if (oppId) {
+      await pool.query(
+        `UPDATE opportunities SET quotation_id = $1, updated_at = NOW() WHERE id = $2 AND quotation_id IS NULL`,
+        [quotation.id, oppId]).catch(() => {});
+    }
     logAudit({ userId, module: 'sales', recordId: quotation.id, recordType: 'quotation', action: 'create', newData: quotation, req });
     res.status(201).json(quotation);
   } catch (error) {
@@ -252,8 +285,54 @@ router.post('/quotations', requirePermission('sales', 'add'), async (req, res) =
   }
 });
 
+// The caller's own quotation, or null. PUT and DELETE had no company check, so
+// any quotation id from another tenant could be edited or deleted (3 Dec 26).
+async function ownQuotation(req) {
+  const { rows } = await pool.query(
+    `SELECT id FROM quotations WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2)`,
+    [req.params.id, companyOf(req)]);
+  return rows[0] || null;
+}
+
 router.put('/quotations/:id', requirePermission('sales', 'edit'), async (req, res) => {
   try {
+    if (!(await ownQuotation(req))) return res.status(404).json({ error: 'Quotation not found' });
+    const body = { ...req.body };
+    delete body.company_id;
+    // Status by hand (9 Dec 26): only sent / accepted / rejected, and never on a
+    // quotation that is already closed — converted, revised and expired belong to
+    // their own workflows (convert, revise, the expiry job). Rejecting needs a reason.
+    if (body.status !== undefined) {
+      const next = String(body.status || '').toLowerCase();
+      const cur = await quotationsRepository.findById(req.params.id, companyOf(req));
+      const now = String(cur?.status || '').toLowerCase();
+      if (next !== now) {
+        if (!['sent', 'accepted', 'rejected'].includes(next)) {
+          return res.status(400).json({ error: `A quotation cannot be set to "${body.status}" by hand.` });
+        }
+        if (['converted', 'revised', 'expired', 'rejected'].includes(now)) {
+          return res.status(409).json({ error: `This quotation is ${now} — make a revision to change it.` });
+        }
+        if (next === 'rejected') {
+          const reason = String(body.reject_reason || '').trim();
+          if (!reason) return res.status(400).json({ error: 'Say why the customer rejected it.' });
+          body.reject_reason = reason;
+        }
+      }
+      body.status = next;
+    }
+    if (body.status !== 'rejected') delete body.reject_reason;
+    // Marking it sent or accepted here must pass the same review as Send.
+    if (['sent', 'accepted'].includes(String(body.status || '').toLowerCase())) {
+      const q = await quotationsRepository.findById(req.params.id, companyOf(req));
+      const review = await quotationReviewGate(q, companyOf(req), req);
+      if (review) return res.status(review.status).json(review.body);
+    }
+    if (body.campaign_id !== undefined) {
+      body.campaign_id = body.campaign_id === '' || body.campaign_id === null
+        ? null : await resolveCampaignId(pool, companyOf(req), { campaign_id: body.campaign_id });
+    }
+    req.body = body;
     const quotation = await quotationsRepository.update(req.params.id, req.body);
     logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'sales', recordId: req.params.id, recordType: 'quotation', action: 'update', newData: quotation, req });
     res.json(quotation);
@@ -264,6 +343,7 @@ router.put('/quotations/:id', requirePermission('sales', 'edit'), async (req, re
 
 router.delete('/quotations/:id', requirePermission('sales', 'delete'), async (req, res) => {
   try {
+    if (!(await ownQuotation(req))) return res.status(404).json({ error: 'Quotation not found' });
     await quotationsRepository.delete(req.params.id);
     logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'sales', recordId: req.params.id, recordType: 'quotation', action: 'delete', req });
     res.json({ message: 'Quotation deleted' });
@@ -274,6 +354,8 @@ router.delete('/quotations/:id', requirePermission('sales', 'delete'), async (re
 
 router.get('/quotations/:id/items', requirePermission('sales', 'view'), async (req, res) => {
   try {
+    // Company check: any company's lines could be read by id (7 Dec 26).
+    if (!(await ownQuotation(req))) return res.status(404).json({ error: 'Quotation not found' });
     const items = await quotationsRepository.getItems(req.params.id);
     res.json(items);
   } catch (error) {
@@ -283,16 +365,102 @@ router.get('/quotations/:id/items', requirePermission('sales', 'view'), async (r
 
 router.post('/quotations/:id/items', requirePermission('sales', 'edit'), async (req, res) => {
   try {
-    const item = await quotationsRepository.addItem({ ...req.body, quotation_id: req.params.id });
+    // The caller's own quotation (lines could be added to any company's).
+    const companyId = companyOf(req);
+    const { rows: [q] } = await pool.query(
+      `SELECT id, customer_id FROM quotations WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2)`,
+      [req.params.id, companyId]);
+    if (!q) return res.status(404).json({ error: 'Quotation not found' });
+    // Price list (7 Dec 26): a line for an inventory item records the list price
+    // and minimum it was priced against, and starts at the list price when no
+    // rate was typed. Below the minimum is allowed — it sends the quotation for
+    // approval (quotationReviewGate) rather than being refused here.
+    const itemId = parseInt(req.body.item_id ?? req.body.product_id, 10) || null;
+    let priced = null;
+    if (itemId || req.body.item_code) {
+      priced = await priceForItem(pool, companyId, q.customer_id, { item_id: itemId, item_code: req.body.item_code, qty: req.body.quantity });
+    }
+    const body = { ...req.body, quotation_id: q.id, item_id: itemId };
+    if (priced) {
+      body.list_price = priced.list_price; body.min_price = priced.min_price; body.price_list_id = priced.price_list_id;
+      if (body.rate === undefined || body.rate === null || body.rate === '' || Number(body.rate) === 0) body.rate = priced.list_price ?? 0;
+    }
+    body.quantity = parseFloat(body.quantity || 1); body.rate = parseFloat(body.rate || 0);
+    body.tax_percentage = parseFloat(body.tax_percentage ?? 18);
+    const item = await quotationsRepository.addItem(body);
     res.status(201).json(item);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
+// PUT /quotations/:id/items — replace every line of a DRAFT quotation in one
+// transaction (7 Dec 26). A draft could be created but never corrected: the
+// only edit was its status. Anything past draft is changed by Revise (a new
+// version), so the sent/accepted history stays as the customer saw it.
+// Lines are priced by the same rule as POST /items (priceForItem).
+router.put('/quotations/:id/items', requirePermission('sales', 'edit'), async (req, res) => {
+  const companyId = companyOf(req);
+  const lines = Array.isArray(req.body?.items) ? req.body.items : null;
+  if (!lines) return res.status(400).json({ error: 'items must be a list' });
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows: [q] } = await client.query(
+      `SELECT id, customer_id, status FROM quotations
+        WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2) FOR UPDATE`,
+      [req.params.id, companyId]);
+    if (!q) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Quotation not found' }); }
+    if (String(q.status || '').toLowerCase() !== 'draft') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: `This quotation is ${q.status}. Use Revise to change it — that keeps the version the customer saw.` });
+    }
+    await client.query('DELETE FROM quotation_items WHERE quotation_id = $1', [q.id]);
+    for (const raw of lines) {
+      if (!raw?.item_id && !raw?.product_id && !String(raw?.item_description || '').trim()) continue;
+      const itemId = parseInt(raw.item_id ?? raw.product_id, 10) || null;
+      const priced = (itemId || raw.item_code)
+        ? await priceForItem(client, companyId, q.customer_id, { item_id: itemId, item_code: raw.item_code, qty: raw.quantity })
+        : null;
+      const quantity = parseFloat(raw.quantity || 1);
+      let rate = raw.rate === undefined || raw.rate === null || raw.rate === '' ? null : parseFloat(raw.rate);
+      if ((rate == null || rate === 0) && priced) rate = Number(priced.list_price ?? 0);
+      rate = rate || 0;
+      const taxPct = parseFloat(raw.tax_percentage ?? 18);
+      const taxAmt = (quantity * rate * taxPct) / 100;
+      await client.query(
+        `INSERT INTO quotation_items
+           (quotation_id, item_description, quantity, rate, tax_percentage, tax_amount, total,
+            item_id, item_code, list_price, min_price, price_list_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+        [q.id, raw.item_description || '', quantity, rate, taxPct, taxAmt, quantity * rate + taxAmt,
+         itemId, raw.item_code || null, priced?.list_price ?? null, priced?.min_price ?? null, priced?.price_list_id ?? null]);
+    }
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    client.release();
+    return res.status(500).json({ error: error.message });
+  }
+  client.release();
+  try {
+    await quotationsRepository.updateTotals(req.params.id);
+    const items = await quotationsRepository.getItems(req.params.id);
+    logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'sales', recordId: req.params.id,
+               recordType: 'quotation', action: 'update', newData: { items: items.length }, req });
+    res.json(items);
+  } catch (error) { res.status(500).json({ error: error.message }); }
+});
+
 // Status transitions
 router.patch('/quotations/:id/send', requirePermission('sales', 'edit'), captureBefore('quotations'), async (req, res) => {
   try {
+    // Not sent until approved when it needs it (quotationReviewGate, 7 Dec 26);
+    // also the caller's own quotation — this updated any id.
+    const own = await quotationsRepository.findById(req.params.id, companyOf(req));
+    if (!own) return res.status(404).json({ error: 'Quotation not found' });
+    const review = await quotationReviewGate(own, companyOf(req), req);
+    if (review) return res.status(review.status).json(review.body);
     const quotation = await quotationsRepository.update(req.params.id, { status: 'sent' });
     logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'sales', recordId: req.params.id, recordType: 'quotation', action: 'update', newData: { status: 'sent' }, req });
 
@@ -319,26 +487,6 @@ router.patch('/quotations/:id/send', requirePermission('sales', 'edit'), capture
   }
 });
 
-router.patch('/quotations/:id/accept', requirePermission('sales', 'edit'), async (req, res) => {
-  try {
-    const quotation = await quotationsRepository.update(req.params.id, { status: 'accepted' });
-    logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'sales', recordId: req.params.id, recordType: 'quotation', action: 'update', newData: { status: 'accepted' }, req });
-    res.json(quotation);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-router.patch('/quotations/:id/reject', requirePermission('sales', 'edit'), async (req, res) => {
-  try {
-    const quotation = await quotationsRepository.update(req.params.id, { status: 'rejected' });
-    logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'sales', recordId: req.params.id, recordType: 'quotation', action: 'update', newData: { status: 'rejected' }, req });
-    res.json(quotation);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
 // Discount-approval gate at Quotation -> Sales Order conversion.
 // discount_rules already has a real requires_approval/approval_threshold_pct
 // policy engine and discount_approvals already has a full request/pending/
@@ -351,6 +499,13 @@ router.patch('/quotations/:id/reject', requirePermission('sales', 'edit'), async
 // (POST /discount-rules/request-approval) had no frontend caller anywhere.
 // Uses `pool`, not the caller's transactional `client` -- the pending request
 // this creates must survive even when the conversion itself gets rolled back.
+/** A quotation line's rate after the quotation's overall discount, to 2 dp. */
+function discountedRate(line, quotation) {
+  const rate = Number(line.rate || line.unit_price || 0);
+  const pct = Math.min(Math.max(Number(quotation?.discount_pct || 0), 0), 100);
+  return Math.round(rate * (1 - pct / 100) * 100) / 100;
+}
+
 async function checkDiscountApprovalGate(quotation, companyId, req) {
   const discountPct = parseFloat(quotation.discount_pct || 0);
   if (discountPct <= 0) return null;
@@ -366,7 +521,7 @@ async function checkDiscountApprovalGate(quotation, companyId, req) {
   if (discountPct < parseFloat(rule.approval_threshold_pct)) return null;
 
   const existing = (await pool.query(
-    `SELECT * FROM discount_approvals WHERE quotation_id = $1 ORDER BY requested_at DESC LIMIT 1`,
+    `SELECT * FROM discount_approvals WHERE quotation_id = $1 AND kind = 'discount' ORDER BY requested_at DESC LIMIT 1`,
     [quotation.id]
   )).rows[0];
 
@@ -379,16 +534,73 @@ async function checkDiscountApprovalGate(quotation, companyId, req) {
   }
 
   const requestedBy = req.user?.name || req.user?.email || 'system';
-  await pool.query(
+  const requesterUserId = req.user?.userId ?? req.user?.id ?? null;
+  const { rows: [created] } = await pool.query(
     `INSERT INTO discount_approvals
-       (company_id, discount_rule_id, quotation_id, requested_discount_pct, requested_by, requested_by_employee_id, status, order_value)
-     VALUES ($1,$2,$3,$4,$5,$6,'pending',$7)`,
-    [companyId, rule.id, quotation.id, discountPct, requestedBy, req.user?.employee_id ?? null, quotation.total_amount || 0]
+       (company_id, discount_rule_id, quotation_id, requested_discount_pct, requested_by, requested_by_employee_id, status, order_value, requested_by_user_id)
+     VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8) RETURNING id`,
+    [companyId, rule.id, quotation.id, discountPct, requestedBy, req.user?.employee_id ?? null, quotation.total_amount || 0, requesterUserId]
   );
+  notifyApprovers({ companyId, approvalId: created.id, quotationId: quotation.id, kind: 'discount',
+    note: `${discountPct}% discount requested`, requesterEmployeeId: req.user?.employee_id ?? null, requesterUserId });
   return {
     status: 409,
     body: { error: `This quotation's ${discountPct}% discount exceeds the ${rule.approval_threshold_pct}% approval threshold — a request has been submitted for sales-manager sign-off (Pricing → Approvals).` },
   };
+}
+
+// Quotation review (7 Dec 26, owner). Two more reasons a quotation needs a
+// manager's sign-off before it is sent or becomes an order, through the same
+// queue as discounts (Pricing Engine → Approvals; discount_approvals.kind):
+//   'value'     — total above Sales Settings → "require approval above" (₹)
+//   'min_price' — a line priced below its price list's minimum
+// An approval covers the total it was given for (review_value): change the
+// quotation and it needs approving again. Auto-requested, like the discount
+// gate, so nobody has to remember a step. Uses `pool` so the request survives a
+// rolled-back conversion.
+async function quotationReviewGate(quotation, companyId, req) {
+  const total = Math.round(Number(quotation.total_amount || 0) * 100) / 100;
+  const { rows: [st] } = await pool.query(
+    `SELECT require_approval_above FROM sales_settings WHERE company_id = $1`, [companyId]);
+  const limit = st?.require_approval_above != null ? Number(st.require_approval_above) : null;
+  const { rows: below } = await pool.query(
+    `SELECT COALESCE(item_description, description) AS name, rate, min_price FROM quotation_items
+      WHERE quotation_id = $1 AND min_price IS NOT NULL AND COALESCE(rate, unit_price, 0) < min_price`, [quotation.id]);
+
+  const needs = [];
+  if (limit != null && limit > 0 && total > limit) {
+    needs.push({ kind: 'value', note: `Total ₹${total.toLocaleString('en-IN')} is above the ₹${limit.toLocaleString('en-IN')} approval limit` });
+  }
+  if (below.length) {
+    needs.push({ kind: 'min_price', note: below.map(b => `${b.name || 'Line'} at ₹${Number(b.rate).toLocaleString('en-IN')} (minimum ₹${Number(b.min_price).toLocaleString('en-IN')})`).join('; ') });
+  }
+  if (!needs.length) return null;
+
+  const waiting = [];
+  for (const n of needs) {
+    const { rows: [ex] } = await pool.query(
+      `SELECT * FROM discount_approvals WHERE quotation_id = $1 AND kind = $2 ORDER BY requested_at DESC LIMIT 1`,
+      [quotation.id, n.kind]);
+    const current = ex && Number(ex.review_value) === total;
+    if (current && ex.status === 'approved') continue;
+    if (current && ex.status === 'rejected') {
+      return { status: 409, body: { code: 'QUOTE_REVIEW_REJECTED', error: `Approval was refused: ${ex.reason || n.note}. Change the quotation to ask again.` } };
+    }
+    if (!(current && ex.status === 'pending')) {
+      const requesterUserId = req.user?.userId ?? req.user?.id ?? null;
+      const { rows: [created] } = await pool.query(
+        `INSERT INTO discount_approvals
+           (company_id, quotation_id, kind, review_value, request_note, requested_by, requested_by_employee_id, status, order_value, requested_by_user_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',$4,$8) RETURNING id`,
+        [companyId, quotation.id, n.kind, total, n.note, req.user?.name || req.user?.email || 'system', req.user?.employee_id ?? null, requesterUserId]);
+      notifyApprovers({ companyId, approvalId: created.id, quotationId: quotation.id, kind: n.kind, note: n.note,
+        requesterEmployeeId: req.user?.employee_id ?? null, requesterUserId });
+    }
+    waiting.push(n.note);
+  }
+  if (!waiting.length) return null;
+  return { status: 409, body: { code: 'QUOTE_REVIEW_PENDING',
+    error: `Needs a sales manager's approval first (Pricing Engine → Approvals): ${waiting.join('. ')}.` } };
 }
 
 router.patch('/quotations/:id/convert-to-order', requirePermission('sales', 'add'), async (req, res) => {
@@ -404,37 +616,20 @@ router.patch('/quotations/:id/convert-to-order', requirePermission('sales', 'add
     // /orders/from-quotation already have, nor the discount-approval gate —
     // it's a live, reachable conversion path (Quotations.jsx's "Convert to
     // Sales Order" button for accepted quotations), not dead code.
+    // The one credit rule (finance/services/partyCredit.service, 2 Dec 26): the
+    // party's limit and hold — the figures on Customers & Suppliers. This read
+    // the retired credit_limits table, so a limit set anywhere else never applied.
     if (quotation.customer_id) {
-      const clRes = await pool.query(
-        `SELECT cl.credit_hold, cl.hold_reason, cl.credit_limit,
-                COALESCE(ar.outstanding, 0) AS current_outstanding,
-                cl.credit_limit - COALESCE(ar.outstanding, 0) AS available_credit
-         FROM credit_limits cl
-         LEFT JOIN LATERAL (
-           SELECT SUM(total_amount - COALESCE(paid_amount, 0)) AS outstanding
-           FROM invoices WHERE customer_id = cl.customer_id AND LOWER(status) NOT IN ('paid','cancelled','draft')
-         ) ar ON true
-         WHERE cl.customer_id = $1`,
-        [quotation.customer_id]
-      );
-      if (clRes.rows.length) {
-        const cl = clRes.rows[0];
-        if (cl.credit_hold) {
-          return res.status(409).json({ error: `Customer is on credit hold: ${cl.hold_reason || 'Manual hold'}` });
-        }
-        const projected = parseFloat(cl.current_outstanding) + parseFloat(quotation.total_amount || 0);
-        if (parseFloat(cl.credit_limit) > 0 && projected > parseFloat(cl.credit_limit)) {
-          return res.status(409).json({
-            error: `Converting this quotation would exceed the customer's credit limit. Available: ₹${parseFloat(cl.available_credit).toLocaleString('en-IN')}`,
-          });
-        }
-      }
+      const credit = await evaluateCredit({ partyId: quotation.customer_id, companyId, amount: quotation.total_amount, kind: 'order' });
+      if (credit.status === 'blocked') return res.status(409).json({ error: credit.message, code: credit.code });
     }
     const gateResult = await checkDiscountApprovalGate(quotation, companyId, req);
     if (gateResult) return res.status(gateResult.status).json(gateResult.body);
+    const reviewResult = await quotationReviewGate(quotation, companyId, req);
+    if (reviewResult) return res.status(reviewResult.status).json(reviewResult.body);
 
     const items     = await quotationsRepository.getItems(req.params.id);
-    const orderNumber = await salesOrdersRepository.getNextOrderNumber();
+    const orderNumber = await salesOrdersRepository.getNextOrderNumber(undefined, companyOf(req));
     const order = await salesOrdersRepository.create({
       order_number:  orderNumber,
       company_id:    companyId,
@@ -452,9 +647,14 @@ router.patch('/quotations/:id/convert-to-order', requirePermission('sales', 'add
     for (const it of items) {
       await salesOrdersRepository.addItem({
         order_id:         order.id,
+        item_id:          it.item_id ?? null,
+        item_code:        it.item_code ?? null,
+        unit:             it.unit ?? null,
         item_description: it.item_description || it.description,
         quantity:         it.quantity,
-        rate:             it.rate || it.unit_price || 0,
+        // The quotation's discount on each line (9 Dec 26): addItem() re-totals the
+        // order from its lines, so undiscounted lines made it dearer than the quote.
+        rate:             discountedRate(it, quotation),
         tax_percentage:   it.tax_percentage || 0,
         tax_amount:       it.tax_amount || 0,
         total:            it.total || it.amount || 0,
@@ -470,7 +670,6 @@ router.patch('/quotations/:id/convert-to-order', requirePermission('sales', 'add
     const productionOrderWarning = bootstrapWarning(bootstrap, 'Order created');
     if (productionOrderWarning) console.warn(`[quotations/:id/convert-to-order] project/production set-up failed for SO ${order.id}`);
     notifyWorkflowEvent('order_confirmed', { module: 'Sales Order', recordId: order.id, submitterUserId: order.created_by ?? null });
-    calculateCommission(order.id, companyId);
     res.status(201).json({
       quotation_id: quotation.id, order_id: order.id, order_number: order.order_number || orderNumber,
       ...(productionOrderWarning ? { warning: productionOrderWarning } : {}),
@@ -499,39 +698,21 @@ router.patch('/quotations/:id/accept-and-convert', requirePermission('sales', 'a
 
     // Credit-check gate: the built /credit-check logic existed but nothing
     // called it before a quotation converted to a confirmed Sales Order — any
-    // quotation converted regardless of customer credit standing. Reuse the
-    // same credit_limits lookup here; only 'blocked' actually stops the
-    // conversion, matching /credit-check's own semantics ('warning' still
+    // quotation converted regardless of customer credit standing. Only
+    // 'blocked' stops the conversion, matching /credit-check ('warning' still
     // approves, just flags high utilization).
+    // The one credit rule (finance/services/partyCredit.service, 2 Dec 26): the
+    // party's limit and hold — the figures on Customers & Suppliers. This read
+    // the retired credit_limits table, so a limit set anywhere else never applied.
     if (preCheck.customer_id) {
-      const clRes = await pool.query(
-        `SELECT cl.credit_hold, cl.hold_reason, cl.credit_limit,
-                COALESCE(ar.outstanding, 0) AS current_outstanding,
-                cl.credit_limit - COALESCE(ar.outstanding, 0) AS available_credit
-         FROM credit_limits cl
-         LEFT JOIN LATERAL (
-           SELECT SUM(total_amount - COALESCE(paid_amount, 0)) AS outstanding
-           FROM invoices WHERE customer_id = cl.customer_id AND LOWER(status) NOT IN ('paid','cancelled','draft')
-         ) ar ON true
-         WHERE cl.customer_id = $1`,
-        [preCheck.customer_id]
-      );
-      if (clRes.rows.length) {
-        const cl = clRes.rows[0];
-        if (cl.credit_hold) {
-          return res.status(409).json({ error: `Customer is on credit hold: ${cl.hold_reason || 'Manual hold'}` });
-        }
-        const projected = parseFloat(cl.current_outstanding) + parseFloat(preCheck.total_amount || 0);
-        if (parseFloat(cl.credit_limit) > 0 && projected > parseFloat(cl.credit_limit)) {
-          return res.status(409).json({
-            error: `Converting this quotation would exceed the customer's credit limit. Available: ₹${parseFloat(cl.available_credit).toLocaleString('en-IN')}`,
-          });
-        }
-      }
+      const credit = await evaluateCredit({ partyId: preCheck.customer_id, companyId, amount: preCheck.total_amount, kind: 'order' });
+      if (credit.status === 'blocked') return res.status(409).json({ error: credit.message, code: credit.code });
     }
 
     const gateResult = await checkDiscountApprovalGate(preCheck, companyId, req);
     if (gateResult) return res.status(gateResult.status).json(gateResult.body);
+    const reviewResult = await quotationReviewGate(preCheck, companyId, req);
+    if (reviewResult) return res.status(reviewResult.status).json(reviewResult.body);
 
     // All pre-checks passed — now do the actual atomic accept+convert.
     // `created` holds the outcome once the transaction commits; the actual
@@ -564,7 +745,7 @@ router.patch('/quotations/:id/accept-and-convert', requirePermission('sales', 'a
           earlyResponse = { status: 409, body: { error: 'Quotation is already converted to a Sales Order' } };
         } else {
           const items = await quotationsRepository.getItems(req.params.id);
-          const orderNumber = await salesOrdersRepository.getNextOrderNumber();
+          const orderNumber = await salesOrdersRepository.getNextOrderNumber(undefined, companyOf(req));
           // create()/addItem() must run on this same `client` -- sales_orders.quotation_id
           // and sales_order_items.order_id both FK rows this transaction still holds
           // FOR UPDATE / hasn't committed yet. Running them on the default pool (a
@@ -588,9 +769,14 @@ router.patch('/quotations/:id/accept-and-convert', requirePermission('sales', 'a
           for (const it of items) {
             await salesOrdersRepository.addItem({
               order_id:         order.id,
+              item_id:          it.item_id ?? null,
+              item_code:        it.item_code ?? null,
+              unit:             it.unit ?? null,
               item_description: it.item_description || it.description,
               quantity:         it.quantity,
-              rate:             it.rate || it.unit_price || 0,
+              // The quotation's discount on each line (9 Dec 26): addItem() re-totals the
+              // order from its lines, so undiscounted lines made it dearer than the quote.
+              rate:             discountedRate(it, quotation),
               tax_percentage:   it.tax_percentage || 0,
               tax_amount:       it.tax_amount || 0,
               total:            it.total || it.amount || 0,
@@ -639,7 +825,6 @@ router.patch('/quotations/:id/accept-and-convert', requirePermission('sales', 'a
     const productionOrderWarning = bootstrapWarning(bootstrap, 'Order created');
     if (productionOrderWarning) console.warn(`[quotations/:id/accept-and-convert] project/production set-up failed for SO ${order.id}`);
     notifyWorkflowEvent('order_confirmed', { module: 'Sales Order', recordId: order.id, submitterUserId: order.created_by ?? null });
-    calculateCommission(order.id, companyId);
     res.status(201).json({
       quotation_id: quotation.id, order_id: order.id, order_number: order.order_number || orderNumber,
       ...(productionOrderWarning ? { warning: productionOrderWarning } : {}),
@@ -683,8 +868,8 @@ router.get('/orders', requirePermission('sales', 'view'), async (req, res) => {
 
 router.get('/orders/next-number', requirePermission('sales', 'view'), async (req, res) => {
   try {
-    const number = await salesOrdersRepository.getNextOrderNumber();
-    res.json({ number });
+    const number = await salesOrdersRepository.peekNextOrderNumber(companyOf(req));
+    res.json({ number, preview: true });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -700,6 +885,10 @@ router.get('/orders/stats', requirePermission('sales', 'view'), async (req, res)
          COUNT(*) FILTER (WHERE order_status = 'draft')::int                   AS draft,
          COUNT(*) FILTER (WHERE order_status = 'confirmed')::int               AS confirmed,
          COUNT(*) FILTER (WHERE order_status = 'pending')::int                 AS pending,
+         COUNT(*) FILTER (WHERE order_status = 'picking')::int                 AS picking,
+         COUNT(*) FILTER (WHERE order_status = 'packed')::int                  AS packed,
+         COUNT(*) FILTER (WHERE order_status = 'completed')::int               AS completed,
+         COUNT(*) FILTER (WHERE order_status = 'rejected')::int                AS rejected,
          COUNT(*) FILTER (WHERE order_status = 'dispatched')::int              AS dispatched,
          COUNT(*) FILTER (WHERE order_status = 'delivered')::int               AS delivered,
          COUNT(*) FILTER (WHERE order_status = 'invoiced')::int                AS invoiced,
@@ -718,6 +907,11 @@ router.get('/orders/stats', requirePermission('sales', 'view'), async (req, res)
           draft:      parseInt(r.draft)      || 0,
           confirmed:  parseInt(r.confirmed)  || 0,
           pending:    parseInt(r.pending)    || 0,
+          picking:    parseInt(r.picking)    || 0,
+          packed:     parseInt(r.packed)     || 0,
+          // The 24 reconciled legacy orders: the tiles added up to 10 of 34 without it.
+          completed:  parseInt(r.completed)  || 0,
+          rejected:   parseInt(r.rejected)   || 0,
           dispatched: parseInt(r.dispatched) || 0,
           delivered:  parseInt(r.delivered)  || 0,
           invoiced:   parseInt(r.invoiced)   || 0,
@@ -831,6 +1025,8 @@ router.get('/orders/fulfilment-reconciliation', requirePermission('sales', 'view
 
 router.get('/orders/:id', requirePermission('sales', 'view'), async (req, res) => {
   try {
+    // Company-scoped (9 Dec 26): this read any company's order by id.
+    if (!await ownOrder(pool, req.params.id, companyOf(req))) return res.status(404).json({ error: 'Order not found' });
     const order = await salesOrdersRepository.findById(req.params.id);
     if (!order) return res.status(404).json({ error: 'Order not found' });
     res.json(order);
@@ -843,7 +1039,27 @@ router.post('/orders', requirePermission('sales', 'add'), async (req, res) => {
   try {
     const userId    = req.user?.userId ?? req.user?.id;
     const companyId = companyOf(req);
-    const orderNumber = req.body.order_number || await salesOrdersRepository.getNextOrderNumber();
+    // An order needs a customer, and its customer and quotation must be this
+    // company's. It accepted neither check (3 Dec 26): an empty order saved, and
+    // a foreign quotation id was marked 'accepted' below.
+    if (!req.body.customer_id && !String(req.body.customer_name || '').trim()) {
+      return res.status(400).json({ error: 'Pick the customer for this order' });
+    }
+    if (req.body.customer_id) {
+      const ok = await pool.query(`SELECT 1 FROM parties WHERE id = $1 AND ($2::int IS NULL OR company_id = $2 OR company_id IS NULL)`, [req.body.customer_id, companyId]);
+      if (!ok.rowCount) return res.status(400).json({ error: 'Customer not found' });
+    }
+    if (req.body.quotation_id) {
+      const ok = await pool.query(`SELECT 1 FROM quotations WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2)`, [req.body.quotation_id, companyId]);
+      if (!ok.rowCount) return res.status(400).json({ error: 'Quotation not found' });
+    }
+    // Same credit rule as converting a quotation — a new order used to skip it.
+    if (req.body.customer_id) {
+      const credit = await evaluateCredit({ partyId: req.body.customer_id, companyId, amount: req.body.total_amount, kind: 'order' });
+      if (credit.status === 'blocked') return res.status(409).json({ error: credit.message, code: credit.code });
+    }
+    // Always taken here, never from the form (its number is a preview).
+    const orderNumber = await salesOrdersRepository.getNextOrderNumber(undefined, companyOf(req));
     const order = await salesOrdersRepository.create({
       ...req.body,
       order_number: orderNumber,
@@ -916,7 +1132,35 @@ router.put('/orders/:id', requirePermission('sales', 'edit'), async (req, res) =
     if (!own) return res.status(404).json({ error: 'Order not found' });
     const refusal = req.body?.order_status !== undefined ? workflowStatusRefusal(req.body.order_status) : null;
     if (refusal) return res.status(409).json(refusal);
-    const order = await salesOrdersRepository.update(req.params.id, req.body, companyId);
+    // What may change depends on where the order is (9 Dec 26). Totals always
+    // come from the lines; customer, dates and status are a draft's; once
+    // confirmed only the delivery date, notes and campaign; a closed order
+    // (cancelled / invoiced / completed) only its notes.
+    const st = String(own.order_status || '').toLowerCase();
+    const allowed = st === 'draft'
+      ? ['customer_id', 'customer_name', 'order_date', 'delivery_date', 'notes', 'campaign_id', 'supply_type']
+      : ['cancelled', 'invoiced', 'completed', 'rejected'].includes(st)
+        ? ['notes']
+        : ['delivery_date', 'notes', 'campaign_id', 'carrier', 'tracking_number'];
+    const blocked = Object.keys(req.body || {}).filter(k => !allowed.includes(k) && k !== 'order_status' && req.body[k] !== undefined);
+    if (blocked.length) {
+      return res.status(409).json({ error: `A ${st} order cannot change: ${blocked.join(', ')}.`, code: 'FIELD_LOCKED' });
+    }
+    if (req.body?.order_status !== undefined && String(req.body.order_status).toLowerCase() !== st) {
+      return res.status(409).json({ error: 'Use Confirm, Dispatch, Deliver, Invoice or Cancel to move an order.', code: 'WORKFLOW_STATUS' });
+    }
+    if (req.body?.customer_id) {
+      const ok = await pool.query(`SELECT name FROM parties WHERE id = $1 AND ($2::int IS NULL OR company_id = $2 OR company_id IS NULL)`, [req.body.customer_id, companyId]);
+      if (!ok.rowCount) return res.status(400).json({ error: 'Customer not found' });
+      req.body.customer_name = ok.rows[0].name;
+    }
+    const body = { ...req.body };
+    delete body.order_status;
+    if (body.campaign_id !== undefined) {
+      body.campaign_id = body.campaign_id === '' || body.campaign_id === null
+        ? null : await resolveCampaignId(pool, companyId, { campaign_id: body.campaign_id });
+    }
+    const order = await salesOrdersRepository.update(req.params.id, body, companyId);
     if (!order) return res.status(404).json({ error: 'Order not found' });
     logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'sales', recordId: req.params.id, recordType: 'sales_order', action: 'update', oldData: own, newData: order, req });
     res.json(order);
@@ -948,6 +1192,7 @@ router.delete('/orders/:id', requirePermission('sales', 'delete'), async (req, r
     await client.query(`UPDATE sales_orders SET deleted_at = CURRENT_TIMESTAMP WHERE id = $1`, [own.id]);
     // Nothing stays on order for a deleted order (its allocations read as 0).
     await orderPromising.closeOrderBackorders(client, own.id);
+    await clawbackOrderCommission(client, own.id, companyOf(req), 'order deleted');
     await client.query('COMMIT');
     logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'sales', recordId: own.id, recordType: 'sales_order', action: 'delete', oldData: own, req });
     res.json({ message: 'Order deleted' });
@@ -969,13 +1214,86 @@ router.get('/orders/:id/items', requirePermission('sales', 'view'), async (req, 
   }
 });
 
+/**
+ * One order line, checked (9 Dec 26). A line picked from inventory carries its
+ * item, so stock promising and dispatch can see it (direct orders were free
+ * text only). Its rate may not go below the customer's price-list minimum: a
+ * direct order has no approval step, so a lower price needs a quotation, where
+ * a manager can approve it.
+ */
+async function checkedOrderLine(db, companyId, order, raw) {
+  const quantity = Number(raw.quantity);
+  const rate = Number(raw.rate);
+  if (!(quantity > 0)) throw Object.assign(new Error('Quantity must be more than 0.'), { status: 400 });
+  if (!(rate >= 0)) throw Object.assign(new Error('Rate cannot be negative.'), { status: 400 });
+  const itemId = raw.item_id != null && raw.item_id !== '' ? parseInt(raw.item_id, 10) : null;
+  let item = null;
+  if (itemId) {
+    const { rows: [it] } = await db.query(
+      `SELECT id, item_code, item_name, unit_of_measure AS uom FROM inventory_items
+        WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2 OR company_id IS NULL)`, [itemId, companyId]);
+    if (!it) throw Object.assign(new Error('Item not found.'), { status: 400 });
+    item = it;
+    const priced = await priceForItem(db, companyId, order.customer_id, { item_id: itemId, item_code: it.item_code, qty: quantity });
+    if (priced?.min_price != null && rate < priced.min_price) {
+      throw Object.assign(new Error(
+        `${it.item_name}: ₹${rate.toLocaleString('en-IN')} is below the minimum price ₹${priced.min_price.toLocaleString('en-IN')} (${priced.price_list_name}). `
+        + 'Raise a quotation to have a lower price approved.'), { status: 409, code: 'BELOW_MIN_PRICE' });
+    }
+  }
+  const description = String(raw.item_description || '').trim() || item?.item_name || '';
+  if (!description) throw Object.assign(new Error('Each line needs an item or a description.'), { status: 400 });
+  return {
+    item_id: item?.id ?? null, item_code: item?.item_code ?? null, unit: item?.uom ?? null,
+    item_description: description, quantity, rate,
+    tax_percentage: raw.tax_percentage === '' || raw.tax_percentage == null ? 18 : Number(raw.tax_percentage),
+  };
+}
+const orderLineError = (res, e) => res.status(e.status || 500).json({ error: e.message, ...(e.code ? { code: e.code } : {}) });
+
 router.post('/orders/:id/items', requirePermission('sales', 'edit'), async (req, res) => {
   try {
-    if (!await ownOrder(pool, req.params.id, companyOf(req))) return res.status(404).json({ error: 'Order not found' });
-    const item = await salesOrdersRepository.addItem({ ...req.body, order_id: req.params.id });
+    const order = await ownOrder(pool, req.params.id, companyOf(req));
+    if (!order) return res.status(404).json({ error: 'Order not found' });
+    // Lines change only while the order is a draft — a confirmed order has
+    // already been promised stock and started project / production set-up.
+    if (String(order.order_status || '').toLowerCase() !== 'draft') {
+      return res.status(409).json({ error: 'Lines can be changed only while the order is a draft.' });
+    }
+    const line = await checkedOrderLine(pool, companyOf(req), order, req.body || {});
+    const item = await salesOrdersRepository.addItem({ ...line, order_id: order.id });
     res.status(201).json(item);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    orderLineError(res, error);
+  }
+});
+
+// Replace every line of a DRAFT order (the edit form saves the whole set).
+router.put('/orders/:id/items', requirePermission('sales', 'edit'), async (req, res) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const order = await ownOrder(client, req.params.id, companyOf(req), 'FOR UPDATE');
+    if (!order) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Order not found' }); }
+    if (String(order.order_status || '').toLowerCase() !== 'draft') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Lines can be changed only while the order is a draft.' });
+    }
+    const raw = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (!raw.length) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'An order needs at least one line.' }); }
+    const lines = [];
+    for (const r of raw) lines.push(await checkedOrderLine(client, companyOf(req), order, r));
+    await client.query('DELETE FROM sales_order_items WHERE order_id = $1', [order.id]);
+    for (const l of lines) await salesOrdersRepository.addItem({ ...l, order_id: order.id }, client);
+    await salesOrdersRepository.updateTotals(order.id, client);
+    await client.query('COMMIT');
+    logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'sales', recordId: order.id, recordType: 'sales_order', action: 'update', newData: { lines: lines.length }, req });
+    res.json(await salesOrdersRepository.getItems(order.id));
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    orderLineError(res, error);
+  } finally {
+    client.release();
   }
 });
 
@@ -1011,7 +1329,6 @@ router.patch('/orders/:id/confirm', requirePermission('sales', 'edit'), captureB
     const productionOrderWarning = bootstrapWarning(bootstrap, 'Order confirmed');
     if (productionOrderWarning) console.warn(`[orders/:id/confirm] project/production set-up failed for SO ${req.params.id}`);
     notifyWorkflowEvent('order_confirmed', { module: 'Sales Order', recordId: req.params.id, submitterUserId: order.created_by ?? null });
-    calculateCommission(req.params.id, companyOf(req));
     res.json({ data: order, ...(productionOrderWarning ? { warning: productionOrderWarning } : {}) });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -1040,13 +1357,13 @@ router.patch('/orders/:id/confirm', requirePermission('sales', 'edit'), captureB
    bill the same goods twice); 409 NOTHING_TO_INVOICE; 422 SO_LINE_UNRESOLVED
    (a pick line whose order line cannot be identified, so it cannot be priced);
    and every invoice-service refusal (cost unverified, credit limit, …). */
-router.patch('/orders/:id/invoice', requirePermission('sales', 'edit'), async (req, res) => {
-  const userId    = req.user?.userId ?? req.user?.id;
-  const companyId = companyOf(req);
-  if (!/^\d+$/.test(String(req.params.id))) return res.status(400).json({ error: 'Order id must be a number' });
+// The invoicing of one order — the "Invoice" button and auto-invoice on
+// delivery (Sales Settings, 7 Dec 26) run exactly this. Returns { status, body }.
+export async function invoiceSalesOrder({ orderId, companyId, userId = null, employeeId = null, req = null }) {
+  if (!/^\d+$/.test(String(orderId))) return { status: 400, body: { error: 'Order id must be a number' } };
 
   const client = await pool.connect();
-  const refuse = async (status, body) => { await client.query('ROLLBACK'); return res.status(status).json(body); };
+  const refuse = async (status, body) => { await client.query('ROLLBACK'); return { status, body }; };
   try {
     await client.query('BEGIN');
 
@@ -1054,7 +1371,7 @@ router.patch('/orders/:id/invoice', requirePermission('sales', 'edit'), async (r
     const soRes = await client.query(
       `SELECT * FROM sales_orders WHERE id=$1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2)
          FOR UPDATE`,
-      [req.params.id, companyId]
+      [orderId, companyId]
     );
     if (!soRes.rows.length) return refuse(404, { error: 'Order not found' });
     const so = soRes.rows[0];
@@ -1164,7 +1481,7 @@ router.patch('/orders/:id/invoice', requirePermission('sales', 'edit'), async (r
         sales_order_id: so.id,
         company_id: so.company_id,
         items: lines.map(({ tax: _tax, ...l }) => l),
-      }, req.user?.employee_id ?? null, { client });
+      }, employeeId, { client });
     } catch (invErr) {
       // A credit-limit block, an unverified cost, …: surfaced, never swallowed,
       // and nothing of this request is kept.
@@ -1196,16 +1513,42 @@ router.patch('/orders/:id/invoice', requirePermission('sales', 'edit'), async (r
     await client.query('COMMIT');
     logAudit({ userId, module: 'sales', recordId: so.id, recordType: 'sales_order', action: 'update',
                newData: { invoice_id: invoice.id, fully_invoiced: fully }, req, company_id: so.company_id });
-    res.json({ data: rows[0], invoice_id: invoice.id, invoice_number: invoice.invoice_number,
-               fully_invoiced: fully, lines: lines.length, not_invoiced: notInvoiced });
+    return { status: 200, body: { data: rows[0], invoice_id: invoice.id, invoice_number: invoice.invoice_number,
+               fully_invoiced: fully, lines: lines.length, not_invoiced: notInvoiced } };
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
-    console.error(`[PATCH /orders/${req.params.id}/invoice]`, e);
-    res.status(500).json({ error: e.message });
+    console.error(`[invoiceSalesOrder ${orderId}]`, e);
+    return { status: 500, body: { error: e.message } };
   } finally {
     client.release();
   }
+}
+
+router.patch('/orders/:id/invoice', requirePermission('sales', 'edit'), async (req, res) => {
+  const r = await invoiceSalesOrder({
+    orderId: req.params.id, companyId: companyOf(req),
+    userId: req.user?.userId ?? req.user?.id, employeeId: req.user?.employee_id ?? null, req,
+  });
+  res.status(r.status).json(r.body);
 });
+
+// Auto-invoice on delivery (Sales Settings → auto_invoice_on_delivery). Runs
+// after the delivery is committed; a refusal (nothing shipped from stock, credit
+// limit, unverified cost …) never undoes the delivery — it is returned as a
+// warning so the person sees why no invoice was raised.
+export async function autoInvoiceOnDelivery({ orderId, companyId, userId = null, employeeId = null, req = null }) {
+  try {
+    const { rows: [st] } = await pool.query(
+      `SELECT auto_invoice_on_delivery FROM sales_settings WHERE company_id = $1`, [companyId]);
+    if (!st?.auto_invoice_on_delivery) return null;
+    const r = await invoiceSalesOrder({ orderId, companyId, userId, employeeId, req });
+    return r.status === 200
+      ? { invoiced: true, invoice_id: r.body.invoice_id, invoice_number: r.body.invoice_number }
+      : { invoiced: false, reason: r.body.error, code: r.body.code };
+  } catch (e) {
+    return { invoiced: false, reason: e.message };
+  }
+}
 
 // Cancelling an order that still has a live warehouse pick list used to leave
 // that list — and the stock it had picked — attached to a cancelled order.
@@ -1246,6 +1589,8 @@ router.patch('/orders/:id/cancel', requirePermission('sales', 'edit'), captureBe
       [reason, so.id]);
     // Nothing stays on order for a cancelled order (its allocations read as 0).
     await orderPromising.closeOrderBackorders(client, so.id);
+    // Its commission goes back too (9 Dec 26).
+    await clawbackOrderCommission(client, so.id, companyOf(req), reason);
     await client.query('COMMIT');
     logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'sales', recordId: req.params.id, recordType: 'sales_order', action: 'update', oldData: so, newData: { order_status: 'cancelled', cancel_reason: reason }, req });
     res.json({ data: rows[0] });
@@ -1267,38 +1612,21 @@ router.post('/orders/from-quotation/:quotationId', requirePermission('sales', 'a
 
     // Same credit-check gate as /quotations/:id/accept-and-convert — this is
     // a second, alternate quotation-to-order path and was missing it too.
+    // The one credit rule (finance/services/partyCredit.service, 2 Dec 26): the
+    // party's limit and hold — the figures on Customers & Suppliers. This read
+    // the retired credit_limits table, so a limit set anywhere else never applied.
     if (quotation.customer_id) {
-      const clRes = await pool.query(
-        `SELECT cl.credit_hold, cl.hold_reason, cl.credit_limit,
-                COALESCE(ar.outstanding, 0) AS current_outstanding,
-                cl.credit_limit - COALESCE(ar.outstanding, 0) AS available_credit
-         FROM credit_limits cl
-         LEFT JOIN LATERAL (
-           SELECT SUM(total_amount - COALESCE(paid_amount, 0)) AS outstanding
-           FROM invoices WHERE customer_id = cl.customer_id AND LOWER(status) NOT IN ('paid','cancelled','draft')
-         ) ar ON true
-         WHERE cl.customer_id = $1`,
-        [quotation.customer_id]
-      );
-      if (clRes.rows.length) {
-        const cl = clRes.rows[0];
-        if (cl.credit_hold) {
-          return res.status(409).json({ error: `Customer is on credit hold: ${cl.hold_reason || 'Manual hold'}` });
-        }
-        const projected = parseFloat(cl.current_outstanding) + parseFloat(quotation.total_amount || 0);
-        if (parseFloat(cl.credit_limit) > 0 && projected > parseFloat(cl.credit_limit)) {
-          return res.status(409).json({
-            error: `Converting this quotation would exceed the customer's credit limit. Available: ₹${parseFloat(cl.available_credit).toLocaleString('en-IN')}`,
-          });
-        }
-      }
+      const credit = await evaluateCredit({ partyId: quotation.customer_id, companyId, amount: quotation.total_amount, kind: 'order' });
+      if (credit.status === 'blocked') return res.status(409).json({ error: credit.message, code: credit.code });
     }
 
     const gateResult = await checkDiscountApprovalGate(quotation, companyId, req);
     if (gateResult) return res.status(gateResult.status).json(gateResult.body);
+    const reviewResult = await quotationReviewGate(quotation, companyId, req);
+    if (reviewResult) return res.status(reviewResult.status).json(reviewResult.body);
 
     const items   = await quotationsRepository.getItems(req.params.quotationId);
-    const orderNumber = await salesOrdersRepository.getNextOrderNumber();
+    const orderNumber = await salesOrdersRepository.getNextOrderNumber(undefined, companyOf(req));
     const order = await salesOrdersRepository.create({
       order_number:  orderNumber,
       company_id:    companyId,
@@ -1316,9 +1644,14 @@ router.post('/orders/from-quotation/:quotationId', requirePermission('sales', 'a
     for (const it of (items || [])) {
       await salesOrdersRepository.addItem({
         order_id:         order.id,
+        item_id:          it.item_id ?? null,
+        item_code:        it.item_code ?? null,
+        unit:             it.unit ?? null,
         item_description: it.item_description || it.description,
         quantity:         it.quantity,
-        rate:             it.rate || it.unit_price || 0,
+        // The quotation's discount on each line (9 Dec 26): addItem() re-totals the
+        // order from its lines, so undiscounted lines made it dearer than the quote.
+        rate:             discountedRate(it, quotation),
         tax_percentage:   it.tax_percentage || 0,
         tax_amount:       it.tax_amount || 0,
         total:            it.total || it.amount || 0,
@@ -1335,7 +1668,6 @@ router.post('/orders/from-quotation/:quotationId', requirePermission('sales', 'a
       console.warn(`[orders/from-quotation] project/production set-up failed for SO ${order.id}`);
     }
     notifyWorkflowEvent('order_confirmed', { module: 'Sales Order', recordId: order.id, submitterUserId: order.created_by ?? null });
-    calculateCommission(order.id, companyId);
     res.status(201).json({ data: order });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -1528,7 +1860,12 @@ router.put('/orders/:id/deliver', requirePermission('sales', 'edit'), captureBef
     // Scoped to the caller's company (this matched by id alone).
     if (!order) return res.status(404).json({ error: 'Order not found' });
     logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'sales', recordId: req.params.id, recordType: 'sales_order', action: 'update', newData: { order_status: 'delivered' }, req });
-    res.json(order);
+    // Sales Settings → "Invoice automatically on delivery".
+    const auto = await autoInvoiceOnDelivery({
+      orderId: order.id, companyId: order.company_id,
+      userId: req.user?.userId ?? req.user?.id, employeeId: req.user?.employee_id ?? null, req,
+    });
+    res.json(auto ? { ...order, auto_invoice: auto } : order);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -1589,134 +1926,46 @@ router.get('/fulfilment/stats', requirePermission('sales', 'view'), async (req, 
 });
 
 router.get('/fulfilment/credit-control', requirePermission('sales', 'view'), async (req, res) => {
+  // 2 Dec 26: the party is the one credit store (owner decision). This screen
+  // used to read customer_credit_settings, a second store that disagreed with
+  // the limit invoices were checked against. Customer and Both parties are
+  // listed (Both were missing). NULL limit = no limit, 0 = cash only.
   try {
-    const cid = companyOf(req);
-    const { rows } = await pool.query(
-      // credit_limit NULL is the "never configured" state and is what drives the
-      // no_limit status. A limit of 0 is a real, deliberate limit — a customer
-      // held to cash-only — and must read as exceeded the moment they owe
-      // anything, not as unconfigured.
-      `WITH scored AS (
-         SELECT
-           p.id,
-           p.name AS customer,
-           ccs.credit_limit::numeric                AS credit_limit,
-           COALESCE(ccs.credit_terms_days, 30)      AS credit_terms_days,
-           COALESCE(ccs.is_blocked, false)          AS is_blocked,
-           ccs.block_reason,
-           o.open_orders_value,
-           v.outstanding_invoices,
-           CASE WHEN ccs.credit_limit IS NULL THEN NULL
-                ELSE ccs.credit_limit - o.open_orders_value - v.outstanding_invoices
-           END AS available_credit,
-           CASE
-             WHEN ccs.credit_limit IS NULL THEN 'no_limit'
-             WHEN (o.open_orders_value + v.outstanding_invoices) > ccs.credit_limit THEN 'exceeded'
-             ELSE 'ok'
-           END AS credit_status
-         FROM parties p
-         -- Settings hang off the party, which is what this screen lists. They used
-         -- to hang off accounts.id, an integer no row on this screen carries.
-         LEFT JOIN customer_credit_settings ccs
-           ON ccs.party_id = p.id AND ($1::int IS NULL OR ccs.company_id = $1)
-         -- Aggregated in LATERAL rather than joined: orders and invoices are two
-         -- independent child tables, so joining both and SUMming multiplied each
-         -- total by the other's row count. A customer with 6 orders and 3 invoices
-         -- reported 3x its open orders and 6x its outstanding invoices, which then
-         -- fed available_credit and the Exceeded badge.
-         CROSS JOIN LATERAL (
-           SELECT COALESCE(SUM(so.total_amount), 0)::numeric AS open_orders_value
-             FROM sales_orders so
-            WHERE so.customer_id = p.id
-              AND so.deleted_at IS NULL
-              AND ($1::int IS NULL OR so.company_id = $1)
-              AND so.order_status NOT IN ('cancelled','invoiced')
-         ) o
-         CROSS JOIN LATERAL (
-           SELECT COALESCE(SUM(inv.balance), 0)::numeric AS outstanding_invoices
-             FROM invoices inv
-            WHERE inv.customer_id = p.id
-              AND inv.deleted_at IS NULL
-              AND ($1::int IS NULL OR inv.company_id = $1)
-              AND inv.status IN ('sent','overdue','Sent','Overdue')
-         ) v
-         WHERE p.deleted_at IS NULL
-           AND ($1::int IS NULL OR p.company_id = $1)
-           AND p.party_type IN ('customer','Customer')
-       )
-       SELECT * FROM scored
-       -- Trouble first. Plain "ORDER BY credit_status DESC" sorted alphabetically,
-       -- which put 'ok' at the top and buried 'exceeded' at the bottom of the list.
-       ORDER BY CASE credit_status
-                  WHEN 'exceeded' THEN 0
-                  WHEN 'no_limit' THEN 1
-                  ELSE 2
-                END,
-                customer`,
-      [cid]
-    );
-    res.json(rows);
+    const rows = await partyCredit.creditPositions(companyOf(req));
+    res.json(rows.map(r => ({
+      id: r.party_id,
+      customer: r.name,
+      party_code: r.party_code,
+      credit_limit: r.credit_limit,
+      credit_terms_days: r.payment_terms ?? 30,
+      is_blocked: r.credit_hold,
+      block_reason: r.credit_hold_reason,
+      open_orders_value: r.open_orders,
+      outstanding_invoices: r.receivable,
+      available_credit: r.available_credit,
+      utilization_pct: r.utilization_pct,
+      credit_status: r.credit_status,
+    })));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.patch('/fulfilment/credit-control/:partyId', requirePermission('sales', 'edit'), async (req, res) => {
+  // Writes the party (partyCredit.setCredit — the one writer). A genuine PATCH:
+  // an omitted field keeps its value; credit_limit null clears the limit.
   try {
-    const cid = companyOf(req);
     const { partyId } = req.params;
-    const { credit_limit, credit_terms_days, is_blocked, block_reason } = req.body;
-
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(partyId)) {
       return res.status(400).json({ error: 'Invalid customer id.' });
     }
-
-    // Resolve the party inside the caller's tenant before writing anything: this
-    // is the write's authorisation check, and it also supplies company_id for a
-    // super admin, whose companyOf() is NULL against a NOT NULL column.
-    const { rows: [party] } = await pool.query(
-      `SELECT p.id, p.company_id,
-              (SELECT a.id FROM accounts a WHERE a.party_id = p.id ORDER BY a.id LIMIT 1) AS account_id
-         FROM parties p
-        WHERE p.id = $1
-          AND p.deleted_at IS NULL
-          AND ($2::int IS NULL OR p.company_id = $2)`,
-      [partyId, cid]
-    );
-    if (!party)             return res.status(404).json({ error: 'Customer not found.' });
-    if (!party.company_id)  return res.status(400).json({ error: 'Customer is not assigned to a company.' });
-
-    const limit = Number(credit_limit);
-    const terms = Number(credit_terms_days);
-    if (credit_limit != null && (!Number.isFinite(limit) || limit < 0)) {
-      return res.status(400).json({ error: 'Credit limit must be zero or more.' });
-    }
-    if (credit_terms_days != null && (!Number.isInteger(terms) || terms < 0)) {
-      return res.status(400).json({ error: 'Payment terms must be a whole number of days.' });
-    }
-
-    // A genuine PATCH: an omitted field keeps its stored value. The Block button
-    // sends only the block fields, so blocking a customer who has no limit set no
-    // longer writes a 0 limit over that — which, now that 0 is a real limit and
-    // NULL is "unset", would have flipped them straight to Exceeded.
-    const { rows } = await pool.query(
-      `INSERT INTO customer_credit_settings
-         (company_id, party_id, account_id, credit_limit, credit_terms_days, is_blocked, block_reason, updated_at)
-       VALUES ($1, $2, $3, $4::numeric, COALESCE($5::int, 30), COALESCE($6::boolean, false), $7, NOW())
-       ON CONFLICT (company_id, party_id) WHERE party_id IS NOT NULL DO UPDATE SET
-         account_id        = EXCLUDED.account_id,
-         credit_limit      = COALESCE($4::numeric, customer_credit_settings.credit_limit),
-         credit_terms_days = COALESCE($5::int,     customer_credit_settings.credit_terms_days),
-         is_blocked        = COALESCE($6::boolean, customer_credit_settings.is_blocked),
-         block_reason      = CASE WHEN $6::boolean IS NOT NULL
-                                  THEN $7
-                                  ELSE customer_credit_settings.block_reason END,
-         updated_at        = NOW()
-       RETURNING *`,
-      [party.company_id, partyId, party.account_id,
-       credit_limit ?? null, credit_terms_days ?? null, is_blocked ?? null, block_reason ?? null]
-    );
-    logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'sales', recordId: partyId, recordType: 'credit_settings', action: 'upsert', newData: rows[0], req });
-    res.json(rows[0]);
-  } catch (e) { res.status(500).json({ error: e.message }); }
+    const { before, after } = await partyCredit.setCredit(partyId, companyOf(req), req.body || {}, req.user?.userId ?? req.user?.id);
+    logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'sales', recordId: partyId, recordType: 'party_credit', action: 'update',
+      oldData: { credit_limit: before.credit_limit, payment_terms: before.payment_terms, credit_hold: before.credit_hold },
+      newData: { credit_limit: after.credit_limit, payment_terms: after.payment_terms, credit_hold: after.credit_hold, credit_hold_reason: after.credit_hold_reason }, req });
+    res.json({ party_id: after.party_id, credit_limit: after.credit_limit, credit_terms_days: after.payment_terms,
+      is_blocked: after.credit_hold, block_reason: after.credit_hold_reason, credit_status: after.credit_status });
+  } catch (e) {
+    res.status(e.status && e.status < 500 ? e.status : 500).json({ error: e.message });
+  }
 });
 
 router.get('/fulfilment/analytics', requirePermission('sales', 'view'), async (req, res) => {
@@ -1784,134 +2033,50 @@ router.get('/fulfilment/analytics', requirePermission('sales', 'view'), async (r
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// ── Legacy Fulfilment KPIs
-router.get('/fulfilment-rate', requirePermission('sales', 'view'), async (req, res) => {
-  try {
-    const r = await pool.query(`
-      SELECT
-        COUNT(*) FILTER (WHERE order_status = 'delivered') AS delivered,
-        COUNT(*) FILTER (WHERE order_status NOT IN ('cancelled','draft')) AS total,
-        COUNT(*) FILTER (WHERE order_status IN ('pending','picking','packed')) AS pending_dispatches,
-        ROUND(AVG(EXTRACT(EPOCH FROM (updated_at - created_at))/3600)
-          FILTER (WHERE order_status = 'delivered'), 1) AS avg_fulfilment_hours,
-        COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '30 days'
-          AND order_status NOT IN ('cancelled','draft')) AS total_orders_30d
-      FROM sales_orders WHERE deleted_at IS NULL
-    `);
-    const row = r.rows[0];
-    const total = parseInt(row.total) || 0;
-    const delivered = parseInt(row.delivered) || 0;
-    res.json({
-      on_time_delivery_pct: total > 0 ? parseFloat(((delivered / total) * 100).toFixed(1)) : 0,
-      fill_rate_pct: total > 0 ? parseFloat(((delivered / total) * 100).toFixed(1)) : 0,
-      pending_dispatches: parseInt(row.pending_dispatches) || 0,
-      avg_fulfilment_hours: parseFloat(row.avg_fulfilment_hours) || 0,
-      total_orders_30d: parseInt(row.total_orders_30d) || 0,
-    });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-router.get('/delivery-performance', requirePermission('sales', 'view'), async (req, res) => {
-  try {
-    const r = await pool.query(`
-      SELECT
-        DATE(created_at) AS date,
-        COUNT(*) AS total,
-        COUNT(*) FILTER (WHERE order_status = 'delivered') AS on_time,
-        COUNT(*) FILTER (WHERE order_status = 'delivered') AS delivered
-      FROM sales_orders
-      WHERE deleted_at IS NULL AND created_at >= NOW() - INTERVAL '30 days'
-      GROUP BY DATE(created_at)
-      ORDER BY date
-    `);
-    res.json(r.rows);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
 // Credit limits
 router.get('/credit-limits', requirePermission('sales', 'view'), async (req, res) => {
+  // From the party (2 Dec 26) — this read the retired credit_limits table, across companies.
   try {
-    const r = await pool.query(`
-      SELECT cl.*,
-        COALESCE(ar.outstanding, 0) AS current_outstanding,
-        ROUND((COALESCE(ar.outstanding, 0) / NULLIF(cl.credit_limit, 0)) * 100, 1) AS utilization_pct,
-        cl.credit_limit - COALESCE(ar.outstanding, 0) AS available_credit
-      FROM credit_limits cl
-      LEFT JOIN LATERAL (
-        SELECT SUM(total_amount - COALESCE(paid_amount, 0)) AS outstanding
-        FROM invoices WHERE customer_id = cl.customer_id AND LOWER(status) NOT IN ('paid','cancelled','draft')
-      ) ar ON true
-      ORDER BY cl.customer_name
-    `);
-    res.json(r.rows);
+    const rows = await partyCredit.creditPositions(companyOf(req));
+    res.json(rows.filter(r => r.credit_limit != null || r.credit_hold).map(r => ({
+      ...r, id: r.party_id, customer_id: r.party_id, customer_name: r.name, credit_terms_days: r.payment_terms,
+      current_outstanding: r.exposure, credit_hold: r.credit_hold, hold_reason: r.credit_hold_reason,
+    })));
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
 router.post('/credit-limits', requirePermission('sales', 'edit'), async (req, res) => {
+  // Sets the limit ON THE PARTY; there is no separate credit-limit record any more.
   try {
-    const { customer_id, customer_name, credit_limit, credit_terms_days } = req.body;
-    const r = await pool.query(
-      `INSERT INTO credit_limits (customer_id, customer_name, credit_limit, credit_terms_days)
-       VALUES ($1,$2,$3,$4) RETURNING *`,
-      [customer_id, customer_name, credit_limit || 0, credit_terms_days || 30]
-    );
-    res.status(201).json(r.rows[0]);
+    const { customer_id, credit_limit, credit_terms_days } = req.body || {};
+    const { after } = await partyCredit.setCredit(customer_id, companyOf(req), { credit_limit, credit_terms_days }, req.user?.userId ?? req.user?.id);
+    logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'sales', recordId: after.party_id, recordType: 'party_credit', action: 'update', newData: { credit_limit: after.credit_limit, payment_terms: after.payment_terms }, req });
+    res.status(201).json(after);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    res.status(error.status && error.status < 500 ? error.status : 500).json({ error: error.message });
   }
 });
 
-router.put('/credit-limits/:id/release-hold', requirePermission('sales', 'edit'), captureBefore('credit_limits'), async (req, res) => {
+router.put('/credit-limits/:id/release-hold', requirePermission('sales', 'edit'), async (req, res) => {
+  // :id is the customer's party id (the hold lives on the party since 2 Dec 26).
   try {
-    const r = await pool.query(
-      `UPDATE credit_limits SET credit_hold=false, hold_reason=NULL, updated_at=NOW()
-       WHERE id=$1 RETURNING *`,
-      [req.params.id]
-    );
-    logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'Sales', recordId: req.params.id, recordType: 'credit_limit', action: 'update', newData: r.rows[0], req });
-    res.json(r.rows[0]);
+    const { before, after } = await partyCredit.setCredit(req.params.id, companyOf(req), { credit_hold: false }, req.user?.userId ?? req.user?.id);
+    logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'sales', recordId: after.party_id, recordType: 'party_credit', action: 'update',
+      oldData: { credit_hold: before.credit_hold, credit_hold_reason: before.credit_hold_reason }, newData: { credit_hold: false }, req });
+    res.json(after);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    res.status(error.status && error.status < 500 ? error.status : 500).json({ error: error.message });
   }
 });
 
 router.post('/credit-check', requirePermission('sales', 'view'), async (req, res) => {
   try {
-    const { customer_id, order_amount } = req.body;
-    const r = await pool.query(
-      `SELECT cl.*,
-              COALESCE(ar.outstanding, 0) AS current_outstanding,
-              cl.credit_limit - COALESCE(ar.outstanding, 0) AS available_credit
-       FROM credit_limits cl
-       LEFT JOIN LATERAL (
-         SELECT SUM(total_amount - COALESCE(paid_amount, 0)) AS outstanding
-         FROM invoices WHERE customer_id = cl.customer_id AND LOWER(status) NOT IN ('paid','cancelled','draft')
-       ) ar ON true
-       WHERE cl.customer_id=$1`,
-      [customer_id]
-    );
-    if (r.rows.length === 0) {
-      return res.json({ status: 'approved', message: 'No credit limit configured. Order approved.' });
-    }
-    const cl = r.rows[0];
-    if (cl.credit_hold) {
-      return res.json({ status: 'blocked', message: `Customer is on credit hold. Reason: ${cl.hold_reason || 'Manual hold'}`, available_credit: cl.available_credit });
-    }
-    const newOutstanding = parseFloat(cl.current_outstanding) + parseFloat(order_amount);
-    const util = newOutstanding / parseFloat(cl.credit_limit);
-    if (newOutstanding > parseFloat(cl.credit_limit)) {
-      return res.json({ status: 'blocked', message: `Exceeds credit limit. Available: ₹${parseFloat(cl.available_credit).toLocaleString('en-IN')}`, available_credit: cl.available_credit });
-    }
-    if (util > 0.8) {
-      return res.json({ status: 'warning', message: `Order will utilize ${(util * 100).toFixed(1)}% of credit limit.`, available_credit: cl.available_credit });
-    }
-    res.json({ status: 'approved', message: 'Order approved.', available_credit: cl.available_credit });
+    const { customer_id, order_amount } = req.body || {};
+    const r = await evaluateCredit({ partyId: customer_id, companyId: companyOf(req), amount: order_amount, kind: 'order' });
+    res.json({ status: r.status, message: r.message, available_credit: r.available ?? r.position?.available_credit ?? null,
+      credit_limit: r.position?.credit_limit ?? null, credit_hold: r.position?.credit_hold ?? false });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -1922,6 +2087,18 @@ router.get('/targets/stats', requirePermission('sales', 'view'), async (req, res
   try {
     const stats = await salesTargetsRepository.getStats(req.query, companyOf(req));
     res.json(stats);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Month by month (10 Dec 26): every holder's target and achieved for each month
+// of the FY. ?fy_year= is the FY start year (2026 = Apr 2026 – Mar 2027).
+router.get('/targets/by-month', requirePermission('sales', 'view'), async (req, res) => {
+  try {
+    const now = new Date();
+    const y = parseInt(req.query.fy_year, 10) || (now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1);
+    res.json(await salesTargetsRepository.monthGrid(y, companyOf(req)));
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -1980,64 +2157,132 @@ router.delete('/targets/:id', requirePermission('sales', 'delete'), async (req, 
   }
 });
 
+// ── Commission = the yearly incentive on target achieved (9 Dec 26) ─────────
+// The same figures as Payroll → Yearly sales incentive (incentiveReport): each
+// salesperson's yearly target, what they achieved, the slab and the amount.
+// Payroll adds it to salary after 31 March. A sales manager (sales:approve) or
+// admin sees everyone; a salesperson sees only their own row — the amount can
+// be a % of salary.
+/** A sales manager (sales:approve) or an admin: sees everyone's commission and sets the rules. */
+async function isSalesManager(req) {
+  const perm = await permissionOf(req, 'sales').catch(() => null);
+  return perm?.can_approve === true || ['admin', 'super_admin', 'superadmin'].some(r => (req.user?.roles || [req.user?.role]).map(x => String(x || '').toLowerCase()).includes(r));
+}
+
+// Commission rules (9 Dec 26, owner: "only sales should change the rules"). Stored as
+// the payroll rule 'incentive.sales' — the one Payroll pays from — but written only
+// here, by a sales manager or admin; Payroll's own rule screen no longer edits it.
+// Saving on a date that already has a version corrects that version.
+router.get('/commission/rules', requirePermission('sales', 'view'), async (req, res) => {
+  try {
+    res.json({ rule: await incentiveRule(companyOf(req), businessToday()), can_edit: await isSalesManager(req) });
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
+});
+router.put('/commission/rules', requirePermission('sales', 'edit'), async (req, res) => {
+  try {
+    if (!(await isSalesManager(req))) return res.status(403).json({ error: 'Only a sales manager or an admin can change the commission rules.' });
+    const value = req.body?.value;
+    const problems = ruleValueProblems('incentive.sales', value);
+    if (problems.length) return res.status(400).json({ error: problems.join('; ') });
+    const cid = companyOf(req), on = businessToday();
+    const { rows: [before] } = await pool.query(
+      `SELECT * FROM payroll_statutory_rules WHERE company_id = $1 AND rule_key = 'incentive.sales' AND effective_from = $2::date`, [cid, on]);
+    const { rows: [row] } = await pool.query(
+      `INSERT INTO payroll_statutory_rules (company_id, rule_key, effective_from, value, source_reference, created_by)
+       VALUES ($1, 'incentive.sales', $2::date, $3::jsonb, 'Set in Sales → Settings → Commission rules', $4)
+       ON CONFLICT (COALESCE(company_id, 0), rule_key, effective_from)
+       DO UPDATE SET value = EXCLUDED.value, source_reference = EXCLUDED.source_reference, created_by = EXCLUDED.created_by, created_at = NOW()
+       RETURNING *`, [cid, on, JSON.stringify(value), req.user?.id ?? null]);
+    logAudit({ userId: req.user?.id, module: 'sales', recordId: row.id, recordType: 'commission_rules', action: before ? 'update' : 'create', oldData: before, newData: row, req });
+    res.json({ rule: row.value, effective_from: on });
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
+});
+
+router.get('/commission', requirePermission('sales', 'view'), async (req, res) => {
+  try {
+    const now = new Date();
+    const fy = parseInt(req.query.fy, 10) || (now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1);
+    const report = await incentiveReport({ companyId: companyOf(req), fy });
+    const seesAll = await isSalesManager(req);
+    const me = req.user?.employee_id ?? null;
+    res.json({ ...report, sees_all: seesAll, rows: seesAll ? report.rows : report.rows.filter(r => me != null && String(r.employee_id) === String(me)) });
+  } catch (e) { res.status(e.status || e.statusCode || 500).json({ error: e.message }); }
+});
+
 // Forecasts — auto-computed from opportunities (weighted) + sales_orders (achieved)
+//
+// 9 Dec 26: periods are FINANCIAL-year periods, as the page labels them and as
+// Sales Targets reads them (April–March; Q1 = Apr–Jun … Q4 = Jan–Mar; a month of
+// the FY). These used to filter on the CALENDAR year and on the order's record
+// date, with GST included, so "Q1 FY 2026-27" showed Jan–Mar 2026 and never
+// matched the Targets page. Achieved = orders that count as a sale
+// (SALES_ORDER_COUNTED), before GST, by order date; target and achievement % =
+// the Targets page's own figures for the same period.
+function fyPeriod(q) {
+  const now = new Date();
+  const curFy = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
+  const type = ['monthly', 'quarterly', 'annual'].includes(q.period_type) ? q.period_type : 'monthly';
+  const year = parseInt(q.period_year, 10) || curFy;
+  const curQuarter = now.getMonth() >= 3 ? Math.floor((now.getMonth() - 3) / 3) + 1 : 4;
+  let value = parseInt(q.period_value, 10) || (type === 'quarterly' ? curQuarter : now.getMonth() + 1);
+  let y; let m; let months;
+  if (type === 'annual') { y = year; m = 4; months = 12; value = year; }
+  else if (type === 'quarterly') {
+    value = Math.min(Math.max(value, 1), 4);
+    m = [4, 7, 10, 1][value - 1]; y = value === 4 ? year + 1 : year; months = 3;
+  } else {
+    value = Math.min(Math.max(value, 1), 12);
+    m = value; y = value >= 4 ? year : year + 1; months = 1;
+  }
+  return { type, year, value, from: `${y}-${String(m).padStart(2, '0')}-01`, months };
+}
+const inPeriod = (col, fromP, monthsP) => `${col} >= ${fromP}::date AND ${col} < ${fromP}::date + make_interval(months => ${monthsP}::int)`;
 
 router.get('/forecasts/summary', requirePermission('sales', 'view'), async (req, res) => {
   try {
     const cid = companyOf(req);
-    const { period_type = 'monthly', period_year, period_value } = req.query;
-    const now  = new Date();
-    const year = parseInt(period_year)  || now.getFullYear();
-    const pval = parseInt(period_value) || (
-      period_type === 'quarterly'
-        ? Math.ceil((now.getMonth() + 1) / 3)
-        : (now.getMonth() + 1)
-    );
-    const params = [cid, period_type, year, pval];
-    const pf = (col) => `
-      AND EXTRACT(YEAR FROM ${col}) = $3
-      AND ($2 = 'annual'
-           OR ($2 = 'monthly'   AND EXTRACT(MONTH FROM ${col}) = $4)
-           OR ($2 = 'quarterly' AND CEIL(EXTRACT(MONTH FROM ${col})/3.0) = $4))`;
-
-    const [fR, aR, tR] = await Promise.all([
+    const p = fyPeriod(req.query);
+    const [fR, aR, stats] = await Promise.all([
       pool.query(`SELECT COALESCE(SUM(expected_value * probability_percentage / 100.0), 0) AS val
-        FROM opportunities WHERE company_id=$1 AND deleted_at IS NULL AND LOWER(stage) NOT IN ('won','lost') ${pf('expected_closing_date')}`, params),
-      pool.query(`SELECT COALESCE(SUM(total_amount), 0) AS val
-        FROM sales_orders WHERE company_id=$1 AND deleted_at IS NULL AND order_status IN ('confirmed','dispatched','delivered','invoiced') ${pf('created_at')}`, params),
-      pool.query(`SELECT COALESCE(SUM(target_amount), 0) AS val
-        FROM sales_targets WHERE company_id=$1 AND period_type=$2 AND period_year=$3 AND ($2='annual' OR period_value=$4)`, params),
+        FROM opportunities WHERE company_id=$1 AND deleted_at IS NULL AND ${sqlOpportunityOpen('stage')}
+         AND ${inPeriod('expected_closing_date', '$2', '$3')}`, [cid, p.from, p.months]),
+      pool.query(`SELECT COALESCE(SUM(COALESCE(subtotal, total_amount, 0)), 0) AS val
+        FROM sales_orders WHERE company_id=$1 AND deleted_at IS NULL AND ${sqlSalesOrderCounted()}
+         AND ${inPeriod('order_date', '$2', '$3')}`, [cid, p.from, p.months]),
+      salesTargetsRepository.getStats({ period_type: p.type, period_year: p.year, period_value: p.value }, cid),
     ]);
-
-    const forecasted             = parseFloat(fR.rows[0]?.val) || 0;
-    const achieved               = parseFloat(aR.rows[0]?.val) || 0;
-    const target                 = parseFloat(tR.rows[0]?.val) || 0;
-    const achievement_pct        = target > 0 ? parseFloat((achieved   / target * 100).toFixed(1)) : null;
-    const forecast_vs_target_pct = target > 0 ? parseFloat((forecasted / target * 100).toFixed(1)) : null;
-    res.json({ forecasted, achieved, target, achievement_pct, forecast_vs_target_pct });
+    const forecasted = parseFloat(fR.rows[0]?.val) || 0;
+    const achieved   = parseFloat(aR.rows[0]?.val) || 0;
+    const target     = parseFloat(stats.total_target) || 0;
+    const targetAchieved = parseFloat(stats.total_achieved) || 0;
+    res.json({
+      period: p, forecasted, achieved, target, target_achieved: targetAchieved,
+      achievement_pct: target > 0 ? parseFloat((targetAchieved / target * 100).toFixed(1)) : null,
+      forecast_vs_target_pct: target > 0 ? parseFloat((forecasted / target * 100).toFixed(1)) : null,
+    });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// The 12 months of the FY, April first. month = calendar month (1–12).
 router.get('/forecasts/by-month', requirePermission('sales', 'view'), async (req, res) => {
   try {
-    const cid  = companyOf(req);
-    const year = parseInt(req.query.period_year) || new Date().getFullYear();
+    const cid = companyOf(req);
+    const { year } = fyPeriod({ ...req.query, period_type: 'annual' });
     const { rows } = await pool.query(`
-      WITH opp AS (
-        SELECT EXTRACT(MONTH FROM expected_closing_date)::int AS month,
+      WITH months AS (
+        SELECT gs AS idx, (make_date($2::int, 4, 1) + make_interval(months => gs - 1))::date AS start
+          FROM generate_series(1, 12) gs
+      ), opp AS (
+        SELECT date_trunc('month', expected_closing_date)::date AS start,
                SUM(expected_value * probability_percentage / 100.0) AS forecasted
           FROM opportunities
-         WHERE company_id = $1 AND deleted_at IS NULL
-           AND LOWER(stage) NOT IN ('won','lost')
-           AND EXTRACT(YEAR FROM expected_closing_date) = $2
+         WHERE company_id = $1 AND deleted_at IS NULL AND ${sqlOpportunityOpen('stage')}
          GROUP BY 1
       ), ord AS (
-        SELECT EXTRACT(MONTH FROM created_at)::int AS month,
-               SUM(total_amount) AS achieved
+        SELECT date_trunc('month', order_date)::date AS start,
+               SUM(COALESCE(subtotal, total_amount, 0)) AS achieved
           FROM sales_orders
-         WHERE company_id = $1 AND deleted_at IS NULL
-           AND order_status IN ('confirmed','dispatched','delivered','invoiced')
-           AND EXTRACT(YEAR FROM created_at) = $2
+         WHERE company_id = $1 AND deleted_at IS NULL AND ${sqlSalesOrderCounted()}
          GROUP BY 1
       ), tgt AS (
         SELECT period_value::int AS month, SUM(target_amount) AS target
@@ -2045,15 +2290,16 @@ router.get('/forecasts/by-month', requirePermission('sales', 'view'), async (req
          WHERE company_id = $1 AND period_type = 'monthly' AND period_year = $2
          GROUP BY 1
       )
-      SELECT m.month,
+      SELECT EXTRACT(MONTH FROM m.start)::int AS month,
+             EXTRACT(YEAR FROM m.start)::int  AS year,
              COALESCE(opp.forecasted, 0) AS forecasted,
              COALESCE(ord.achieved,   0) AS achieved,
              COALESCE(tgt.target,     0) AS target
-        FROM generate_series(1, 12) AS m(month)
-        LEFT JOIN opp ON opp.month = m.month
-        LEFT JOIN ord ON ord.month = m.month
-        LEFT JOIN tgt ON tgt.month = m.month
-       ORDER BY m.month
+        FROM months m
+        LEFT JOIN opp ON opp.start = m.start
+        LEFT JOIN ord ON ord.start = m.start
+        LEFT JOIN tgt ON tgt.month = EXTRACT(MONTH FROM m.start)::int
+       ORDER BY m.idx
     `, [cid, year]);
     res.json(rows);
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -2062,40 +2308,30 @@ router.get('/forecasts/by-month', requirePermission('sales', 'view'), async (req
 router.get('/forecasts/by-rep', requirePermission('sales', 'view'), async (req, res) => {
   try {
     const cid = companyOf(req);
-    const { period_type = 'monthly', period_year, period_value } = req.query;
-    const now  = new Date();
-    const year = parseInt(period_year)  || now.getFullYear();
-    const pval = parseInt(period_value) || (
-      period_type === 'quarterly' ? Math.ceil((now.getMonth() + 1) / 3) : (now.getMonth() + 1)
-    );
-    const pf = (col) => `($2='annual' OR ($2='monthly' AND EXTRACT(MONTH FROM ${col})=$4) OR ($2='quarterly' AND CEIL(EXTRACT(MONTH FROM ${col})/3.0)=$4))`;
+    const p = fyPeriod(req.query);
     const { rows } = await pool.query(`
       WITH opp AS (
         SELECT assigned_to AS employee_id,
                SUM(expected_value * probability_percentage / 100.0) AS forecasted
           FROM opportunities
-         WHERE company_id = $1 AND deleted_at IS NULL
-           AND LOWER(stage) NOT IN ('won','lost')
-           AND EXTRACT(YEAR FROM expected_closing_date) = $3
-           AND ${pf('expected_closing_date')}
+         WHERE company_id = $1 AND deleted_at IS NULL AND ${sqlOpportunityOpen('stage')}
+           AND ${inPeriod('expected_closing_date', '$2', '$3')}
          GROUP BY 1
       ), ord AS (
         -- sales_orders.created_by is a users.id; employees.id is reached through
-        -- users.employee_id. Joining the two id spaces directly matched nobody.
-        SELECT u.employee_id, SUM(so.total_amount) AS achieved
+        -- users.employee_id (the salesperson enters their own orders — owner, 11-16).
+        SELECT u.employee_id, SUM(COALESCE(so.subtotal, so.total_amount, 0)) AS achieved
           FROM sales_orders so
           JOIN users u ON u.id = so.created_by
          WHERE so.company_id = $1 AND so.deleted_at IS NULL
-           AND so.order_status IN ('confirmed','dispatched','delivered','invoiced')
-           AND EXTRACT(YEAR FROM so.created_at) = $3
-           AND ${pf('so.created_at')}
+           AND ${sqlSalesOrderCounted('so.order_status')}
+           AND ${inPeriod('so.order_date', '$2', '$3')}
            AND u.employee_id IS NOT NULL
          GROUP BY 1
       ), tgt AS (
         SELECT owner_id AS employee_id, SUM(target_amount) AS target
           FROM sales_targets
-         WHERE company_id = $1 AND period_type = $2 AND period_year = $3
-           AND ($2 = 'annual' OR period_value = $4)
+         WHERE company_id = $1 AND period_type = $4 AND period_year = $5 AND period_value = $6
            AND owner_id IS NOT NULL
          GROUP BY 1
       )
@@ -2114,7 +2350,7 @@ router.get('/forecasts/by-rep', requirePermission('sales', 'view'), async (req, 
              OR COALESCE(ord.achieved, 0) > 0
              OR COALESCE(tgt.target,   0) > 0)
       ORDER BY forecasted DESC, achieved DESC
-    `, [cid, period_type, year, pval]);
+    `, [cid, p.from, p.months, p.type, p.year, p.value]);
     res.json(rows);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -2122,63 +2358,23 @@ router.get('/forecasts/by-rep', requirePermission('sales', 'view'), async (req, 
 router.get('/forecasts/pipeline-breakdown', requirePermission('sales', 'view'), async (req, res) => {
   try {
     const cid = companyOf(req);
-    const { period_type = 'monthly', period_year, period_value } = req.query;
-    const now  = new Date();
-    const year = parseInt(period_year)  || now.getFullYear();
-    const pval = parseInt(period_value) || (
-      period_type === 'quarterly' ? Math.ceil((now.getMonth() + 1) / 3) : (now.getMonth() + 1)
-    );
+    const p = fyPeriod(req.query);
     const { rows } = await pool.query(`
       -- LOWER() in the GROUP BY as well as the filter: grouping on the raw
-      -- column split a stage stored in two casings into two forecast rows,
-      -- each carrying part of the weighted value.
+      -- column split a stage stored in two casings into two forecast rows.
       SELECT LOWER(stage) AS stage,
         COUNT(*)::int                                                      AS deal_count,
         COALESCE(SUM(expected_value), 0)                                   AS gross_value,
         COALESCE(SUM(expected_value * probability_percentage / 100.0), 0) AS weighted_value,
         ROUND(AVG(probability_percentage), 1)                              AS avg_probability
       FROM opportunities
-      WHERE company_id=$1 AND deleted_at IS NULL AND LOWER(stage) NOT IN ('won','lost')
-        AND EXTRACT(YEAR FROM expected_closing_date)=$3
-        AND ($2='annual'
-             OR ($2='monthly'   AND EXTRACT(MONTH FROM expected_closing_date)=$4)
-             OR ($2='quarterly' AND CEIL(EXTRACT(MONTH FROM expected_closing_date)/3.0)=$4))
-      -- GROUP BY the expression, not "stage": an output alias that collides
-      -- with a real input column binds the COLUMN in Postgres, so "GROUP BY
-      -- stage" here would silently group on the raw casing again.
+      WHERE company_id=$1 AND deleted_at IS NULL AND ${sqlOpportunityOpen('stage')}
+        AND ${inPeriod('expected_closing_date', '$2', '$3')}
+      -- GROUP BY the expression, not "stage" (alias binds the raw column).
       GROUP BY LOWER(stage) ORDER BY weighted_value DESC
-    `, [cid, period_type, year, pval]);
+    `, [cid, p.from, p.months]);
     res.json(rows);
   } catch (e) { res.status(500).json({ error: e.message }); }
-});
-
-// Analytics
-router.get('/analytics/monthly-revenue', requirePermission('sales', 'view'), async (req, res) => {
-  try {
-    const data = await salesOrdersRepository.getMonthlyRevenue(companyOf(req));
-    res.json(data);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-router.get('/analytics/top-customers', requirePermission('sales', 'view'), async (req, res) => {
-  try {
-    const limit = req.query.limit || 10;
-    const data = await salesOrdersRepository.getTopCustomers(limit, companyOf(req));
-    res.json(data);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-router.get('/analytics/sales-vs-target', requirePermission('sales', 'view'), async (req, res) => {
-  try {
-    const data = await salesTargetsRepository.getSalesVsTarget(companyOf(req));
-    res.json(data);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
 });
 
 // ── Sales Documents ─────────────────────────────────────────────────────────────
@@ -2206,6 +2402,40 @@ router.post('/documents', requirePermission('sales', 'add'), async (req, res) =>
       [companyId, name, type, customer_name || null, file_url || null, file_size || null]
     );
     res.status(201).json(rows[0]);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Attach the file itself (9 Dec 26 — the library took a typed web link only).
+// Stored through StorageService and served by /api/files with sales:view in
+// the same company (secureFiles.routes.js salesDocumentOwner).
+const SALES_DOC_MIME = new Set([
+  'application/pdf', 'image/png', 'image/jpeg', 'image/webp', 'text/csv',
+  'application/msword', 'application/vnd.ms-excel', 'application/vnd.ms-powerpoint',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+]);
+const docUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 15 * 1024 * 1024 } });
+router.post('/documents/:id/file', requirePermission('sales', 'edit'), docUpload.single('file'), async (req, res) => {
+  try {
+    const companyId = companyOf(req);
+    const { rows: [doc] } = await pool.query(`SELECT * FROM sales_documents WHERE id=$1 AND company_id=$2`, [req.params.id, companyId]);
+    if (!doc) return res.status(404).json({ error: 'Document not found' });
+    if (!req.file) return res.status(400).json({ error: 'Choose a file to upload' });
+    if (!SALES_DOC_MIME.has(req.file.mimetype)) {
+      return res.status(415).json({ error: 'Only PDF, image, Word, Excel, PowerPoint or CSV files can be attached' });
+    }
+    const url = await uploadFile(req.file.buffer, req.file.originalname, req.file.mimetype);
+    const fileUrl = url.startsWith('/uploads/') ? `/api/files/${url.slice('/uploads/'.length)}` : url;
+    const { rows: [updated] } = await pool.query(
+      `UPDATE sales_documents SET file_url=$3, file_size=$4 WHERE id=$1 AND company_id=$2 RETURNING *`,
+      [doc.id, companyId, fileUrl, req.file.size]);
+    // The file it replaces, when it was one of ours.
+    const old = String(doc.file_url || '');
+    if (old.startsWith('/api/files/')) deleteFile(`/uploads/${old.slice('/api/files/'.length)}`).catch(() => {});
+    else if (old.startsWith('/uploads/')) deleteFile(old).catch(() => {});
+    logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'sales', recordId: doc.id, recordType: 'sales_document', action: 'update', newData: { file: req.file.originalname }, req });
+    res.json(updated);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -2318,6 +2548,8 @@ router.get('/playbooks', requirePermission('sales', 'view'), async (req, res) =>
     const cid    = companyOf(req);
     const cat    = req.query.category || '';
     const search = req.query.search   || '';
+    // ?stage= — the playbook for a deal's stage, shown on the opportunity (9 Dec 26).
+    const stage  = String(req.query.stage || '').toLowerCase();
     const { rows } = await pool.query(
       `SELECT sp.*,
               COUNT(ps.id)::int AS step_count,
@@ -2328,9 +2560,10 @@ router.get('/playbooks', requirePermission('sales', 'view'), async (req, res) =>
        WHERE  sp.company_id = $1
          AND  ($2 = '' OR sp.category = $2)
          AND  ($3 = '' OR sp.name ILIKE '%' || $3 || '%')
+         AND  ($4 = '' OR (LOWER(sp.applicable_stage) = $4 AND sp.is_active))
        GROUP BY sp.id, e.name
        ORDER BY sp.category, sp.name`,
-      [cid, cat, search]
+      [cid, cat, search, stage]
     );
     res.json({ success: true, data: rows });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -2505,6 +2738,30 @@ router.delete('/playbooks/:id/steps/:stepId', requirePermission('sales', 'edit')
 });
 
 // ── Sales Calendar Events ─────────────────────────────────────────────────────
+// The calendar is a VIEW of the one activity log (7 Dec 26): every row is a
+// crm_activities row drawn by date, so a call logged in CRM → Activities shows
+// here and an event added here shows on the enquiry / deal / account. The API
+// keeps the calendar's own field names (title, type, start_at, notes, owner_id)
+// as aliases, so the page needed no rewrite. sales_events was merged in by
+// migration 20261207000002.
+const CAL_COLS = `ca.id, ca.company_id, ca.subject AS title, ca.activity_type AS type,
+  ca.activity_date AS start_at, ca.end_at, ca.all_day, ca.created_by AS owner_id,
+  ca.account_id, ca.opportunity_id, ca.lead_id, ca.description AS notes, ca.status,
+  ca.created_at, e.name AS performed_by_name,
+  acc.name AS account_name, opp.opportunity_name, opp.opportunity_number`;
+const CAL_FROM = `crm_activities ca LEFT JOIN employees e ON e.id = ca.performed_by
+  LEFT JOIN accounts acc ON acc.id = ca.account_id
+  LEFT JOIN opportunities opp ON opp.id = ca.opportunity_id`;
+// The customer / deal an event is about — checked against the company, the
+// customer taken from the deal when only the deal is picked (9 Dec 26; these
+// ids were written unchecked and the form never offered them).
+async function calendarLinks(companyId, body) {
+  try {
+    return await resolveActivityLinks(pool, companyId, {
+      account_id: body.account_id ?? null, opportunity_id: body.opportunity_id ?? null,
+    });
+  } catch (e) { throw Object.assign(e, { status: e.statusCode || e.status || 400 }); }
+}
 
 router.get('/calendar/events', requirePermission('sales', 'view'), async (req, res) => {
   try {
@@ -2513,16 +2770,18 @@ router.get('/calendar/events', requirePermission('sales', 'view'), async (req, r
     let rows;
     if (month && year) {
       const r = await pool.query(
-        `SELECT * FROM sales_events
-         WHERE company_id = $1
-           AND DATE_TRUNC('month', start_at) = DATE_TRUNC('month', MAKE_DATE($2::int,$3::int,1))
-         ORDER BY start_at`,
+        `SELECT ${CAL_COLS} FROM ${CAL_FROM}
+         WHERE ca.company_id = $1 AND ca.deleted_at IS NULL
+           AND DATE_TRUNC('month', ca.activity_date) = DATE_TRUNC('month', MAKE_DATE($2::int,$3::int,1))
+         ORDER BY ca.activity_date`,
         [companyId, parseInt(year), parseInt(month)]
       );
       rows = r.rows;
     } else {
       const r = await pool.query(
-        `SELECT * FROM sales_events WHERE company_id = $1 ORDER BY start_at DESC LIMIT 200`,
+        `SELECT ${CAL_COLS} FROM ${CAL_FROM}
+         WHERE ca.company_id = $1 AND ca.deleted_at IS NULL
+         ORDER BY ca.activity_date DESC LIMIT 200`,
         [companyId]
       );
       rows = r.rows;
@@ -2534,43 +2793,78 @@ router.get('/calendar/events', requirePermission('sales', 'view'), async (req, r
 router.post('/calendar/events', requirePermission('sales', 'add'), async (req, res) => {
   try {
     const companyId = companyOf(req);
-    const ownerId   = req.user?.userId ?? req.user?.id;
-    const { title, type, start_at, end_at, all_day, account_id, opportunity_id, notes } = req.body;
+    const userId    = req.user?.userId ?? req.user?.id;
+    const { title, type, start_at, end_at, all_day, notes } = req.body;
     if (!title || !start_at) return res.status(400).json({ error: 'title and start_at are required' });
+    let links;
+    try { links = await calendarLinks(companyId, req.body); } catch (e) { return res.status(e.status).json({ error: e.message }); }
+    const { account_id, opportunity_id } = links;
     const { rows } = await pool.query(
-      `INSERT INTO sales_events (company_id, title, type, start_at, end_at, all_day, owner_id, account_id, opportunity_id, notes)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
-      [companyId, title, type || 'meeting', start_at, end_at || null, all_day || false,
-       ownerId, account_id || null, opportunity_id || null, notes || null]
+      `INSERT INTO crm_activities
+         (company_id, subject, activity_type, activity_date, end_at, all_day,
+          account_id, opportunity_id, description, performed_by, created_by, status)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,
+               CASE WHEN $4::timestamptz > NOW() THEN 'planned' ELSE 'completed' END)
+       RETURNING id`,
+      [companyId, title, type || 'meeting', start_at, end_at || null, !!all_day,
+       account_id || null, opportunity_id || null, notes || null,
+       req.user?.employee_id ?? null, userId ?? null]
     );
-    res.status(201).json(rows[0]);
+    const out = await pool.query(`SELECT ${CAL_COLS} FROM ${CAL_FROM} WHERE ca.id = $1`, [rows[0].id]);
+    res.status(201).json(out.rows[0]);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-router.patch('/calendar/events/:id', requirePermission('sales', 'edit'), captureBefore('sales_events'), async (req, res) => {
+router.patch('/calendar/events/:id', requirePermission('sales', 'edit'), captureBefore('crm_activities'), async (req, res) => {
   try {
     const companyId = companyOf(req);
-    const { title, type, start_at, end_at, all_day, account_id, opportunity_id, notes } = req.body;
+    const { title, type, start_at, end_at, all_day, notes } = req.body;
+    let links;
+    try { links = await calendarLinks(companyId, req.body); } catch (e) { return res.status(e.status).json({ error: e.message }); }
+    const { account_id, opportunity_id } = links;
     const { rows } = await pool.query(
-      `UPDATE sales_events SET
-         title=COALESCE($1,title), type=COALESCE($2,type),
-         start_at=COALESCE($3,start_at), end_at=$4, all_day=COALESCE($5,all_day),
-         account_id=$6, opportunity_id=$7, notes=$8
-       WHERE id=$9 AND company_id=$10 RETURNING *`,
+      `UPDATE crm_activities SET
+         subject=COALESCE($1,subject), activity_type=COALESCE($2,activity_type),
+         activity_date=COALESCE($3,activity_date), end_at=$4, all_day=COALESCE($5,all_day),
+         account_id=$6, opportunity_id=$7, description=$8, updated_at=NOW()
+       WHERE id=$9 AND company_id=$10 AND deleted_at IS NULL RETURNING id`,
       [title||null, type||null, start_at||null, end_at||null, all_day??null,
        account_id||null, opportunity_id||null, notes||null,
        req.params.id, companyId]
     );
     if (!rows.length) return res.status(404).json({ error: 'Event not found' });
-    res.json(rows[0]);
+    const out = await pool.query(`SELECT ${CAL_COLS} FROM ${CAL_FROM} WHERE ca.id = $1`, [rows[0].id]);
+    res.json(out.rows[0]);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-router.delete('/calendar/events/:id', requirePermission('sales', 'delete'), captureBefore('sales_events'), async (req, res) => {
+router.delete('/calendar/events/:id', requirePermission('sales', 'delete'), captureBefore('crm_activities'), async (req, res) => {
   try {
     const companyId = companyOf(req);
-    await pool.query(`DELETE FROM sales_events WHERE id=$1 AND company_id=$2`, [req.params.id, companyId]);
+    // Soft delete, like CRM → Activities: the row is the same record there.
+    const { rowCount } = await pool.query(
+      `UPDATE crm_activities SET deleted_at = NOW(), updated_at = NOW()
+        WHERE id=$1 AND company_id=$2 AND deleted_at IS NULL`, [req.params.id, companyId]);
+    if (!rowCount) return res.status(404).json({ error: 'Event not found' });
     res.json({ success: true });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ── Documents PUT ──────────────────────────────────────────────────────────────
+// The library could add and delete but never correct a document (3 Dec 26).
+router.put('/documents/:id', requirePermission('sales', 'edit'), captureBefore('sales_documents'), async (req, res) => {
+  try {
+    const companyId = companyOf(req);
+    const allowed = ['name', 'type', 'customer_name', 'file_url', 'file_size'];
+    if (req.body.name !== undefined && !String(req.body.name).trim()) return res.status(400).json({ error: 'name is required' });
+    const sets = []; const vals = [];
+    allowed.forEach(f => { if (req.body[f] !== undefined) { sets.push(`${f} = $${sets.length + 1}`); vals.push(req.body[f] === '' ? null : req.body[f]); } });
+    if (!sets.length) return res.status(400).json({ error: 'Nothing to update' });
+    vals.push(req.params.id, companyId);
+    const { rows } = await pool.query(
+      `UPDATE sales_documents SET ${sets.join(', ')} WHERE id = $${vals.length - 1} AND company_id = $${vals.length} RETURNING *`, vals);
+    if (!rows.length) return res.status(404).json({ error: 'Document not found' });
+    res.json(rows[0]);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -2725,56 +3019,73 @@ router.patch('/subscriptions/:id/renew', requirePermission('sales', 'edit'), asy
     );
     if (!subRows.length) return res.status(404).json({ error: 'Not found' });
     const sub = subRows[0];
+    if (sub.status === 'cancelled') return res.status(409).json({ error: 'A cancelled subscription cannot be renewed.' });
 
     if (requiresRenewalApproval(sub.amount) && !isAuthorizedRenewalApprover(req)) {
       return res.status(403).json({
         error: `Renewals above ₹${RENEWAL_APPROVAL_THRESHOLD.toLocaleString('en-IN')} require finance/admin approval`,
       });
     }
-
-    const base = sub.next_billing_date ? new Date(sub.next_billing_date) : new Date();
-    if (sub.billing_cycle === 'monthly')        base.setMonth(base.getMonth() + 1);
-    else if (sub.billing_cycle === 'quarterly') base.setMonth(base.getMonth() + 3);
-    else if (sub.billing_cycle === 'annual')    base.setFullYear(base.getFullYear() + 1);
-    else                                        base.setMonth(base.getMonth() + 1);
-    const newNextBilling = base.toISOString().split('T')[0];
-
-    // Invoice first — if this fails (e.g. credit limit exceeded), the
-    // renewal itself must NOT silently proceed. A prior fix elsewhere in
-    // this codebase (Sales Order dispatch) hit exactly this bug: swallowing
-    // an invoicing failure while still marking the parent record renewed/
-    // invoiced is worse than not automating it at all, since it actively
-    // misreports that billing succeeded.
-    let invoiceId = null;
-    if (sub.customer_id) {
-      try {
-        const invoice = await invoiceService.createInvoice({
-          customer_id: sub.customer_id,
-          invoice_date: new Date().toISOString().split('T')[0],
-          due_date: newNextBilling,
-          subtotal: sub.amount,
-          tax_amount: 0,
-          total_amount: sub.amount,
-          company_id: cid,
-          items: [{
-            description: `Subscription renewal — ${sub.plan_name}`,
-            quantity: 1, unit_price: sub.amount, tax_rate: 0, amount: sub.amount,
-          }],
-        }, req.user?.employee_id ?? null);
-        invoiceId = invoice.id;
-      } catch (invErr) {
-        return res.status(invErr.status || 500).json({ error: invErr.message, code: invErr.code });
-      }
+    // Invoice (with GST) then advance one cycle — subscriptionRenewal.service.js,
+    // the same rule the daily auto-renew uses. An invoice failure stops it.
+    let result;
+    try {
+      result = await renewSubscription(sub, cid, req.user?.employee_id ?? null);
+    } catch (invErr) {
+      return res.status(invErr.status || 500).json({ error: invErr.message, code: invErr.code });
     }
-
-    const { rows } = await pool.query(
-      `UPDATE subscriptions SET status='active', next_billing_date=$1 WHERE id=$2 AND company_id=$3 RETURNING *`,
-      [newNextBilling, req.params.id, cid]
-    );
-
     logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'sales', recordId: req.params.id,
-      recordType: 'subscription', action: 'renew', oldData: sub, newData: rows[0], req });
-    res.json({ ...rows[0], invoice_id: invoiceId });
+      recordType: 'subscription', action: 'renew', oldData: sub, newData: result.subscription, req });
+    res.json({ ...result.subscription, invoice_id: result.invoice_id });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// A paused subscription carries on without a new bill (9 Dec 26 — Renew was the
+// only way back, and it raised an invoice).
+router.patch('/subscriptions/:id/resume', requirePermission('sales', 'edit'), captureBefore('subscriptions'), async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `UPDATE subscriptions SET status='active' WHERE id=$1 AND company_id=$2 AND status='paused' RETURNING *`,
+      [req.params.id, companyOf(req)]);
+    if (!rows.length) return res.status(409).json({ error: 'Only a paused subscription can be resumed.' });
+    res.json(rows[0]);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Edit (9 Dec 26 — a subscription could not be corrected after saving).
+// Changing the next billing date is allowed; the history stays in Finance.
+router.put('/subscriptions/:id', requirePermission('sales', 'edit'), captureBefore('subscriptions'), async (req, res) => {
+  try {
+    const cid = companyOf(req);
+    const { rows: [cur] } = await pool.query(`SELECT * FROM subscriptions WHERE id=$1 AND company_id=$2`, [req.params.id, cid]);
+    if (!cur) return res.status(404).json({ error: 'Not found' });
+    if (cur.status === 'cancelled') return res.status(409).json({ error: 'A cancelled subscription cannot be edited.' });
+    const b = req.body || {};
+    const amount = b.amount !== undefined ? Number(b.amount) : Number(cur.amount);
+    if (!(amount >= 0)) return res.status(400).json({ error: 'Amount cannot be negative.' });
+    const cycle = b.billing_cycle ?? cur.billing_cycle;
+    if (!['monthly', 'quarterly', 'annual'].includes(cycle)) return res.status(400).json({ error: 'Billing cycle must be monthly, quarterly or annual.' });
+    let customerId = cur.customer_id; let customerName = cur.customer_name;
+    if (b.customer_id !== undefined && b.customer_id !== cur.customer_id) {
+      const { rows: [p] } = await pool.query(
+        `SELECT id, name FROM parties WHERE id=$1 AND (company_id=$2 OR company_id IS NULL) AND deleted_at IS NULL`, [b.customer_id, cid]);
+      if (!p) return res.status(400).json({ error: 'Customer not found' });
+      customerId = p.id; customerName = p.name;
+    }
+    const planName = b.plan_name !== undefined ? String(b.plan_name).trim() : cur.plan_name;
+    if (!planName) return res.status(400).json({ error: 'Plan name is required.' });
+    const endDate = b.end_date !== undefined ? (b.end_date || null) : cur.end_date;
+    const startDate = b.start_date || cur.start_date;
+    if (endDate && new Date(endDate) < new Date(startDate)) return res.status(400).json({ error: 'End date is before the start date.' });
+    const { rows: [updated] } = await pool.query(
+      `UPDATE subscriptions SET plan_name=$3, amount=$4, billing_cycle=$5, customer_id=$6, customer_name=$7,
+              start_date=$8, next_billing_date=$9, end_date=$10, auto_renew=$11
+        WHERE id=$1 AND company_id=$2 RETURNING *`,
+      [cur.id, cid, planName, amount, cycle, customerId, customerName, startDate,
+       b.next_billing_date !== undefined ? (b.next_billing_date || null) : cur.next_billing_date,
+       endDate, b.auto_renew !== undefined ? !!b.auto_renew : cur.auto_renew]);
+    logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'sales', recordId: cur.id, recordType: 'subscription', action: 'update', oldData: cur, newData: updated, req });
+    res.json(updated);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -2878,9 +3189,13 @@ router.put('/settings', allowRoles('admin', 'super_admin'), async (req, res) => 
          require_approval_above=EXCLUDED.require_approval_above,
          fiscal_year_start=EXCLUDED.fiscal_year_start
        RETURNING *`,
-      [cid, default_currency||'INR', quotation_validity_days||30, order_prefix||'SO',
-       quotation_prefix||'QUO', default_tax_rate||18, default_place_of_supply||'Karnataka',
-       auto_invoice_on_delivery||false, require_approval_above||null, fiscal_year_start||4]
+      // ?? not ||: a 0% tax rate saved as 18. Prefixes cleaned the same way the
+      // number generator reads them (docNumber.cleanPrefix).
+      [cid, default_currency||'INR', quotation_validity_days||30, cleanPrefix(order_prefix, 'SO'),
+       cleanPrefix(quotation_prefix, 'QT'), default_tax_rate ?? 18, default_place_of_supply ?? null,
+       !!auto_invoice_on_delivery,
+       require_approval_above === '' || require_approval_above == null || !(Number(require_approval_above) > 0) ? null : Number(require_approval_above),
+       fiscal_year_start||4]
     );
     res.json(rows[0]);
   } catch (e) { res.status(500).json({ error: e.message }); }

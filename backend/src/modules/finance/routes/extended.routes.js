@@ -28,6 +28,7 @@ const localDateStr = (d = new Date()) =>
 import ticketRepo from '../repositories/ticket.repository.js';
 import financialRatiosService from '../services/financialRatios.service.js';
 import { companyOf } from '../../../shared/scope.js';
+import partyCredit from '../services/partyCredit.service.js';
 import {
   getJournalEntries,
   createJournalEntry,
@@ -1361,17 +1362,17 @@ router.get('/sla-policies', requirePermission('finance', 'view'), async (req, re
   }
 });
 
-// ── Credit limits compat (main table lives in sales module) ──────────────────
+// ── Credit limits — read from the party, the one store (2 Dec 26) ────────────
+// This read the retired credit_limits table, across every company, and
+// answered [] on any error.
 router.get('/credit-limits', requirePermission('finance', 'view'), async (req, res) => {
   try {
-    const { rows } = await pool.query(
-      `SELECT cl.*, p.name AS customer_name
-       FROM credit_limits cl
-       LEFT JOIN parties p ON cl.customer_id = p.id
-       ORDER BY COALESCE(cl.customer_name, p.name)`
-    ).catch(() => ({ rows: [] }));
-    res.json(rows);
-  } catch { res.json([]); }
+    const rows = await partyCredit.creditPositions(companyOf(req));
+    res.json(rows.filter(r => r.credit_limit != null || r.credit_hold).map(r => ({
+      ...r, customer_id: r.party_id, customer_name: r.name,
+      credit_terms_days: r.payment_terms, current_outstanding: r.exposure, hold_reason: r.credit_hold_reason,
+    })));
+  } catch (error) { res.status(500).json({ error: error.message }); }
 });
 
 // ── Journal entries (migrated from financeNewRoutes) ─────────────────────────

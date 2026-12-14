@@ -1,5 +1,7 @@
 /**
  * All Timesheets — the register of booked project hours (audit 2026-11-25).
+ * Since 8 Dec 26 it also holds Marketing campaign hours ("Campaign: …"),
+ * filtered by the same Booked to picker.
  *
  * Read-only for managers / HR: who booked how many hours to which project,
  * in what state. Filters: period (week / month / custom), employee, project,
@@ -17,6 +19,7 @@ import api from '@/services/api/client';
 import { PageHero, PageShell, StatBand, Stat } from '@/components/pulse-ui';
 import { fmtDate, localDay } from '@/utils/dateFormatter';
 import { StatusBadge, fmtHrs, addDays, mondayOf, downloadCsv, HowItWorks } from '../tsShared';
+import { bookedKey, bookedName, bookedGroupName } from '../bookedTo';
 
 const PERIODS = [
   { key: 'this_week', label: 'This week' },
@@ -76,24 +79,25 @@ export default function Timesheets() {
       .sort((a, b) => a[1].localeCompare(b[1]));
     return {
       emps: m('employee_id', r => `${r.employee_name || 'Employee'}${r.office_id ? ` (${r.office_id})` : ''}`),
-      projs: m('project_id', r => r.project_name || `Project ${r.project_id}`),
+      projs: [...new Map(rows.filter(r => r.project_id || r.campaign_id).map(r => [bookedKey(r), bookedGroupName(r)])).entries()]
+        .sort((a, b) => a[1].localeCompare(b[1])),
       depts: [...new Set(rows.map(r => r.department).filter(Boolean))].sort(),
     };
   }, [rows]);
 
   const shown = rows.filter(r =>
-    (!emp || String(r.employee_id) === emp) && (!proj || String(r.project_id) === proj)
+    (!emp || String(r.employee_id) === emp) && (!proj || bookedKey(r) === proj)
     && (!dept || r.department === dept) && (!status || r.status === status));
   const counted = shown.filter(r => r.status !== 'rejected');
 
-  // Summary: one row per person, a column per project.
+  // Summary: one row per person, a column per project or campaign.
   const summary = useMemo(() => {
-    const projects = [...new Map(counted.map(r => [r.project_id, r.project_name || '—'])).entries()];
+    const projects = [...new Map(counted.map(r => [bookedKey(r), bookedGroupName(r)])).entries()];
     const people = new Map();
     for (const r of counted) {
       const p = people.get(r.employee_id) || { id: r.employee_id, name: r.employee_name, office_id: r.office_id, dept: r.department, by: {}, total: 0, approved: 0, billable: 0 };
       const h = Number(r.hours_worked) || 0;
-      p.by[r.project_id] = (p.by[r.project_id] || 0) + h;
+      p.by[bookedKey(r)] = (p.by[bookedKey(r)] || 0) + h;
       p.total += h;
       if (r.status === 'approved') p.approved += h;
       if (r.is_billable) p.billable += h;
@@ -109,8 +113,8 @@ export default function Timesheets() {
         summary.people.map(p => [p.name, p.office_id, p.dept, ...summary.projects.map(([id]) => p.by[id] || 0), p.total, p.approved, p.billable]));
     } else {
       downloadCsv(`timesheet-entries-${range.from}-to-${range.to}.csv`,
-        ['Date', 'Employee', 'Emp ID', 'Department', 'Project', 'Hours', 'Billable', 'Status', 'Approved by', 'Note'],
-        shown.map(r => [r.work_date, r.employee_name, r.office_id, r.department, r.project_name, r.hours_worked,
+        ['Date', 'Employee', 'Emp ID', 'Department', 'Booked to', 'Hours', 'Billable', 'Status', 'Approved by', 'Note'],
+        shown.map(r => [r.work_date, r.employee_name, r.office_id, r.department, bookedName(r), r.hours_worked,
           r.is_billable ? 'Yes' : 'No', r.status, r.approver_name || (r.status === 'approved' ? 'Automatic' : ''), r.rejection_reason || r.description || '']));
     }
   };
@@ -127,8 +131,8 @@ export default function Timesheets() {
         </>} />
     }>
       <HowItWorks>
-        Every project hour booked in the company. Hours are filled in automatically from attendance in
-        each person&apos;s <strong>My Timesheet</strong>, split across their projects by allocation; managers approve
+        Every project and marketing-campaign hour booked in the company. Project hours are filled in automatically from attendance in
+        each person&apos;s <strong>My Timesheet</strong>, split across their projects by allocation; campaign hours are typed there; managers approve
         them in <strong>Approvals</strong>. Weeks sent back are shown but not counted in the totals.
       </HowItWorks>
 
@@ -148,9 +152,9 @@ export default function Timesheets() {
             {options.emps.map(([id, n]) => <option key={id} value={id}>{n}</option>)}
           </select>
         </label>
-        <label>Project
+        <label>Booked to
           <select value={proj} onChange={e => setProj(e.target.value)}>
-            <option value="">All projects</option>
+            <option value="">All projects &amp; campaigns</option>
             {options.projs.map(([id, n]) => <option key={id} value={id}>{n}</option>)}
           </select>
         </label>
@@ -225,7 +229,7 @@ export default function Timesheets() {
             <div className="ts-table-wrap">
               <table className="ts-table">
                 <thead><tr>
-                  <th>Date</th><th>Employee</th><th>Project</th><th className="num">Hours</th>
+                  <th>Date</th><th>Employee</th><th>Booked to</th><th className="num">Hours</th>
                   <th>Billable</th><th>Status</th><th>Approved by</th><th>Note</th>
                 </tr></thead>
                 <tbody>
@@ -233,7 +237,7 @@ export default function Timesheets() {
                     <tr key={r.id}>
                       <td style={{ whiteSpace: 'nowrap' }}>{fmtDate(r.work_date)}</td>
                       <td>{r.employee_name || '—'} <span className="ts-muted">{r.office_id}</span></td>
-                      <td>{r.project_name || '—'}</td>
+                      <td>{bookedName(r)}</td>
                       <td className="num">{fmtHrs(r.hours_worked)}</td>
                       <td>{r.is_billable ? 'Yes' : 'No'}</td>
                       <td><StatusBadge status={r.status} /></td>

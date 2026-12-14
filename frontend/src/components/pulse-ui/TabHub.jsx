@@ -21,7 +21,9 @@ import PageHero, { PageShell } from './PageHero';
  *     subtitle="Balances, movements, reservations and alerts"
  *     tabs={TABS} setPage={setPage} />
  *
- * Each tab: { id, label, icon, page, Component }
+ * Each tab: { id, label, icon, page, Component, aliases? }
+ *   `aliases`   old ?tab= ids that now open this tab (tabs merged into it), so
+ *               bookmarks and links from other pages keep working.
  *   `page`      the page key it renders — the permission unit, see below
  *   `Component` a lazy() component; it is rendered with `embedded` plus the
  *               hub's own props, matching how the hand-rolled hubs call theirs.
@@ -49,6 +51,7 @@ export default function TabHub({
   tone,
   tabs,
   setPage,
+  defaultTab,
   ...rest
 }) {
   const { role, menuAccess, hasPermission, hasAnyRole } = useAuth();
@@ -78,10 +81,12 @@ export default function TabHub({
   const [sp, setSp] = useSearchParams();
   const urlTab = sp.get('tab');
   const ids = visible.map(t => t.id);
-  const [active, setActive] = useState(() => (ids.includes(urlTab) ? urlTab : ids[0]));
+  const resolve = id => (id ? visible.find(t => t.id === id || (t.aliases || []).includes(id))?.id : undefined);
+  const [active, setActive] = useState(() => resolve(urlTab) || resolve(defaultTab) || ids[0]);
 
   useEffect(() => {
-    if (ids.includes(urlTab) && urlTab !== active) setActive(urlTab);
+    const r = resolve(urlTab);
+    if (r && r !== active) setActive(r);
   }, [urlTab]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // The role filter can remove the tab that is currently selected (a dual-role
@@ -127,7 +132,7 @@ export default function TabHub({
           host's tab strip clickable. */}
       <div className="plh-tabpanel">
         <Suspense fallback={<div className="page-loading" style={{ padding: 48, textAlign: 'center' }}>Loading…</div>}>
-          <Body embedded setPage={setPage} {...rest} />
+          <Body embedded setPage={setPage} goTab={go} {...rest} />
         </Suspense>
       </div>
     </PageShell>

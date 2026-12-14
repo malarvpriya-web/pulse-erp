@@ -16,6 +16,7 @@ import { logAudit } from '../../services/AuditService.js';
 import { captureBefore } from '../../middlewares/captureBefore.js';
 import { companyOf } from '../../shared/scope.js';
 import journalRepo from './repositories/journal.repository.js';
+import { stampEntryCostCentre } from './services/costCentres.service.js';
 import { nextCreditNoteNumber } from './services/creditNoteNumber.service.js';
 import { assertBalanced, assertAccountsUsable, assertNotLocked, assertPeriodOpen } from './services/postingGuards.js';
 
@@ -451,6 +452,8 @@ router.post('/:id/issue', requirePermission('finance', 'approve'), safe(async (r
         if (sgst > 0) await insertLine('2011', sgst, 0);
         if (igst > 0) await insertLine('2012', igst, 0);
         await insertLine('1010', 0, totalAmt);
+        // The sales reversal carries the original invoice's department (2 Dec 26).
+        await stampEntryCostCentre(client, je.id);
         // journal_entry_id is INTEGER and cannot hold the UUID; the posted
         // journal is recorded in posted_journal_entry_id (20261028000001).
         await client.query(`UPDATE credit_notes SET posted_journal_entry_id = $1 WHERE id = $2`, [je.id, existing.id]);

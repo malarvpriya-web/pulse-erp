@@ -75,7 +75,7 @@ export function FilterBar({ options, dims, setDims, period, custom, setCustom })
       <label className="fd-fb-sel">Cost centre
         <select value={dims.cost_center_id} onChange={e => set('cost_center_id', e.target.value)}>
           <option value="">All</option>
-          {cc.map(c => <option key={c.id} value={c.id}>{c.name}{c.department ? ` · ${c.department}` : ''}</option>)}
+          {cc.map(c => <option key={c.id} value={c.id}>{c.name}{c.department && c.department.trim().toLowerCase() !== String(c.name || '').trim().toLowerCase() ? ` · ${c.department}` : ''}</option>)}
         </select>
       </label>
       <label className="fd-fb-sel">Project
@@ -134,7 +134,7 @@ export function OpenItemsPanel({ side, items, loading, periodRevenueOrCost, peri
         <div className="fd-card">
           <div className="fd-card-hd">
             <span className="fd-card-title">{isAR ? 'Accounts Receivable' : 'Accounts Payable'} — Ageing</span>
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', minWidth: 0, maxWidth: '100%' }}>
               <select className="fd-select" value={party} onChange={e => { setParty(e.target.value); setBucket(''); }}
                 aria-label={`Filter by ${partyLabel.toLowerCase()}`}>
                 <option value="">All {partyLabel.toLowerCase()}s ({parties.length})</option>

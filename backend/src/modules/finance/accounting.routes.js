@@ -11,6 +11,7 @@ import { getLoanGlMapping, setLoanGlMapping, clearLoanGlMapping, LoanGlMappingEr
 import { getPaymentGlMapping, setPaymentGlMapping, clearPaymentGlMapping, PaymentGlMappingError } from './services/paymentGlMapping.service.js';
 import { bankLedgerOptions, createBankLedger, BankLedgerError } from './services/bankLedgerLink.service.js';
 import { captureBefore } from '../../middlewares/captureBefore.js';
+import { resolveCostCentre, stampEntryCostCentre } from './services/costCentres.service.js';
 import {
   assertBalanced,
   assertAccountsUsable,
@@ -138,6 +139,29 @@ async function resolveLineCostCentres(lines, companyId) {
 }
 
 /**
+ * The department a manual journal belongs to (Finance review, 2 Dec 26).
+ * Revenue / Expense lines with no cost centre of their own take the entry's
+ * department; when there is such a line and no department, the entry is
+ * refused — budgets and department reports need to know whose spend it is.
+ * Special and recurring vouchers fall back to "General" when they post
+ * (costCentres.service.js). Returns { cc } or { error }.
+ */
+async function entryDepartment(body, lines, companyId) {
+  let cc = null;
+  try {
+    cc = await resolveCostCentre(pool, companyId, { cost_center_id: body.cost_center_id, department: body.department });
+  } catch (e) { return { error: e.message }; }
+  if (cc) return { cc };
+  const ids = lines.filter(l => l._cost_center_id == null).map(l => String(l.account_id));
+  if (!ids.length) return { cc: null };
+  const { rows: [r] } = await pool.query(
+    `SELECT COUNT(*)::int AS n FROM chart_of_accounts WHERE id::text = ANY($1::text[]) AND LOWER(account_type) IN ('revenue', 'expense')`, [ids]);
+  return r.n > 0
+    ? { error: 'Choose the department this entry belongs to. Income and expense lines need a department so budgets and department reports can count them.', code: 'DEPARTMENT_REQUIRED' }
+    : { cc: null };
+}
+
+/**
  * Daily Payment Request (2 Dec 26): a hand-made voucher that takes money out of
  * a bank / cash ledger is a payment, so it names the approved GST / other line
  * it pays (payment_request_line_id). Checked when the draft is saved, used when
@@ -165,6 +189,24 @@ async function voucherLineProblem(companyId, lines, lineId) {
   return null;
 }
 
+// Finance Settings → "Require narration on journal lines". It was checked on
+// create only, so a draft saved without narration could be edited (PUT) and
+// posted around it; the edit path now asks the same question (2 Dec 26).
+async function narrationError(companyId, lines) {
+  let on = false;
+  try {
+    const { rows } = await pool.query(
+      `SELECT settings->>'require_narration' AS v FROM company_settings WHERE company_id = $1 AND module = 'finance' LIMIT 1`,
+      [companyId ?? 0]);
+    on = rows[0]?.v === 'true';
+  } catch { return null; /* settings unreadable: don't block the voucher */ }
+  if (!on) return null;
+  const missing = (lines || []).filter(l => !l.narration || !String(l.narration).trim());
+  return missing.length
+    ? { error: 'Narration is required for all journal lines (Finance Settings: Require narration is ON).', code: 'NARRATION_REQUIRED' }
+    : null;
+}
+
 router.post('/journal-entries', requirePermission('finance', 'add'), async (req, res) => {
   try {
     const { entry_date, date, description, entry_type, reference_type, reference_id, lines } = req.body;
@@ -183,24 +225,9 @@ router.post('/journal-entries', requirePermission('finance', 'add'), async (req,
     const lockErr = await checkLockDate(companyId, effectiveDate);
     if (lockErr) return res.status(403).json({ error: lockErr, code: 'PERIOD_LOCKED' });
 
-    // Enforce require_narration setting: all lines must have narration if enabled
-    try {
-      const { rows: settRows } = await pool.query(
-        `SELECT settings FROM company_settings WHERE company_id = $1 AND module = 'finance' LIMIT 1`,
-        [companyId ?? 0]
-      );
-      const requireNarration = settRows[0]?.settings?.require_narration === true
-        || settRows[0]?.settings?.require_narration === 'true';
-      if (requireNarration) {
-        const missing = lines.filter(l => !l.narration || !String(l.narration).trim());
-        if (missing.length > 0) {
-          return res.status(400).json({
-            error: 'Narration is required for all journal lines (Finance Settings: Require Narration is ON).',
-            code: 'NARRATION_REQUIRED',
-          });
-        }
-      }
-    } catch { /* don't block if settings unavailable */ }
+    // Finance Settings → Require narration (also enforced on edit below).
+    const narrErr = await narrationError(companyId, lines);
+    if (narrErr) return res.status(400).json(narrErr);
 
     // Validate all account_ids exist
     for (const line of lines) {
@@ -224,6 +251,10 @@ router.post('/journal-entries', requirePermission('finance', 'add'), async (req,
     const payLineId = req.body.payment_request_line_id || null;
     const lineProblem = await voucherLineProblem(companyId, lines, payLineId);
     if (lineProblem) return res.status(lineProblem.status).json(lineProblem.body);
+    // Department after the payment check, so a payment voucher hears about its
+    // approval line first (2 Dec 26).
+    const dept = await entryDepartment(req.body, lines, companyId);
+    if (dept.error) return res.status(422).json({ error: dept.error, code: dept.code });
 
     const entry_number = await getNextEntryNumber();
     const totalDebit = lines.reduce((s, l) => s + parseFloat(l.debit || 0), 0);
@@ -238,6 +269,10 @@ router.post('/journal-entries', requirePermission('finance', 'add'), async (req,
         [entry_number, effectiveDate, description, effectiveEntryType, reference_type || null, reference_id || null, totalDebit, totalCredit, companyId, (req.user?.userId ?? req.user?.id ?? null), /^\d+$/.test(String(payLineId ?? '')) ? payLineId : null]
       );
       const entry = entryRows[0];
+      if (dept.cc) {
+        await client.query('UPDATE journal_entries SET cost_center_id = $2 WHERE id = $1', [entry.id, dept.cc]);
+        entry.cost_center_id = dept.cc;
+      }
 
       const insertedLines = [];
       for (const line of lines) {
@@ -333,6 +368,8 @@ router.post('/journal-entries/:id/post', requirePermission('finance', 'approve')
         await consumeLineById(client, { companyId: entry.company_id, lineId: entry.payment_request_line_id, amount: outflow,
           reference: entry.entry_number, userId: req.user?.userId ?? req.user?.id ?? null, what: `Voucher ${entry.entry_number}` });
       }
+      // Income / expense lines get the entry's department (else "General").
+      await stampEntryCostCentre(client, entry.id);
       ({ rows: updated } = await client.query(
         `UPDATE journal_entries
             SET status = 'posted', is_posted = true, posted_at = NOW()
@@ -1083,6 +1120,8 @@ router.put('/journal-entries/:id', requirePermission('finance', 'edit'), async (
         error: `This entry is the ${editPair.role} of a reversal pair; editing it would break the pair.` });
     }
     if (!lines || lines.length === 0) return res.status(400).json({ error: 'At least one line is required.' });
+    const narrErrEdit = await narrationError(companyId, lines);
+    if (narrErrEdit) return res.status(400).json(narrErrEdit);
 
     // An edit may not move a draft into (or out of) a locked date.
     for (const d of [entry.entry_date, entry_date].filter(Boolean)) {
@@ -1114,6 +1153,10 @@ router.put('/journal-entries/:id', requirePermission('finance', 'edit'), async (
     const payLineId = req.body.payment_request_line_id !== undefined ? (req.body.payment_request_line_id || null) : entry.payment_request_line_id;
     const lineProblem = await voucherLineProblem(entry.company_id ?? companyId, lines, payLineId);
     if (lineProblem) return res.status(lineProblem.status).json(lineProblem.body);
+    const deptBody = (req.body.cost_center_id !== undefined || req.body.department !== undefined)
+      ? req.body : { cost_center_id: entry.cost_center_id };
+    const deptEdit = await entryDepartment(deptBody, lines, entry.company_id ?? companyId);
+    if (deptEdit.error) return res.status(422).json({ error: deptEdit.error, code: deptEdit.code });
 
     const totalDebit  = lines.reduce((s, l) => s + parseFloat(l.debit  || 0), 0);
     const totalCredit = lines.reduce((s, l) => s + parseFloat(l.credit || 0), 0);
@@ -1131,6 +1174,7 @@ router.put('/journal-entries/:id', requirePermission('finance', 'edit'), async (
          reference_id !== undefined ? (reference_id == null || reference_id === '' ? null : String(reference_id)) : entry.reference_id,
          /^\d+$/.test(String(payLineId ?? '')) ? payLineId : null]
       );
+      await client.query('UPDATE journal_entries SET cost_center_id = $2 WHERE id = $1', [id, deptEdit.cc ?? null]);
       await client.query('DELETE FROM journal_lines WHERE entry_id=$1', [id]);
       const insertedLines = [];
       for (const line of lines) {
@@ -1191,221 +1235,16 @@ router.delete('/journal-entries/:id', requirePermission('finance', 'delete'), as
   }
 });
 
-// ─── POST /auto-entries/from-invoice/:invoiceId ────────────────────────────────
-router.post('/auto-entries/from-invoice/:invoiceId', requirePermission('finance', 'add'), async (req, res) => {
-  try {
-    const { invoiceId } = req.params;
-    const companyId = cid(req);
-    const { rows: invoices } = await pool.query(
-      `SELECT id, invoice_number, invoice_date, subtotal, tax_amount, total_amount
-       FROM invoices
-       WHERE id = $1`,
-      [invoiceId]
-    );
-    if (invoices.length === 0) {
-      return res.status(404).json({ error: 'Invoice not found.' });
-    }
-    const invoice = invoices[0];
-    const base_amount = parseFloat(invoice.subtotal) || 0;
-    const tax_amount = parseFloat(invoice.tax_amount) || 0;
-    const total_amount = parseFloat(invoice.total_amount) || (base_amount + tax_amount);
-
-    const { rows: accounts } = await pool.query(
-      `SELECT id, code, name FROM chart_of_accounts WHERE code IN ('1002','4001','2002')`
-    );
-    const accMap = accounts.reduce((m, a) => { m[a.code] = a; return m; }, {});
-    if (!accMap['1002'] || !accMap['4001'] || !accMap['2002']) {
-      return res.status(400).json({ error: 'Required chart of accounts for invoice auto-entry is not configured (1002, 4001, 2002).' });
-    }
-
-    const lines = [
-      { account_id: accMap['1002'].id, _account_code: '1002', _account_name: accMap['1002'].name, debit: total_amount, credit: 0, narration: `Invoice ${invoice.invoice_number || invoiceId} - Accounts Receivable` },
-      { account_id: accMap['4001'].id, _account_code: '4001', _account_name: accMap['4001'].name, debit: 0, credit: base_amount, narration: `Invoice ${invoice.invoice_number || invoiceId} - Revenue` },
-    ];
-    if (tax_amount > 0) {
-      lines.push({ account_id: accMap['2002'].id, _account_code: '2002', _account_name: accMap['2002'].name, debit: 0, credit: tax_amount, narration: `Invoice ${invoice.invoice_number || invoiceId} - GST Payable` });
-    }
-    if (!validateBalance(lines)) {
-      return res.status(400).json({ error: 'Auto-generated invoice journal is not balanced.' });
-    }
-
-    const entry_number = await getNextEntryNumber();
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      const { rows: entryRows } = await client.query(
-        `INSERT INTO journal_entries (entry_number, entry_date, description, reference_type, reference_id, status, total_debit, total_credit, company_id)
-         VALUES ($1, $2, $3, 'invoice', $4, 'draft', $5, $6, $7) RETURNING *`,
-        [entry_number, invoice.invoice_date || new Date().toISOString().split('T')[0], `Auto-entry: Invoice ${invoice.invoice_number || invoiceId}`, parseInt(invoice.id), total_amount, total_amount, companyId]
-      );
-      const entry = entryRows[0];
-      const insertedLines = [];
-      for (const line of lines) {
-        const { rows: lr } = await client.query(
-          // company_id is carried onto the LINE, not just the entry. A tenant-less
-          // GL line is invisible to every read scoped `company_id = $1` and visible
-          // to all of them under `OR company_id IS NULL`.
-          `INSERT INTO journal_lines (entry_id, account_id, account_code, account_name, debit, credit, narration, company_id)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
-          [entry.id, line.account_id, line._account_code, line._account_name, line.debit, line.credit, line.narration, companyId]
-        );
-        insertedLines.push(lr[0]);
-      }
-      await client.query('COMMIT');
-      res.status(201).json({ ...entry, lines: insertedLines });
-    } catch (err) {
-      await client.query('ROLLBACK');
-      throw err;
-    } finally {
-      client.release();
-    }
-  } catch (err) {
-    console.error('[POST /auto-entries/from-invoice]', err.message);
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// ─── POST /auto-entries/from-payment/:paymentId ────────────────────────────────
-router.post('/auto-entries/from-payment/:paymentId', requirePermission('finance', 'add'), async (req, res) => {
-  try {
-    const { paymentId } = req.params;
-    const companyId = cid(req);
-    const { rows: payments } = await pool.query(
-      `SELECT id, payment_number, payment_date, amount
-       FROM payments
-       WHERE id = $1`,
-      [paymentId]
-    );
-    if (payments.length === 0) {
-      return res.status(404).json({ error: 'Payment not found.' });
-    }
-    const payment = payments[0];
-    const amount = parseFloat(payment.amount) || 0;
-    if (amount <= 0) {
-      return res.status(400).json({ error: 'Payment amount must be greater than zero for auto-entry.' });
-    }
-
-    const { rows: accounts } = await pool.query(
-      `SELECT id, code, name FROM chart_of_accounts WHERE code IN ('1001','1002')`
-    );
-    const accMap = accounts.reduce((m, a) => { m[a.code] = a; return m; }, {});
-    if (!accMap['1001'] || !accMap['1002']) {
-      return res.status(400).json({ error: 'Required chart of accounts for payment auto-entry is not configured (1001, 1002).' });
-    }
-    const lines = [
-      { account_id: accMap['1001'].id, code: '1001', name: accMap['1001'].name, debit: amount, credit: 0, narration: `Payment ${payment.payment_number || paymentId} received` },
-      { account_id: accMap['1002'].id, code: '1002', name: accMap['1002'].name, debit: 0, credit: amount, narration: `Accounts Receivable cleared: Payment ${payment.payment_number || paymentId}` },
-    ];
-    if (!validateBalance(lines)) {
-      return res.status(400).json({ error: 'Auto-generated payment journal is not balanced.' });
-    }
-
-    const entry_number = await getNextEntryNumber();
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      const { rows: entryRows } = await client.query(
-        `INSERT INTO journal_entries (entry_number, entry_date, description, reference_type, reference_id, status, total_debit, total_credit, company_id)
-         VALUES ($1, $2, $3, 'payment', $4, 'draft', $5, $6, $7) RETURNING *`,
-        [entry_number, payment.payment_date || new Date().toISOString().split('T')[0], `Auto-entry: Payment ${payment.payment_number || paymentId}`, parseInt(payment.id), amount, amount, companyId]
-      );
-      const entry = entryRows[0];
-      const insertedLines = [];
-      for (const line of lines) {
-        const { rows: lr } = await client.query(
-          // company_id is carried onto the LINE, not just the entry. A tenant-less
-          // GL line is invisible to every read scoped `company_id = $1` and visible
-          // to all of them under `OR company_id IS NULL`.
-          `INSERT INTO journal_lines (entry_id, account_id, account_code, account_name, debit, credit, narration, company_id)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
-          [entry.id, line.account_id, line.code, line.name, line.debit, line.credit, line.narration, companyId]
-        );
-        insertedLines.push(lr[0]);
-      }
-      await client.query('COMMIT');
-      res.status(201).json({ ...entry, lines: insertedLines });
-    } catch (err) {
-      await client.query('ROLLBACK');
-      throw err;
-    } finally {
-      client.release();
-    }
-  } catch (err) {
-    console.error('[POST /auto-entries/from-payment]', err.message);
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// ─── POST /auto-entries/from-bill/:billId ─────────────────────────────────────
-router.post('/auto-entries/from-bill/:billId', requirePermission('finance', 'add'), async (req, res) => {
-  try {
-    const { billId } = req.params;
-    const companyId = cid(req);
-    const { rows: bills } = await pool.query(
-      `SELECT id, bill_number, bill_date, subtotal, tax_amount, total_amount
-       FROM bills
-       WHERE id = $1`,
-      [billId]
-    );
-    if (bills.length === 0) {
-      return res.status(404).json({ error: 'Bill not found.' });
-    }
-    const bill = bills[0];
-    const base_amount = parseFloat(bill.subtotal) || 0;
-    const tax_amount = parseFloat(bill.tax_amount) || 0;
-    const total_amount = parseFloat(bill.total_amount) || (base_amount + tax_amount);
-
-    const { rows: accounts } = await pool.query(
-      `SELECT id, code, name FROM chart_of_accounts WHERE code IN ('5001','1040','2001')`
-    );
-    const accMap = accounts.reduce((m, a) => { m[a.code] = a; return m; }, {});
-    if (!accMap['5001'] || !accMap['2001']) {
-      return res.status(400).json({ error: 'Required chart of accounts for bill auto-entry is not configured (5001, 2001).' });
-    }
-    const lines = [
-      { account_id: accMap['5001'].id, code: '5001', name: accMap['5001'].name, debit: base_amount, credit: 0, narration: `Bill ${bill.bill_number || billId} - Expense/Purchase` },
-      ...(accMap['1040'] && tax_amount > 0 ? [{ account_id: accMap['1040'].id, code: '1040', name: accMap['1040'].name, debit: tax_amount, credit: 0, narration: `Bill ${bill.bill_number || billId} - GST Input Tax Credit` }] : []),
-      { account_id: accMap['2001'].id, code: '2001', name: accMap['2001'].name, debit: 0, credit: total_amount, narration: `Bill ${bill.bill_number || billId} - Accounts Payable` },
-    ];
-    if (!validateBalance(lines)) {
-      return res.status(400).json({ error: 'Auto-generated bill journal is not balanced.' });
-    }
-
-    const entry_number = await getNextEntryNumber();
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      const { rows: entryRows } = await client.query(
-        `INSERT INTO journal_entries (entry_number, entry_date, description, reference_type, reference_id, status, total_debit, total_credit, company_id)
-         VALUES ($1, $2, $3, 'bill', $4, 'draft', $5, $6, $7) RETURNING *`,
-        [entry_number, bill.bill_date || new Date().toISOString().split('T')[0], `Auto-entry: Bill ${bill.bill_number || billId}`, parseInt(bill.id), total_amount, total_amount, companyId]
-      );
-      const entry = entryRows[0];
-      const insertedLines = [];
-      for (const line of lines) {
-        const { rows: lr } = await client.query(
-          // company_id is carried onto the LINE, not just the entry. A tenant-less
-          // GL line is invisible to every read scoped `company_id = $1` and visible
-          // to all of them under `OR company_id IS NULL`.
-          `INSERT INTO journal_lines (entry_id, account_id, account_code, account_name, debit, credit, narration, company_id)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
-          [entry.id, line.account_id, line.code, line.name, line.debit, line.credit, line.narration, companyId]
-        );
-        insertedLines.push(lr[0]);
-      }
-      await client.query('COMMIT');
-      res.status(201).json({ ...entry, lines: insertedLines });
-    } catch (err) {
-      await client.query('ROLLBACK');
-      throw err;
-    } finally {
-      client.release();
-    }
-  } catch (err) {
-    console.error('[POST /auto-entries/from-bill]', err.message);
-    res.status(500).json({ error: err.message });
-  }
-});
+// ─── /auto-entries/* — RETIRED 2 Dec 26 (Finance review) ─────────────────────
+// Three hand-rolled posting paths with no caller in the app. They hard-coded
+// their own accounts (invoice → 1002 as receivable and 2002 as GST, bill → 5001
+// and 1040), so a call posted to different accounts than the real flows:
+// invoices post in invoice.service.js, receipts in receipt.service.js and bills
+// on approval. Answer 410 so a stale caller finds out instead of double-posting.
+const AUTO_ENTRY_RETIRED = { error: 'Retired: invoices, receipts and bills post to the ledger automatically when they are issued, recorded or approved.' };
+router.post('/auto-entries/from-invoice/:invoiceId', (_req, res) => res.status(410).json(AUTO_ENTRY_RETIRED));
+router.post('/auto-entries/from-payment/:paymentId', (_req, res) => res.status(410).json(AUTO_ENTRY_RETIRED));
+router.post('/auto-entries/from-bill/:billId', (_req, res) => res.status(410).json(AUTO_ENTRY_RETIRED));
 
 // ─── POST /year-end-close ─────────────────────────────────────────────────────
 // Closes the financial year: transfers net P&L to Retained Earnings (3002) and locks all FY periods.
@@ -1786,7 +1625,7 @@ router.get('/payment-gl-mapping', requirePermission('finance', 'view'), async (r
     res.json(await getPaymentGlMapping(cid(req)));
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
-router.put('/payment-gl-mapping', requirePermission('finance', 'approve'), async (req, res) => {
+router.put('/payment-gl-mapping', requirePermission('finance_settings', 'edit'), async (req, res) => {
   try {
     const { before, mapping } = await setPaymentGlMapping(cid(req), req.body, req.user?.userId ?? req.user?.id ?? null);
     req._auditBefore = before;
@@ -1798,7 +1637,7 @@ router.put('/payment-gl-mapping', requirePermission('finance', 'approve'), async
     res.status(500).json({ error: err.message });
   }
 });
-router.delete('/payment-gl-mapping', requirePermission('finance', 'approve'), async (req, res) => {
+router.delete('/payment-gl-mapping', requirePermission('finance_settings', 'edit'), async (req, res) => {
   try {
     if (cid(req) == null) return res.status(403).json({ code: 'COMPANY_REQUIRED', error: 'No company context for this login' });
     req._auditBefore = await clearPaymentGlMapping(cid(req));
@@ -1840,7 +1679,7 @@ router.get('/loan-gl-mapping', requirePermission('finance', 'view'), async (req,
   catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-router.put('/loan-gl-mapping', requirePermission('finance', 'approve'), async (req, res) => {
+router.put('/loan-gl-mapping', requirePermission('finance_settings', 'edit'), async (req, res) => {
   try {
     const { before, mapping } = await setLoanGlMapping(cid(req), req.body, req.user?.userId ?? req.user?.id ?? null);
     req._auditBefore = before;
@@ -1851,7 +1690,7 @@ router.put('/loan-gl-mapping', requirePermission('finance', 'approve'), async (r
   }
 });
 
-router.delete('/loan-gl-mapping', requirePermission('finance', 'approve'), async (req, res) => {
+router.delete('/loan-gl-mapping', requirePermission('finance_settings', 'edit'), async (req, res) => {
   try {
     req._auditBefore = await clearLoanGlMapping(cid(req));
     res.json(await getLoanGlMapping(cid(req)));

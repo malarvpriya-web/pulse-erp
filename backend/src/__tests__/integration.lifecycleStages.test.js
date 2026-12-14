@@ -73,7 +73,6 @@ async function sweep() {
   await q(`DELETE FROM punch_points WHERE company_id = ANY($1)`);
   await q(`DELETE FROM test_runs WHERE company_id = ANY($1)`);
   await q(`DELETE FROM ncr_reports WHERE company_id = ANY($1)`);
-  await q(`DELETE FROM sat_trackers WHERE company_id = ANY($1)`);
   await q(`DELETE FROM commissioning_workflows WHERE company_id = ANY($1)`);
   await q(`DELETE FROM installation_requests WHERE company_id = ANY($1)`);
   await q(`DELETE FROM shipments WHERE company_id = ANY($1)`);
@@ -150,8 +149,10 @@ const evidence = {
     `INSERT INTO commissioning_workflows (workflow_number, company_id, project_id, status, certificate_issued)
      VALUES ($1,$2,$3,$4,$5) RETURNING id`, [nextCode(), company, project, status, certificate]),
   sat: (company, project, { status = 'passed', signed = true } = {}) => one(
-    `INSERT INTO sat_trackers (sat_number, company_id, project_id, status, client_signed_off) VALUES ($1,$2,$3,$4,$5) RETURNING id`,
-    [nextCode(), company, project, status, signed]),
+    // sat_trackers is a view over test_runs (SAT stage) since 12 Dec 26.
+    `INSERT INTO test_runs (run_number, company_id, project_id, test_stage, test_type, overall_result, customer_accepted)
+     VALUES ($1,$2,$3,'SAT','Acceptance',$4,$5) RETURNING id`,
+    [nextCode(), company, project, { passed: 'pass', failed: 'fail' }[status] || 'in_progress', signed]),
 };
 
 beforeAll(async () => {
@@ -449,14 +450,27 @@ describe('company isolation and permissions', () => {
 
 // ── Orphans and failing closed ──────────────────────────────────────────────
 describe('historical orphans and fail-closed gates', () => {
-  it('a lifecycle whose project no longer exists is still readable and can be put on hold; it gains no evidence', async () => {
+  // Since 20261202000008 lifecycle_instances.project_id is a real FK
+  // (ON DELETE SET NULL): a lifecycle can no longer point at a project that
+  // does not exist. Deleting its project detaches it instead — and it must
+  // still be readable, holdable, and gain no evidence from the lost project.
+  it('a lifecycle cannot reference a missing project', async () => {
+    await expect(pool.query(
+      `INSERT INTO lifecycle_instances (lifecycle_number, company_id, project_id, current_stage, status)
+       VALUES ($1,$2,2147480002,'sat','active')`, [nextCode(), co.A])).rejects.toThrow(/fk_lifecycle_project/);
+  });
+
+  it('a lifecycle whose project is deleted is detached, still readable and can be put on hold; it gains no evidence', async () => {
+    const project = await one(`INSERT INTO projects (project_code, project_name, company_id, status, start_date)
+                               VALUES ($1,'to delete',$2,'active',CURRENT_DATE) RETURNING id`, [nextCode(), co.A]);
     const lc = await one(`INSERT INTO lifecycle_instances (lifecycle_number, company_id, project_id, current_stage, status)
-                          VALUES ($1,$2,2147480002,'sat','active') RETURNING id`, [nextCode(), co.A]);
+                          VALUES ($1,$2,$3,'sat','active') RETURNING id`, [nextCode(), co.A, project]);
+    await pool.query(`DELETE FROM projects WHERE id = $1`, [project]);
+    expect((await lifecycle(lc)).project_id).toBeNull();
     const res = await call('get', `/api/lifecycle/instances/${lc}`, 'hrA');
     expect(res.status).toBe(200);
     expect(res.body.gates.sat_completed).toBe(false);
     expect((await act(lc, 'hold', 'engA')).status).toBe(200);
-    expect((await lifecycle(lc)).project_id).toBe(2147480002);
   });
 
   it('a gate whose query fails is false and reported, never passed', async () => {

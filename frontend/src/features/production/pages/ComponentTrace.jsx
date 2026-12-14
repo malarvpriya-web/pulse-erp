@@ -15,6 +15,7 @@
 // 15th" is a different fact from "this was never assembled".
 
 import { useState, useCallback, useEffect } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   Search, Package, Truck, FileText, MapPin, ArrowLeftRight, Send,
   Wrench, CheckCircle2, Layers, ScrollText, Building2, AlertTriangle,
@@ -106,6 +107,13 @@ export default function ComponentTrace({ initialType, initialId }) {
   }, [toast]);
 
   useEffect(() => { if (initialType && initialId) load(initialType, initialId); }, [initialType, initialId, load]);
+  // Cross-link from Batch Genealogy (where-used → "Open component page").
+  const [params] = useSearchParams();
+  const linkType = params.get('ctype');
+  const linkId = params.get('cid');
+  useEffect(() => {
+    if (!initialType && linkType && linkId && ['batch', 'serial', 'item'].includes(linkType)) load(linkType, linkId);
+  }, [linkType, linkId, initialType, load]);
 
   const search = useCallback(async () => {
     if (!q.trim()) return;

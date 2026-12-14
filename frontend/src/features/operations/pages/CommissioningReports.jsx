@@ -34,7 +34,7 @@ const EMPTY_FORM = {
   remarks: '',
 };
 
-export default function CommissioningReports() {
+export default function CommissioningReports({ embedded = false } = {}) {
   const [reports, setReports]     = useState([]);
   const [loading, setLoading]     = useState(false);
   const [showForm, setShowForm]   = useState(false);
@@ -138,7 +138,7 @@ export default function CommissioningReports() {
   };
 
   return (
-    <PageShell dock={
+    <PageShell embedded={embedded} dock={
       <PageHero
         icon={BarChart3}
         eyebrow="Operations"

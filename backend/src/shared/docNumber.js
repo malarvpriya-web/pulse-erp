@@ -99,8 +99,11 @@ export function nextWarrantyClaimNumber(client) {
 
 /** PO-00001  (production orders) */
 export async function nextProdOrderNumber(client) {
+  // WO- (work order), not PO-: PO- is the purchase-order prefix, and a
+  // production batch "PO-02193" read as a purchase order everywhere it showed up.
+  // Changed 12 Dec 26 for new orders; existing PO-xxxxx numbers are kept.
   const n = await nextval('seq_po_prod', client);
-  return `PO-${String(n).padStart(5, '0')}`;
+  return `WO-${String(n).padStart(5, '0')}`;
 }
 
 /** IMR-00001  (module production batch requests) */
@@ -124,15 +127,43 @@ export async function nextTestRunNumber(client) {
 // ── Sales / CRM ──────────────────────────────────────────────────────────────
 
 /** SO-0001 */
-export async function nextSalesOrderNumber(client) {
+// `prefix`: Sales Settings → order number prefix (7 Dec 26). The running number
+// stays one global sequence, so two companies' prefixes can never collide.
+export async function nextSalesOrderNumber(client, prefix = 'SO') {
   const n = await nextval('seq_so', client);
-  return `SO-${String(n).padStart(4, '0')}`;
+  return `${cleanPrefix(prefix, 'SO')}-${String(n).padStart(4, '0')}`;
 }
 
 /** QT-0001 */
-export async function nextQuotationNumber(client) {
+export async function nextQuotationNumber(client, prefix = 'QT') {
   const n = await nextval('seq_qt', client);
-  return `QT-${String(n).padStart(4, '0')}`;
+  return `${cleanPrefix(prefix, 'QT')}-${String(n).padStart(4, '0')}`;
+}
+
+/**
+ * The number the NEXT document will get, without taking it (9 Dec 26). The
+ * "New order" / "New quotation" forms showed a preview by calling nextval(),
+ * so every form opened and closed burned a number (SO-0187 → SO-1235).
+ * The real number is always taken at save; this is a preview only.
+ */
+async function peekval(sequenceName, client) {
+  const db = client || pool;
+  const { rows: [r] } = await db.query(`SELECT last_value::INT AS v, is_called FROM ${sequenceName}`);
+  return r.is_called ? r.v + 1 : r.v;
+}
+export async function peekSalesOrderNumber(client, prefix = 'SO') {
+  const n = await peekval('seq_so', client);
+  return `${cleanPrefix(prefix, 'SO')}-${String(n).padStart(4, '0')}`;
+}
+export async function peekQuotationNumber(client, prefix = 'QT') {
+  const n = await peekval('seq_qt', client);
+  return `${cleanPrefix(prefix, 'QT')}-${String(n).padStart(4, '0')}`;
+}
+
+/** A prefix as typed in settings → A-Z / 0-9 / '/', at most 12; blank → the default. */
+export function cleanPrefix(prefix, fallback) {
+  const p = String(prefix ?? '').toUpperCase().replace(/[^A-Z0-9/]/g, '').slice(0, 12);
+  return p || fallback;
 }
 
 /** PRJ-0001 */
@@ -228,16 +259,36 @@ export async function nextPartyCode(type, client) {
   return `${prefix}${String(n).padStart(3, '0')}`;
 }
 
-/** CUST001  (parties.repository.js Customer prefix) */
-export async function nextCustPartyCode(client) {
-  const n = await nextval('seq_party_cust', client);
-  return `CUST${String(n).padStart(3, '0')}`;
+/**
+ * Party codes — CUST-001 / SUPP-001. The ONE generator for both series
+ * (02 Dec 26): Finance's Add Party, CRM's customerIdentity and Procurement's
+ * vendorIdentity all call these. Before, three generators wrote three formats
+ * — this one "CUST013" off seq_party_cust (12, behind the data), the CRM one
+ * "CUST-0nn" off MAX(all parties), the vendor one "SUPP-0nn" off MAX(suppliers)
+ * — so the next Finance customer would have been CUST013 beside an existing
+ * CUST-013. The sequence is carried up to the highest code already in the table
+ * on every call, so a code another path wrote can never be issued twice.
+ */
+async function nextPartySeriesCode(sequence, prefix, client) {
+  const db = client || pool;
+  const { rows } = await db.query(
+    `SELECT GREATEST(nextval($1::regclass),
+              COALESCE((SELECT MAX(substring(party_code FROM $2)::int) FROM parties), 0) + 1)::int AS n`,
+    [sequence, '^' + prefix + '-?([0-9]+)$']
+  );
+  const n = rows[0].n;
+  await db.query(`SELECT setval($1::regclass, $2)`, [sequence, n]);
+  return `${prefix}-${String(n).padStart(3, '0')}`;
 }
 
-/** SUPP001  (parties.repository.js Supplier prefix) */
+/** CUST-001 — customers and 'Both' parties */
+export async function nextCustPartyCode(client) {
+  return nextPartySeriesCode('seq_party_cust', 'CUST', client);
+}
+
+/** SUPP-001 — suppliers */
 export async function nextSuppPartyCode(client) {
-  const n = await nextval('seq_party_supp', client);
-  return `SUPP${String(n).padStart(3, '0')}`;
+  return nextPartySeriesCode('seq_party_supp', 'SUPP', client);
 }
 
 // ── Procurement / Inventory ──────────────────────────────────────────────────

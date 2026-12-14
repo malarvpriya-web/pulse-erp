@@ -5,7 +5,7 @@ import {
 } from 'recharts';
 import {
   Users, TrendingUp, CheckCircle, Target, RefreshCw, ArrowUpRight,
-  Plus, ChevronRight, Inbox, LayoutDashboard,
+  Plus, ChevronRight, Inbox, LayoutDashboard, AlertTriangle, Percent, IndianRupee, Download,
 } from 'lucide-react';
 import api from '@/services/api/client';
 import { ChartExpandButton } from '@/components/dashboard/DashCard';
@@ -123,6 +123,7 @@ export default function SalesDashboard({ setPage }) {
   // null => let the server pick the FY (current FY, or the latest one with data)
   const [fy,    setFy]    = useState(null);
   const [owner, setOwner] = useState('');
+  const [source, setSource] = useState('');
 
   // per-widget measure
   const [mFunnel,  setMFunnel]  = useState('count');
@@ -132,6 +133,7 @@ export default function SalesDashboard({ setPage }) {
   const [mRange,   setMRange]   = useState('count');
   const [mZone,    setMZone]    = useState('count');
 
+  const [followUps, setFollowUps] = useState(null);
   const isMounted = useRef(true);
   useEffect(() => {
     isMounted.current = true;
@@ -141,11 +143,13 @@ export default function SalesDashboard({ setPage }) {
   // Stats + top opportunities are not FY-scoped, so they load once.
   const loadBase = useCallback(async () => {
     setLoading(true);
-    const [statsRes, oppsRes] = await Promise.allSettled([
+    const [statsRes, oppsRes, dueRes] = await Promise.allSettled([
       api.get('/crm/stats'),
       api.get('/crm/opportunities'),
+      api.get('/crm/activities', { params: { due: 'due', limit: 1 } }),
     ]);
     if (!isMounted.current) return;
+    setFollowUps(dueRes.status === 'fulfilled' ? Number(dueRes.value.data?.total || 0) : null);
 
     setStats(statsRes.status === 'fulfilled' ? statsRes.value.data : null);
 
@@ -153,7 +157,8 @@ export default function SalesDashboard({ setPage }) {
       ? (oppsRes.value.data.opportunities || oppsRes.value.data || [])
       : [];
     if (Array.isArray(rawOpps) && rawOpps.length > 0) {
-      const active = rawOpps.filter(o => (o.stage || '').toLowerCase() !== 'lost');
+      // Open deals only — won ones are closed too (8 Dec 26).
+      const active = rawOpps.filter(o => !['lost', 'won'].includes((o.stage || '').toLowerCase()));
       setTopOpps([...active]
         .sort((a, b) => parseFloat(b.expected_value) - parseFloat(a.expected_value))
         .slice(0, 5));
@@ -169,6 +174,7 @@ export default function SalesDashboard({ setPage }) {
     const params = {};
     if (fy    != null) params.fy = fy;
     if (owner !== '')  params.assigned_to = owner;
+    if (source !== '') params.source = source;
     try {
       const res = await api.get('/crm/analytics/lead-dashboard', { params });
       if (isMounted.current) setAn(res.data || null);
@@ -179,7 +185,7 @@ export default function SalesDashboard({ setPage }) {
     } finally {
       if (isMounted.current) setAnLoading(false);
     }
-  }, [fy, owner]);
+  }, [fy, owner, source]);
 
   useEffect(() => { loadBase(); }, [loadBase]);
   useEffect(() => { loadAnalytics(); }, [loadAnalytics]);
@@ -206,6 +212,15 @@ export default function SalesDashboard({ setPage }) {
   const byRange  = an?.by_range || [];
   const byZone   = an?.by_zone  || [];
   const owners   = an?.owners   || [];
+  const sources  = an?.sources  || [];
+  const bySource = an?.by_source || [];
+  const lossReasons = an?.loss_reasons || [];
+  const k        = an?.kpis || {};
+  const winRate  = (Number(k.won) || 0) + (Number(k.lost) || 0) > 0
+    ? Math.round((Number(k.won) / (Number(k.won) + Number(k.lost))) * 1000) / 10 : null;
+  const convRate = Number(k.decided) > 0 ? Math.round((Number(k.converted) / Number(k.decided)) * 1000) / 10 : null;
+  // CSV exports moved here with CRM Reports (7 Dec 26).
+  const exportCSV = path => window.open(`/api/${path}`, '_blank');
 
   const hasFunnel  = funnel.some(f  => f[mFunnel] > 0);
   const hasMonthly = monthly.some(m => m[mMonth]  > 0);
@@ -364,6 +379,9 @@ export default function SalesDashboard({ setPage }) {
           <button className="plh-cta plh-cta--ghost" onClick={() => setPage && setPage('Leads')}>
             <Plus size={14} /> New Lead
           </button>
+          <button className="plh-cta plh-cta--ghost" onClick={() => exportCSV('crm/leads/export')} title="Download enquiries as CSV"><Download size={13} /> Leads</button>
+          <button className="plh-cta plh-cta--ghost" onClick={() => exportCSV('crm/opportunities/export')} title="Download opportunities as CSV"><Download size={13} /> Opps</button>
+          <button className="plh-cta plh-cta--ghost" onClick={() => exportCSV('sales/quotations/export')} title="Download quotations as CSV"><Download size={13} /> Quotes</button>
           <button className="plh-cta" onClick={refresh} aria-label="Refresh"><RefreshCw size={14} /></button>
         </>}
       />
@@ -400,7 +418,17 @@ export default function SalesDashboard({ setPage }) {
             onChange={e => setOwner(e.target.value)}
           >
             <option value="">All salespeople</option>
-            {owners.map(o => <option key={o.id} value={o.id}>{o.name}</option>)}
+            {owners.map(o => (
+              <option key={o.id} value={o.id}>{o.name}{o.status && !/^(active|probation)$/i.test(o.status) ? ` (${o.status})` : ''}</option>
+            ))}
+          </select>
+        </div>
+
+        <div className="csd-filter">
+          <label className="csd-filter-lbl" htmlFor="csd-source">Source</label>
+          <select id="csd-source" className="csd-select" value={source} onChange={e => setSource(e.target.value)}>
+            <option value="">All sources</option>
+            {sources.map(x => <option key={x} value={x}>{x}</option>)}
           </select>
         </div>
 
@@ -412,13 +440,14 @@ export default function SalesDashboard({ setPage }) {
 
       {/* KPIs */}
       <div className="csd-kpis">
-        <KPI icon={Users}       label="Total Leads"     value={s.total_leads ?? 0}    color="#6366f1" sub={`${s.leads_this_month ?? 0} this month`} />
-        <KPI icon={TrendingUp}  label="Pipeline Value"  value={fmt(s.pipeline_value)} color="#3b82f6"
-          sub={s.pipeline_change != null
-            ? `${s.pipeline_change >= 0 ? '+' : ''}${s.pipeline_change}% vs last month`
-            : 'No prior month data'} />
-        <KPI icon={CheckCircle} label="Won Deals"       value={s.won_deals ?? 0}      color="#10b981" sub="Closed won" />
-        <KPI icon={Target}      label="Conversion Rate" value={s.conversion_rate != null ? `${s.conversion_rate}%` : 'N/A'} color="#7c5cf0" sub="Leads converted" />
+        {/* Every card follows the filters above (FY · salesperson · source). */}
+        <KPI icon={Users}       label="Enquiries"       value={k.total_leads ?? 0}      color="#6366f1" sub={fySub || 'This FY'} />
+        <KPI icon={TrendingUp}  label="Open Pipeline"   value={fmt(k.pipeline_value)}   color="#3b82f6" sub="All open deals, as of today" />
+        <KPI icon={CheckCircle} label="Won Deals"       value={k.won ?? 0}              color="#10b981" sub={`${k.lost ?? 0} lost`} />
+        <KPI icon={Target}      label="Conversion Rate" value={convRate != null ? `${convRate}%` : 'N/A'} color="#7c5cf0" sub="Converted ÷ decided enquiries" />
+        <KPI icon={Percent}     label="Win Rate"        value={winRate != null ? `${winRate}%` : 'N/A'}   color="#0d9488" sub="Won ÷ (won + lost)" />
+        <KPI icon={AlertTriangle} label="Overdue Deals" value={k.overdue ?? 0}          color="#dc2626" sub="Open, close date passed (today)" alert={Number(k.overdue) > 0} />
+        <KPI icon={IndianRupee} label="Avg Won Deal"    value={fmt(k.avg_won)}          color="#6b7280" sub="Closed won this FY" />
       </div>
 
       <div className="csd-grid">
@@ -522,12 +551,12 @@ export default function SalesDashboard({ setPage }) {
 
         {/* won vs lost — count | value */}
         <Card
-          title="Leads Won vs Lost"
+          title="Deals Won vs Lost"
           span={7}
           action={<>
             <Seg value={mWonLost} onChange={setMWonLost} />
             {hasWonLost && (
-              <ChartExpandButton title="Leads Won vs Lost" subtitle={`Monthly outcome · ${fySub}`}>
+              <ChartExpandButton title="Deals Won vs Lost" subtitle={`Monthly outcome · ${fySub}`}>
                 {wonLostChart(420)}
               </ChartExpandButton>
             )}
@@ -571,15 +600,53 @@ export default function SalesDashboard({ setPage }) {
             ?? userChart(Math.max(160, byUser.length * 30 + 40))}
         </Card>
 
+        {/* moved from CRM Reports (7 Dec 26) */}
+        <Card title="Leads by Source" span={7}>
+          {placeholder(bySource.length > 0, 220, 'No enquiries for these filters') ?? (
+            <ResponsiveContainer width="100%" height={220}>
+              <BarChart data={bySource} layout="vertical" margin={{ top: 4, right: 40, left: 4, bottom: 4 }}>
+                <CartesianGrid {...GRID} horizontal={false} />
+                <XAxis type="number" tick={TICK} allowDecimals={false} />
+                <YAxis type="category" dataKey="source" tick={{ ...TICK, fontSize: 11.5 }} width={110} />
+                <Tooltip cursor={{ fill: 'rgba(107,63,219,0.05)' }} formatter={v => [v, 'Enquiries']} />
+                <Bar dataKey="count" fill={BRAND} radius={[0, 4, 4, 0]} maxBarSize={20} />
+              </BarChart>
+            </ResponsiveContainer>
+          )}
+        </Card>
+
+        <Card title="Top Loss Reasons" span={5}>
+          {placeholder(lossReasons.length > 0, 220, 'No deal lost for these filters') ?? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, padding: '4px 2px' }}>
+              {lossReasons.map(r => {
+                const pct = Number(k.lost) > 0 ? Math.round((r.count / Number(k.lost)) * 100) : 0;
+                return (
+                  <div key={r.reason}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5, marginBottom: 3 }}>
+                      <span style={{ fontWeight: 600, color: '#374151' }}>{r.reason}</span>
+                      <span style={{ color: LOST_COLOR, fontWeight: 600 }}>{r.count} · {fmt(r.value)}</span>
+                    </div>
+                    <div style={{ height: 6, borderRadius: 3, background: '#f0f0f4', overflow: 'hidden' }}>
+                      <div style={{ height: '100%', width: `${pct}%`, background: LOST_COLOR }} />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </Card>
+
         {/* quick nav cards */}
         <div className="csd-fc12 csd-nav-cards">
           {[
-            { label: 'Leads',    sub: `${s.total_leads ?? 0} total`,        page: 'Leads',               color: '#6366f1', Icon: Users },
-            { label: 'Pipeline', sub: fmt(s.pipeline_value),                page: 'OpportunitiesKanban', color: '#3b82f6', Icon: TrendingUp },
-            { label: 'Accounts', sub: `${s.total_accounts ?? 0} companies`, page: 'Accounts',            color: '#10b981', Icon: CheckCircle },
-            { label: 'Contacts', sub: `${s.total_contacts ?? 0} contacts`,  page: 'Contacts',            color: '#7c5cf0', Icon: Target },
-          ].map(({ label, sub, page, color, Icon: NavIcon }) => (
-            <div key={label} className="csd-nav-card" onClick={() => setPage && setPage(page)} style={{ '--c': color }}>
+            { label: 'Enquiries', sub: `${s.total_leads ?? 0} total`,        page: 'Leads',          color: '#6366f1', Icon: Users },
+            { label: 'Pipeline',  sub: fmt(s.pipeline_value),                page: 'Opportunities',  color: '#3b82f6', Icon: TrendingUp },
+            { label: 'Customers', sub: `${s.total_accounts ?? 0} customers`, page: 'CRMCustomers', params: { tab: 'accounts' }, color: '#10b981', Icon: CheckCircle },
+            { label: 'Contacts',  sub: `${s.total_contacts ?? 0} contacts`,  page: 'CRMCustomers', params: { tab: 'contacts' }, color: '#7c5cf0', Icon: Target },
+            // Follow-ups due today or overdue (8 Dec 26) — from the activity log.
+            { label: 'Follow-ups due', sub: followUps == null ? '…' : `${followUps} due or overdue`, page: 'CRMActivities', params: { due: 'due' }, color: followUps ? '#dc2626' : '#6b7280', Icon: AlertTriangle },
+          ].map(({ label, sub, page, params, color, Icon: NavIcon }) => (
+            <div key={label} className="csd-nav-card" onClick={() => setPage && setPage(page, params)} style={{ '--c': color }}>
               <div className="csd-nav-icon"><NavIcon size={20} /></div>
               <span className="csd-nav-label">{label}</span>
               <span className="csd-nav-sub">{sub}</span>

@@ -293,7 +293,12 @@ describe('GET /api/inventory/stock/low-stock', () => {
 
 describe('POST /api/inventory/stock-adjustments', () => {
   it('201 creates stock adjustment record', async () => {
-    passthrough();
+    passthroughWithCompany();
+    // The store is required now and must belong to the caller's company, and
+    // every item must too (10 Dec 26 store-access pass).
+    sharedPool.query
+      .mockResolvedValueOnce({ rows: [{ id: 1, company_id: 1, name: 'Main', department_id: null }] }) // store
+      .mockResolvedValueOnce({ rows: [{ id: 1 }] });                                                  // items owned
     const adj = {
       id: 10, adjustment_number: 'ADJ-2026-001',
       adjustment_type: 'increase', reason: 'Flood damage', adjustment_date: '2026-05-01',

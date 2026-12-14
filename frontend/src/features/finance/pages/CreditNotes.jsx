@@ -110,14 +110,21 @@ export default function CreditNotes({ setPage }) {
 
   useEffect(() => { load(); }, [load]);
 
+  // Customer / number search (2 Dec 26 — the tab only had status and year).
+  const [q, setQ] = useState('');
   const visibleNotes = useMemo(() => {
     const f = availableFYs.find(x => x.fy === fyFilter);
-    if (!f) return notes;
+    const needle = q.trim().toLowerCase();
     return notes.filter(cn => {
-      const d = (cn.credit_note_date || '').slice(0, 10);
-      return d && d >= f.startStr && d <= f.endStr;
+      if (f) {
+        const d = (cn.credit_note_date || '').slice(0, 10);
+        if (!(d && d >= f.startStr && d <= f.endStr)) return false;
+      }
+      if (!needle) return true;
+      return [cn.party_name, cn.customer_name, cn.credit_note_number, cn.cn_number, cn.invoice_number, cn.party_gstin]
+        .some(v => String(v || '').toLowerCase().includes(needle));
     });
-  }, [notes, availableFYs, fyFilter]);
+  }, [notes, availableFYs, fyFilter, q]);
 
   const submit = async () => {
     if (!form.party_name || !form.taxable_value) {
@@ -250,6 +257,8 @@ export default function CreditNotes({ setPage }) {
             {s ? s.charAt(0).toUpperCase() + s.slice(1) : 'All'}
           </button>
         ))}
+        <input value={q} onChange={e => setQ(e.target.value)} placeholder="Search customer, note or invoice no…" aria-label="Search credit notes"
+          style={{ padding: '6px 12px', borderRadius: 7, border: `1px solid ${BORDER}`, fontSize: 12, width: 240 }} />
         <select value={fyFilter} onChange={e => setFyFilter(e.target.value)}
           title="Filter by credit note Financial Year"
           style={{ marginLeft: 'auto', padding: '6px 12px', borderRadius: 7, border: `1px solid ${BORDER}`, background: '#fff', color: '#374151', fontWeight: 600, fontSize: 12, cursor: 'pointer' }}>

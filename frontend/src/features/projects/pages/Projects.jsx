@@ -2,17 +2,17 @@ import { useState, useCallback, useEffect, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   Search, Plus, RefreshCw, X, FolderKanban,
-  Users, Calendar, ChevronRight, Lock, AlertCircle, MapPin
+  Users, Calendar, ChevronRight, Lock, Pencil,
 } from 'lucide-react';
 import api from '@/services/api/client';
 import { useAuth } from '@/context/AuthContext';
 import { usePageAccess } from '@/hooks/usePageAccess';
 import ReadOnlyBanner from '@/components/ReadOnlyBanner';
-import { getProjects, createProject } from '../services/projectsService';
+import { getProjects } from '../services/projectsService';
 import WorkflowBadge from '@/features/_shared/WorkflowBadge';
 import './Projects.css';
 import { PageHero, PageShell } from '@/components/pulse-ui';
-import VocabSelect from '@/components/core/VocabSelect';
+import ProjectFormDialog from '../components/ProjectFormDialog';
 
 const STATUS_META = {
   active:    { bg: '#dcfce7', color: '#15803d', label: 'Active'    },
@@ -45,47 +45,11 @@ const STATUSES  = ['active', 'planning', 'on_hold', 'completed', 'cancelled'];
 // is free text and already held a value none of the three offered, which renders as
 // a blank Type and is wiped by the next save. It now comes from the project-type
 // master — backend/src/modules/master/vocabularies.js.
-const today     = new Date().toISOString().slice(0, 10);
-const emptyForm = () => ({
-  project_code: '', project_name: '', customer_name: '',
-  project_manager_id: '',
-  start_date: today, end_date: '', budget_amount: '',
-  status: 'planning', description: '',
-  project_type: 'EPC',
-  zone: '', site_city: '', site_address: '', latitude: '', longitude: '',
-});
+// New / Edit is the shared components/ProjectFormDialog.jsx (also Project Master),
+// so both pages capture the same fields: customer from the customer list, site,
+// zone, billing type, opportunity, product line and dates.
 
-/** Extracts user-friendly error strings from an Axios error response. */
-function parseApiErrors(err) {
-  const data = err?.response?.data;
-  if (!data) return ['Something went wrong. Please try again.'];
-  if (Array.isArray(data.details)) return data.details.map(d => d.message || String(d));
-  if (Array.isArray(data.errors))  return data.errors.map(e => e.message || String(e));
-  if (typeof data.error   === 'string') return [data.error];
-  if (typeof data.message === 'string') return [data.message];
-  return ['Something went wrong. Please try again.'];
-}
-
-function ValidationErrors({ errors }) {
-  if (!errors || errors.length === 0) return null;
-  return (
-    <div style={{
-      background: '#fef2f2', border: '1px solid #fecaca', borderRadius: 8,
-      padding: '10px 14px', marginBottom: 14,
-    }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: '#b91c1c', fontWeight: 600, fontSize: 13, marginBottom: errors.length > 1 ? 6 : 0 }}>
-        <AlertCircle size={14} /> Please fix the following:
-      </div>
-      {errors.length > 1 ? (
-        <ul style={{ margin: 0, paddingLeft: 18, color: '#991b1b', fontSize: 12, lineHeight: 1.7 }}>
-          {errors.map((e, i) => <li key={i}>{e}</li>)}
-        </ul>
-      ) : (
-        <p style={{ margin: 0, color: '#991b1b', fontSize: 12 }}>{errors[0]}</p>
-      )}
-    </div>
-  );
-}
+const fSel = { padding: '7px 10px', fontSize: 13, border: '1px solid #d1d5db', borderRadius: 8, background: '#fff', color: 'var(--color-text-primary)', minWidth: 140 };
 
 export default function Projects({ setPage }) {
   // ?product_line_id=<id> narrows the list to one business line, so the CEO
@@ -110,13 +74,15 @@ export default function Projects({ setPage }) {
   const [wfLoading,   setWfLoading]   = useState(false);
   const [search,      setSearch]      = useState('');
   const [fStatus,     setFStatus]     = useState('');
-  const [drawer,      setDrawer]      = useState(false);
-  const [form,        setForm]        = useState(emptyForm());
-  const [submitting,  setSubmitting]  = useState(false);
-  const [formErrors,  setFormErrors]  = useState([]);
+  const [fManager,    setFManager]    = useState('');
+  const [fType,       setFType]       = useState('');
+  const [fZone,       setFZone]       = useState('');
+  const [fCustomer,   setFCustomer]   = useState('');
+  const [fFrom,       setFFrom]       = useState('');
+  const [fTo,         setFTo]         = useState('');
+  const [options,     setOptions]     = useState({ zones: [], project_types: [] });
+  const [dialog,      setDialog]      = useState(null);   // null | { id: null|number }
   const [toast,       setToast]       = useState(null);
-  const [geocoding,   setGeocoding]   = useState(false);
-  const [geoMsg,      setGeoMsg]      = useState(null);
 
   const isMounted = useRef(true);
   useEffect(() => {
@@ -149,8 +115,11 @@ export default function Projects({ setPage }) {
     setLoading(true);
     try {
       const raw = await getProjects({
-        ...(fStatus ? { status: fStatus } : {}),
         ...(productLineId ? { product_line_id: productLineId } : {}),
+        ...(fManager ? { project_manager_id: fManager } : {}),
+        ...(fType ? { project_type: fType } : {}),
+        ...(fZone ? { zone: fZone } : {}),
+        ...((fFrom || fTo) ? { period: 'custom', from: fFrom || undefined, to: fTo || undefined } : {}),
       });
       if (!isMounted.current) return;
       const list = Array.isArray(raw) ? raw : [];
@@ -162,7 +131,7 @@ export default function Projects({ setPage }) {
     } finally {
       if (isMounted.current) setLoading(false);
     }
-  }, [fStatus, productLineId, fetchWorkflowStatuses]);
+  }, [productLineId, fManager, fType, fZone, fFrom, fTo, fetchWorkflowStatuses]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -176,81 +145,12 @@ export default function Projects({ setPage }) {
     api.get('/projects/employees')
       .then(res => { if (isMounted.current) setEmployees(Array.isArray(res.data) ? res.data : []); })
       .catch(() => { if (isMounted.current) setEmployees([]); });
+    api.get('/projects/projects/filter-options')
+      .then(res => { if (isMounted.current) setOptions({ zones: res.data?.zones || [], project_types: res.data?.project_types || [] }); })
+      .catch(() => {});
   }, []);
 
-  const openDrawer = async () => {
-    if (!canAdd) return;
-    const f = emptyForm();
-    try {
-      const res = await api.get('/projects/projects/next-code');
-      f.project_code = res.data?.code || '';
-    } catch { /* leave blank */ }
-    setForm(f);
-    setFormErrors([]);
-    setGeoMsg(null);
-    setDrawer(true);
-  };
-
-  const handleSubmit = async () => {
-    if (!form.project_name.trim()) {
-      setFormErrors(['Project name is required.']);
-      return;
-    }
-    setSubmitting(true);
-    setFormErrors([]);
-    try {
-      const payload = {
-        ...form,
-        end_date:           form.end_date           || null,
-        budget_amount:      form.budget_amount       || null,
-        // `budget` mirrors budget_amount: the projects module's active validation
-        // rule targets `budget` and rejects an absent value, so always send a number.
-        budget:             Number(form.budget_amount) || 0,
-        project_manager_id: form.project_manager_id || null,
-        latitude:           form.latitude  === '' ? null : form.latitude,
-        longitude:          form.longitude === '' ? null : form.longitude,
-      };
-      await createProject(payload);
-      showToast('Project created');
-      setDrawer(false);
-      setForm(emptyForm());
-      load();
-    } catch (err) {
-      setFormErrors(parseApiErrors(err));
-    } finally { setSubmitting(false); }
-  };
-
-  // Geocode the site address/city/state → lat/lng via Nominatim (same free
-  // service the Attendance geo-fence map uses). Fills only blank location fields.
-  const geocodeSite = async () => {
-    const q = [form.site_address, form.site_city, form.zone].filter(Boolean).join(', ');
-    if (!q.trim()) { setGeoMsg('Enter a site address, city or state first.'); return; }
-    setGeocoding(true);
-    setGeoMsg(null);
-    try {
-      const res = await fetch(
-        `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(q)}&format=json&addressdetails=1&limit=1&accept-language=en`,
-        { headers: { 'Accept-Language': 'en' } }
-      );
-      const data = await res.json();
-      if (Array.isArray(data) && data.length) {
-        const hit = data[0];
-        const a = hit.address || {};
-        setForm(f => ({
-          ...f,
-          latitude:  parseFloat(hit.lat).toFixed(7),
-          longitude: parseFloat(hit.lon).toFixed(7),
-          zone:      f.zone      || a.state || '',
-          site_city: f.site_city || a.city || a.town || a.village || a.county || '',
-        }));
-        setGeoMsg('Coordinates found — review and adjust if needed.');
-      } else {
-        setGeoMsg('No match found. Enter latitude/longitude manually.');
-      }
-    } catch {
-      setGeoMsg('Lookup failed. Enter latitude/longitude manually.');
-    } finally { setGeocoding(false); }
-  };
+  const openDrawer = () => { if (canAdd) setDialog({ id: null }); };
 
   const openProject = p => {
     sessionStorage.setItem('selectedProjectId', p.id);
@@ -260,16 +160,20 @@ export default function Projects({ setPage }) {
 
   const displayed = projects.filter(p => {
     const q = search.toLowerCase();
-    return (!q || p.project_name?.toLowerCase().includes(q) || p.customer_name?.toLowerCase().includes(q) || p.manager_name?.toLowerCase().includes(q))
-        && (!fStatus || p.status === fStatus);
+    return (!q || p.project_name?.toLowerCase().includes(q) || p.project_code?.toLowerCase().includes(q)
+              || p.customer_name?.toLowerCase().includes(q) || p.manager_name?.toLowerCase().includes(q))
+        && (!fStatus || p.status === fStatus)
+        && (!fCustomer || (p.customer_name || '') === fCustomer);
   });
+
+  const customers = [...new Set(projects.map(p => p.customer_name).filter(Boolean))].sort();
+  const anyFilter = fManager || fType || fZone || fCustomer || fFrom || fTo;
+  const clearFilters = () => { setFManager(''); setFType(''); setFZone(''); setFCustomer(''); setFFrom(''); setFTo(''); };
 
   const counts = STATUSES.reduce((acc, s) => {
     acc[s] = projects.filter(p => p.status === s).length;
     return acc;
   }, {});
-
-  const setF = (k, v) => { setForm(f => ({ ...f, [k]: v })); if (formErrors.length) setFormErrors([]); };
 
   return (
     <PageShell dock={
@@ -328,6 +232,31 @@ export default function Projects({ setPage }) {
           <Search size={14} />
           <input placeholder="Search project, customer, manager…" value={search} onChange={e => setSearch(e.target.value)} />
           {search && <button onClick={() => setSearch('')}><X size={12} /></button>}
+        </div>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          <select aria-label="Project manager" value={fManager} onChange={e => setFManager(e.target.value)} style={fSel}>
+            <option value="">All managers</option>
+            {employees.map(emp => <option key={emp.id} value={emp.id}>{`${emp.first_name || ''} ${emp.last_name || ''}`.trim() || `#${emp.id}`}</option>)}
+          </select>
+          <select aria-label="Customer" value={fCustomer} onChange={e => setFCustomer(e.target.value)} style={fSel}>
+            <option value="">All customers</option>
+            {customers.map(c => <option key={c} value={c}>{c}</option>)}
+          </select>
+          <select aria-label="Project type" value={fType} onChange={e => setFType(e.target.value)} style={fSel}>
+            <option value="">All types</option>
+            {options.project_types.map(t => <option key={t} value={t}>{t}</option>)}
+          </select>
+          <select aria-label="Zone" value={fZone} onChange={e => setFZone(e.target.value)} style={fSel}>
+            <option value="">All zones</option>
+            {options.zones.map(z => <option key={z} value={z}>{z}</option>)}
+          </select>
+          <label style={{ fontSize: 12, color: '#6b7280', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            Running from <input type="date" value={fFrom} onChange={e => setFFrom(e.target.value)} style={fSel} />
+          </label>
+          <label style={{ fontSize: 12, color: '#6b7280', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            to <input type="date" value={fTo} onChange={e => setFTo(e.target.value)} style={fSel} />
+          </label>
+          {anyFilter && <button className="pj-btn-outline" onClick={clearFilters}>Clear filters</button>}
         </div>
         <div className="pj-tabs">
           <button className={`pj-tab${!fStatus ? ' pj-tab-active' : ''}`} onClick={() => setFStatus('')}>
@@ -408,7 +337,13 @@ export default function Projects({ setPage }) {
 
                 <div className="pj-card-ft">
                   <span className="pj-customer">{p.customer_name || '—'}</span>
-                  <ChevronRight size={14} color="#9ca3af" />
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    {canEdit && (
+                      <button className="pj-icon-btn" title="Edit project" aria-label={`Edit ${p.project_name}`}
+                        onClick={e => { e.stopPropagation(); setDialog({ id: p.id }); }}><Pencil size={13} /></button>
+                    )}
+                    <ChevronRight size={14} color="#9ca3af" />
+                  </span>
                 </div>
               </div>
             );
@@ -416,117 +351,9 @@ export default function Projects({ setPage }) {
         </div>
       )}
 
-      {/* Create Project Drawer */}
-      {drawer && (
-        <div className="pj-overlay" onClick={() => setDrawer(false)}>
-          <div className="pj-drawer" onClick={e => e.stopPropagation()}>
-            <div className="pj-drawer-hd">
-              <h3>New Project</h3>
-              <button className="pj-icon-btn" onClick={() => setDrawer(false)}><X size={16} /></button>
-            </div>
-            <div className="pj-drawer-body">
-              <ValidationErrors errors={formErrors} />
-
-              <div className="pj-field">
-                <label>Project Code</label>
-                <input value={form.project_code} readOnly style={{ background: '#f9fafb', color: '#6b7280' }} />
-              </div>
-              <div className="pj-field">
-                <label>Project Name <span className="pj-req">*</span></label>
-                <input value={form.project_name} onChange={e => setF('project_name', e.target.value)} placeholder="Project name…" />
-              </div>
-              <div className="pj-row2">
-                <div className="pj-field">
-                  <label>Customer</label>
-                  <input value={form.customer_name} onChange={e => setF('customer_name', e.target.value)} placeholder="Customer name…" />
-                </div>
-                <div className="pj-field">
-                  <label>Project Manager</label>
-                  <select value={form.project_manager_id} onChange={e => setF('project_manager_id', e.target.value)}>
-                    <option value="">— Select manager —</option>
-                    {employees.map(emp => (
-                      <option key={emp.id} value={emp.id}>{`${emp.first_name || ''} ${emp.last_name || ''}`.trim()}</option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-              <div className="pj-row2">
-                <div className="pj-field">
-                  <label>Start Date</label>
-                  <input type="date" value={form.start_date} onChange={e => setF('start_date', e.target.value)} />
-                </div>
-                <div className="pj-field">
-                  <label>End Date</label>
-                  <input type="date" value={form.end_date} onChange={e => setF('end_date', e.target.value)} />
-                </div>
-              </div>
-              <div className="pj-row2">
-                <div className="pj-field">
-                  <label>Budget (₹)</label>
-                  <input type="number" value={form.budget_amount} onChange={e => setF('budget_amount', e.target.value)} placeholder="0" />
-                </div>
-                <div className="pj-field">
-                  <label>Status</label>
-                  <select value={form.status} onChange={e => setF('status', e.target.value)}>
-                    {STATUSES.map(s => <option key={s} value={s}>{sm(s).label}</option>)}
-                  </select>
-                </div>
-              </div>
-              <div className="pj-field">
-                <label>Project Type</label>
-                <VocabSelect vocab="project-types" value={form.project_type}
-                  onChange={v => setF('project_type', v)} />
-              </div>
-              <div className="pj-field">
-                <label>Description</label>
-                <textarea rows={3} value={form.description} onChange={e => setF('description', e.target.value)} placeholder="Project description…" />
-              </div>
-
-              {/* Installation site — powers the Installation Dashboard map & zone charts */}
-              <div style={{ margin: '10px 0 2px', fontSize: 11.5, fontWeight: 700, color: '#6b7280', textTransform: 'uppercase', letterSpacing: 0.3, display: 'flex', alignItems: 'center', gap: 6 }}>
-                <MapPin size={13} /> Installation Site
-              </div>
-              <div className="pj-row2">
-                <div className="pj-field">
-                  <label>State (Zone)</label>
-                  <input value={form.zone} onChange={e => setF('zone', e.target.value)} placeholder="e.g. Tamil Nadu" />
-                </div>
-                <div className="pj-field">
-                  <label>City</label>
-                  <input value={form.site_city} onChange={e => setF('site_city', e.target.value)} placeholder="e.g. Chennai" />
-                </div>
-              </div>
-              <div className="pj-field">
-                <label>Site Address</label>
-                <input value={form.site_address} onChange={e => setF('site_address', e.target.value)} placeholder="Installation site address…" />
-              </div>
-              <div className="pj-row2">
-                <div className="pj-field">
-                  <label>Latitude</label>
-                  <input type="number" step="0.0000001" value={form.latitude} onChange={e => setF('latitude', e.target.value)} placeholder="e.g. 13.0827" />
-                </div>
-                <div className="pj-field">
-                  <label>Longitude</label>
-                  <input type="number" step="0.0000001" value={form.longitude} onChange={e => setF('longitude', e.target.value)} placeholder="e.g. 80.2707" />
-                </div>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 2 }}>
-                <button type="button" className="pj-btn-outline" onClick={geocodeSite} disabled={geocoding}
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                  <MapPin size={14} /> {geocoding ? 'Locating…' : 'Locate from address'}
-                </button>
-                {geoMsg && <span style={{ fontSize: 12, color: '#6b7280' }}>{geoMsg}</span>}
-              </div>
-            </div>
-            <div className="pj-drawer-ft">
-              <button className="pj-btn-outline" onClick={() => setDrawer(false)}>Cancel</button>
-              <button className="pj-btn-primary" onClick={handleSubmit} disabled={submitting}>
-                {submitting ? 'Creating…' : 'Create Project'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ProjectFormDialog open={!!dialog} projectId={dialog?.id ?? null}
+        onClose={() => setDialog(null)}
+        onSaved={(_d, how) => { showToast(how === 'updated' ? 'Project updated' : 'Project created'); load(); }} />
     </PageShell>
   );
 }

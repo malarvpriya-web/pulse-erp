@@ -1,6 +1,6 @@
 import express from 'express';
 import pool from '../shared/db.js';
-import { allowRoles, hasRole } from '../../middlewares/auth.middleware.js';
+import { allowRoles, hasRole, requirePermission, can } from '../../middlewares/auth.middleware.js';
 import { getTravelGlMapping, setTravelGlMapping, TravelGlError } from './travelGl.service.js';
 import { companyOf } from '../../shared/scope.js';
 
@@ -22,7 +22,6 @@ const router = express.Router();
 
 const AUDIT_ROLES = ['admin', 'super_admin', 'finance', 'finance_manager', 'accounts_exec', 'manager'];
 // Choosing the ledger accounts is a Finance decision.
-const GL_MAPPING_ROLES = ['admin', 'super_admin', 'finance', 'finance_manager'];
 
 const safeRows = async (label, sql, params = []) => {
   try { const r = await pool.query(sql, params); return r.rows; }
@@ -183,10 +182,12 @@ router.get('/gl-mapping', allowRoles(...AUDIT_ROLES), async (req, res) => {
           AND (company_id = $1 OR company_id IS NULL) ORDER BY code`, [companyOf(req)]);
     // `accounts` is the mapping's resolved accounts; the pickable list is
     // `chart_accounts` (they shared one key and the list overwrote the mapping).
-    res.json({ ...m, can_edit: hasRole(req, ...GL_MAPPING_ROLES), chart_accounts });
+    res.json({ ...m, can_edit: await can(req, 'finance_settings', 'edit'), chart_accounts });
   } catch { res.status(500).json({ error: 'Could not load the travel ledger accounts' }); }
 });
-router.put('/gl-mapping', allowRoles(...GL_MAPPING_ROLES), async (req, res) => {
+// The travel ledger mapping is a Finance setting (Finance → Settings): its own
+// permission since 2 Dec 26, super admin by default.
+router.put('/gl-mapping', requirePermission('finance_settings', 'edit'), async (req, res) => {
   try {
     const m = await setTravelGlMapping(companyOf(req), req.body, req.user?.userId ?? req.user?.id);
     res.json(m);

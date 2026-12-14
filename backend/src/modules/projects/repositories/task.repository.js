@@ -52,7 +52,7 @@ const taskRepository = {
       FROM tasks t
       LEFT JOIN employees e ON t.assigned_to = e.id
       LEFT JOIN projects p ON t.project_id = p.id
-      WHERE t.deleted_at IS NULL
+      WHERE t.deleted_at IS NULL AND (t.project_id IS NULL OR p.deleted_at IS NULL)
         AND ($1::int IS NULL OR p.company_id = $1)
     `;
     const params = [cid];
@@ -226,6 +226,7 @@ const taskRepository = {
        WHERE t.due_date < CURRENT_DATE
          AND t.status NOT IN ('done')
          AND t.deleted_at IS NULL
+         AND p.deleted_at IS NULL
          AND ($1::int IS NULL OR p.company_id = $1)
        ORDER BY t.due_date ASC`,
       [cid]
@@ -242,6 +243,7 @@ const taskRepository = {
        LEFT JOIN projects p ON t.project_id = p.id
        WHERE t.due_date = CURRENT_DATE
          AND t.deleted_at IS NULL
+         AND p.deleted_at IS NULL
          AND ($1::int IS NULL OR p.company_id = $1)
        ORDER BY t.priority DESC, t.created_at ASC`,
       [cid]

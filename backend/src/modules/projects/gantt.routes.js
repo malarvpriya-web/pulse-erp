@@ -44,7 +44,7 @@ router.get('/tasks', requirePermission('projects', 'view'), async (req, res) => 
       FROM tasks t
       LEFT JOIN employees e ON e.id = t.assigned_to
       LEFT JOIN projects p ON p.id = t.project_id
-      WHERE t.deleted_at IS NULL AND ($1::int IS NULL OR p.company_id = $1)
+      WHERE t.deleted_at IS NULL AND p.deleted_at IS NULL AND ($1::int IS NULL OR p.company_id = $1)
     `;
     if (project_id) { q += ` AND t.project_id = $${params.push(project_id)}`; }
     else if (project) { q += ` AND p.project_name = $${params.push(project)}`; }
@@ -91,10 +91,10 @@ router.post('/tasks', requirePermission('projects', 'edit'), async (req, res) =>
 
     if (project_id) {
       const check = await pool.query(
-        `SELECT id FROM projects WHERE id=$1 AND ($2::int IS NULL OR company_id=$2)`,
+        `SELECT id FROM projects WHERE id=$1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id=$2)`,
         [project_id, cid]
       );
-      if (!check.rows.length) return res.status(403).json({ success: false, message: 'Project not in your company' });
+      if (!check.rows.length) return res.status(403).json({ success: false, message: 'Project not found in your company' });
       const closedStatus = await findClosedProjectStatus(project_id);
       if (closedStatus) {
         return res.status(400).json({ success: false, message: `Cannot add a task — project is ${closedStatus}` });

@@ -19,6 +19,20 @@ import { computeCTP } from './ctpEngine.service.js';
 import { copyRoutingToProductionOperations } from './routingCopy.service.js';
 import { generateMPSFromDemand, firmMPSLine } from './mpsGeneration.service.js';
 import { captureBefore } from '../../middlewares/captureBefore.js';
+import { resolveDemandLinks, singleOrderFromPegging } from '../procurement/services/demandLinks.service.js';
+
+/**
+ * The customer order a planned order serves, from its pegging: links for the
+ * requisition / production order it becomes, plus a note naming every order
+ * when it feeds more than one (only a single order is linked).
+ */
+async function plannedOrderDemand(client, po) {
+  const { orderNumber, all } = singleOrderFromPegging(po.pegging);
+  const links = await resolveDemandLinks(client, po.company_id ?? null,
+    { order_number: orderNumber }, { strict: false });
+  const note = all.length ? ` — for ${all.join(', ')}` : '';
+  return { links, note };
+}
 
 const router = Router();
 const actor = (req) => ({ id: req.user?.userId || req.user?.id || null, name: req.user?.name || req.user?.email || 'System' });
@@ -41,7 +55,9 @@ router.post('/run', requirePermission('production', 'edit'), async (req, res) =>
     } = req.body || {};
     const result = await runMRP({
       companyId: cidOf(req),
-      planningWarehouseId: planning_warehouse_id ? parseInt(planning_warehouse_id, 10) : null,
+      // '' / absent → Production Store (engine default); 'all' → every store; id → that store.
+      planningWarehouseId: planning_warehouse_id === 'all' ? null
+        : planning_warehouse_id ? parseInt(planning_warehouse_id, 10) : undefined,
       horizonDays: Math.max(1, Math.min(730, parseInt(horizon_days, 10) || 90)),
       bucketDays: Math.max(1, Math.min(31, parseInt(bucket_days, 10) || 7)),
       includeSalesOrders: !!include_sales_orders,
@@ -73,6 +89,7 @@ router.get('/runs', requirePermission('production', 'view'), async (req, res) =>
     const cid = cidOf(req);
     const { rows } = await pool.query(
       `SELECT * FROM mrp_runs WHERE ($1::int IS NULL OR company_id = $1 OR company_id IS NULL)
+         AND scenario_id IS NULL
        ORDER BY created_at DESC LIMIT 100`, [cid]);
     res.json(rows);
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -81,6 +98,11 @@ router.get('/runs', requirePermission('production', 'view'), async (req, res) =>
 /* GET /mrp/runs/:id — run detail with planned orders + exceptions */
 router.get('/runs/:id', requirePermission('production', 'view'), async (req, res) => {
   try {
+    const cid = cidOf(req);
+    const { rows: [own] } = await pool.query(
+      `SELECT id FROM mrp_runs WHERE id = $1 AND ($2::int IS NULL OR company_id = $2 OR company_id IS NULL)`,
+      [req.params.id, cid]);
+    if (!own) return res.status(404).json({ error: 'Run not found' });
     const [run, orders, exc, tp] = await Promise.all([
       pool.query(`SELECT * FROM mrp_runs WHERE id = $1`, [req.params.id]),
       pool.query(`SELECT * FROM mrp_planned_orders WHERE run_id = $1 ORDER BY low_level_code, order_type, item_name`, [req.params.id]),
@@ -144,6 +166,7 @@ router.get('/planned-orders', requirePermission('production', 'view'), async (re
     if (status) { vals.push(status); where.push(`status = $${vals.length}`); }
     const cid = cidOf(req);
     if (cid != null) { vals.push(cid); where.push(`(company_id = $${vals.length} OR company_id IS NULL)`); }
+    if (!run_id) where.push(`run_id NOT IN (SELECT id FROM mrp_runs WHERE scenario_id IS NOT NULL)`);
     const { rows } = await pool.query(
       `SELECT * FROM mrp_planned_orders ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
        ORDER BY low_level_code, order_type, item_name LIMIT 1000`, vals);
@@ -171,6 +194,7 @@ router.get('/shortages', requirePermission('production', 'view'), async (req, re
       const { rows } = await pool.query(
         `SELECT id FROM mrp_runs
           WHERE status = 'completed' AND ($1::int IS NULL OR company_id = $1 OR company_id IS NULL)
+            AND scenario_id IS NULL
           ORDER BY id DESC LIMIT 1`, [cid]);
       runId = rows[0]?.id ?? null;
     }
@@ -237,10 +261,18 @@ router.post('/planned-orders/:id/convert', requirePermission('production', 'edit
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    const cidConv = cidOf(req);
     const { rows } = await client.query(
-      `SELECT * FROM mrp_planned_orders WHERE id=$1 FOR UPDATE`, [req.params.id]);
+      `SELECT po.*, r.scenario_id FROM mrp_planned_orders po
+         LEFT JOIN mrp_runs r ON r.id = po.run_id
+        WHERE po.id=$1 AND ($2::int IS NULL OR po.company_id = $2 OR po.company_id IS NULL)
+        FOR UPDATE OF po`, [req.params.id, cidConv]);
     const po = rows[0];
     if (!po) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Planned order not found' }); }
+    if (po.scenario_id) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'This planned order comes from a what-if scenario — run MRP for real before converting' });
+    }
     if (po.status !== 'planned' && po.status !== 'firmed') {
       await client.query('ROLLBACK'); return res.status(409).json({ error: `Already ${po.status}` });
     }
@@ -253,6 +285,7 @@ router.post('/planned-orders/:id/convert', requirePermission('production', 'edit
       // every MRP-converted requisition showed a blank PR No in Purchase
       // Requests and could not be quoted, searched or approved by number.
       // item_code is preserved alongside it for the planner's own reporting.
+      const demand = await plannedOrderDemand(client, po);
       const pr = await prRepo.createSystemRequest(client, {
         company_id: po.company_id,
         item_id: po.item_id ?? null,
@@ -260,21 +293,25 @@ router.post('/planned-orders/:id/convert', requirePermission('production', 'edit
         quantity: po.quantity,
         unit: po.uom,
         required_date: po.need_date,
-        notes: `Auto-created from MRP run #${po.run_id}`,
+        notes: `Auto-created from MRP run #${po.run_id}${demand.note}`,
         requested_by_employee_id: await employeeOf(req, pool),
+        ...demand.links,
       });
       await client.query('UPDATE purchase_requests SET item_code=$2 WHERE id=$1', [pr.id, po.item_code]);
       const prNo = pr.request_number;
       ref = prNo; newId = pr.id;
     } else {
       const prodNo = await nextProdOrderNumber(client);
+      const demand = await plannedOrderDemand(client, po);
       const { rows: [prod] } = await client.query(`
         INSERT INTO production_orders
           (production_order_no, product_id, product_name, quantity_planned, bom_id, status, priority,
-           planned_start_date, planned_end_date, company_id, created_by, notes)
-        VALUES ($1,$2,$3,$4,$5,'planned','medium',$6,$7,$8,$9,$10) RETURNING id`,
+           planned_start_date, planned_end_date, company_id, created_by, notes,
+           sales_order_id, project_id)
+        VALUES ($1,$2,$3,$4,$5,'planned','medium',$6,$7,$8,$9,$10,$11,$12) RETURNING id`,
         [prodNo, po.item_id, po.item_name, po.quantity, po.bom_id, po.start_date, po.need_date,
-         po.company_id, a.id, `Auto-created from MRP run #${po.run_id}`]);
+         po.company_id, a.id, `Auto-created from MRP run #${po.run_id}${demand.note}`,
+         demand.links.sales_order_id, demand.links.project_id]);
       ref = prodNo; newId = prod.id;
       await copyRoutingToProductionOperations(client, po.bom_id, prod.id);
     }
@@ -294,6 +331,11 @@ router.post('/planned-orders/convert-all', requirePermission('production', 'edit
   const { run_id, order_type } = req.body || {};
   if (!run_id) return res.status(400).json({ error: 'run_id required' });
   try {
+    const { rows: [runRow] } = await pool.query(
+      `SELECT scenario_id FROM mrp_runs WHERE id = $1 AND ($2::int IS NULL OR company_id = $2 OR company_id IS NULL)`,
+      [run_id, cidOf(req)]);
+    if (!runRow) return res.status(404).json({ error: 'Run not found' });
+    if (runRow.scenario_id) return res.status(400).json({ error: 'That run is a what-if scenario — run MRP for real before converting' });
     const filt = order_type ? ' AND order_type=$2' : '';
     const vals = order_type ? [run_id, order_type] : [run_id];
     const { rows } = await pool.query(
@@ -311,6 +353,7 @@ router.post('/planned-orders/convert-all', requirePermission('production', 'edit
         let ref, newId;
         if (po.order_type === 'buy') {
           // Same fix as the single-convert route above.
+          const demand = await plannedOrderDemand(client, po);
           const pr = await prRepo.createSystemRequest(client, {
             company_id: po.company_id,
             item_id: po.item_id ?? null,
@@ -318,18 +361,21 @@ router.post('/planned-orders/convert-all', requirePermission('production', 'edit
             quantity: po.quantity,
             unit: po.uom,
             required_date: po.need_date,
-            notes: `Auto-created from MRP run #${po.run_id}`,
+            notes: `Auto-created from MRP run #${po.run_id}${demand.note}`,
             requested_by_employee_id: bulkRequesterEmpId,
+            ...demand.links,
           });
           await client.query('UPDATE purchase_requests SET item_code=$2 WHERE id=$1', [pr.id, po.item_code]);
           const prNo = pr.request_number;
           ref = prNo; newId = pr.id;
         } else {
           const prodNo = await nextProdOrderNumber(client);
+          const demand = await plannedOrderDemand(client, po);
           const { rows: [prod] } = await client.query(`
-            INSERT INTO production_orders (production_order_no,product_id,product_name,quantity_planned,bom_id,status,priority,planned_start_date,planned_end_date,company_id,created_by,notes)
-            VALUES ($1,$2,$3,$4,$5,'planned','medium',$6,$7,$8,$9,$10) RETURNING id`,
-            [prodNo, po.item_id, po.item_name, po.quantity, po.bom_id, po.start_date, po.need_date, po.company_id, a.id, `Auto-created from MRP run #${po.run_id}`]);
+            INSERT INTO production_orders (production_order_no,product_id,product_name,quantity_planned,bom_id,status,priority,planned_start_date,planned_end_date,company_id,created_by,notes,sales_order_id,project_id)
+            VALUES ($1,$2,$3,$4,$5,'planned','medium',$6,$7,$8,$9,$10,$11,$12) RETURNING id`,
+            [prodNo, po.item_id, po.item_name, po.quantity, po.bom_id, po.start_date, po.need_date, po.company_id, a.id,
+             `Auto-created from MRP run #${po.run_id}${demand.note}`, demand.links.sales_order_id, demand.links.project_id]);
           ref = prodNo; newId = prod.id;
           await copyRoutingToProductionOperations(client, po.bom_id, prod.id);
         }
@@ -555,6 +601,7 @@ router.get('/dashboard', requirePermission('production', 'view'), async (req, re
     const cid = cidOf(req);
     const { rows: [last] } = await pool.query(
       `SELECT * FROM mrp_runs WHERE ($1::int IS NULL OR company_id = $1 OR company_id IS NULL)
+         AND scenario_id IS NULL
        ORDER BY created_at DESC LIMIT 1`, [cid]);
     let openPlanned = { total: 0, make: 0, buy: 0, buy_value: 0 };
     let exceptions = { critical: 0, warning: 0, info: 0 };

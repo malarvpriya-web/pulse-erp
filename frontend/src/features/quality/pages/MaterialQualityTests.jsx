@@ -12,6 +12,7 @@ import {
 import api from '@/services/api/client';
 import { useToast } from '@/context/ToastContext';
 import { PageHero, PageShell, StatBand, Stat, MeterCard, MeterGrid } from '@/components/pulse-ui';
+import ListFilters, { useListFilters } from '@/features/procurement/components/ListFilters';
 
 const RESULT_COLORS = {
   pending: ['#f3f4f6', '#6b7280'], pass: ['#d1fae5', '#16a34a'],
@@ -30,7 +31,7 @@ const FILTERS = [
   ['fail', 'Failures'],
 ];
 
-export default function MaterialQualityTests() {
+export default function MaterialQualityTests({ embedded = false }) {
   const toast = useToast();
   const [summary, setSummary] = useState({});
   const [tests, setTests] = useState([]);
@@ -42,7 +43,7 @@ export default function MaterialQualityTests() {
     try {
       const params = new URLSearchParams({ limit: '500' });
       if (filter === 'grn') params.set('source_type', 'grn');
-      if (filter === 'production') params.set('source_type', 'production_operation');
+      if (filter === 'production') params.set('source_type', 'production');   // order- and operation-level tests
       if (filter === 'pending') params.set('result', 'pending');
       if (filter === 'fail') params.set('result', 'fail');
       const [s, t] = await Promise.all([
@@ -67,6 +68,11 @@ export default function MaterialQualityTests() {
     } catch (e) { toast.error(e?.response?.data?.error || 'Could not record'); }
   };
 
+  const lf = useListFilters(tests, {
+    search: t => [t.test_name, t.item_name, t.grn_number, t.production_order_number, t.batch_number, t.parameter],
+    selects: [{ key: 'stage', label: 'Stage', plural: 'stages', get: t => t.stage }],
+    date: t => t.created_at,
+  });
   const passed  = Number(summary.passed ?? 0);
   const failed  = Number(summary.failed ?? 0);
   const pending = Number(summary.pending ?? 0);
@@ -74,7 +80,7 @@ export default function MaterialQualityTests() {
   const passRate = decided ? Math.round((passed / decided) * 100) : 0;
 
   return (
-    <PageShell dock={
+    <PageShell embedded={embedded} dock={embedded ? null :
         <PageHero
           icon={FlaskConical}
           eyebrow="Quality"
@@ -136,11 +142,12 @@ export default function MaterialQualityTests() {
         ))}
       </div>
 
+      <ListFilters f={lf} placeholder="Search test, item, GRN, order, batch…" />
       <div style={{ background: '#fff', border: '1px solid #eef0f4', borderRadius: 12, overflow: 'hidden' }}>
         {loading ? (
           <div style={{ padding: 40, textAlign: 'center', color: '#9ca3af' }}>Loading…</div>
-        ) : tests.length === 0 ? (
-          <div style={{ padding: 40, textAlign: 'center', color: '#9ca3af', fontSize: 13 }}>No tests in this view.</div>
+        ) : lf.rows.length === 0 ? (
+          <div style={{ padding: 40, textAlign: 'center', color: '#9ca3af', fontSize: 13 }}>{tests.length ? 'No test matches the filters.' : 'No tests in this view.'}</div>
         ) : (
           <div style={{ overflowX: 'auto' }}>
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12.5 }}>
@@ -152,7 +159,7 @@ export default function MaterialQualityTests() {
                 </tr>
               </thead>
               <tbody>
-                {tests.map(t => <Row key={t.id} t={t} onRecord={record} />)}
+                {lf.rows.map(t => <Row key={t.id} t={t} onRecord={record} />)}
               </tbody>
             </table>
           </div>

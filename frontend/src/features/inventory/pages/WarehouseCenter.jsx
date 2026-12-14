@@ -1,5 +1,5 @@
 import { lazy } from 'react';
-import { ClipboardCheck as IcClipboardCheck, Forklift as IcForklift, IndianRupee as IcIndianRupee, Store as IcStore, Warehouse as IcWarehouse } from 'lucide-react';
+import { Forklift as IcForklift, IndianRupee as IcIndianRupee, Warehouse as IcWarehouse } from 'lucide-react';
 import { TabHub } from '@/components/pulse-ui';
 
 /**
@@ -13,16 +13,15 @@ import { TabHub } from '@/components/pulse-ui';
  */
 const WarehouseManagement = lazy(() => import('./WarehouseManagement'));
 const WarehouseOperations = lazy(() => import('./WarehouseOperations'));
-const StoresDashboard = lazy(() => import('./StoresDashboard'));
 const StoresCostAnalysis = lazy(() => import('./StoresCostAnalysis'));
-const QualityManagement = lazy(() => import('./QualityManagement'));
 
 export const TABS = [
-  { id: 'warehouse', label: 'Warehouse', icon: IcWarehouse, page: 'WarehouseManagement', Component: WarehouseManagement },
+  // 10 Dec 26: Inbound Quality (a copy of the Quality module's NCR/CAPA screens)
+  // removed — inward QC is the Warehouse tab's "Inward QC"; NCR/CAPA live in
+  // Quality. Stores Dashboard moved to Inventory → Dashboard (Store-wise).
+  { id: 'warehouse', label: 'Stores & Warehouse', icon: IcWarehouse, page: 'WarehouseManagement', Component: WarehouseManagement, aliases: ['inbound'] },
   { id: 'operations', label: 'Warehouse Operations', icon: IcForklift, page: 'WarehouseOperations', Component: WarehouseOperations },
-  { id: 'stores', label: 'Stores Dashboard', icon: IcStore, page: 'StoresDashboard', Component: StoresDashboard },
   { id: 'cost', label: 'Stores Cost Analysis', icon: IcIndianRupee, page: 'StoresCostAnalysis', Component: StoresCostAnalysis },
-  { id: 'inbound', label: 'Inbound Quality', icon: IcClipboardCheck, page: 'QualityManagement', Component: QualityManagement },
 ];
 
 export default function WarehouseCenter({ setPage }) {
@@ -31,7 +30,7 @@ export default function WarehouseCenter({ setPage }) {
       icon={IcWarehouse}
       eyebrow="Inventory"
       title="Warehouse & Stores"
-      subtitle="Warehouse master, put-away and unit loads, department stores and inbound checks"
+      subtitle="Department stores, who uses them, zones and bins, put-away, counts and store cost"
       tabs={TABS}
       setPage={setPage}
     />

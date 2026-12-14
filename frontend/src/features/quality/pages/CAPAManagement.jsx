@@ -1,240 +1,166 @@
 // frontend/src/features/quality/pages/CAPAManagement.jsx
-import { useState, useEffect, useCallback } from 'react';
-import {
-  Repeat, Plus, Download, FolderOpen, PlayCircle, CheckCircle2,
-  BadgeCheck, AlarmClock,
-} from 'lucide-react';
+//
+// CAPA Management (rebuilt 12 Dec 26): every CAPA belongs to an NCR (picked
+// from a list), is editable until verified, opens on a row click, and can be
+// filtered and exported. Verify rates effectiveness 1–5; an NCR closes only
+// once its CAPAs are done (verified, when Quality Settings say so).
+import { useCallback, useEffect, useState } from 'react';
+import { Wrench, Plus, Download, ListTodo, PlayCircle, CheckCircle2, BadgeCheck, AlarmClock } from 'lucide-react';
 import api from '@/services/api/client';
 import { useToast } from '@/context/ToastContext';
-import { PageHero, PageShell, StatBand, Stat } from '@/components/pulse-ui';
+import { usePageAccess } from '@/hooks/usePageAccess';
+import { PageHero, PageShell, StatBand, Stat, RecordDialog, rowOpen } from '@/components/pulse-ui';
+import ListFilters, { useListFilters } from '@/features/procurement/components/ListFilters';
+import {
+  S, Chip, Field, EmptyRow, PickList, STATUS_TONE, SEVERITY_TONE, fmtD, dateOnly, errText, downloadCsv, useQualityLookups, empLabel, ncrLabel,
+} from '../components/qualityKit';
 
-// Ratings are stored unbounded, so clamp before rendering: '☆'.repeat(5 - r)
-// throws RangeError on a negative count and blanks the page via the ErrorBoundary.
-const stars = (rating) => {
-  const r = Math.min(5, Math.max(0, Math.round(Number(rating) || 0)));
-  return '★'.repeat(r) + '☆'.repeat(5 - r);
-};
+const TYPES = { corrective: 'Corrective', preventive: 'Preventive', improvement: 'Improvement' };
+const deepLink = pp => pp?.capa || new URLSearchParams(window.location.search).get('capa');
 
-const STATUSES = ['open','in-progress','completed','verified'];
-
-function Badge({ label }) {
-  const map = { open:['#fee2e2','#dc2626'], 'in-progress':['#dbeafe','#2563eb'], completed:['#d1fae5','#16a34a'], verified:['#ede9fe','#6B3FDB'] };
-  const [bg, color] = map[label] || ['#f3f4f6','#6b7280'];
-  return <span style={{ background: bg, color, padding: '2px 9px', borderRadius: 10, fontSize: 11, fontWeight: 700 }}>{label}</span>;
-}
-
-function CAPAForm({ ncr_id, onClose, onCreated }) {
+export default function CAPAManagement({ embedded = false, pageParams, setPage }) {
   const toast = useToast();
-  const [employees, setEmployees] = useState([]);
-  const [form, setForm] = useState({ ncr_id: ncr_id || '', action_type: 'corrective', description: '', employee_id: '', verifier_id: '', due_date: '' });
-  const f = (k, v) => setForm(p => ({ ...p, [k]: v }));
-  const inp = { width: '100%', padding: '8px 10px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 13, boxSizing: 'border-box' };
-  const lbl = { fontSize: 12, fontWeight: 600, color: '#374151', marginBottom: 4, display: 'block' };
-
-  useEffect(() => {
-    api.get('/employees?limit=200').then(r => setEmployees(Array.isArray(r.data) ? r.data : r.data?.employees || r.data?.data || [])).catch(() => toast.error('Could not load employees'));
-  }, []);
-
-  const submit = async (e) => {
-    e.preventDefault();
-    if (!form.ncr_id || !form.description) { toast.error('NCR ID and description required'); return; }
-    try {
-      await api.post('/quality/capa', form);
-      toast.success('CAPA created');
-      onCreated();
-    } catch (e2) { toast.error(e2?.response?.data?.error || 'Create failed'); }
-  };
-
-  return (
-    <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.4)', zIndex: 999, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-      <form onSubmit={submit} style={{ background: '#fff', borderRadius: 12, padding: 28, width: 480, maxWidth: '95vw' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 20 }}>
-          <h3 style={{ margin: 0 }}>New CAPA</h3>
-          <button type="button" onClick={onClose} style={{ background: 'none', border: 'none', fontSize: 22, cursor: 'pointer' }}>×</button>
-        </div>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <div><label style={lbl}>NCR ID *</label><input style={inp} type="number" value={form.ncr_id} onChange={e => f('ncr_id', e.target.value)} required /></div>
-          <div><label style={lbl}>Action Type</label>
-            <select style={inp} value={form.action_type} onChange={e => f('action_type', e.target.value)}>
-              {['corrective','preventive','improvement'].map(t => <option key={t} value={t}>{t}</option>)}
-            </select>
-          </div>
-          <div><label style={lbl}>Description *</label><textarea rows={3} style={inp} value={form.description} onChange={e => f('description', e.target.value)} required /></div>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-            <div><label style={lbl}>Assigned To (Employee)</label>
-              <select style={inp} value={form.employee_id} onChange={e => f('employee_id', e.target.value)}>
-                <option value="">Select…</option>
-                {employees.map(e => <option key={e.id} value={e.id}>{e.name || `${e.first_name} ${e.last_name}`}</option>)}
-              </select>
-            </div>
-            <div><label style={lbl}>Verifier</label>
-              <select style={inp} value={form.verifier_id} onChange={e => f('verifier_id', e.target.value)}>
-                <option value="">Select…</option>
-                {employees.map(e => <option key={e.id} value={e.id}>{e.name || `${e.first_name} ${e.last_name}`}</option>)}
-              </select>
-            </div>
-          </div>
-          <div><label style={lbl}>Due Date</label><input type="date" style={inp} value={form.due_date} onChange={e => f('due_date', e.target.value)} /></div>
-        </div>
-        <div style={{ display: 'flex', gap: 10, marginTop: 20 }}>
-          <button type="button" onClick={onClose} style={{ flex: 1, background: '#f3f4f6', border: 'none', borderRadius: 8, padding: '9px 0', cursor: 'pointer' }}>Cancel</button>
-          <button type="submit" style={{ flex: 2, background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8, padding: '9px 0', cursor: 'pointer', fontWeight: 600 }}>Create CAPA</button>
-        </div>
-      </form>
-    </div>
-  );
-}
-
-export default function CAPAManagement() {
-  const toast = useToast();
-  const [capas, setCapas]     = useState([]);
+  const { readOnly } = usePageAccess();
+  const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [showNew, setShowNew] = useState(false);
-  const [filter, setFilter]   = useState({ status: '', overdue: '' });
-  const [editId, setEditId]   = useState(null);
-  const [effectiveness, setEff] = useState({});
+  const [edit, setEdit] = useState(null);
+  const [lookups] = useQualityLookups();
+  const [openId, setOpenId] = useState(() => deepLink(pageParams));
 
   const load = useCallback(async () => {
     setLoading(true);
-    try {
-      const params = {};
-      if (filter.status)  params.status  = filter.status;
-      if (filter.overdue) params.overdue = 'true';
-      const res = await api.get('/quality/capa', { params });
-      setCapas(res.data?.data || res.data || []);
-    } catch { toast.error('Failed to load CAPAs'); }
+    try { const r = await api.get('/quality/capa'); setRows(r.data?.data || []); }
+    catch (e) { toast.error(errText(e, 'Failed to load CAPAs')); }
     finally { setLoading(false); }
-  }, [filter, toast]);
-
+  }, [toast]);
   useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    if (!openId || !rows.length) return;
+    const r = rows.find(x => String(x.id) === String(openId));
+    if (r) setEdit(toForm(r));
+    setOpenId(null);
+  }, [openId, rows]);
 
-  const updateStatus = async (id, status) => {
+  const f = useListFilters(rows, {
+    search: r => [r.capa_number, r.description, r.ncr_number, r.ncr_title, r.employee_name, r.assigned_to, r.vendor_name, r.root_cause],
+    selects: [
+      { key: 'status', label: 'Status', plural: 'statuses', get: r => r.status },
+      { key: 'type', label: 'Type', plural: 'types', get: r => r.action_type, labelOf: v => TYPES[v] || v },
+      { key: 'owner', label: 'Owner', plural: 'owners', get: r => r.employee_name || r.assigned_to },
+      { key: 'overdue', label: 'Due', plural: 'due states', get: r => (r.overdue ? 'overdue' : 'on time'), options: [{ value: 'overdue', label: 'Overdue' }, { value: 'on time', label: 'Not overdue' }] },
+    ],
+    date: r => r.due_date,
+  });
+  const by = s => rows.filter(r => r.status === s).length;
+
+  const save = async () => {
+    if (!edit.ncr_id) return toast.error('Choose the NCR this action answers');
+    if (!String(edit.description || '').trim()) return toast.error('Describe the action');
     try {
-      await api.put(`/quality/capa/${id}`, { status, completion_date: status === 'completed' ? new Date().toISOString().slice(0,10) : undefined });
-      toast.success('CAPA updated');
-      load();
-    } catch (e) { toast.error(e?.response?.data?.error || 'Update failed'); }
+      const keys = ['action_type', 'description', 'employee_id', 'verifier_id', 'due_date', 'root_cause', 'action_plan', 'verification_method'];
+      const body = Object.fromEntries(keys.map(k => [k, edit[k] === '' ? null : edit[k]]));
+      if (edit.id) await api.put(`/quality/capa/${edit.id}`, body); else await api.post('/quality/capa', { ...body, ncr_id: edit.ncr_id });
+      toast.success('CAPA saved'); setEdit(null); load();
+    } catch (e) { toast.error(errText(e, 'Could not save')); }
   };
-
-  const verify = async (id) => {
-    try {
-      await api.post(`/quality/capa/${id}/verify`, { effectiveness_rating: effectiveness[id] || 3 });
-      toast.success('CAPA verified');
-      load();
-    } catch (e) { toast.error(e?.response?.data?.error || 'Verify failed'); }
-  };
-
-  const sel = { padding: '8px 10px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 13, background: '#fff' };
-
-  // Stat-band figures derived from the rows on screen, so they always agree
-  // with the table underneath rather than needing a second round-trip.
-  const openCount     = capas.filter(c => c.status === 'open').length;
-  const progressCount = capas.filter(c => c.status === 'in-progress').length;
-  const doneCount     = capas.filter(c => c.status === 'completed').length;
-  const verifiedCount = capas.filter(c => c.status === 'verified').length;
-  const overdueCount  = capas.filter(c => c.overdue).length;
-  const rated         = capas.filter(c => c.effectiveness_rating);
-  const avgEff        = rated.length
-    ? (rated.reduce((s, c) => s + Number(c.effectiveness_rating), 0) / rated.length).toFixed(1)
-    : '—';
+  const act = async (fn, msg) => { try { await fn(); toast.success(msg); setEdit(null); load(); } catch (e) { toast.error(errText(e, 'Could not save')); } };
+  const openNcrs = lookups.ncrs.filter(n => n.status !== 'closed');
 
   return (
-    <PageShell dock={
-        <PageHero
-          icon={Repeat}
-          eyebrow="Quality"
-          title="CAPA Management"
-          subtitle="Corrective & preventive actions raised against non-conformances"
-          meta={[
-            { value: capas.length, label: 'in view' },
-            { value: overdueCount, label: 'overdue', tone: overdueCount ? 'bad' : 'good' },
-            { value: avgEff, label: 'avg effectiveness', tone: 'good' },
-          ]}
-          actions={
-            <>
-              <a
-                className="plh-cta plh-cta--ghost"
-                href="/api/v1/quality/capa?export=csv"
-                target="_blank"
-                rel="noreferrer"
-              >
-                <Download size={14} /> Export CSV
-              </a>
-              <button className="plh-cta" onClick={() => setShowNew(true)}>
-                <Plus size={14} /> New CAPA
-              </button>
-            </>
-          }
-        />
-    }>
-
+    <PageShell embedded={embedded} dock={embedded ? null : (
+      <PageHero icon={Wrench} eyebrow="Quality" title="CAPA Management" subtitle="Corrective and preventive actions raised against NCRs — owners, due dates, verification"
+        actions={(
+          <>
+            <button className="plh-cta plh-cta--ghost" onClick={() => downloadCsv('/quality/capa', 'capa_report.csv').catch(e => toast.error(errText(e, 'Export failed')))}><Download size={14} /> Export CSV</button>
+            {!readOnly && <button className="plh-cta" onClick={() => setEdit({ action_type: 'corrective', ncr_id: '', description: '', employee_id: '', verifier_id: '', due_date: '' })}><Plus size={14} /> New CAPA</button>}
+          </>
+        )} />
+    )}>
       <StatBand cols={5}>
-        <Stat index={0} icon={FolderOpen}  tone="danger"  label="Open"        value={openCount}     sub="not started" />
-        <Stat index={1} icon={PlayCircle}  tone="info"    label="In Progress" value={progressCount} sub="being actioned" />
-        <Stat index={2} icon={CheckCircle2} tone="success" label="Completed"  value={doneCount}     sub="awaiting verification" />
-        <Stat index={3} icon={BadgeCheck}  tone="primary" label="Verified"    value={verifiedCount} sub="closed out" />
-        <Stat index={4} icon={AlarmClock}  tone={overdueCount ? 'danger' : 'success'} label="Overdue" value={overdueCount} sub="past due date" />
+        <Stat index={0} icon={ListTodo} tone="danger" label="Open" value={by('open')} sub="not started" />
+        <Stat index={1} icon={PlayCircle} tone="info" label="In progress" value={by('in-progress')} />
+        <Stat index={2} icon={CheckCircle2} tone="warning" label="Completed" value={by('completed')} sub="waiting for verification" />
+        <Stat index={3} icon={BadgeCheck} tone="success" label="Verified" value={by('verified')} sub="effective, closed" />
+        <Stat index={4} icon={AlarmClock} tone="danger" label="Overdue" value={rows.filter(r => r.overdue).length} sub="past the due date" />
       </StatBand>
-
-      <div style={{ display: 'flex', gap: 10, marginBottom: 16, flexWrap: 'wrap' }}>
-        <select style={sel} value={filter.status} onChange={e => setFilter(p => ({ ...p, status: e.target.value }))}>
-          <option value="">All Statuses</option>
-          {STATUSES.map(s => <option key={s} value={s}>{s}</option>)}
-        </select>
-        <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, cursor: 'pointer' }}>
-          <input type="checkbox" checked={filter.overdue === 'true'} onChange={e => setFilter(p => ({ ...p, overdue: e.target.checked ? 'true' : '' }))} />
-          Overdue only
-        </label>
+      <ListFilters f={f} placeholder="Search CAPA, NCR, owner, supplier…" />
+      <div style={S.card}>
+        <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+          <thead><tr>{['CAPA', 'NCR', 'Type', 'Action', 'Owner', 'Due', 'Status', 'Effectiveness'].map(h => <th key={h} style={S.th}>{h}</th>)}</tr></thead>
+          <tbody>
+            {(loading || !f.rows.length) && <EmptyRow cols={8} loading={loading} any={rows.length > 0} none="No CAPAs yet — raise one from an NCR." />}
+            {!loading && f.rows.map(r => (
+              <tr key={r.id} {...rowOpen(() => setEdit(toForm(r)))}>
+                <td style={{ ...S.td, fontWeight: 600, color: '#6B3FDB', whiteSpace: 'nowrap' }}>{r.capa_number || `#${r.id}`}</td>
+                <td style={S.td}>{r.ncr_number}<div style={S.muted}>{r.ncr_title}</div></td>
+                <td style={S.td}>{TYPES[r.action_type] || r.action_type}</td>
+                <td style={{ ...S.td, maxWidth: 320 }}>{r.description}</td>
+                <td style={S.td}>{r.employee_name || r.assigned_to || '—'}</td>
+                <td style={{ ...S.td, whiteSpace: 'nowrap', color: r.overdue ? '#b91c1c' : undefined, fontWeight: r.overdue ? 600 : 400 }}>{fmtD(r.due_date)}</td>
+                <td style={S.td}><Chip value={r.status} map={STATUS_TONE} /></td>
+                <td style={S.td}>{r.effectiveness_rating ? `${r.effectiveness_rating} / 5` : '—'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
       </div>
 
-      {loading ? <div style={{ color: '#6b7280', padding: 20 }}>Loading…</div> : (
-        <div style={{ background: '#fff', border: '1px solid #e5e7eb', borderRadius: 12, overflow: 'hidden' }}>
-          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
-            <thead>
-              <tr style={{ background: '#f9fafb' }}>
-                {['NCR','Type','Description','Assigned To','Verifier','Due','Status','Effectiveness','Actions'].map(h => (
-                  <th key={h} style={{ padding: '10px 14px', textAlign: 'left', fontSize: 12, fontWeight: 600, color: '#6b7280' }}>{h}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {capas.length === 0
-                ? <tr><td colSpan={9} style={{ padding: 32, textAlign: 'center', color: '#9ca3af' }}>No CAPAs found</td></tr>
-                : capas.map(c => (
-                  <tr key={c.id} style={{ borderTop: '1px solid #f3f4f6', background: c.overdue ? '#fff5f5' : 'transparent' }}>
-                    <td style={{ padding: '10px 14px', fontWeight: 600, color: '#6B3FDB' }}>{c.ncr_number || `#${c.ncr_id}`}</td>
-                    <td style={{ padding: '10px 14px', textTransform: 'capitalize' }}>{c.action_type}</td>
-                    <td style={{ padding: '10px 14px', maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.description}</td>
-                    <td style={{ padding: '10px 14px' }}>{c.employee_name || c.assigned_to || '—'}</td>
-                    <td style={{ padding: '10px 14px', color: '#6b7280' }}>{c.verifier_name || '—'}</td>
-                    <td style={{ padding: '10px 14px', color: c.overdue ? '#dc2626' : '#374151' }}>{c.due_date ? new Date(c.due_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—'}</td>
-                    <td style={{ padding: '10px 14px' }}><Badge label={c.status} /></td>
-                    <td style={{ padding: '10px 14px' }}>
-                      {c.status === 'completed' && !c.verified_at
-                        ? <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                            {[1,2,3,4,5].map(n => (
-                              <span key={n} style={{ cursor: 'pointer', color: (effectiveness[c.id] || 0) >= n ? '#8b5cf6' : '#d1d5db', fontSize: 16 }} onClick={() => setEff(p => ({ ...p, [c.id]: n }))}>★</span>
-                            ))}
-                            <button onClick={() => verify(c.id)} style={{ background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 6, padding: '3px 8px', cursor: 'pointer', fontSize: 11 }}>Verify</button>
-                          </div>
-                        : c.effectiveness_rating
-                          ? <span style={{ color: '#8b5cf6' }}>{stars(c.effectiveness_rating)}</span>
-                          : '—'
-                      }
-                    </td>
-                    <td style={{ padding: '10px 14px' }}>
-                      {c.status === 'open' && <button onClick={() => updateStatus(c.id, 'in-progress')} style={{ background: '#dbeafe', color: '#2563eb', border: 'none', borderRadius: 6, padding: '3px 8px', cursor: 'pointer', fontSize: 11, marginRight: 4 }}>Start</button>}
-                      {c.status === 'in-progress' && <button onClick={() => updateStatus(c.id, 'completed')} style={{ background: '#d1fae5', color: '#16a34a', border: 'none', borderRadius: 6, padding: '3px 8px', cursor: 'pointer', fontSize: 11 }}>Complete</button>}
-                    </td>
-                  </tr>
-                ))
-              }
-            </tbody>
-          </table>
-        </div>
+      {edit && (
+        <RecordDialog width={780} title={edit.id ? `${edit.capa_number || 'CAPA'} — ${edit.ncr_number}` : 'New CAPA'}
+          subtitle={edit.id ? `${TYPES[edit.action_type]} · ${edit.status}${edit.verified_by_name ? ` · verified by ${edit.verified_by_name}` : ''}` : null}
+          badge={edit.id ? edit.status : null} onClose={() => setEdit(null)} fields={[]}
+          actions={(() => {
+            const locked = readOnly || edit.status === 'verified';
+            if (locked) return <button className="pulse-btn-secondary" onClick={() => setPage?.('NCRManagement', { ncr: edit.ncr_id })}>Open NCR</button>;
+            return (
+              <>
+                {edit.id && <button className="pulse-btn-secondary" onClick={() => setPage?.('NCRManagement', { ncr: edit.ncr_id })}>Open NCR</button>}
+                {edit.id && !['completed', 'verified'].includes(edit.status) && <button className="pulse-btn-secondary" onClick={() => window.confirm('Delete this CAPA?') && act(() => api.delete(`/quality/capa/${edit.id}`), 'Deleted')}>Delete</button>}
+                {edit.id && edit.status === 'open' && <button className="pulse-btn-secondary" onClick={() => act(() => api.put(`/quality/capa/${edit.id}`, { status: 'in-progress' }), 'Started')}>Start</button>}
+                {edit.id && ['open', 'in-progress'].includes(edit.status) && <button className="pulse-btn-secondary" onClick={() => act(() => api.put(`/quality/capa/${edit.id}`, { status: 'completed' }), 'Marked complete')}>Mark complete</button>}
+                {edit.id && edit.status === 'completed' && <button className="pulse-btn-secondary" onClick={() => act(() => api.put(`/quality/capa/${edit.id}`, { status: 'in-progress' }), 'Reopened')}>Reopen</button>}
+                {edit.id && edit.status === 'completed' && <button className="pulse-btn-secondary" onClick={() => {
+                  const v = window.prompt('How effective was the action? Rate 1 (not at all) to 5 (fully).', '4');
+                  if (v !== null) act(() => api.post(`/quality/capa/${edit.id}/verify`, { effectiveness_rating: Number(v) }), 'Verified');
+                }}>Verify</button>}
+                <button className="pulse-btn-primary" onClick={save}>Save</button>
+              </>
+            );
+          })()}>
+          {(() => {
+            const locked = readOnly || edit.status === 'verified';
+            const set = (k, v) => setEdit(p => ({ ...p, [k]: v }));
+            return (
+              <>
+                <div style={S.grid3}>
+                  <Field label="NCR *" span={2}>
+                    {edit.id ? <div style={{ ...S.inp, background: '#f9fafb' }}>{edit.ncr_number} — {edit.ncr_title} <Chip value={edit.severity} map={SEVERITY_TONE} /></div>
+                      : <PickList options={openNcrs} value={edit.ncr_id} onChange={id => set('ncr_id', id ?? '')} getLabel={ncrLabel} getSub={n => `${n.severity} · ${n.status}`} placeholder={openNcrs.length ? 'Pick the NCR…' : 'No open NCR'} />}
+                  </Field>
+                  <Field label="Type"><select style={S.inp} disabled={locked} value={edit.action_type} onChange={e => set('action_type', e.target.value)}>{Object.entries(TYPES).map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select></Field>
+                  <Field label="Owner"><PickList disabled={locked} options={lookups.employees} value={edit.employee_id} onChange={id => set('employee_id', id ?? '')} getLabel={empLabel} getSub={e => e.department} /></Field>
+                  <Field label="Verifier"><PickList disabled={locked} options={lookups.employees} value={edit.verifier_id} onChange={id => set('verifier_id', id ?? '')} getLabel={empLabel} getSub={e => e.department} /></Field>
+                  <Field label="Due date" hint={edit.id ? null : 'Blank = the default days from Quality Settings'}><input type="date" style={S.inp} disabled={locked} value={edit.due_date} onChange={e => set('due_date', e.target.value)} /></Field>
+                </div>
+                <Field label="Action *"><textarea rows={2} style={S.inp} disabled={locked} value={edit.description} onChange={e => set('description', e.target.value)} /></Field>
+                <div style={S.grid2}>
+                  <Field label="Root cause"><textarea rows={2} style={S.inp} disabled={locked} value={edit.root_cause || ''} onChange={e => set('root_cause', e.target.value)} /></Field>
+                  <Field label="Action plan"><textarea rows={2} style={S.inp} disabled={locked} value={edit.action_plan || ''} onChange={e => set('action_plan', e.target.value)} /></Field>
+                </div>
+                <Field label="How effectiveness will be checked"><input style={S.inp} disabled={locked} value={edit.verification_method || ''} onChange={e => set('verification_method', e.target.value)} /></Field>
+                {edit.id && <p style={{ ...S.muted, marginTop: 10 }}>Completed {fmtD(edit.completion_date)}{edit.effectiveness_rating ? ` · effectiveness ${edit.effectiveness_rating}/5` : ''}{edit.vendor_name ? ` · supplier ${edit.vendor_name}` : ''}</p>}
+              </>
+            );
+          })()}
+        </RecordDialog>
       )}
-
-      {showNew && <CAPAForm onClose={() => setShowNew(false)} onCreated={() => { setShowNew(false); load(); }} />}
     </PageShell>
   );
+}
+
+function toForm(r) {
+  return {
+    ...r, employee_id: r.employee_id ?? '', verifier_id: r.verifier_id ?? '', due_date: dateOnly(r.due_date),
+    root_cause: r.root_cause || '', action_plan: r.action_plan || '', verification_method: r.verification_method || '',
+  };
 }

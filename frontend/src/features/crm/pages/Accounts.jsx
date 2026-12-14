@@ -1,305 +1,206 @@
-import { useState, useEffect, useCallback } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { Search, Plus, RefreshCw, X, Building2, Edit2, Contact } from 'lucide-react';
+/**
+ * CRM → Customers → Accounts (rebuilt 8 Dec 26).
+ *
+ * ONE customer list. A customer is one record in the company's customer master
+ * (the Finance party — the one invoices, orders and payments use); the CRM
+ * account is that customer's sales profile: industry, type, owner, team, deals.
+ * Every Finance customer now has its profile automatically, so this list and
+ * Customer 360 show the same customers (Accounts showed 9 of 27 before — the
+ * 18 holding the sales orders were missing).
+ *
+ * Click a row → edit the profile, or open the full Customer 360 (which also
+ * holds the account team and parent / child group from the retired Account
+ * Detail page). "Find duplicates" lists customers that look the same and
+ * merges them — every enquiry, deal, contact, quotation, order and invoice
+ * moves to the one kept.
+ */
+import { useCallback, useEffect, useState } from 'react';
+import { Building2, Plus, Download, RefreshCw, Copy } from 'lucide-react';
 import api from '@/services/api/client';
-import { usePageAccess } from '@/hooks/usePageAccess';
-import ReadOnlyBanner from '@/components/ReadOnlyBanner';
-import './Accounts.css';
-import { PageHero, PageShell } from '@/components/pulse-ui';
+import { useToast } from '@/context/ToastContext';
+import ConfirmDialog from '@/components/core/ConfirmDialog';
 import VocabSelect from '@/components/core/VocabSelect';
+import useOpenRecord from '@/hooks/useOpenRecord';
+import { useAuth } from '@/context/AuthContext';
+import {
+  CrmShell, Action, Filters, Spacer, Badge, MkTable, FormDialog, Field, useCrmAccess,
+  fmtL, fmtD, downloadCsv, errText,
+} from '../crmShared';
 
-const fmt = n => {
-  const v = parseFloat(n || 0);
-  if (v >= 10000000) return `₹${(v / 10000000).toFixed(1)}Cr`;
-  if (v >= 100000)   return `₹${(v / 100000).toFixed(1)}L`;
-  if (v >= 1000)     return `₹${(v / 1000).toFixed(0)}K`;
-  if (v > 0)         return `₹${v.toFixed(0)}`;
-  return '—';
-};
+const TYPES = ['Customer', 'Prospect', 'Partner', 'Competitor'];
+const TYPE_TONE = { customer: 'info', prospect: 'purple', partner: 'ok', competitor: 'bad' };
+const arr = d => (Array.isArray(d) ? d : Array.isArray(d?.data) ? d.data : Array.isArray(d?.employees) ? d.employees : []);
+const blank = () => ({ name: '', account_type: 'Customer', industry: '', phone: '', email: '', website: '', annual_revenue: '', employee_count: '', status: 'Active', assigned_to: '', gstin: '' });
 
-// Industries, account types and lead sources were hardcoded arrays here AND in
-// two other pages, and the copies had drifted. Four of the seven values actually
-// stored in accounts.industry (IT Services, Analytics, Engineering, FMCG) were in
-// none of them, so those accounts showed a blank Industry and the next save wiped
-// it. They now come from the shared master — backend/src/modules/master/vocabularies.js.
-const STATUSES    = ['Active', 'Inactive', 'Prospect'];
+export default function Accounts({ embedded, setPage }) {
+  const toast = useToast();
+  const { role } = useAuth();
+  const { readOnly, canAdd, canEdit, canDelete } = useCrmAccess();
+  const canMerge = !readOnly && ['super_admin', 'admin', 'manager'].includes(role);
+  const [f, setF] = useState({ search: '', type: '', industry: '', owner: '', city: '' });
+  const [rows, setRows] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [people, setPeople] = useState([]);
+  const [dialog, setDialog] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState(null);
+  const [dups, setDups] = useState(null);       // null | { loading, pairs }
+  const [merge, setMerge] = useState(null);     // { keep, drop }
 
-const TYPE_META = {
-  customer:   { bg: '#dbeafe', color: '#1d4ed8' },
-  prospect:   { bg: '#ede9fe', color: '#5b21b6' },
-  partner:    { bg: '#d1fae5', color: '#065f46' },
-  competitor: { bg: '#fee2e2', color: '#dc2626' },
-  other:      { bg: '#f3f4f6', color: '#6b7280' },
-};
-const tm = t => TYPE_META[(t || '').toLowerCase()] || TYPE_META.other;
-
-const AVATAR_COLORS = ['#6B3FDB', '#2563EB', '#059669', '#6d28d9', '#DC2626'];
-const avatarColor = name => AVATAR_COLORS[((name || '').charCodeAt(0) || 0) % AVATAR_COLORS.length];
-const getInitials = name => {
-  if (!name) return '?';
-  return name.split(' ').filter(Boolean).slice(0, 2).map(w => w[0]).join('').toUpperCase();
-};
-
-const emptyForm = () => ({
-  name: '', industry: '', account_type: 'Customer',
-  annual_revenue: '', employee_count: '', website: '',
-  phone: '', email: '', city: '', status: 'Active', notes: '',
-});
-
-export default function Accounts() {
-  const navigate = useNavigate();
-  const { readOnly } = usePageAccess();
-  const [accounts,   setAccounts]   = useState([]);
-  const [stats,      setStats]      = useState(null);
-  const [loading,    setLoading]    = useState(false);
-  const [search,     setSearch]     = useState('');
-  const [fType,      setFType]      = useState('');
-  const [drawer,     setDrawer]     = useState(null);
-  const [form,       setForm]       = useState(emptyForm());
-  const [submitting, setSubmitting] = useState(false);
-  const [toast,      setToast]      = useState(null);
-
-  const showToast = (msg, type = 'success') => {
-    setToast({ msg, type });
-    setTimeout(() => setToast(null), 3000);
-  };
-
+  const set = (k, v) => setF(p => ({ ...p, [k]: v }));
   const load = useCallback(async () => {
-    setLoading(true);
+    setLoading(true); setError('');
     try {
-      const [accRes, statsRes] = await Promise.allSettled([
-        api.get('/crm/accounts'),
-        api.get('/crm/accounts/stats'),
-      ]);
-      if (accRes.status === 'fulfilled') {
-        const raw = accRes.value.data?.accounts ?? accRes.value.data;
-        setAccounts(Array.isArray(raw) ? raw : []);
-      }
-      if (statsRes.status === 'fulfilled') setStats(statsRes.value.data);
-    } catch {
-      setAccounts([]);
-    } finally { setLoading(false); }
-  }, []);
+      const r = await api.get('/crm/accounts', { params: Object.fromEntries(Object.entries(f).filter(([, v]) => v)) });
+      setRows(r.data?.accounts || []);
+    } catch (e) { setError(errText(e, 'Could not load customers')); }
+    finally { setLoading(false); }
+  }, [f]);
+  useEffect(() => { const t = setTimeout(load, 200); return () => clearTimeout(t); }, [load]);
+  useEffect(() => { api.get('/employees', { params: { status: 'active', limit: 500 } }).then(r => setPeople(arr(r.data))).catch(() => {}); }, []);
 
-  useEffect(() => { load(); }, [load]);
+  const openRow = useCallback(a => setDialog({ row: a, form: {
+    name: a.name || '', account_type: a.account_type || 'Customer', industry: a.industry || '', phone: a.phone || '', email: a.email || '',
+    website: a.website || '', annual_revenue: a.annual_revenue || '', employee_count: a.employee_count || '', status: a.status || 'Active',
+    assigned_to: a.assigned_to || '', gstin: a.gstin || '',
+  } }), []);
+  useOpenRecord(rows, openRow);
 
-  const openCreate = () => { setForm(emptyForm()); setDrawer('create'); };
-  const openEdit   = (acc, e) => { e?.stopPropagation(); setForm({ ...emptyForm(), ...acc }); setDrawer(acc); };
-
-  const handleSubmit = async () => {
-    if (!form.name?.trim()) return showToast('Account name is required', 'error');
-    setSubmitting(true);
+  const open360 = a => {
+    if (!a.party_id) return;
+    if (setPage) setPage('CRMCustomers', { tab: 'c360', party_id: a.party_id });
+    else window.location.assign(`/CRMCustomers?tab=c360&party_id=${a.party_id}`);
+  };
+  const save = async () => {
+    const fm = dialog.form;
+    if (!fm.name.trim()) { toast.error('Customer name is required'); return; }
+    setSaving(true);
     try {
-      if (drawer === 'create') {
-        await api.post('/crm/accounts', form);
-        showToast('Account created');
-      } else {
-        await api.put(`/crm/accounts/${drawer.id}`, form);
-        showToast('Account updated');
-      }
-      setDrawer(null);
-      load();
-    } catch (err) {
-      const msg = err?.response?.data?.error || (drawer === 'create' ? 'Failed to create account' : 'Failed to update account');
-      showToast(msg, 'error');
-    } finally { setSubmitting(false); }
+      if (dialog.row) await api.put(`/crm/accounts/${dialog.row.id}`, fm);
+      else await api.post('/crm/accounts', fm);
+      toast.success(dialog.row ? 'Customer saved' : 'Customer added — it is in Finance’s customer list too');
+      setDialog(null); load();
+    } catch (e) {
+      const id = e?.response?.data?.account_id;
+      toast.error(errText(e, 'Could not save'));
+      if (id) { const hit = rows.find(r => r.id === id); if (hit) openRow(hit); }
+    } finally { setSaving(false); }
+  };
+  const remove = async () => {
+    const id = pendingDelete; setPendingDelete(null);
+    try { await api.delete(`/crm/accounts/${id}`); toast.success('Removed'); setDialog(null); load(); }
+    catch (e) { toast.error(errText(e, 'Could not remove')); }
+  };
+  const findDups = async () => {
+    setDups({ loading: true, pairs: [] });
+    try { const r = await api.get('/crm/accounts/duplicates'); setDups({ loading: false, pairs: r.data?.pairs || [] }); }
+    catch (e) { setDups(null); toast.error(errText(e, 'Could not check duplicates')); }
+  };
+  const doMerge = async () => {
+    const { keep, drop } = merge; setMerge(null);
+    try {
+      const r = await api.post('/crm/accounts/merge', { survivor_id: keep.id, duplicate_id: drop.id });
+      toast.success(r.data?.message || 'Merged'); findDups(); load();
+    } catch (e) { toast.error(errText(e, 'Could not merge')); }
   };
 
-  const displayed = accounts.filter(a => {
-    const q = search.toLowerCase();
-    return (!q || a.name?.toLowerCase().includes(q) || a.industry?.toLowerCase().includes(q))
-        && (!fType || (a.account_type || '').toLowerCase() === fType.toLowerCase());
-  });
-
-  const PILLS = [
-    { label: 'All',        key: '',           count: stats?.total },
-    { label: 'Customer',   key: 'customer',   count: stats?.customers },
-    { label: 'Prospect',   key: 'prospect',   count: stats?.prospects },
-    { label: 'Partner',    key: 'partner',    count: stats?.partners },
-    { label: 'Competitor', key: 'competitor', count: stats?.competitors },
-    { label: 'Other',      key: 'other',      count: stats?.other },
+  const personName = p => p.name || [p.first_name, p.last_name].filter(Boolean).join(' ') || `#${p.id}`;
+  const cols = [
+    { label: 'Customer', strong: true, get: a => a.name },
+    { label: 'Code', nowrap: true, get: a => a.party_code || '—' },
+    { label: 'Type', get: a => <Badge value={a.account_type} text={a.account_type || '—'} tone={TYPE_TONE[(a.account_type || '').toLowerCase()]} /> },
+    { label: 'Industry', get: a => a.industry || '—' },
+    { label: 'City', get: a => a.city || '—' },
+    { label: 'Owner', get: a => a.owner_name || '—' },
+    { label: 'Enquiries', num: true, get: a => a.enquiries_count || 0 },
+    { label: 'Deals', num: true, get: a => a.opportunities_count || 0 },
+    { label: 'Open pipeline', num: true, get: a => (Number(a.open_pipeline_value) ? fmtL(a.open_pipeline_value) : '—') },
+    { label: 'Orders', num: true, get: a => a.orders_count || 0 },
   ];
+  const exportCsv = () => downloadCsv('customers.csv', [
+    { key: 'name', label: 'Customer' }, { key: 'party_code', label: 'Code' }, { key: 'account_type', label: 'Type' },
+    { key: 'industry', label: 'Industry' }, { key: 'city', label: 'City' }, { key: 'gstin', label: 'GSTIN' }, { key: 'phone', label: 'Phone' },
+    { key: 'email', label: 'E-mail' }, { key: 'owner_name', label: 'Owner' }, { key: 'enquiries_count', label: 'Enquiries' },
+    { key: 'opportunities_count', label: 'Deals' }, { key: 'open_pipeline_value', label: 'Open pipeline' }, { key: 'orders_count', label: 'Orders' },
+  ], rows);
+
+  const fm = dialog?.form;
+  const setFm = (k, v) => setDialog(d => ({ ...d, form: { ...d.form, [k]: v } }));
+  const editable = dialog && (dialog.row ? canEdit : canAdd);
+  const cities = [...new Set(rows.map(r => r.city).filter(Boolean))].sort();
 
   return (
-    <PageShell dock={
-      <PageHero
-        icon={Contact}
-        eyebrow="CRM"
-        title="Accounts"
-        actions={<>
-          <button className="plh-cta plh-cta--ghost" onClick={load}><RefreshCw size={14} /></button>
-          {!readOnly && <button className="plh-cta" onClick={openCreate}><Plus size={14} /> Add Account</button>}
-        </>}
-      />
-    }>
+    <CrmShell embedded={embedded} icon={Building2} title="Accounts" readOnly={readOnly}
+      subtitle="Every customer in the company's customer master, with its sales profile"
+      actions={<>
+        <Action icon={RefreshCw} onClick={load}>Refresh</Action>
+        <Action icon={Download} onClick={exportCsv} disabled={!rows.length}>CSV</Action>
+        <Action icon={Copy} onClick={findDups}>Find duplicates</Action>
+        {canAdd && <Action icon={Plus} primary onClick={() => setDialog({ form: blank() })}>Add customer</Action>}
+      </>}>
+      <Filters>
+        <label>Search<input className="mk-search" value={f.search} onChange={e => set('search', e.target.value)} placeholder="Name, code, GSTIN, city, industry…" /></label>
+        <label>Type<select value={f.type} onChange={e => set('type', e.target.value)}><option value="">All</option>{TYPES.map(t => <option key={t} value={t.toLowerCase()}>{t}</option>)}</select></label>
+        <label>Industry<VocabSelect vocab="industries" value={f.industry} placeholder="All" onChange={v => set('industry', v || '')} /></label>
+        <label>Owner<select value={f.owner} onChange={e => set('owner', e.target.value)}><option value="">Anyone</option>{people.map(p => <option key={p.id} value={p.id}>{personName(p)}</option>)}</select></label>
+        <label>City<select value={f.city} onChange={e => set('city', e.target.value)}><option value="">All</option>{cities.map(c => <option key={c} value={c}>{c}</option>)}</select></label>
+        <Spacer />
+        <span className="mk-muted">{rows.length} customer{rows.length === 1 ? '' : 's'}</span>
+      </Filters>
+      <MkTable cols={cols} rows={rows} loading={loading} error={error} onOpen={openRow} empty="No customers match these filters." />
 
-      {toast && <div className={`ac-toast ac-toast-${toast.type}`}>{toast.msg}</div>}
-
-      {readOnly && <ReadOnlyBanner />}
-
-
-
-      {/* filters */}
-      <div className="ac-filters">
-        <div className="ac-search">
-          <Search size={14} />
-          <input placeholder="Search accounts…" value={search} onChange={e => setSearch(e.target.value)} />
-          {search && <button onClick={() => setSearch('')}><X size={12} /></button>}
-        </div>
-        <div className="ac-tabs">
-          {PILLS.map(p => (
-            <button
-              key={p.key}
-              className={`ac-tab${fType === p.key ? ' ac-tab-active' : ''}`}
-              onClick={() => setFType(p.key)}
-            >
-              {p.label}{p.count != null ? ` (${p.count})` : ''}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* grid */}
-      {loading ? (
-        <div className="ac-loading"><div className="ac-spinner" /></div>
-      ) : displayed.length === 0 ? (
-        <div className="ac-empty">
-          <Building2 size={40} color="#d1d5db" />
-          <p>No accounts found</p>
-          {!readOnly && <button className="ac-btn-primary" onClick={openCreate}><Plus size={14} /> Add Account</button>}
-        </div>
-      ) : (
-        <div className="ac-grid">
-          {displayed.map(acc => {
-            const t   = tm(acc.account_type);
-            const bg  = avatarColor(acc.name);
-            const pipeline = parseFloat(acc.open_pipeline_value || 0);
-            return (
-              <div
-                key={acc.id}
-                className="ac-card"
-                onClick={() => navigate(`/AccountDetail?id=${acc.id}`)}
-              >
-                <div className="ac-card-hd">
-                  <div className="ac-avatar" style={{ background: bg, color: '#fff' }}>
-                    {acc.logo_url
-                      ? <img src={acc.logo_url} alt={acc.name} style={{ width: '100%', height: '100%', borderRadius: 10, objectFit: 'cover' }} />
-                      : getInitials(acc.name)
-                    }
-                  </div>
-                  <div className="ac-card-info">
-                    <span className="ac-card-name">{acc.name ?? '—'}</span>
-                    <span className="ac-card-industry">{acc.industry || ''}</span>
-                  </div>
-                  <span className="ac-badge" style={{ background: t.bg, color: t.color }}>{acc.account_type || 'Other'}</span>
-                </div>
-                <div className="ac-card-stats">
-                  <div className="ac-stat">
-                    <span className="ac-stat-label">Revenue</span>
-                    <span className="ac-stat-val">{fmt(acc.annual_revenue)}</span>
-                  </div>
-                  <div className="ac-stat">
-                    <span className="ac-stat-label">Employees</span>
-                    <span className="ac-stat-val">{acc.employee_count ? acc.employee_count.toLocaleString('en-IN') : '—'}</span>
-                  </div>
-                  <div className="ac-stat">
-                    <span className="ac-stat-label">Contacts</span>
-                    <span className="ac-stat-val">{acc.contacts_count ?? 0}</span>
-                  </div>
-                </div>
-                {pipeline > 0 && (
-                  <div className="ac-pipeline">Pipeline: {fmt(pipeline)}</div>
-                )}
-                {acc.phone && <div className="ac-card-phone">{acc.phone}</div>}
-                <div className="ac-card-footer">
-                  <span className={`ac-status ${(acc.status || 'active').toLowerCase()}`}>{acc.status || 'Active'}</span>
-                  {!readOnly && (
-                    <button
-                      className="ac-edit-btn"
-                      title="Edit account"
-                      onClick={e => openEdit(acc, e)}
-                    >
-                      <Edit2 size={13} />
-                    </button>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-        </div>
+      {dialog && (
+        <FormDialog width={720} title={dialog.row ? dialog.row.name : 'Add customer'}
+          subtitle={dialog.row ? [dialog.row.party_code, dialog.row.gstin && `GSTIN ${dialog.row.gstin}`, `since ${fmtD(dialog.row.created_at)}`].filter(Boolean).join(' · ') : 'Added once — Finance, Sales and CRM all use the same customer'}
+          onClose={() => setDialog(null)} onSave={save} saving={saving} readOnly={!editable}
+          extra={dialog.row && <>
+            {canDelete && <button type="button" className="mk-btn mk-btn--danger" onClick={() => setPendingDelete(dialog.row.id)}>Remove</button>}
+            <button type="button" className="pulse-btn-secondary" onClick={() => open360(dialog.row)}>Open Customer 360</button>
+          </>}>
+          <Field label="Customer name" required full hint={dialog.row ? 'Renaming here renames the customer everywhere (Finance too)' : undefined}>
+            <input value={fm.name} onChange={e => setFm('name', e.target.value)} />
+          </Field>
+          <Field label="Type"><VocabSelect vocab="account-types" value={fm.account_type} onChange={v => setFm('account_type', v)} /></Field>
+          <Field label="Industry"><VocabSelect vocab="industries" value={fm.industry} placeholder="Select…" onChange={v => setFm('industry', v)} /></Field>
+          <Field label="Account owner"><select value={fm.assigned_to} onChange={e => setFm('assigned_to', e.target.value)}><option value="">—</option>{people.map(p => <option key={p.id} value={p.id}>{personName(p)}</option>)}</select></Field>
+          <Field label="Status"><select value={fm.status} onChange={e => setFm('status', e.target.value)}>{['Active', 'Inactive', 'Prospect'].map(s => <option key={s}>{s}</option>)}</select></Field>
+          <Field label="Phone"><input value={fm.phone} onChange={e => setFm('phone', e.target.value)} /></Field>
+          <Field label="E-mail"><input type="email" value={fm.email} onChange={e => setFm('email', e.target.value)} /></Field>
+          <Field label="Website"><input value={fm.website} onChange={e => setFm('website', e.target.value)} /></Field>
+          {!dialog.row && <Field label="GSTIN" hint="Matches an existing Finance customer with the same GSTIN"><input value={fm.gstin} onChange={e => setFm('gstin', e.target.value.toUpperCase())} /></Field>}
+          <Field label="Annual revenue (₹)"><input type="number" min="0" value={fm.annual_revenue} onChange={e => setFm('annual_revenue', e.target.value)} /></Field>
+          <Field label="Employees"><input type="number" min="0" value={fm.employee_count} onChange={e => setFm('employee_count', e.target.value)} /></Field>
+          {dialog.row && <div className="mk-form-note">City, address, GSTIN, credit and bank details are kept in Finance → Customers &amp; Suppliers.</div>}
+        </FormDialog>
       )}
 
-      {/* Create / Edit Drawer */}
-      {drawer !== null && (
-        <div className="ac-overlay" onClick={() => setDrawer(null)}>
-          <div className="ac-drawer" onClick={e => e.stopPropagation()}>
-            <div className="ac-drawer-hd">
-              <h3>{drawer === 'create' ? 'New Account' : 'Edit Account'}</h3>
-              <button className="ac-icon-btn" onClick={() => setDrawer(null)}><X size={16} /></button>
-            </div>
-            <div className="ac-drawer-body">
-              <div className="ac-field">
-                <label>Account Name *</label>
-                <input value={form.name} onChange={e => setForm(f => ({ ...f, name: e.target.value }))} placeholder="Company name…" />
-              </div>
-              <div className="ac-row2">
-                <div className="ac-field">
-                  <label>Account Type</label>
-                  <VocabSelect vocab="account-types" value={form.account_type}
-                    onChange={v => setForm(f => ({ ...f, account_type: v }))} />
-                </div>
-                <div className="ac-field">
-                  <label>Industry</label>
-                  <VocabSelect vocab="industries" value={form.industry} placeholder="Select…"
-                    onChange={v => setForm(f => ({ ...f, industry: v }))} />
-                </div>
-              </div>
-              <div className="ac-row2">
-                <div className="ac-field">
-                  <label>Annual Revenue (₹)</label>
-                  <input type="number" min="0" value={form.annual_revenue} onChange={e => setForm(f => ({ ...f, annual_revenue: e.target.value }))} />
-                </div>
-                <div className="ac-field">
-                  <label>Employees</label>
-                  <input type="number" min="0" value={form.employee_count} onChange={e => setForm(f => ({ ...f, employee_count: e.target.value }))} />
-                </div>
-              </div>
-              <div className="ac-row2">
-                <div className="ac-field">
-                  <label>Phone</label>
-                  <input value={form.phone} onChange={e => setForm(f => ({ ...f, phone: e.target.value }))} placeholder="+91…" />
-                </div>
-                <div className="ac-field">
-                  <label>Email</label>
-                  <input type="email" value={form.email} onChange={e => setForm(f => ({ ...f, email: e.target.value }))} placeholder="info@…" />
-                </div>
-              </div>
-              <div className="ac-row2">
-                <div className="ac-field">
-                  <label>Website</label>
-                  <input value={form.website} onChange={e => setForm(f => ({ ...f, website: e.target.value }))} placeholder="https://…" />
-                </div>
-                <div className="ac-field">
-                  <label>City</label>
-                  <input value={form.city} onChange={e => setForm(f => ({ ...f, city: e.target.value }))} placeholder="Chennai…" />
-                </div>
-              </div>
-              <div className="ac-field">
-                <label>Status</label>
-                <select value={form.status} onChange={e => setForm(f => ({ ...f, status: e.target.value }))}>
-                  {STATUSES.map(s => <option key={s}>{s}</option>)}
-                </select>
-              </div>
-            </div>
-            <div className="ac-drawer-ft">
-              <button className="ac-btn-outline" onClick={() => setDrawer(null)}>Cancel</button>
-              <button className="ac-btn-primary" onClick={handleSubmit} disabled={submitting}>
-                {submitting ? 'Saving…' : drawer === 'create' ? 'Create Account' : 'Save Changes'}
-              </button>
-            </div>
+      {dups && (
+        <FormDialog width={860} readOnly title="Customers that look the same"
+          subtitle="Merging keeps one customer and moves every enquiry, deal, contact, activity, quotation, order and invoice to it. The other is retired, not deleted."
+          onClose={() => setDups(null)}>
+          <div className="mk-field--full">
+            <MkTable loading={dups.loading} rows={dups.pairs} rowKey="a_id" empty="No likely duplicates found."
+              cols={[
+                { label: 'Customer A', get: p => <><strong>{p.a_name}</strong><div className="mk-muted">{p.a_code} · {p.a_orders} orders · {p.a_deals} deals</div></> },
+                { label: 'Customer B', get: p => <><strong>{p.b_name}</strong><div className="mk-muted">{p.b_code} · {p.b_orders} orders · {p.b_deals} deals</div></> },
+                { label: 'Why', get: p => p.reason },
+                ...(canMerge ? [{ label: '', get: p => <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <button type="button" className="mk-btn mk-btn--ghost mk-btn--sm" onClick={() => setMerge({ keep: { id: p.a_id, name: p.a_name }, drop: { id: p.b_id, name: p.b_name } })}>Keep A</button>
+                  <button type="button" className="mk-btn mk-btn--ghost mk-btn--sm" onClick={() => setMerge({ keep: { id: p.b_id, name: p.b_name }, drop: { id: p.a_id, name: p.a_name } })}>Keep B</button>
+                </div> }] : []),
+              ]} />
+            {!canMerge && <p className="mk-muted">Only managers and admins can merge customers.</p>}
           </div>
-        </div>
+        </FormDialog>
       )}
-    </PageShell>
+
+      <ConfirmDialog open={!!merge} title={merge ? `Merge “${merge.drop.name}” into “${merge.keep.name}”?` : ''}
+        message="Everything on the second customer moves to the first. This cannot be undone from the screen." confirmLabel="Merge"
+        variant="danger" onConfirm={doMerge} onCancel={() => setMerge(null)} />
+      <ConfirmDialog open={pendingDelete !== null} title="Remove this customer from CRM?"
+        message="Only a customer with no contacts, deals or orders can be removed." confirmLabel="Remove"
+        variant="danger" onConfirm={remove} onCancel={() => setPendingDelete(null)} />
+    </CrmShell>
   );
 }

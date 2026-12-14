@@ -108,7 +108,7 @@ function buildSections(warehouseOptions) {
     },
     {
       title: 'Warehouse & Bin',
-      description: 'Warehouse management and transfer approval rules',
+      description: 'Bin tracking and transfer rules. Stores themselves (add, department, who can use them) are set in Warehouse & Stores → Stores.',
       fields: [
         {
           key: 'bin_management_enabled',
@@ -221,7 +221,7 @@ export default function InventorySettings({ setPage }) {
   const toast = useToast();
 
   useEffect(() => {
-    api.get('/inventory/warehouses')
+    api.get('/inventory/warehouses', { params: { scope: 'all' } })
       .then(res => {
         const list = Array.isArray(res.data) ? res.data : (res.data?.warehouses ?? []);
         setWarehouseOptions(

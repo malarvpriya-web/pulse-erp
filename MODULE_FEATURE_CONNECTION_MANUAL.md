@@ -525,6 +525,21 @@ Manual checks:
 - Workflow changes affect approval routing.
 - Setup wizard redirects only when setup is incomplete.
 
+### Mail Review (super admin only)
+
+Frontend: `frontend/src/features/admin/pages/MailReview.jsx` (Settings → Admin → Mail Review; in `SUPER_ADMIN_ONLY_PAGES`)  
+Backend: `backend/src/modules/mailreview` mounted `/api/v1/mail-review` with `allowRoles("super_admin")`; job `jobs/mailReview.cron.js` (every 10 min). Migration 20261208000008.
+
+The owner's archive of **company-issued** e-mail IDs (8 Dec 26): what each ID sends and receives, copied in the background so it can be read later, including mail deleted from the mailbox afterwards (`deleted_in_mailbox`). Google Workspace = one service account with domain-wide delegation, scope `gmail.readonly` only (Pulse can never send/delete/change mail), Trash included; other mail servers = the ID's own IMAP login (Inbox + Sent). Tables `mail_review_settings` (key encrypted with the integrations key, never returned), `mail_review_accounts`, `mail_review_messages` (unique account+provider id; full-text search), `mail_review_access_log` (every open / search / read / add / change / remove). Not connected to CRM: nothing is filed on customer records. Removing an ID stops copying; copies are kept unless deleted explicitly.
+
+Manual checks:
+
+- Any role other than super admin gets 403 on every `/mail-review` route and cannot open the page.
+- Saving a non-service-account JSON is refused; the saved key is never shown again.
+- Read an e-mail → it appears in the Access log with who and when.
+- An e-mail moved to Gmail Trash after copying shows "Deleted in mailbox".
+- Staff must have been told in writing that company e-mail may be reviewed (the page says so).
+
 ### Approval Engine
 
 Backend: `backend/src/modules/approvals`
@@ -1596,42 +1611,52 @@ Manual checks:
 Frontend: `frontend/src/features/crm`  
 Backend: `backend/src/modules/crm`
 
-Features to test:
+Menu (7 rows since 8 Dec 26; the one-tab "Analysis" row folded into Opportunities):
 
-- CRM Dashboard
-- Enquiries / Leads
-- Accounts
-- Contacts
-- Opportunities Kanban
-- Won/Lost Leads
-- CRM Email
-- Customer 360
-- Customer Health Engine
-- Activities
-- CRM Reports
-- Pipeline Automation
-- CRM Settings
+| Row | Tabs | Purpose |
+|---|---|---|
+| Dashboard | — | KPIs + the ONLY CRM charts (enquiries by month/zone/source/person, funnel, won vs lost, loss reasons), CSV. FY / owner / source filters. **Open pipeline, overdue and funnel are as of today** (every open deal, any creation year); enquiries and closed deals are FY-scoped. "Follow-ups due" card. |
+| Settings | General · Pipeline stages · Lead scoring · Auto-assignment · Win/loss reasons · Shared mailboxes | One settings hub. Lead scoring applies on create AND edit; "Re-score all enquiries" (`POST /crm/lead-scoring-rules/rescore`). View-only disables every tab. |
+| Opportunities | Board · Table · Closed · Proposals · Tenders | One pipeline (`opportunities`), one form (`OpportunityFormDialog`, has a view-only mode). Board + Table have filters (owner, customer, campaign, stage, close date). Closed = won/lost deals (was CRM → Analysis); a row opens the deal. Proposals = technical + commercial proposals. Tenders = tender-marked opportunities. |
+| Customers | Accounts · Contacts · Customer 360 · Health Engine | **One customer list**: a customer is one Finance party; the CRM account is its sales profile (`trg_party_keeps_account` gives every Customer/Both party its account; renaming in CRM renames the party). Accounts: filters, CSV, "Find duplicates" → merge. Customer 360 holds the Account team + parent/child group (from the retired Account Detail page; `/AccountDetail?id=` redirects). |
+| IEM — Enquiries | — | Enquiries. Optional "Existing customer" picker (`leads.account_id`, used on convert); possible-duplicate warning (`GET /crm/leads/duplicate-check`). No charts (Dashboard has them). |
+| Activities | All · Follow-ups due · Planned | The one activity log (`crm_activities`). Contact, status (planned/completed/cancelled), next follow-up; filters by type/status/person/customer/deal/dates; paging. The customer is filled from the deal/contact/enquiry. Sales → Enablement → Calendar is the same log as a calendar. |
+| CRM Email | To review · Sent · Received · Drafts · Scheduled · Failed · Templates · Analytics | Writing to a customer FROM the record. Sends through the **company mail server** (Platform & Integrations → SMTP; `services/crmEmail.service.js`), Reply-To = the sender. No personal mailboxes (`/email-accounts/*` writes → 410). A refused / unconfigured send is `failed` with the reason — never shown as sent. Scheduled sends: `jobs/crmScheduledEmail.cron.js` (every minute). "Log received e-mail" files a reply. Every sent/received e-mail writes an `email` activity on its records. |
+
+Shared mailboxes (8 Dec 26 — company addresses only: info@, sales@, enquiry@; never personal mail):
+CRM Settings → Shared mailboxes (`components/SharedMailboxesTab.jsx`; table `crm_shared_mailboxes`, IMAP password encrypted with the integrations key). `jobs/crmSharedMailbox.cron.js` reads each every 5 minutes (`services/sharedMailbox.service.js`, imapflow + mailparser), from `last_uid`; a message is stored once (`crm_emails` unique mailbox_id+message_id). Filing: reply to a Pulse e-mail (In-Reply-To/References) → same records; else sender = contact / enquiry / customer e-mail; else per mailbox "new senders": create a New enquiry (source Email) or wait in CRM Email → To review (File on a record · Make an enquiry · Ignore). Auto-replies / bulk never create enquiries. Filed mail writes an `email` activity. Sent folder (20261208000007, `read_sent` default on; folder auto-found via the server's Sent flag or set by name): e-mails the team sends AS the address from Outlook/Gmail are read too (`fileOutgoing`) and kept only when they concern a customer (thread reply, or to a known contact / enquiry / customer); a copy of a Pulse-sent e-mail (same Message-ID) is skipped. One mailbox can be "customers reply here": CRM e-mails and Marketing Journey e-mails set Reply-To to it (plus the sender), so replies come back into Pulse. Journey e-mails are also filed on the customer (`crm_account_id`) and the trail. Sending still uses the company SMTP.
+
+Proposals (`proposals.routes.js`, screen `Proposals.jsx`):
+Opportunity → Technical proposal (scope, deliverables, exclusions) →
+Commercial proposal (cost heads + optional lines, contingency, GST; one total
+rule `recalcCp`) → Quotation → SO. Draft → submitted → approved (not by the
+preparer) / rejected (reason) → Revise = next version (title + lines carried).
+Numbers from `seq_tp` / `seq_cp`. Create quotation: approved CP only, once
+(`commercial_proposals.quotation_id`), Sales numbering, the customer's party,
+the deal's campaign.
 
 Connections:
 
-- CRM feeds Sales quotations/orders.
+- CRM feeds Sales quotations/orders (opportunity → quotation, or approved commercial proposal → quotation).
 - Won opportunity can create project.
-- Customer records connect to Service Desk and Finance.
-- Customer 360 consumes sales, service, project, payment, complaint data.
+- Customers are Finance parties — Finance, Sales, Service and CRM see one customer list.
+- Customer 360 consumes sales, service, project, payment, complaint data; its timeline shows e-mails (`crm_emails.crm_account_id`) and activities on the customer, its enquiries, deals and contacts.
+- Health engine: revenue counts paid invoices or booked sales orders; engagement counts e-mails by `crm_account_id` (NOT `account_id`, which is the mailbox) and activities on the customer's records; customers with nothing to judge are `No history`; an alert closes when its condition clears and is raised once per type. "Recalculate now" on the page.
+- Merge (`customerMerge.service.js`) moves contacts, deals, activities, e-mails, enquiries, proposals, account team, child accounts, quotations, orders, invoices; retires the duplicate party.
 - CRM Email's template CRUD (`email.routes.js`'s `/email-templates` routes)
-  shares the `email_templates` table with Recruitment — see that module's
-  section for the full writeup. As of 2026-08-12 both sides are scoped by
-  `company_id`/`module='crm'` so the two no longer see each other's rows;
-  before that, every tenant and both modules saw every template.
+  shares the `email_templates` table with Recruitment — both sides are scoped by
+  `company_id`/`module='crm'` (2026-08-12).
 
 Manual checks:
 
-- Lead conversion preserves account/contact/opportunity data.
-- Opportunity status updates dashboards/reports.
-- Customer 360 shows linked sales/project/service data.
+- A new Finance customer appears in CRM → Accounts at once; renaming it in CRM renames it in Finance.
+- Lead conversion preserves account/contact/opportunity data; a picked customer is kept.
+- Dashboard open pipeline equals Opportunities' open total.
+- Log an activity on a deal → it shows on Customer 360 → Timeline with the customer filled in; edit it → the time does not move.
+- With no SMTP configured, Send ends in Failed with the reason; Schedule appears under Scheduled.
+- Proposal: submit → reject (needs reason) → revise → approve (another person) → Create quotation (once; same total).
 - Create a CRM email template, then check it does NOT appear in
-  Recruitment's Email Templates page (and vice versa) — confirms the
-  2026-08-12 module scoping actually isolates the two.
+  Recruitment's Email Templates page (and vice versa).
 
 ### Government Tenders
 
@@ -1719,30 +1744,55 @@ Manual checks:
 Frontend: `frontend/src/features/marketing`  
 Backend: `backend/src/modules/marketing`
 
-Features to test:
+Features to test (menu since 8 Dec 26 — 6 rows, hubs keep the old pages as tabs):
 
-- Marketing Dashboard
-- Campaigns
-- Campaign Analytics
-- Assign Tasks
-- Delivery Tracker
-- Pursuit List
-- Timesheet Entry
-- Marketing Settings
+- Dashboard (`MarketingDashboard`) — tabs Overview · Team Performance
+- Settings (`MarketingSettings`)
+- Campaigns (`Campaigns`) — tabs Campaigns · Results (one campaign's funnel, spend, target accounts, tasks, deliverables, hours, bills)
+- Target Accounts (`PursuitList`) — CSV import / export
+- Journeys & Forms (`LeadCapture`) — tabs Journeys · Web-to-Lead Forms
+- Team Work (`MarketingTeamWork`) — tabs Tasks · Deliverables · Campaign Hours
 
 Connections:
 
 - Campaigns feed CRM leads — **confirmed real**: `crm.routes.js` references
   `campaign_id`, so lead-to-campaign attribution is a genuine, not
-  aspirational, link.
-- Marketing tasks may feed Projects/Timesheets.
+  aspirational, link. Journeys auto-enrol enquiries by status (trigger `trg_journey_auto_enrol`).
+- **Campaign hours = the company Timesheet** (8 Dec 26, owner decision). There is
+  no `marketing_timesheets` table any more: `timesheet_entries.campaign_id`
+  (+ optional `marketing_task_id`) books an entry to a campaign instead of a
+  project (CHECK: never both). Employees type campaign hours in **My Timesheet**
+  (campaigns they own or have a task on; not pre-filled), submit the week, and the
+  reporting manager **or the campaign owner** approves. Marketing → Team Work →
+  Campaign Hours, Team Performance, Results and task hours READ these entries
+  (rejected hours never count). `POST/PATCH/DELETE /api/marketing/timesheets` → 410.
+- Campaign spend = approved Finance supplier bills tagged `bills.campaign_id` (ex-GST) + other spend.
+- **One source per figure** (8 Dec 26): campaign money / enquiry / revenue / ROI totals come
+  only from `GET /marketing/dashboard` (Dashboard → Overview, with a top-5 table → Results);
+  `GET /campaigns/stats` returns status counts only; hours per person per month live only on
+  Team Performance. Removed as unused copies: `GET /marketing/analytics/summary`,
+  `GET /marketing/campaigns/:id`, the Dashboard's "Recent campaigns".
+- **Page format**: every Marketing page (and Journeys / Web-to-Lead Forms) uses the shared kit
+  in `features/marketing/marketingShared.jsx` + `marketing.css` — StatBand/Stat, filter row,
+  `MkTable` (click a row → RecordDialog / form dialog), `Badge`, `FormDialog`/`Field` — the same
+  look as the Timesheet and Procurement pages; no page-by-page pagination.
 - Campaign performance feeds Analytics.
+
+```mermaid
+flowchart LR
+  MT[My Timesheet week<br/>project + campaign columns] -->|submit| AP[Approvals<br/>reporting manager / project manager / campaign owner]
+  AP -->|approved project hours| PC[Project cost rollup]
+  AP -->|campaign hours| MK[Marketing: Campaign Hours,<br/>Team Performance, Results]
+  CT[marketing_tasks] -.optional task.-> MT
+```
 
 Manual checks:
 
 - Campaign source appears in CRM.
 - Assigned task appears for responsible user.
-- Marketing timesheet appears in reports.
+- A campaign owner / task assignee sees the campaign as a column in My Timesheet;
+  submitted campaign hours reach the campaign owner in Approvals and then show in
+  Marketing → Team Work → Campaign Hours with their status.
 
 ## 8. Supply Chain, Production, Quality
 
@@ -2369,9 +2419,8 @@ Backend: `backend/src/modules/timesheets`
 
 Features to test:
 
-- My Timesheet
-- My Analytics
-- All Timesheets
+- My Timesheet (projects pre-filled from attendance; Marketing campaign columns typed)
+- All Timesheets ("Booked to" = project or campaign)
 - Timesheet Approvals
 - Utilization Report
 - Weekly Report
@@ -2381,6 +2430,9 @@ Connections:
 
 - Employees submit timesheets.
 - Projects receive effort/cost.
+- Marketing campaigns receive hours (8 Dec 26): `timesheet_entries.campaign_id` /
+  `marketing_task_id`; approvers include the campaign owner; Marketing reads them.
+  Campaign hours are non-billable and never touch project cost.
 - Payroll may consume approved time.
 - Finance/project costing uses approved hours.
 

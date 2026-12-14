@@ -1,14 +1,16 @@
 import { useState, useEffect, useCallback } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
-  Plus, RefreshCw, X, CheckCircle, XCircle, BarChart2, List, Rocket,
+  Plus, RefreshCw, X, CheckCircle, XCircle, BarChart2, Rocket,
   Target, Filter,
 } from 'lucide-react';
 import api from '@/services/api/client';
 import { usePageAccess } from '@/hooks/usePageAccess';
 import ReadOnlyBanner from '@/components/ReadOnlyBanner';
 import './OpportunitiesKanban.css';
+import '@/features/marketing/marketing.css';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import OpportunityFormDialog from '../components/OpportunityFormDialog';
 import { RdPointsEditor, RdInputsPanel, emptyPoint, filledPoints } from '@/features/rd/components/RdInputs';
 
 const fmt = n => {
@@ -63,11 +65,6 @@ const tint = hex => `${hex}1F`;
 const bandColor = band => (band === 'high' ? '#ef4444' : band === 'medium' ? '#7c5cf0' : '#6b7280');
 const bandLight = band => (band === 'high' ? '#fef2f2' : band === 'medium' ? '#f5f3ff' : '#f3f4f6');
 
-const emptyForm = () => ({
-  opportunity_name: '', company_name: '', expected_value: '',
-  probability_percentage: 50, stage: 'Prospecting',
-  expected_closing_date: '', notes: '',
-});
 
 export default function OpportunitiesKanban({ setPage } = {}) {
   // ?stage=<name> narrows the board to one column, so a pipeline figure elsewhere
@@ -86,11 +83,10 @@ export default function OpportunitiesKanban({ setPage } = {}) {
   const [leads,          setLeads]          = useState([]);
   const [loading,        setLoading]        = useState(false);
   const [loadError,      setLoadError]      = useState(null);
-  const [view,           setView]           = useState('kanban'); // 'kanban' | 'list' | 'priority'
+  const [view,           setView]           = useState('kanban'); // 'kanban' | 'priority' — the list view moved to the Table tab (3 Dec 26)
   const [priorityQueue,  setPriorityQueue]  = useState([]);
   const [priorityLoading, setPriorityLoading] = useState(false);
-  const [drawer,         setDrawer]         = useState(false);
-  const [form,           setForm]           = useState(emptyForm());
+  const [oppDialog,      setOppDialog]      = useState(null); // null | 'create' | opportunity — OpportunityFormDialog
   const [submitting,     setSubmitting]     = useState(false);
   const [toast,          setToast]          = useState(null);
   const [pendingMove,    setPendingMove]    = useState(null);
@@ -116,6 +112,8 @@ export default function OpportunitiesKanban({ setPage } = {}) {
   const [closeEdit,    setCloseEdit]    = useState({ reason: '', competitor: '' });
   const [savingClose,  setSavingClose]  = useState(false);
   const [detailOpp,         setDetailOpp]         = useState(null);
+  // Board filters (8 Dec 26 — the board had none; every deal always showed).
+  const [bf, setBf] = useState({ search: '', owner: '', customer: '', campaign: '', closing: '' });
   const [creatingLifecycle, setCreatingLifecycle] = useState(false);
 
   // Previously this only created an Operations `lifecycle_instances` stub
@@ -266,20 +264,6 @@ export default function OpportunitiesKanban({ setPage } = {}) {
   }, []);
 
   useEffect(() => { if (view === 'priority') loadPriorityQueue(); }, [view, loadPriorityQueue]);
-
-  const handleCreate = async () => {
-    if (!form.opportunity_name || !form.expected_value) return showToast('Name and value are required', 'error');
-    setSubmitting(true);
-    try {
-      await api.post('/crm/opportunities', form);
-      showToast('Opportunity created');
-      setDrawer(false);
-      setForm(emptyForm());
-      load();
-    } catch (err) {
-      showToast(err.response?.data?.error || 'Failed to create opportunity', 'error');
-    } finally { setSubmitting(false); }
-  };
 
   const executeMove = async (opp, newStage, reason = '', competitor = '') => {
     const prevBoard = JSON.parse(JSON.stringify(board));
@@ -443,6 +427,22 @@ export default function OpportunitiesKanban({ setPage } = {}) {
     acc + (board[key] || []).reduce((s, o) => s + parseFloat(o.expected_value || 0), 0), 0);
 
   const allOpps = boardKeys.flatMap(key => (board[key] || []).map(o => ({ ...o, _stageKey: key })));
+  const todayStr = new Date().toLocaleDateString('en-CA');
+  const in30 = new Date(Date.now() + 30 * 86400000).toLocaleDateString('en-CA');
+  const passes = (o) => {
+    const q = bf.search.trim().toLowerCase();
+    const close = String(o.expected_closing_date || '').slice(0, 10);
+    return (!q || [o.opportunity_name, o.company_name, o.account_name, o.opportunity_number, o.assigned_to_name].some(v => String(v || '').toLowerCase().includes(q)))
+      && (!bf.owner || String(o.assigned_to) === bf.owner)
+      && (!bf.customer || String(o.account_id) === bf.customer)
+      && (!bf.campaign || String(o.campaign_id) === bf.campaign)
+      && (!bf.closing || (bf.closing === 'overdue' ? (close && close < todayStr) : bf.closing === '30' ? (close && close >= todayStr && close <= in30) : true));
+  };
+  const optOf = (idKey, nameKey) => [...new Map(allOpps.filter(o => o[idKey]).map(o => [String(o[idKey]), o[nameKey] || `#${o[idKey]}`])).entries()];
+  const ownerOpts = optOf('assigned_to', 'assigned_to_name');
+  const customerOpts = optOf('account_id', 'company_name');
+  const campaignOpts = optOf('campaign_id', 'campaign_name');
+  const filtering = Object.values(bf).some(Boolean);
 
   // Case-insensitive match against BOTH key and label, because the caller may hold
   // either vocabulary. An unrecognised stage falls back to the full board rather
@@ -467,20 +467,17 @@ export default function OpportunitiesKanban({ setPage } = {}) {
       <PageHero
         icon={Filter}
         eyebrow="CRM"
-        title="Opportunities"
+        title="Pipeline board"
         actions={<>
           <button
             className="plh-cta plh-cta--ghost"
             onClick={() => setView('kanban')} title="Kanban view"><BarChart2 size={14} /></button>
           <button
             className="plh-cta plh-cta--ghost"
-            onClick={() => setView('list')} title="List view"><List size={14} /></button>
-          <button
-            className="plh-cta plh-cta--ghost"
             onClick={() => setView('priority')} title="Priority queue — AI-ranked, work these first"><Target size={14} /></button>
           <button className="plh-cta plh-cta--ghost" onClick={() => (view === 'priority' ? loadPriorityQueue() : load())}><RefreshCw size={14} /></button>
           {!readOnly && (
-            <button className="plh-cta" onClick={() => { setForm(emptyForm()); setDrawer(true); }}>
+            <button className="plh-cta" onClick={() => setOppDialog('create')}>
               <Plus size={14} /> New Opportunity
             </button>
           )}
@@ -516,6 +513,18 @@ export default function OpportunitiesKanban({ setPage } = {}) {
       )}
 
       {readOnly && <ReadOnlyBanner />}
+
+      {view === 'kanban' && (
+        <div className="mk-filters">
+          <label>Search<input className="mk-search" value={bf.search} onChange={e => setBf(p => ({ ...p, search: e.target.value }))} placeholder="Deal, customer, owner…" /></label>
+          <label>Owner<select value={bf.owner} onChange={e => setBf(p => ({ ...p, owner: e.target.value }))}><option value="">All</option>{ownerOpts.map(([id, n]) => <option key={id} value={id}>{n}</option>)}</select></label>
+          <label>Customer<select value={bf.customer} onChange={e => setBf(p => ({ ...p, customer: e.target.value }))}><option value="">All</option>{customerOpts.map(([id, n]) => <option key={id} value={id}>{n}</option>)}</select></label>
+          <label>Campaign<select value={bf.campaign} onChange={e => setBf(p => ({ ...p, campaign: e.target.value }))}><option value="">All</option>{campaignOpts.map(([id, n]) => <option key={id} value={id}>{n}</option>)}</select></label>
+          <label>Closing<select value={bf.closing} onChange={e => setBf(p => ({ ...p, closing: e.target.value }))}><option value="">Any time</option><option value="overdue">Close date passed</option><option value="30">In the next 30 days</option></select></label>
+          <span className="mk-spacer" />
+          {filtering && <button type="button" className="mk-btn mk-btn--ghost mk-btn--sm" onClick={() => setBf({ search: '', owner: '', customer: '', campaign: '', closing: '' })}>Reset</button>}
+        </div>
+      )}
 
       {/* ── Header ── */}
 
@@ -619,65 +628,11 @@ export default function OpportunitiesKanban({ setPage } = {}) {
             </table>
           )}
         </div>
-      ) : view === 'list' ? (
-        /* ── List view ── */
-        <div className="ok-list-wrap">
-          <table className="ok-table">
-            <thead>
-              <tr>
-                <th>Name</th><th>Company</th><th>Value</th><th>Stage</th>
-                <th>Probability</th><th>Close Date</th><th>Assigned</th><th>Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {allOpps.map(opp => {
-                const stg = stages.find(s => s.key === opp._stageKey) || stages[0];
-                const prob = parseInt(opp.probability_percentage) || 0;
-                return (
-                  <tr key={opp.id} className={opp.is_overdue ? 'ok-tr-overdue' : ''}>
-                    <td>
-                      <button className="ok-link" onClick={() => setDetailOpp(opp)}>
-                        {opp.opportunity_name}
-                      </button>
-                    </td>
-                    <td>{opp.company_name || '—'}</td>
-                    <td style={{ fontWeight: 600 }}>{fmt(opp.expected_value)}</td>
-                    <td>
-                      <span className="ok-stage-badge" style={{ background: tint(stg.color), color: stg.color }}>
-                        {opp.stage}
-                      </span>
-                    </td>
-                    <td>{prob}%</td>
-                    <td style={{ color: opp.is_overdue ? '#ef4444' : undefined }}>
-                      {opp.expected_closing_date
-                        ? new Date(opp.expected_closing_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' })
-                        : '—'}
-                      {opp.is_overdue && <span className="ok-overdue-badge">Overdue</span>}
-                    </td>
-                    <td>
-                      {opp.assigned_to_name
-                        ? opp.assigned_to_name
-                        : <span className="ok-unassigned">Unassigned</span>}
-                    </td>
-                    <td>
-                      {!readOnly && (
-                        <div className="ok-tbl-actions">
-                          <button className="ok-act-won"  onClick={() => moveStage(opp, 'Won')}>Won</button>
-                          <button className="ok-act-lost" onClick={() => moveStage(opp, 'Lost')}>Lost</button>
-                        </div>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
       ) : (
         /* ── Kanban view ── */
         <div className="ok-board">
           {visibleStages.map(({ key, label, color }) => {
-            const cards = board[key] || [];
+            const cards = (board[key] || []).filter(passes);
             const stageValue = cards.reduce((s, o) => s + parseFloat(o.expected_value || 0), 0);
             const unmapped = key === UNMAPPED_KEY;
             // An empty Unmapped column is the healthy case — don't take up a
@@ -903,7 +858,10 @@ export default function OpportunitiesKanban({ setPage } = {}) {
                   ) : null;
                 })()}
               </div>
-              <button className="ok-icon-btn" onClick={() => setDetailOpp(null)}><X size={16} /></button>
+              <div style={{ display: 'flex', gap: 6 }}>
+                {!readOnly && <button className="ok-btn-outline" onClick={() => setOppDialog(detailOpp)} title="Edit name, customer, value, owner, dates">Edit</button>}
+                <button className="ok-icon-btn" onClick={() => setDetailOpp(null)}><X size={16} /></button>
+              </div>
             </div>
             <div className="ok-drawer-body">
               <div className="ok-detail-row">
@@ -1103,79 +1061,13 @@ export default function OpportunitiesKanban({ setPage } = {}) {
         </div>
       )}
 
-      {/* ── New Opportunity Drawer ── */}
-      {drawer && (
-        <div className="ok-overlay" onClick={() => setDrawer(false)}>
-          <div className="ok-drawer" onClick={e => e.stopPropagation()}>
-            <div className="ok-drawer-hd">
-              <h3>New Opportunity</h3>
-              <button className="ok-icon-btn" onClick={() => setDrawer(false)}><X size={16} /></button>
-            </div>
-            <div className="ok-drawer-body">
-              <div className="ok-field">
-                <label>Opportunity Name *</label>
-                <input value={form.opportunity_name}
-                  onChange={e => setForm(f => ({ ...f, opportunity_name: e.target.value }))}
-                  placeholder="Brief description of the deal…" />
-              </div>
-              <div className="ok-field">
-                <label>Company Name</label>
-                {leads.length > 0 ? (
-                  <select value={form.company_name}
-                    onChange={e => {
-                      const lead = leads.find(l => l.company_name === e.target.value);
-                      setForm(f => ({ ...f, company_name: e.target.value, lead_id: lead?.id || '' }));
-                    }}>
-                    <option value="">Type or select lead…</option>
-                    {leads.map(l => <option key={l.id} value={l.company_name}>{l.company_name}</option>)}
-                  </select>
-                ) : (
-                  <input value={form.company_name}
-                    onChange={e => setForm(f => ({ ...f, company_name: e.target.value }))}
-                    placeholder="Company name…" />
-                )}
-              </div>
-              <div className="ok-row2">
-                <div className="ok-field">
-                  <label>Expected Value (₹) *</label>
-                  <input type="number" min="0" value={form.expected_value}
-                    onChange={e => setForm(f => ({ ...f, expected_value: e.target.value }))}
-                    placeholder="0" />
-                </div>
-                <div className="ok-field">
-                  <label>Probability %</label>
-                  <input type="number" min="0" max="100" value={form.probability_percentage}
-                    onChange={e => setForm(f => ({ ...f, probability_percentage: e.target.value }))} />
-                </div>
-              </div>
-              <div className="ok-row2">
-                <div className="ok-field">
-                  <label>Stage</label>
-                  <select value={form.stage} onChange={e => setForm(f => ({ ...f, stage: e.target.value }))}>
-                    {targetStages.map(s => <option key={s.key} value={s.key}>{s.label}</option>)}
-                  </select>
-                </div>
-                <div className="ok-field">
-                  <label>Expected Close Date</label>
-                  <input type="date" value={form.expected_closing_date}
-                    onChange={e => setForm(f => ({ ...f, expected_closing_date: e.target.value }))} />
-                </div>
-              </div>
-              <div className="ok-field">
-                <label>Notes</label>
-                <textarea rows={3} value={form.notes}
-                  onChange={e => setForm(f => ({ ...f, notes: e.target.value }))}
-                  placeholder="Any deal notes…" />
-              </div>
-            </div>
-            <div className="ok-drawer-ft">
-              <button className="ok-btn-outline" onClick={() => setDrawer(false)}>Cancel</button>
-              <button className="ok-btn-primary" onClick={handleCreate} disabled={submitting}>
-                {submitting ? 'Creating…' : 'Create Opportunity'}
-              </button>
-            </div>
-          </div>
-        </div>
+      {/* ── Create / Edit — the ONE opportunity form, shared with the Table and Tenders views ── */}
+      {oppDialog && (
+        <OpportunityFormDialog
+          record={oppDialog === 'create' ? null : oppDialog}
+          onClose={() => setOppDialog(null)}
+          onSaved={(saved) => { showToast(oppDialog === 'create' ? 'Opportunity created' : 'Opportunity updated'); if (detailOpp && saved?.id === detailOpp.id) setDetailOpp(d => ({ ...d, ...saved })); load(); }}
+        />
       )}
     </PageShell>
   );

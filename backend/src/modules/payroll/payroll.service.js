@@ -29,6 +29,18 @@ import journalRepo from '../finance/repositories/journal.repository.js';
 import { postAccrualInTransaction, PayrollJournalError, deductionCreditsOf } from '../finance/services/payrollJournal.service.js';
 import { releaseReadiness } from './payrollReleaseGate.js';
 
+// Each employee's department share of a payroll batch's gross pay (3 Dec 26):
+// the accrual journal splits the salary expense by department with it.
+async function departmentGrossOf(client, runs) {
+  const ids = [...new Set(runs.map(r => r.employee_id).filter(v => v != null))];
+  if (!ids.length) return null;
+  const { rows } = await client.query(`SELECT id, NULLIF(TRIM(department), '') AS department FROM employees WHERE id = ANY($1::int[])`, [ids]);
+  const dep = new Map(rows.map(r => [r.id, r.department || 'General']));
+  const by = new Map();
+  for (const r of runs) { const d = dep.get(r.employee_id) || 'General'; by.set(d, (by.get(d) || 0) + (parseFloat(r.gross) || 0)); }
+  return [...by.entries()].map(([department, gross]) => ({ department, gross }));
+}
+
 export class PayrollHttpError extends Error {
   constructor(status, message, details) { super(message); this.status = status; this.details = details; }
 }
@@ -842,6 +854,7 @@ export async function approvePayroll({ month, year, company_id, userId }) {
         pf_employee: t.employee_pf, esi_employee: t.employee_esi, tds: t.tds, professional_tax: t.professional_tax,
         lwf_employee: t.lwf_employee, lwf_employer: t.lwf_employer, loan_principal: loanPrincipal, loan_interest: loanInterest,
         other_deductions: deductionCreditsOf(runs),
+        department_gross: await departmentGrossOf(client, runs),   // salary cost by department (3 Dec 26)
         companyId: company_id, userId,
       });
     } catch (e) {

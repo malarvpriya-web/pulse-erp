@@ -1,7 +1,7 @@
 /**
  * Finance → Payments: money reaches the ledger (01 Dec 26).
  *
- *   · a customer receipt posts Dr the bank's ledger / Cr 1002, writes a bank
+ *   · a customer receipt posts Dr the bank's ledger / Cr 1010 (Accounts Receivable), writes a bank
  *     book line, and settles only what was allocated (allocated_amount);
  *   · clearing a received PDC is a receipt against its linked invoice; clearing
  *     an issued PDC is Dr payables / Cr bank and settles the linked bill;
@@ -30,7 +30,7 @@ const { default: pool }            = await import('../config/db.js');
 const { verifyToken }              = await import('../middlewares/auth.middleware.js');
 const { requireCompanyScope }      = await import('../shared/scope.js');
 const { buildApp }                 = await import('./helpers/testApp.js');
-const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser, paymentApprovalOff } = await import('./helpers/isolatedCompany.js');
+const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser, grantFinanceSettings, paymentApprovalOff } = await import('./helpers/isolatedCompany.js');
 const { default: extendedRoutes }  = await import('../modules/finance/routes/extended.routes.js');
 const { default: financeRoutes }   = await import('../modules/finance/routes/finance.routes.js');
 const { default: forexRoutes }     = await import('../modules/finance/forex.routes.js');
@@ -105,6 +105,7 @@ beforeAll(async () => {
   ({ rows: [{ d: today }] } = await pool.query(`SELECT CURRENT_DATE::text AS d`));
   U.fm = await addUser(pool, co, { label: 'fm', roleCode: 'finance_manager' });
   U.fm2 = await addUser(pool, co, { label: 'fm2', roleCode: 'finance_manager' });
+  for (const u of [U.fm, U.fm2]) await grantFinanceSettings(pool, u);   // mappings are a Finance setting (2 Dec 26)
   A.customer = await party('Customer');
   A.supplier = await party('Supplier');
 }, 60000);
@@ -158,7 +159,7 @@ describe('Bank account: opening balance and masking', () => {
 });
 
 describe('Customer receipts', () => {
-  it('allocated_amount is honoured; Dr bank ledger / Cr 1002; a bank book line; the invoice part-paid', async () => {
+  it('allocated_amount is honoured; Dr bank ledger / Cr 1010; a bank book line; the invoice part-paid', async () => {
     A.inv1 = await invoice(A.customer, 10000);
     const r = await call(U.fm, 'post', '/api/finance/receipts').send({
       receipt_date: today, customer_id: A.customer, amount: 4000, payment_method: 'bank_transfer',
@@ -167,7 +168,7 @@ describe('Customer receipts', () => {
     expect(r.status, JSON.stringify(r.body)).toBe(201);
     const lines = await linesOf('receipt', r.body.id);
     expect(lines.map(l => [l.dr, l.cr])).toEqual([[4000, 0], [0, 4000]]);
-    expect(lines[1].code).toBe('1002');
+    expect(lines[1].code).toBe('1010');
     expect(await one(`SELECT paid_amount::float AS p, balance::float AS b, status FROM invoices WHERE id = $1`, [A.inv1])).toEqual({ p: 4000, b: 6000, status: 'sent' });
     expect(await one(`SELECT transaction_type, amount::float AS a FROM bank_transactions WHERE bank_account_id = $1 AND reference_number = $2`,
       [A.bank, r.body.receipt_number])).toEqual({ transaction_type: 'Credit', a: 4000 });
@@ -204,7 +205,7 @@ describe('PDC clearing and bouncing post to the ledger', () => {
     expect(r.body).toMatchObject({ status: 'cleared' });
     expect(r.body.receipt_id).toBeTruthy();
     expect(await one(`SELECT status, balance::float AS b FROM invoices WHERE id = $1`, [inv])).toEqual({ status: 'paid', b: 0 });
-    expect((await linesOf('receipt', r.body.receipt_id)).map(l => l.code)).toContain('1002');
+    expect((await linesOf('receipt', r.body.receipt_id)).map(l => l.code)).toContain('1010');
   });
 
   it('an issued cheque against a bill clears Dr 2001 / Cr bank and settles the bill', async () => {
@@ -285,6 +286,6 @@ describe('Razorpay webhook', () => {
     expect(await one(`SELECT paid_amount::float AS p, status FROM invoices WHERE id = $1`, [inv])).toEqual({ p: 3000, status: 'sent' });
     const { rows: tx } = await pool.query(`SELECT id FROM payment_transactions WHERE invoice_id = $1`, [inv]);
     expect(tx).toHaveLength(1);
-    expect((await linesOf('payment_transaction', tx[0].id)).map(l => l.code)).toEqual(['1001', '1002']);
+    expect((await linesOf('payment_transaction', tx[0].id)).map(l => l.code)).toEqual(['1001', '1010']);
   });
 });

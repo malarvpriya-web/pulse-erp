@@ -517,7 +517,7 @@ export default function FinancialReports() {
   // the journal, invoice or bill behind it, so every line leads there.
   const openLedger = (accountId, from = dateRange.start, to = dateRange.end) => {
     if (!accountId) return;
-    navigate(`/FinanceAccounting?tab=engine&gl=${encodeURIComponent(accountId)}&from=${from}&to=${to}`);
+    navigate(`/FinanceAccounting?tab=ledger&gl=${encodeURIComponent(accountId)}&from=${from}&to=${to}`);
   };
   const balanceLedger = (accountId) => openLedger(accountId, fyStartOf(dateRange.end), dateRange.end);
   const openInvoices = (q) => navigate(`/InvoicesNew${q ? `?q=${encodeURIComponent(q)}` : ''}`);
@@ -756,7 +756,7 @@ export default function FinancialReports() {
         <label>Cost centre
           <select value={dims.cost_center_id} onChange={e => setDim('cost_center_id', e.target.value)}>
             <option value="">All</option>
-            {fcc.map(c => <option key={c.id} value={c.id}>{c.name}{c.department ? ` · ${c.department}` : ''}</option>)}
+            {fcc.map(c => <option key={c.id} value={c.id}>{c.name}{c.department && c.department.trim().toLowerCase() !== String(c.name || '').trim().toLowerCase() ? ` · ${c.department}` : ''}</option>)}
           </select>
         </label>
         <label>Project
@@ -856,7 +856,7 @@ export default function FinancialReports() {
       {/* Related pages */}
       <div className="rpt-quicklinks no-print">
         <span>Go to:</span>
-        <button className="rpt-link-btn" onClick={() => navigate('/FinanceAccounting?tab=engine')}>Journal entries</button>
+        <button className="rpt-link-btn" onClick={() => navigate('/FinanceAccounting?tab=journals')}>Journal entries</button>
         <button className="rpt-link-btn" onClick={() => navigate('/FinanceAccounting?tab=coa')}>Chart of accounts</button>
         <button className="rpt-link-btn" onClick={() => navigate('/FinanceAccounting?tab=close')}>Period closing</button>
         <button className="rpt-link-btn" onClick={() => navigate('/FinanceAccounting?tab=cc')}>Cost centres</button>
@@ -1203,7 +1203,7 @@ export default function FinancialReports() {
                 {!cf.hasData && (
                   <p className="rpt-hint no-print">
                     Cash accounts are those with sub-type cash/bank, code 1001…, or linked to a bank account.{' '}
-                    <button className="rpt-link-btn" onClick={() => navigate('/BankAccounts')}>Bank accounts <ExternalLink size={11}/></button>
+                    <button className="rpt-link-btn" onClick={() => navigate('/BankCash?tab=bank')}>Bank accounts <ExternalLink size={11}/></button>
                   </p>
                 )}
               </div>

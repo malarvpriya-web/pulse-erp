@@ -12,9 +12,14 @@
  *   commissioning_cost   — commissioning report cost fields
  *   service_cost         — support tickets (type=service / break-fix)
  *   amc_revenue          — AMC contract value collected (offset)
- *   revenue              — invoiced milestones + sales order amount
+ *   other_cost           — hand-entered cost lines (project_cost_transactions, no reference_module)
+ *   revenue              — BILLED: completed billing milestones
+ *   total_revenue        — contract value + AMC revenue (the profit basis)
  *
- * Actual Margin = Revenue + AMC Revenue
+ * Profit = total_revenue − total_cost. Every screen reads these stored columns
+ * through projectFinancials.service.js — never re-add them in a route.
+ *
+ * Old note: Actual Margin = Revenue + AMC Revenue
  *               − material − labour − travel − manufacturing
  *               − procurement_overhead − quality − installation
  *               − commissioning − service
@@ -23,6 +28,7 @@
 import pool from '../../shared/db.js';
 import projectCostRepository from '../repositories/projectCost.repository.js';
 import { projectTravelActual } from '../../travel/travelSpend.service.js';
+import { getProjectSettings } from './projectSettings.service.js';
 
 /* ── Helper: safe column/table existence checks ────────────────────────── */
 async function tableExists(name) {
@@ -81,7 +87,10 @@ async function getLabourCost(projectId) {
   const hasProjId      = await columnExists('timesheet_entries', 'project_id');
   if (!hasProjId || (!hasHoursWorked && !hasHours)) return 0;
 
-  const hoursExpr = hasHoursWorked ? 'te.hours_worked' : 'te.hours';
+  // Either hours column may be the filled one.
+  const hoursExpr = hasHoursWorked && hasHours
+    ? 'COALESCE(te.hours_worked, te.hours, 0)'
+    : hasHoursWorked ? 'COALESCE(te.hours_worked, 0)' : 'COALESCE(te.hours, 0)';
   const hasPM     = await tableExists('project_members');
   const hasBR     = hasPM && await columnExists('project_members', 'billing_rate');
   const hasHR     = await columnExists('timesheet_entries', 'hourly_rate');
@@ -93,19 +102,27 @@ async function getLabourCost(projectId) {
   // 42703 — which is why project_cost_summary has never held a row this engine
   // wrote. DEFAULT_HOURLY_RATE is an assumed fallback, not a measured rate.
   const rateParts = [];
-  if (hasBR) rateParts.push('pm.billing_rate');
-  if (hasHR) rateParts.push('te.hourly_rate');
-  rateParts.push(String(DEFAULT_HOURLY_RATE));
+  // NULLIF(…,0): a member saved with rate 0 means "not set", not "free" —
+  // 0 is not NULL, so COALESCE stopped at it and labour cost came out ₹0 for
+  // every project (found 14 Dec 26).
+  if (hasBR) rateParts.push('NULLIF(pm.billing_rate, 0)');
+  if (hasHR) rateParts.push('NULLIF(te.hourly_rate, 0)');
+  // Fallback rate = Projects → Settings "Default labour cost rate" (14 Dec 26).
+  const { rows: [own] } = await pool.query(`SELECT company_id FROM projects WHERE id=$1`, [projectId]);
+  const { default_cost_rate_inr } = await getProjectSettings(own?.company_id);
+  rateParts.push(String(Number(default_cost_rate_inr) || DEFAULT_HOURLY_RATE));
   const rateExpr = `COALESCE(${rateParts.join(', ')})`;
 
   const query = hasBR
     ? `SELECT COALESCE(SUM(${hoursExpr} * ${rateExpr}), 0) AS total
        FROM timesheet_entries te
        LEFT JOIN project_members pm ON pm.project_id=te.project_id AND pm.employee_id=te.employee_id
-       WHERE te.project_id=$1 AND te.deleted_at IS NULL`
+       WHERE te.project_id=$1 AND te.deleted_at IS NULL
+         AND LOWER(COALESCE(te.status,'')) NOT IN ('draft','rejected')`
     : `SELECT COALESCE(SUM(${hoursExpr} * ${rateExpr}), 0) AS total
        FROM timesheet_entries te
-       WHERE te.project_id=$1 AND te.deleted_at IS NULL`;
+       WHERE te.project_id=$1 AND te.deleted_at IS NULL
+         AND LOWER(COALESCE(te.status,'')) NOT IN ('draft','rejected')`;
 
   const { rows } = await pool.query(query, [projectId]);
   return parseFloat(rows[0]?.total || 0);
@@ -285,31 +302,39 @@ async function getAmcRevenue(projectId) {
   return parseFloat(rows[0]?.total || 0);
 }
 
-/* ── 11. Revenue — invoiced milestones + sales order amount ─────────────── */
+/* ── 11. Revenue (14 Dec 26 — one definition, see projectFinancials.service.js)
+ * contractValue = the project's contract value (budget_amount, fallback budget).
+ * billed        = completed billing milestones.
+ * It used to be "billed milestones, or the contract value when nothing was billed
+ * yet", so two projects' profits meant different things and the figure jumped
+ * the day the first milestone was invoiced. Profit is now always measured
+ * against the contract; billed is stored separately (pcs.revenue). */
 async function getRevenue(projectId) {
-  let revenue = 0;
-
-  // From invoiced milestones (most accurate)
-  if (await tableExists('project_milestones')) {
-    const { rows } = await pool.query(
-      `SELECT COALESCE(SUM(COALESCE(amount,0)),0) AS total
+  const { rows: [p] } = await pool.query(
+    `SELECT COALESCE(budget_amount, budget, 0) AS contract_value FROM projects WHERE id=$1`,
+    [projectId]
+  );
+  const { rows: [m] } = await pool.query(
+    `SELECT COALESCE(SUM(COALESCE(amount,0)),0) AS total
        FROM project_milestones
-       WHERE project_id=$1 AND status='completed' AND billing_milestone=TRUE`,
-      [projectId]
-    );
-    revenue = parseFloat(rows[0]?.total || 0);
-  }
+      WHERE project_id=$1 AND status='completed' AND billing_milestone=TRUE`,
+    [projectId]
+  );
+  return { contractValue: parseFloat(p?.contract_value || 0), billed: parseFloat(m?.total || 0) };
+}
 
-  // Fallback: from project budget_amount / contract value
-  if (revenue === 0) {
-    const { rows } = await pool.query(
-      `SELECT COALESCE(budget_amount, budget, 0) AS contract_value FROM projects WHERE id=$1`,
-      [projectId]
-    );
-    revenue = parseFloat(rows[0]?.contract_value || 0);
-  }
-
-  return revenue;
+/* ── 12. Manual cost lines — Financials → Transactions entries typed by hand.
+ * Lines captured FROM a module (reference_module set: travel, procurement,
+ * timesheets…) are already counted above from their source tables, so only
+ * the hand-entered ones are added here. */
+async function getManualCost(projectId) {
+  const { rows } = await pool.query(
+    `SELECT COALESCE(SUM(amount),0) AS total
+       FROM project_cost_transactions
+      WHERE project_id=$1 AND reference_module IS NULL`,
+    [projectId]
+  );
+  return parseFloat(rows[0]?.total || 0);
 }
 
 /* ── Main: full recalculation ───────────────────────────────────────────── */
@@ -325,7 +350,8 @@ export async function recalculateProjectCost(projectId) {
     commissioningCost,
     serviceCost,
     amcRevenue,
-    revenue,
+    { contractValue, billed },
+    otherCost,
   ] = await Promise.all([
     getMaterialCost(projectId),
     getLabourCost(projectId),
@@ -338,12 +364,15 @@ export async function recalculateProjectCost(projectId) {
     getServiceCost(projectId),
     getAmcRevenue(projectId),
     getRevenue(projectId),
+    getManualCost(projectId),
   ]);
 
   const totalCost = materialCost + labourCost + travelCost + manufacturingCost
-    + procurementOverhead + qualityCost + installationCost + commissioningCost + serviceCost;
+    + procurementOverhead + qualityCost + installationCost + commissioningCost + serviceCost
+    + otherCost;
 
-  const totalRevenue = revenue + amcRevenue;
+  const revenue      = billed;                       // stored as pcs.revenue = billed
+  const totalRevenue = contractValue + amcRevenue;   // pcs.total_revenue = profit basis
   const profit       = totalRevenue - totalCost;
   const marginPct    = totalRevenue > 0 ? (profit / totalRevenue) * 100 : 0;
 
@@ -355,8 +384,8 @@ export async function recalculateProjectCost(projectId) {
           manufacturing_cost, subcontractor_cost, procurement_overhead,
           quality_cost, installation_cost, commissioning_cost, service_cost,
           amc_revenue, total_revenue, total_cost, revenue, profit, margin_pct,
-          last_calculated_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,0,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,NOW(),NOW())
+          other_cost, actual_profit, last_calculated_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,0,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$16,NOW(),NOW())
        ON CONFLICT (project_id) DO UPDATE SET
          labour_cost          = $2,
          material_cost        = $3,
@@ -374,6 +403,9 @@ export async function recalculateProjectCost(projectId) {
          revenue              = $15,
          profit               = $16,
          margin_pct           = $17,
+         other_cost           = $18,
+         actual_profit        = $16,
+         subcontractor_cost   = 0,
          last_calculated_at   = NOW(),
          updated_at           = NOW()`,
       [
@@ -386,6 +418,7 @@ export async function recalculateProjectCost(projectId) {
         amcRevenue, totalRevenue, totalCost,
         revenue, profit,
         parseFloat(marginPct.toFixed(2)),
+        otherCost,
       ]
     );
   } catch (err) {
@@ -411,8 +444,10 @@ export async function recalculateProjectCost(projectId) {
     installation_cost:   installationCost,
     commissioning_cost:  commissioningCost,
     service_cost:        serviceCost,
+    other_cost:          otherCost,
     total_cost:          totalCost,
     amc_revenue:         amcRevenue,
+    contract_value:      contractValue,
     invoice_revenue:     revenue,
     total_revenue:       totalRevenue,
     profit,

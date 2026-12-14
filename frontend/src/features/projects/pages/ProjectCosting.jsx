@@ -22,7 +22,7 @@ const pctBar = (pct) => {
 const thS = { padding: '8px 12px', textAlign: 'left', fontSize: 12, color: '#6b7280', fontWeight: 600, borderBottom: '1px solid #e5e7eb', background: '#fafafa', whiteSpace: 'nowrap' };
 const tdS = { padding: '8px 12px', fontSize: 13, color: '#111827', borderBottom: '1px solid #f8f8fc' };
 
-export default function ProjectCosting() {
+export default function ProjectCosting({ embedded = false } = {}) {
   const [projects, setProjects] = useState([]);
   const [selectedId, setSelectedId] = useState('');
   const [cost, setCost] = useState(null);
@@ -30,6 +30,8 @@ export default function ProjectCosting() {
   const [recalcLoading, setRecalcLoading] = useState(false);
   const [inProgressData, setInProgressData] = useState([]);
   const [inProgressLoading, setInProgressLoading] = useState(false);
+  const [q, setQ] = useState('');
+  const [fStatus, setFStatus] = useState('');
 
   const loadProjects = async () => {
     setLoading(true);
@@ -86,7 +88,7 @@ export default function ProjectCosting() {
   const selectedProject = (projects ?? []).find((p) => String(p.id) === String(selectedId));
 
   return (
-    <PageShell dock={
+    <PageShell embedded={embedded} dock={
       <PageHero
         icon={Wallet}
         eyebrow="Projects"
@@ -152,7 +154,9 @@ export default function ProjectCosting() {
                   ['Labour Cost', cost?.labour_cost],
                   ['Travel Cost', cost?.travel_cost],
                   ['Manufacturing Cost', cost?.manufacturing_cost],
-                  ['Other Expense', cost?.expense_cost],
+                  ['Procurement Cost', cost?.procurement_cost],
+                  ['Expenses', cost?.expense_cost],
+                  ['Other (manual cost entries)', cost?.other_cost],
                 ].map(([label, val]) => (
                   <div key={label} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13 }}>
                     <span style={{ color: '#6b7280' }}>{label}</span>
@@ -163,6 +167,16 @@ export default function ProjectCosting() {
                 <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 16, fontWeight: 700 }}>
                   <span>Total Project Cost</span>
                   <span style={{ color: '#111827' }}>{money(cost?.total_cost ?? 0)}</span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13 }}>
+                  <span style={{ color: '#6b7280' }}>Revenue (contract + AMC)</span>
+                  <strong>{money(cost?.total_revenue ?? 0)}</strong>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 14, fontWeight: 700 }}>
+                  <span>Profit · margin</span>
+                  <span style={{ color: Number(cost?.profit ?? 0) < 0 ? '#dc2626' : '#15803d' }}>
+                    {money(cost?.profit ?? 0)} · {Number(cost?.margin_pct ?? 0).toFixed(1)}%
+                  </span>
                 </div>
               </div>
             )}
@@ -175,8 +189,17 @@ export default function ProjectCosting() {
         <div style={{ padding: '14px 16px', borderBottom: '1px solid #f0f0f4' }}>
           <h4 style={{ margin: 0, fontSize: 15, fontWeight: 600, color: '#111827' }}>Cost-to-Date — Active Projects</h4>
           <p style={{ margin: '2px 0 0', fontSize: 12, color: '#6b7280' }}>
-            Live cost incurred across all in-progress and planning projects
+            Live cost incurred across all in-progress and planning projects — the project cost engine's figures
           </p>
+          <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
+            <input aria-label="Search projects" placeholder="Search project or code…" value={q} onChange={e => setQ(e.target.value)}
+              style={{ padding: '7px 10px', border: '1px solid #d1d5db', borderRadius: 8, fontSize: 13, minWidth: 220 }} />
+            <select aria-label="Status" value={fStatus} onChange={e => setFStatus(e.target.value)}
+              style={{ padding: '7px 10px', border: '1px solid #d1d5db', borderRadius: 8, fontSize: 13 }}>
+              <option value="">All statuses</option>
+              {[...new Set((inProgressData ?? []).map(p => p.status).filter(Boolean))].map(st => <option key={st} value={st}>{st.replace(/_/g, ' ')}</option>)}
+            </select>
+          </div>
         </div>
 
         {inProgressLoading && (
@@ -191,22 +214,21 @@ export default function ProjectCosting() {
 
         {!inProgressLoading && (inProgressData ?? []).length > 0 && (
           <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 780 }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 1100 }}>
               <thead>
                 <tr>
-                  {['Project', 'Budget', 'Material', 'Labour', 'Travel', 'Mfg.', 'Total Incurred', '% of Budget'].map(h => (
+                  {['Project', 'Budget', 'Material', 'Labour', 'Travel', 'Mfg.', 'Other', 'Total Incurred', '% of Budget', 'Revenue', 'Profit', 'Margin'].map(h => (
                     <th key={h} style={thS}>{h}</th>
                   ))}
                 </tr>
               </thead>
               <tbody>
-                {(inProgressData ?? []).map((p, i) => {
-                  const incurred =
-                    (p?.material_cost ?? 0) +
-                    (p?.labour_cost ?? 0) +
-                    (p?.travel_cost ?? 0) +
-                    (p?.manufacturing_cost ?? 0) +
-                    (p?.expense_cost ?? 0);
+                {(inProgressData ?? []).filter(p =>
+                    (!q || `${p.project_name || ''} ${p.project_code || ''}`.toLowerCase().includes(q.toLowerCase()))
+                    && (!fStatus || p.status === fStatus)).map((p, i) => {
+                  // The engine's total (all nine sources + manual entries), not a
+                  // client-side sum of five columns that missed procurement/other.
+                  const incurred = Number(p?.total_cost ?? 0);
                   const budget = p?.budget_amount ?? 0;
                   const pct = budget > 0 ? Math.round((incurred / budget) * 100) : 0;
                   return (
@@ -220,8 +242,12 @@ export default function ProjectCosting() {
                       <td style={tdS}>{money(p?.labour_cost ?? 0)}</td>
                       <td style={tdS}>{money(p?.travel_cost ?? 0)}</td>
                       <td style={tdS}>{money(p?.manufacturing_cost ?? 0)}</td>
+                      <td style={tdS}>{money(p?.other_cost ?? 0)}</td>
                       <td style={{ ...tdS, fontWeight: 700 }}>{money(incurred)}</td>
                       <td style={{ ...tdS, minWidth: 120 }}>{pctBar(pct)}</td>
+                      <td style={tdS}>{money(p?.revenue ?? 0)}</td>
+                      <td style={{ ...tdS, color: Number(p?.profit ?? 0) < 0 ? '#dc2626' : '#15803d', fontWeight: 600 }}>{money(p?.profit ?? 0)}</td>
+                      <td style={tdS}>{Number(p?.margin_pct ?? 0).toFixed(1)}%</td>
                     </tr>
                   );
                 })}

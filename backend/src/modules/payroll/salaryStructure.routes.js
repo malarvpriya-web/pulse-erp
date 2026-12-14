@@ -7,6 +7,7 @@ import { companyOf } from '../../shared/scope.js';
 import { normalizePayrollSettings } from './payrollSettings.js';
 import { computeCtc, createProposal, approveProposal, rejectProposal, listProposals, ProposalError } from './salaryProposals.service.js';
 import { verifyToken, requirePermission } from '../../middlewares/auth.middleware.js';
+import { isSplitStructure } from './offerCalculator.service.js';
 import { captureBefore } from '../../middlewares/captureBefore.js';
 
 const router = express.Router();
@@ -191,8 +192,8 @@ const proposalError = (res, e) => (e instanceof ProposalError
 
 router.post('/ctc-preview', verifyToken, perm('view'), async (req, res) => {
   try {
-    const { structure_id = null, employee_id = null, effective_from, annual_ctc = null, basic_monthly = null } = req.body || {};
-    res.json(await computeCtc({ company_id: companyOf(req), structure_id, employee_id, effective_from, annual_ctc, basic_monthly }));
+    const { structure_id = null, employee_id = null, effective_from, annual_ctc = null, basic_monthly = null, gross_monthly = null, take_home_monthly = null, skill = null } = req.body || {};
+    res.json(await computeCtc({ company_id: companyOf(req), structure_id, employee_id, effective_from, annual_ctc, basic_monthly, gross_monthly, take_home_monthly, skill }));
   } catch (e) { proposalError(res, e); }
 });
 
@@ -203,8 +204,8 @@ router.get('/proposals', verifyToken, perm('view'), async (req, res) => {
 
 router.post('/proposals', verifyToken, perm('edit'), async (req, res) => {
   try {
-    const { employee_id, structure_id = null, effective_from, annual_ctc = null, basic_monthly = null } = req.body || {};
-    const r = await createProposal({ company_id: companyOf(req), employee_id, structure_id, effective_from, annual_ctc, basic_monthly,
+    const { employee_id, structure_id = null, effective_from, annual_ctc = null, basic_monthly = null, gross_monthly = null, take_home_monthly = null, skill = null } = req.body || {};
+    const r = await createProposal({ company_id: companyOf(req), employee_id, structure_id, effective_from, annual_ctc, basic_monthly, gross_monthly, take_home_monthly, skill,
       source_type: 'manual', userId: req.user?.userId ?? null, req });
     res.status(201).json(r);
   } catch (e) { proposalError(res, e); }
@@ -294,8 +295,12 @@ router.put('/:id', verifyToken, perm('edit'), captureBefore('salary_structures')
     if (problems.length) return res.status(400).json({ message: `This structure cannot be saved: ${problems.join('; ')}`, problems });
   }
   try {
-    const { rows: [cur] } = await pool.query('SELECT id, company_id FROM salary_structures WHERE id = $1', [req.params.id]);
+    const { rows: [cur] } = await pool.query('SELECT id, company_id, components FROM salary_structures WHERE id = $1', [req.params.id]);
     if (!cur || (cur.company_id != null && cur.company_id !== cid)) return res.status(404).json({ message: 'Not found' });
+    // The Salary Calculator split is set in ONE place so offers and payroll stay the same.
+    if (isSplitStructure(cur.components) && components !== undefined) {
+      return res.status(409).json({ message: 'This split is set in Recruitment → Offer & Onboarding → Salary Calculator → Settings, so offers and payroll stay the same. Change it there.' });
+    }
     if (cur.company_id == null && !isSuperAdmin(req)) {
       return res.status(403).json({ message: 'This is a shared template used by every company. Copy it into your company (POST /salary-structures/:id/copy) and edit the copy.' });
     }

@@ -60,12 +60,12 @@ describe('employee-only sidebar', () => {
     const view = await railFor();
     await waitFor(() => expect(labels(view)).toContain('My Timesheet'));
     const rail = labels(view);
-    for (const row of ['Home', 'My Dashboard', 'My Details', 'My Gate Passes', 'My Tickets', 'My Attendance', 'Leaves',
+    for (const row of ['Home', 'My Dashboard', 'My Details', 'My Payslip', 'My Gate Passes', 'My Tickets', 'My Attendance', 'Leaves',
       'My Timesheet', 'Performance', 'Travel Desk', 'Org Chart', 'QR Codes']) {
       expect(rail, row).toContain(row);
     }
-    // My Dashboard, My Details and My Gate Passes (§272, 2026-11-12) sit directly under Home.
-    expect(rail.slice(rail.indexOf('Home') + 1, rail.indexOf('Home') + 4)).toEqual(['My Dashboard', 'My Details', 'My Gate Passes']);
+    // My Dashboard, My Details, My Payslip (moved from Finance, 2 Dec 26) and My Gate Passes (§272) sit directly under Home.
+    expect(rail.slice(rail.indexOf('Home') + 1, rail.indexOf('Home') + 5)).toEqual(['My Dashboard', 'My Details', 'My Payslip', 'My Gate Passes']);
     for (const row of ['HR', 'Service Desk', 'Attendance', 'Timesheets', 'Employee Directory', 'Approvals']) {
       expect(rail, row).not.toContain(row);
     }
@@ -91,7 +91,7 @@ describe('employee self-service pages inside the shared menus', () => {
     .map(s => s.page);
 
   it.each([
-    ['HR',          ['EmployeeDashboard', 'MyEmployeeRecord', 'MyGatePasses', 'MyLearning']],
+    ['HR',          ['EmployeeDashboard', 'MyEmployeeRecord', 'PayslipViewer', 'MyGatePasses', 'MyLearning']],
     ['Attendance',  ['AttendanceDashboard']],
     ['Leaves',      ['MyLeaves', 'ApplyLeave', 'HolidayCalendar']],
     ['Timesheets',  ['MyTimesheet']],

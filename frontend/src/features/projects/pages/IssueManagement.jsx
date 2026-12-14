@@ -3,6 +3,7 @@ import {
   AlertTriangle, Plus, X, CheckCircle, Clock, Filter, Search,
   RefreshCw, Flag, FolderKanban,
 } from 'lucide-react';
+import api from '@/services/api/client';
 import { getProjectIssues, createProjectIssue, updateProjectIssue, deleteProjectIssue, getProjects, getProjectEmployees } from '../services/projectsService';
 import ConfirmDialog from '@/components/core/ConfirmDialog';
 import VocabSelect from '@/components/core/VocabSelect';
@@ -63,6 +64,10 @@ export default function IssueManagement({ setPage, urlParams }) {
   const [form,        setForm]        = useState(empty());
   const [search,      setSearch]      = useState('');
   const [statusFilter,setStatusFilter]= useState('all');
+  const [sevFilter,   setSevFilter]   = useState('all');
+  const [assignee,    setAssignee]    = useState('');
+  const [blockersOnly,setBlockersOnly]= useState(false);
+  const [formPid,     setFormPid]     = useState('');   // project for a new issue raised from "All projects"
   const [toast,       setToast]       = useState(null);
   const [pendingHandleDelete, setPendingHandleDelete] = useState(null);
   const [loadError,   setLoadError]   = useState(null);
@@ -98,11 +103,13 @@ export default function IssueManagement({ setPage, urlParams }) {
     loadRefs();
   }, [loadRefs]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // No project picked = every live project's issues (GET /projects/issues).
   const load = useCallback(async () => {
-    if (!selectedPid) return;
     setLoading(true);
     try {
-      const data = await getProjectIssues(selectedPid);
+      const data = selectedPid
+        ? await getProjectIssues(selectedPid)
+        : (await api.get('/projects/issues')).data;
       if (isMounted.current) { setIssues(Array.isArray(data) ? data : []); setLoadError(null); }
     } catch (e) {
       if (isMounted.current) { setIssues([]); setLoadError(describeLoadError(e)); }
@@ -112,18 +119,19 @@ export default function IssueManagement({ setPage, urlParams }) {
 
   useEffect(() => { load(); }, [load]);
 
-  const openCreate = () => { setEditItem(null); setForm(empty()); setDrawer(true); };
+  const openCreate = () => { setEditItem(null); setForm(empty()); setFormPid(selectedPid); setDrawer(true); };
   const openEdit   = (i) => { setEditItem(i); setForm({ ...i }); setDrawer(true); };
 
   const handleSave = async () => {
     if (!form.title) return showToast('Issue title required', 'error');
-    if (!selectedPid) return showToast('Select a project first', 'error');
+    const targetPid = editItem ? (editItem.project_id || selectedPid) : formPid;
+    if (!targetPid) return showToast('Select a project first', 'error');
     try {
       if (editItem) {
         await updateProjectIssue(editItem.id, form);
         showToast('Issue updated');
       } else {
-        await createProjectIssue(selectedPid, form);
+        await createProjectIssue(targetPid, form);
         showToast('Issue created');
       }
       setDrawer(false);
@@ -156,9 +164,13 @@ export default function IssueManagement({ setPage, urlParams }) {
 
   const filtered = issues.filter(i => {
     const q = search.toLowerCase();
-    const matchQ = !q || i.title?.toLowerCase().includes(q) || i.issue_code?.toLowerCase().includes(q);
+    const matchQ = !q || i.title?.toLowerCase().includes(q) || i.issue_code?.toLowerCase().includes(q)
+      || i.project_name?.toLowerCase().includes(q) || i.project_code?.toLowerCase().includes(q);
     const matchS = statusFilter === 'all' || i.status === statusFilter;
-    return matchQ && matchS;
+    const matchV = sevFilter === 'all' || (i.severity || '').toLowerCase() === sevFilter;
+    const matchA = !assignee || String(i.assigned_to || '') === assignee;
+    const matchB = !blockersOnly || i.is_blocker;
+    return matchQ && matchS && matchV && matchA && matchB;
   });
 
   const openCount    = issues.filter(i => i.status === 'open').length;
@@ -227,7 +239,7 @@ export default function IssueManagement({ setPage, urlParams }) {
           onChange={e => setSelectedPid(e.target.value)}
           style={{ padding: '8px 12px', border: '1px solid var(--color-border)', borderRadius: 6, minWidth: 280, background: 'var(--color-background)', color: 'var(--color-text-primary)' }}
         >
-          <option value="">— Select Project —</option>
+          <option value="">All projects</option>
           {projects.map(p => <option key={p.id} value={p.id}>{p.project_code} — {p.project_name}</option>)}
         </select>
       </div>
@@ -267,6 +279,17 @@ export default function IssueManagement({ setPage, urlParams }) {
             {STATUS_META[s]?.label || 'All'}
           </button>
         ))}
+        <select aria-label="Severity" value={sevFilter} onChange={e => setSevFilter(e.target.value)} style={{ padding: '6px 10px', border: '1px solid var(--color-border)', borderRadius: 6, background: 'var(--color-background)', color: 'var(--color-text-primary)', fontSize: 12 }}>
+          <option value="all">All severities</option>
+          {Object.entries(SEVERITY_META).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
+        </select>
+        <select aria-label="Assignee" value={assignee} onChange={e => setAssignee(e.target.value)} style={{ padding: '6px 10px', border: '1px solid var(--color-border)', borderRadius: 6, background: 'var(--color-background)', color: 'var(--color-text-primary)', fontSize: 12 }}>
+          <option value="">All assignees</option>
+          {employees.map(e => <option key={e.id} value={String(e.id)}>{`${e.first_name || ''} ${e.last_name || ''}`.trim() || e.name || `#${e.id}`}</option>)}
+        </select>
+        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--color-text-secondary)' }}>
+          <input type="checkbox" checked={blockersOnly} onChange={e => setBlockersOnly(e.target.checked)} /> Blockers only
+        </label>
       </div>
 
       {/* Issue table */}
@@ -275,7 +298,7 @@ export default function IssueManagement({ setPage, urlParams }) {
       ) : filtered.length === 0 ? (
         <div style={{ textAlign: 'center', padding: 48 }}>
           <AlertTriangle size={36} style={{ color: '#9ca3af', marginBottom: 8 }} />
-          <p style={{ color: '#6b7280', margin: 0 }}>No issues {selectedPid ? 'found' : '— select a project first'}</p>
+          <p style={{ color: '#6b7280', margin: 0 }}>No issues found</p>
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -293,6 +316,9 @@ export default function IssueManagement({ setPage, urlParams }) {
                   <div style={{ flex: 1 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
                       <span style={{ fontSize: 11, color: '#9ca3af', fontFamily: 'monospace' }}>{issue.issue_code}</span>
+                      {!selectedPid && issue.project_code && (
+                        <span style={{ fontSize: 11, color: 'var(--color-primary)', fontWeight: 600 }}>{issue.project_code} · {issue.project_name}</span>
+                      )}
                       <span style={{ padding: '2px 8px', borderRadius: 12, fontSize: 11, fontWeight: 600, background: sev.bg, color: sev.color }}>
                         {sev.label}
                       </span>
@@ -349,6 +375,15 @@ export default function IssueManagement({ setPage, urlParams }) {
               <button onClick={() => setDrawer(false)} style={{ background: 'none', border: 'none', cursor: 'pointer' }}><X size={20} /></button>
             </div>
 
+            {!editItem && (
+              <div style={{ marginBottom: 14 }}>
+                <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 4, color: 'var(--color-text-secondary)' }}>Project *</label>
+                <select aria-label="Issue project" value={formPid} onChange={e => setFormPid(e.target.value)} style={{ width: '100%', padding: '8px 10px', border: '1px solid var(--color-border)', borderRadius: 6, background: 'var(--color-background)', color: 'var(--color-text-primary)' }}>
+                  <option value="">— Select project —</option>
+                  {projects.map(p => <option key={p.id} value={String(p.id)}>{p.project_code} — {p.project_name}</option>)}
+                </select>
+              </div>
+            )}
             {[
               { label: 'Title *', key: 'title', type: 'text', placeholder: 'Describe the issue…' },
               { label: 'Description', key: 'description', type: 'textarea' },

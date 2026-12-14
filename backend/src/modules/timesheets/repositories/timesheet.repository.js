@@ -3,14 +3,14 @@ import { pickUpdatable } from '../../../shared/safeUpdate.js';
 
 const timesheetRepository = {
   async create(data) {
-    const { employee_id, project_id, task_id, work_date, hours_worked, description, is_billable, status, company_id } = data;
+    const { employee_id, project_id, task_id, campaign_id, marketing_task_id, work_date, hours_worked, description, is_billable, status, company_id } = data;
     // entry_date is the table's NOT NULL legacy date column (no default, no
     // trigger); it was never set here, so every create failed with 23502 and
     // POST /timesheets + clock-out had never saved an entry. It mirrors work_date.
     const result = await pool.query(
-      `INSERT INTO timesheet_entries (employee_id, project_id, task_id, work_date, entry_date, hours_worked, description, is_billable, status, company_id)
-       VALUES ($1, $2, $3, $4::date, $4::date, $5, $6, $7, $8, $9) RETURNING *`,
-      [employee_id, project_id, task_id, work_date, hours_worked, description, is_billable, status, company_id ?? null]
+      `INSERT INTO timesheet_entries (employee_id, project_id, task_id, campaign_id, marketing_task_id, work_date, entry_date, hours_worked, description, is_billable, status, company_id)
+       VALUES ($1, $2, $3, $4, $5, $6::date, $6::date, $7, $8, $9, $10, $11) RETURNING *`,
+      [employee_id, project_id, task_id, campaign_id ?? null, marketing_task_id ?? null, work_date, hours_worked, description, is_billable, status, company_id ?? null]
     );
     return result.rows[0];
   },
@@ -25,11 +25,16 @@ const timesheetRepository = {
         p.project_name,
         p.project_code,
         t.task_title,
+        mc.name AS campaign_name,
+        mc.campaign_code,
+        mtk.title AS marketing_task_title,
         ap.name AS approver_name
       FROM timesheet_entries te
       LEFT JOIN employees e ON te.employee_id = e.id
       LEFT JOIN projects p ON te.project_id = p.id
       LEFT JOIN tasks t ON te.task_id = t.id
+      LEFT JOIN marketing_campaigns mc ON mc.id = te.campaign_id
+      LEFT JOIN marketing_tasks mtk ON mtk.id = te.marketing_task_id
       LEFT JOIN employees ap ON ap.id = te.approved_by
       WHERE te.deleted_at IS NULL
     `;
@@ -54,6 +59,15 @@ const timesheetRepository = {
       paramCount++;
     }
 
+    if (filters.campaign_id) {
+      query += ` AND te.campaign_id = $${paramCount}`;
+      params.push(filters.campaign_id);
+      paramCount++;
+    }
+    // 'project' / 'campaign' — what the hours were booked to (8 Dec 26).
+    if (filters.kind === 'project') query += ` AND te.project_id IS NOT NULL`;
+    if (filters.kind === 'campaign') query += ` AND te.campaign_id IS NOT NULL`;
+
     if (filters.status) {
       query += ` AND te.status = $${paramCount}`;
       params.push(filters.status);
@@ -77,7 +91,7 @@ const timesheetRepository = {
       paramCount++;
     }
 
-    query += ` ORDER BY te.work_date DESC, e.name, p.project_name`;
+    query += ` ORDER BY te.work_date DESC, e.name, COALESCE(p.project_name, mc.name)`;
 
     const result = await pool.query(query, params);
     return result.rows;
@@ -97,11 +111,15 @@ const timesheetRepository = {
         e.name as employee_name,
         e.department,
         p.project_name,
-        t.task_title
+        t.task_title,
+        mc.name AS campaign_name,
+        mtk.title AS marketing_task_title
        FROM timesheet_entries te
        LEFT JOIN employees e ON te.employee_id = e.id
        LEFT JOIN projects p ON te.project_id = p.id
        LEFT JOIN tasks t ON te.task_id = t.id
+       LEFT JOIN marketing_campaigns mc ON mc.id = te.campaign_id
+       LEFT JOIN marketing_tasks mtk ON mtk.id = te.marketing_task_id
        WHERE te.id = $1 AND te.deleted_at IS NULL
          AND ($2::int IS NULL OR te.company_id = $2)`,
       [id, company_id ?? null]
@@ -167,10 +185,10 @@ const timesheetRepository = {
 
   async submitWeek(employee_id, week_start, week_end, company_id = null) {
     const result = await pool.query(
-      `UPDATE timesheet_entries 
+      `UPDATE timesheet_entries
        SET status = 'submitted', submitted_at = CURRENT_TIMESTAMP
-       WHERE employee_id = $1 
-         AND work_date BETWEEN $2 AND $3 
+       WHERE employee_id = $1
+         AND work_date BETWEEN $2 AND $3
          AND status = 'draft'
          AND deleted_at IS NULL
          AND ($4::int IS NULL OR company_id = $4)`,
@@ -184,7 +202,7 @@ const timesheetRepository = {
    *  never touched. */
   async approveEntries(ids, approved_by, company_id = null) {
     const result = await pool.query(
-      `UPDATE timesheet_entries 
+      `UPDATE timesheet_entries
        SET status = 'approved', approved_at = CURRENT_TIMESTAMP, approved_by = $1
        WHERE id = ANY($2)
          AND status = 'submitted'
@@ -198,7 +216,7 @@ const timesheetRepository = {
 
   async rejectEntries(ids, approved_by, reason, company_id = null) {
     const result = await pool.query(
-      `UPDATE timesheet_entries 
+      `UPDATE timesheet_entries
        SET status = 'rejected', approved_by = $1, rejection_reason = $2
        WHERE id = ANY($3)
          AND status = 'submitted'
@@ -212,13 +230,13 @@ const timesheetRepository = {
 
   async getWeeklySummary(employee_id, week_start, week_end, company_id = null) {
     const result = await pool.query(`
-      SELECT 
+      SELECT
         work_date,
         SUM(hours_worked) as total_hours,
         SUM(CASE WHEN is_billable THEN hours_worked ELSE 0 END) as billable_hours,
         SUM(CASE WHEN NOT is_billable THEN hours_worked ELSE 0 END) as non_billable_hours
       FROM timesheet_entries
-      WHERE employee_id = $1 
+      WHERE employee_id = $1
         AND work_date BETWEEN $2 AND $3
         AND deleted_at IS NULL
         AND ($4::int IS NULL OR company_id = $4)
@@ -230,13 +248,13 @@ const timesheetRepository = {
 
   async getUtilization(employee_id, start_date, end_date, company_id = null) {
     const result = await pool.query(`
-      SELECT 
+      SELECT
         COUNT(DISTINCT work_date) as working_days,
         SUM(hours_worked) as total_hours,
         SUM(CASE WHEN is_billable THEN hours_worked ELSE 0 END) as billable_hours,
         ROUND((SUM(CASE WHEN is_billable THEN hours_worked ELSE 0 END) / NULLIF(SUM(hours_worked), 0) * 100)::numeric, 2) as utilization_percentage
       FROM timesheet_entries
-      WHERE employee_id = $1 
+      WHERE employee_id = $1
         AND work_date BETWEEN $2 AND $3
         AND status = 'approved'
         AND deleted_at IS NULL
@@ -247,14 +265,16 @@ const timesheetRepository = {
 
   async getPendingApprovals(manager_id, company_id = null) {
     const result = await pool.query(`
-      SELECT te.*, 
+      SELECT te.*,
         e.name as employee_name,
-        p.project_name
+        p.project_name,
+        mc.name AS campaign_name
       FROM timesheet_entries te
       JOIN employees e ON te.employee_id = e.id
-      JOIN projects p ON te.project_id = p.id
+      LEFT JOIN projects p ON te.project_id = p.id
+      LEFT JOIN marketing_campaigns mc ON mc.id = te.campaign_id
       WHERE te.status = 'submitted'
-        AND (p.project_manager_id = $1 OR e.reporting_manager_id = $1)
+        AND (p.project_manager_id = $1 OR mc.owner_id = $1 OR e.reporting_manager_id = $1)
         AND te.deleted_at IS NULL
         AND ($2::int IS NULL OR te.company_id = $2)
       ORDER BY te.submitted_at ASC

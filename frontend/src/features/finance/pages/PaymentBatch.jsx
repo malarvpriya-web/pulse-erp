@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Plus, Search, X, CheckCircle, AlertTriangle, Download,
   Building2, FileText, ThumbsUp, ThumbsDown, Play, Clock, IndianRupee,
@@ -12,10 +12,6 @@ import { fmt, fmtFull, today, localDate, escapeHtml, csvCell } from '../financeU
 import './PaymentBatch.css';
 import { PageHero, PageShell } from '@/components/pulse-ui';
 
-const PaymentGatewayPanel = lazy(() => import('@/components/finance/PaymentGatewayPanel'));
-const BankAccountsPanel   = lazy(() => import('@/features/finance/pages/BankAccounts'));
-const PDCPanel            = lazy(() => import('@/features/finance/pages/PDCManagement'));
-const ForexPanel          = lazy(() => import('@/features/finance/pages/ForexManagement'));
 
 // ── constants ─────────────────────────────────────────────────────────────────
 const PAYMENT_METHODS = [
@@ -34,13 +30,6 @@ const BANK_FILE_FORMATS = [
   { value: 'generic', label: 'Generic CSV' },
 ];
 
-const PAGE_TABS = [
-  { key: 'batches', label: 'AP Payment Batches' },
-  { key: 'bank',    label: 'Bank Accounts'      },
-  { key: 'pdc',     label: 'PDC Management'     },
-  { key: 'gateway', label: 'Payment Collection' },
-  { key: 'forex',   label: 'Forex'              },
-];
 
 const statusMeta = (s) => {
   const map = {
@@ -78,18 +67,9 @@ const errText = (e, fallback) => {
   return d?.error || fallback;
 };
 
-const TabSuspense = ({ children }) => (
-  <Suspense fallback={
-    <div style={{ padding: 48, textAlign: 'center', color: '#6B3FDB', fontSize: 14 }}>
-      Loading…
-    </div>
-  }>
-    {children}
-  </Suspense>
-);
 
 // ── Main component ────────────────────────────────────────────────────────────
-export default function PaymentBatch() {
+export default function PaymentBatch({ embedded = false }) {
   // Roles are many-to-many and grants can be per user, so the gate is the
   // finance permission itself — not one role string read from localStorage,
   // which hid Approve/Process from a checker whose first role was another one.
@@ -99,14 +79,8 @@ export default function PaymentBatch() {
   const canEdit    = hasPermission('finance', 'edit');
   const canDelete  = hasPermission('finance', 'delete');
 
-  const initialTab = (() => {
-    try {
-      const t = new URLSearchParams(window.location.search).get('tab');
-      return PAGE_TABS.some(p => p.key === t) ? t : 'batches';
-    } catch { return 'batches'; }
-  })();
-
-  const [pageTab,          setPageTab]         = useState(initialTab);
+  // The Payments hub (PaymentsHub.jsx) owns the tabs now; this is the batch list.
+  const pageTab = 'batches';
   const [batches,          setBatches]         = useState([]);
   const [bankAccounts,     setBankAccounts]    = useState([]);
   const [payees,           setPayees]          = useState([]);
@@ -139,16 +113,6 @@ export default function PaymentBatch() {
     setTimeout(() => setToast(null), type === 'error' ? 7000 : 3500);
   };
 
-  // Keep ?tab= in the address bar, so a refresh or a shared link reopens the
-  // same tab (the four old page URLs redirect here with ?tab= too).
-  const switchTab = (key) => {
-    setPageTab(key);
-    try {
-      const url = new URL(window.location.href);
-      if (key === 'batches') url.searchParams.delete('tab'); else url.searchParams.set('tab', key);
-      window.history.replaceState(window.history.state, '', url);
-    } catch { /* ignore */ }
-  };
 
   // ── load ──────────────────────────────────────────────────────────────────
   const load = useCallback(async () => {
@@ -556,31 +520,9 @@ export default function PaymentBatch() {
 
   // ─────────────────────────────────────────────────────────────────────────
   return (
-    /* This page is the PageShell — the tab strip is the frozen dock and every
-       tab's content scrolls under it. The four sub-tabs are shell pages in
-       their own right, so they mount `embedded`: a nested shell keeps its own
-       negative gutters and sticky dock, which used to render 40px wider than
-       the strip and freeze on top of it, covering the tabs and swallowing
-       their clicks. */
-    <PageShell className="pb-root" dock={
-      <div className="pb-tabs" role="tablist">
-        {PAGE_TABS.map(t => (
-          <button
-            key={t.key}
-            type="button"
-            role="tab"
-            aria-selected={pageTab === t.key}
-            className={`pb-tab${pageTab === t.key ? ' active' : ''}`}
-            onClick={() => switchTab(t.key)}
-          >{t.label}</button>
-        ))}
-      </div>
-    }>
+    /* The batch list. In the Payments hub it mounts `embedded`; the hub draws the hero and tabs. */
+    <PageShell className="pb-root" embedded={embedded}>
 
-      {pageTab === 'bank'    && <TabSuspense><BankAccountsPanel     embedded /></TabSuspense>}
-      {pageTab === 'pdc'     && <TabSuspense><PDCPanel              embedded /></TabSuspense>}
-      {pageTab === 'forex'   && <TabSuspense><ForexPanel            embedded /></TabSuspense>}
-      {pageTab === 'gateway' && <TabSuspense><PaymentGatewayPanel   embedded /></TabSuspense>}
 
       {/* ══════════════════════════════════════════════════════════════════════
           AP PAYMENT BATCHES TAB

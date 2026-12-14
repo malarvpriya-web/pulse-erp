@@ -184,8 +184,8 @@ const MODULE_PAGE = {
   projects:   'Projects',
   quality:    'QualityDashboard',
   qualityncr: 'NCRManagement',
-  fat:        'FATTracker',
-  sat:        'SATTracker',
+  fat:        'FATManagement',
+  sat:        'FATManagement',
 
   assets:      'AssetRegister',
   maintenance: 'AssetMaintenance',

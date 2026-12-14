@@ -1,6 +1,7 @@
 import cron from 'node-cron';
 import pool from '../config/db.js';
 import notificationsRepository from '../modules/notifications/repositories/notifications.repository.js';
+import { autoRenewDue } from '../modules/sales/services/subscriptionRenewal.service.js';
 
 // Renewal Engine (Priority 5) — subscriptions had zero cron jobs of any kind
 // (see MODULE_FEATURE_CONNECTION_MANUAL.md §18.1 #8); this is the Reminder
@@ -74,6 +75,10 @@ async function insertReminder(userId, sub) {
   });
 }
 async function runSubscriptionRenewalCheck() {
+  // Auto-renew first (9 Dec 26): the ones it renews are no longer due, so they
+  // get no reminder. Rules in subscriptionRenewal.service.js.
+  const renewed = await autoRenewDue();
+  if (renewed.length) console.log('[subscriptionRenewalCron] auto-renew:', JSON.stringify(renewed));
   const { rows: expiring } = await pool.query(
     `SELECT id, plan_name, customer_name, amount, billing_cycle, next_billing_date, company_id, auto_renew
      FROM subscriptions

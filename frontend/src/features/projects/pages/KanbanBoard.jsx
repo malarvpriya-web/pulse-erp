@@ -65,6 +65,9 @@ export default function KanbanBoard() {
   const [projectsError,  setProjectsError]  = useState(false);
   const [tasksError,     setTasksError]     = useState(false);
   const [selectedProj,   setSelectedProj]   = useState('');
+  const [q,              setQ]              = useState('');
+  const [fAssignee,      setFAssignee]      = useState('');
+  const [fPriority,      setFPriority]      = useState('');
   const [drawer,         setDrawer]         = useState(false);
   const [form,           setForm]           = useState(emptyForm());
   const [submitting,     setSubmitting]     = useState(false);
@@ -164,8 +167,14 @@ export default function KanbanBoard() {
     }
   };
 
+  const ql = q.trim().toLowerCase();
+  const shown = tasks.filter(t =>
+    (!ql || (t.task_title || '').toLowerCase().includes(ql) || (t.project_name || '').toLowerCase().includes(ql)
+         || (t.task_description || '').toLowerCase().includes(ql))
+    && (!fAssignee || (fAssignee === 'none' ? !t.assigned_to : String(t.assigned_to || '') === fAssignee))
+    && (!fPriority || (t.priority || '').toLowerCase() === fPriority));
   const board = columns.reduce((acc, col) => {
-    acc[col.key] = tasks.filter(t => t.status === col.key);
+    acc[col.key] = shown.filter(t => t.status === col.key);
     return acc;
   }, {});
 
@@ -185,7 +194,7 @@ export default function KanbanBoard() {
       <div className="kb-header">
         <div>
 
-          <p className="kb-sub">{tasks.length} task{tasks.length !== 1 ? 's' : ''}</p>
+          <p className="kb-sub">{shown.length === tasks.length ? `${tasks.length} task${tasks.length !== 1 ? 's' : ''}` : `${shown.length} of ${tasks.length} tasks`}</p>
         </div>
         <div className="kb-header-r">
           {projectsError ? (
@@ -196,6 +205,16 @@ export default function KanbanBoard() {
               {projects.map(p => <option key={p.id} value={p.id}>{p.project_name}</option>)}
             </select>
           )}
+          <input aria-label="Search tasks" className="kb-proj-sel" placeholder="Search tasks…" value={q} onChange={e => setQ(e.target.value)} />
+          <select aria-label="Assignee" className="kb-proj-sel" value={fAssignee} onChange={e => setFAssignee(e.target.value)}>
+            <option value="">All assignees</option>
+            <option value="none">Unassigned</option>
+            {employees.map(emp => <option key={emp.id} value={String(emp.id)}>{`${emp.first_name || ''} ${emp.last_name || ''}`.trim() || `#${emp.id}`}</option>)}
+          </select>
+          <select aria-label="Priority" className="kb-proj-sel" value={fPriority} onChange={e => setFPriority(e.target.value)}>
+            <option value="">All priorities</option>
+            {['critical', 'high', 'medium', 'low'].map(p => <option key={p} value={p}>{p[0].toUpperCase() + p.slice(1)}</option>)}
+          </select>
           <button className="kb-icon-btn" onClick={loadTasks}><RefreshCw size={14} /></button>
           <button className="kb-btn-primary" onClick={() => { setForm(emptyForm(selectedProj || '')); setDrawer(true); }}>
             <Plus size={14} /> New Task

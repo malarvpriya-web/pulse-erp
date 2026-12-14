@@ -1,5 +1,5 @@
 import { lazy } from 'react';
-import { FileSignature as IcFileSignature, ListChecks as IcListChecks, UserPlus as IcUserPlus } from 'lucide-react';
+import { Calculator as IcCalculator, FileSignature as IcFileSignature, ListChecks as IcListChecks, UserPlus as IcUserPlus } from 'lucide-react';
 import { TabHub } from '@/components/pulse-ui';
 
 /**
@@ -14,8 +14,10 @@ import { TabHub } from '@/components/pulse-ui';
 const OfferManagement = lazy(() => import('./OfferManagement'));
 const OnboardingChecklist = lazy(() => import('./OnboardingChecklist'));
 const EmployeeAutoCreation = lazy(() => import('./EmployeeAutoCreation'));
+const SalaryCalculator = lazy(() => import('./SalaryCalculator'));
 
 export const TABS = [
+  { id: 'salary', label: 'Salary Calculator', icon: IcCalculator, page: 'SalaryCalculator', Component: SalaryCalculator },
   { id: 'offers', label: 'Offer Management', icon: IcFileSignature, page: 'OfferManagement', Component: OfferManagement },
   { id: 'checklist', label: 'Onboarding', icon: IcListChecks, page: 'OnboardingChecklist', Component: OnboardingChecklist },
   { id: 'create', label: 'Employee Creation', icon: IcUserPlus, page: 'EmployeeAutoCreation', Component: EmployeeAutoCreation },
@@ -27,7 +29,7 @@ export default function OnboardingCenter({ setPage }) {
       icon={IcUserPlus}
       eyebrow="Recruitment"
       title="Offer & Onboarding"
-      subtitle="Offer management, the joining checklist and employee record creation"
+      subtitle="Salary calculator for negotiating, offer management, the joining checklist and employee record creation"
       tabs={TABS}
       setPage={setPage}
     />

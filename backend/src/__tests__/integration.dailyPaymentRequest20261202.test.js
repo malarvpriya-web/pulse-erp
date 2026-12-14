@@ -250,7 +250,7 @@ describe('Daily Payment Request', () => {
     const tooMuch = await call(U.fm, 'post', '/api/accounting/journal-entries').send({ entry_date: today, description: 'Rent', entry_type: 'payment', payment_request_line_id: otherLineId,
       lines: [{ ...lines[0], debit: 30000 }, { ...lines[1], credit: 30000 }] });
     expect(tooMuch.status).toBe(409);
-    const ok = await call(U.fm, 'post', '/api/accounting/journal-entries').send({ entry_date: today, description: 'Rent', entry_type: 'payment', payment_request_line_id: otherLineId, lines });
+    const ok = await call(U.fm, 'post', '/api/accounting/journal-entries').send({ entry_date: today, description: 'Rent', entry_type: 'payment', payment_request_line_id: otherLineId, department: 'General', lines });
     expect(ok.status).toBe(201);
     expect(ok.body.payment_request_line_id).toBe(otherLineId);
     const post = await call(U.owner, 'post', `/api/accounting/journal-entries/${ok.body.id}/post`);
@@ -267,7 +267,7 @@ describe('Daily Payment Request', () => {
     const { rows: [back] } = await pool.query(`SELECT status, paid_amount FROM daily_payment_request_lines WHERE id = $1`, [otherLineId]);
     expect(back.status).toBe('approved');
     expect(Number(back.paid_amount)).toBe(0);
-    const again = await call(U.fm, 'post', '/api/accounting/journal-entries').send({ entry_date: today, description: 'Rent, correct voucher', entry_type: 'payment', payment_request_line_id: otherLineId, lines });
+    const again = await call(U.fm, 'post', '/api/accounting/journal-entries').send({ entry_date: today, description: 'Rent, correct voucher', entry_type: 'payment', payment_request_line_id: otherLineId, department: 'General', lines });
     expect(again.status).toBe(201);
   });
 

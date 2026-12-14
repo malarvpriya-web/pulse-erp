@@ -85,6 +85,7 @@ export default function UploadBOM() {
         </div>
         <ul style={{ margin: '0 0 14px', paddingLeft: 20, fontSize: 12, color: '#6b7280', lineHeight: 1.7 }}>
           <li><strong>finished_product</strong> — the product this BOM is for (rows with the same product are grouped)</li>
+          <li><strong>Every product and component must already exist in Inventory → Items</strong>, written exactly as its item code or item name. A BOM with any name that isn't there is skipped and listed under errors.</li>
           <li><strong>quantity</strong>, <strong>unit</strong> — BOM run quantity and unit (e.g. 1, Nos)</li>
           <li><strong>component_name</strong> — the raw material or sub-assembly name</li>
           <li><strong>component_qty</strong>, <strong>component_unit</strong> — quantity and unit of this component per BOM run</li>
@@ -178,7 +179,7 @@ export default function UploadBOM() {
               <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
                 <thead>
                   <tr style={{ background: '#f9fafb' }}>
-                    {['Product', 'BOM ID', 'Components'].map(h => (
+                    {['Product', 'BOM No', 'Components', 'Not linked to an item'].map(h => (
                       <th key={h} style={{ padding: '8px 14px', textAlign: 'left', fontWeight: 600, color: '#6b7280' }}>{h}</th>
                     ))}
                   </tr>
@@ -186,13 +187,25 @@ export default function UploadBOM() {
                 <tbody>
                   {result.details.map((d, i) => (
                     <tr key={i} style={{ borderTop: '1px solid #f0fdf4' }}>
-                      <td style={{ padding: '8px 14px', fontWeight: 600, color: '#1f2937' }}>{d.product}</td>
-                      <td style={{ padding: '8px 14px', color: '#6B3FDB', fontFamily: 'monospace' }}>{d.bom_id}</td>
+                      <td style={{ padding: '8px 14px', fontWeight: 600, color: '#1f2937' }}>
+                        {d.product}
+                        {d.product_linked === false && <span style={{ marginLeft: 6, fontSize: 10, background: '#fef3c7', color: '#92400e', padding: '1px 6px', borderRadius: 8, fontWeight: 700 }}>product not linked</span>}
+                      </td>
+                      <td style={{ padding: '8px 14px', color: '#6B3FDB', fontFamily: 'monospace' }}>{d.bom_number || d.bom_id}</td>
                       <td style={{ padding: '8px 14px', color: '#374151' }}>{d.components} items</td>
+                      <td style={{ padding: '8px 14px', color: (d.unlinked_components || []).length ? '#92400e' : '#16a34a', fontSize: 12 }}>
+                        {(d.unlinked_components || []).length ? d.unlinked_components.join(', ') : 'all linked'}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
+            </div>
+          )}
+
+          {result.details?.some(d => (d.unlinked_components || []).length || d.product_linked === false) && (
+            <div style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: 10, padding: '10px 14px', marginBottom: 14, fontSize: 12.5, color: '#92400e' }}>
+              Some lines are not linked to an Item Master item. Open the BOM in BOM Builder and use <strong>Edit</strong> on each line to pick the item.
             </div>
           )}
 

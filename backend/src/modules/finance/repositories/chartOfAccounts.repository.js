@@ -83,16 +83,22 @@ class ChartOfAccountsRepository {
   // The id alone let one company rename or deactivate another's account.
   async update(id, data, companyId = null) {
     const { name, is_active, parent_id, description, sub_type } = data;
+    // Cost group / behaviour (3 Dec 26) — expense accounts only; unknown values ignored.
+    const GROUPS = ['salaries', 'production', 'administration', 'selling', 'finance', 'depreciation', 'tax'];
+    const group = data.cost_group === undefined ? undefined : (GROUPS.includes(data.cost_group) ? data.cost_group : null);
+    const behaviour = data.cost_behaviour === undefined ? undefined : (['fixed', 'variable'].includes(data.cost_behaviour) ? data.cost_behaviour : null);
     const result = await pool.query(
       `UPDATE chart_of_accounts
        SET name = $1, is_active = $2, parent_id = $3, description = $4,
            sub_type = CASE WHEN $7::boolean THEN $8 ELSE sub_type END,
+           cost_group = CASE WHEN $9::boolean AND LOWER(account_type) = 'expense' THEN $10 ELSE cost_group END,
+           cost_behaviour = CASE WHEN $11::boolean AND LOWER(account_type) = 'expense' THEN $12 ELSE cost_behaviour END,
            updated_at = NOW()
        WHERE id = $5 AND deleted_at IS NULL
          AND ($6::int IS NULL OR company_id = $6::int OR company_id IS NULL)
        RETURNING *`,
       [name, is_active !== false, parent_id || null, description || null, id, companyId,
-       sub_type !== undefined, cleanSubType(sub_type)]
+       sub_type !== undefined, cleanSubType(sub_type), group !== undefined, group ?? null, behaviour !== undefined, behaviour ?? null]
     );
     return result.rows[0];
   }

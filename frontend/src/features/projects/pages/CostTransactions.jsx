@@ -42,7 +42,7 @@ function Badge({ label, color }) {
   );
 }
 
-export default function CostTransactions({ setPage }) {
+export default function CostTransactions({ setPage, embedded = false }) {
   const toast = useToast();
   const [rows, setRows]               = useState([]);
   const [total, setTotal]             = useState(0);
@@ -167,7 +167,7 @@ export default function CostTransactions({ setPage }) {
   const unallocatedCount = unallocated?.count || 0;
 
   return (
-    <PageShell dock={
+    <PageShell embedded={embedded} dock={
       <PageHero
         icon={IndianRupee}
         eyebrow="Projects"

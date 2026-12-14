@@ -18,6 +18,8 @@
  * between the check and the ledger write.
  */
 
+import { resolveDefaultWarehouseId } from '../../production/subcontracting.routes.js';
+
 /** Reservation states that still hold stock. Cancelled / consumed / expired do not. */
 export const OPEN_RESERVATION_STATES = ['active', 'partially_consumed'];
 
@@ -36,9 +38,14 @@ export async function availability(client, itemId, warehouseId) {
       WHERE item_id = $1 AND warehouse_id = $2 AND status = ANY($3)`,
     [itemId, warehouseId, OPEN_RESERVATION_STATES]
   );
+  // Production reserves material for its orders in material_reservations, which
+  // carries no store: production draws from its company's Production Store
+  // (resolveDefaultWarehouseId(…, 'production')). Those claims count here too, so
+  // a store issue can no longer hand away material a production order is holding.
+  const prodReserved = await productionReservedAt(client, itemId, warehouseId);
   const onHand   = num(bal.on_hand);
-  const reserved = num(res.reserved);
-  return { onHand, reserved, available: onHand - reserved };
+  const reserved = num(res.reserved) + prodReserved;
+  return { onHand, reserved, available: onHand - reserved, production_reserved: prodReserved };
 }
 
 const fail = (message) => { throw Object.assign(new Error(message), { status: 422 }); };
@@ -104,4 +111,23 @@ export async function authorizeIssue(client, { itemId, warehouseId, qty, reserva
   );
 
   return { ...figures, reservation_id: reservationId, reservation_remaining: remaining - quantity };
+}
+
+/**
+ * Outstanding production reservations for an item, when `warehouseId` is the
+ * Production Store of its company; 0 for every other store.
+ */
+export async function productionReservedAt(client, itemId, warehouseId) {
+  if (!itemId || !warehouseId) return 0;
+  const { rows: [w] } = await client.query('SELECT company_id FROM warehouses WHERE id = $1', [warehouseId]);
+  if (!w) return 0;
+  const prodStore = await resolveDefaultWarehouseId(w.company_id, 'production');
+  if (Number(prodStore) !== Number(warehouseId)) return 0;
+  const { rows: [r] } = await client.query(
+    `SELECT COALESCE(SUM(GREATEST(COALESCE(qty_reserved,0) - COALESCE(qty_issued,0), 0)), 0) AS held
+       FROM material_reservations
+      WHERE item_id = $1 AND company_id = $2
+        AND LOWER(COALESCE(status,'')) IN ('reserved','partially_issued')`,
+    [itemId, w.company_id]);
+  return num(r.held);
 }

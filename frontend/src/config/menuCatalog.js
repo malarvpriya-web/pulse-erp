@@ -96,6 +96,8 @@ export const EMPLOYEE_SELF_SERVICE_PAGES = new Set([
   'MyGatePasses',
   // My Learning (2026-11-18): own trainings, tests, certificates; /my-learning is caller-scoped.
   'MyLearning',
+  // My Payslip (2 Dec 26): moved from Finance to HR → Employee; own released payslips only.
+  'PayslipViewer',
   // EmployeeDocuments is NOT here (§207): it is HR's register, gated on
   // employee_documents; HR files an employee's documents there.
   // Employee Records (EmployeeRecords hub + its EmployeeAssets / Policies /
@@ -268,12 +270,12 @@ export const MANAGER_ANALYTICS_SCOPED_PAGES = new Set(['ExecutiveDashboard']);
 // is now its own section, so this scoping no longer needs to name it.)
 // ('EmployeeSelfService' was the other entry until the page was removed on
 // 2026-11-11 — HR and Finance now make those changes for the employee.)
-export const MANAGER_HR_SCOPED_PAGES = new Set(['EmployeeDashboard', 'MyEmployeeRecord', 'MyGatePasses', 'MyLearning']);
+export const MANAGER_HR_SCOPED_PAGES = new Set(['EmployeeDashboard', 'MyEmployeeRecord', 'MyGatePasses', 'MyLearning', 'PayslipViewer']);
 
 // ── Security / Gate Desk (§273, migration 20261112000004) ─────────────────
 // The role holds the 'HR' section ONLY for the gate register and its own
 // self-service rows — never Payroll, Probation, Exit or the HR registers.
-export const SECURITY_HR_SCOPED_PAGES = new Set(['GatePassVisitors', 'EmployeeDashboard', 'MyEmployeeRecord', 'MyGatePasses', 'MyLearning']);
+export const SECURITY_HR_SCOPED_PAGES = new Set(['GatePassVisitors', 'EmployeeDashboard', 'MyEmployeeRecord', 'MyGatePasses', 'MyLearning', 'PayslipViewer']);
 export function canSecurityAccessPage(page) {
   return getSectionForPage(page) !== 'HR' || SECURITY_HR_SCOPED_PAGES.has(page);
 }
@@ -333,6 +335,7 @@ export const SUPER_ADMIN_ONLY_PAGES = new Set([
   'SecurityCenter',
   'DatabaseTest',
   'OrganizationSetup',
+  'MailReview',         // company e-mail ID review — the owner only (8 Dec 26)
 ]);
 
 export function canRoleAccessSuperAdminPage(role, page) {
@@ -429,7 +432,7 @@ export const ROLE_SECTION_ALLOWLIST = {
   // action stays a 403 for finance at the API even though the section is now
   // reachable.
   finance: [
-    'Home', 'Approvals', 'Finance', 'Leaves', 'Attendance', 'Timesheets',
+    'Home', 'Approvals', 'Finance', 'Budgets', 'Leaves', 'Attendance', 'Timesheets',
     'Reports', 'QR Codes', 'Notifications', 'Org Chart', 'Analytics & AI',
     'Travel Desk',
   ],
@@ -515,11 +518,11 @@ export const ROLE_SECTION_ALLOWLIST = {
   // advances (ADVANCE_FINANCE_ROLES in travelAccess.js) — without the section
   // they could not open Expenses → Payment or Advances at all.
   finance_manager: [
-    'Home', 'Approvals', 'Finance', 'Reports', 'Leaves', 'Attendance',
+    'Home', 'Approvals', 'Finance', 'Budgets', 'Reports', 'Leaves', 'Attendance',
     'Timesheets', 'Notifications', 'Org Chart', 'QR Codes', 'Travel Desk',
   ],
   accounts_exec: [
-    'Home', 'Finance', 'Reports', 'Leaves', 'Attendance', 'Timesheets',
+    'Home', 'Finance', 'Budgets', 'Reports', 'Leaves', 'Attendance', 'Timesheets',
     'Notifications', 'Org Chart', 'QR Codes', 'Travel Desk',
   ],
   // Phase-42 project-delivery seat (20260529000001_phase42_security_roles.js
@@ -559,7 +562,7 @@ export const ROLE_SECTION_ALLOWLIST = {
   // reports, plus VAEP approvals/VAE notifications as an APPROVER_TIER member
   // [20260721000002_granular_role_approvals_notifications_grants.js]. 'Marketing'
   // has no role_permissions module of its own — its pages call crm-gated
-  // endpoints (see crm.routes.js GET /marketing-dashboard) — so it's granted
+  // endpoints (see marketing.routes.js) — so it's granted
   // here as a frontend-only entry.
   // sales_exec holds VAE crm / view+add+edit sales (no approve — no
   // pricing-approval authority) and VA approvals/V notifications as an
@@ -799,6 +802,9 @@ export const PERSONAL_PAGES = new Set([
   // what is addressed to it — any role. /signatures/my-* only ever touch the
   // caller's own signature and the requests addressed to the caller.
   'MySignature',
+  // Department Budget (2 Dec 26): a head's own department, read-only; the API
+  // (GET /budgets/my-department) returns only departments the caller heads.
+  'MyDepartmentBudget',
 ]);
 
 // Route-level guard for allowlisted roles: a page whose section is NOT in the

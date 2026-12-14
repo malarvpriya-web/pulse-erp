@@ -31,7 +31,7 @@ const { default: pool }           = await import('../config/db.js');
 const { verifyToken }             = await import('../middlewares/auth.middleware.js');
 const { requireCompanyScope }     = await import('../shared/scope.js');
 const { buildApp }                = await import('./helpers/testApp.js');
-const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser, paymentApprovalOff } = await import('./helpers/isolatedCompany.js');
+const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser, grantFinanceSettings, paymentApprovalOff } = await import('./helpers/isolatedCompany.js');
 const { default: tdsRoutes }      = await import('../modules/finance/tds.routes.js');
 const { default: tcsRoutes }      = await import('../modules/finance/tcs.routes.js');
 const { default: gstRoutes }      = await import('../modules/finance/gst.routes.js');
@@ -259,7 +259,11 @@ describe('GST', () => {
 });
 
 describe('Tax settings', () => {
-  it('Finance can save them; bad due days are refused; employees cannot', async () => {
+  it('Finance can save them once allowed; bad due days are refused; employees cannot', async () => {
+    // Since 2 Dec 26 a Finance setting needs finance_settings:edit — the super
+    // admin's by default — so the finance role is refused until it is granted.
+    expect((await as(U.fin).post('/api/settings/tax_compliance', { tds_payment_due_day: 7 })).status).toBe(403);
+    await grantFinanceSettings(pool, U.fin);
     expect((await as(U.fin).post('/api/settings/tax_compliance', { gstr1_due_day: 40 })).status).toBe(422);
     const ok = await as(U.fin).post('/api/settings/tax_compliance', { gst_filing_frequency: 'Quarterly', tds_payment_due_day: 7, junk: 'x' });
     expect(ok.status).toBe(200);

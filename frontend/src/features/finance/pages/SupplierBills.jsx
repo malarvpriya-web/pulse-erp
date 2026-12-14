@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
+import DepartmentSelect from '../components/DepartmentSelect';
 import { useSearchParams } from 'react-router-dom';
 import {
   Plus, Search, X, CheckCircle, AlertTriangle, Download, Printer, Clock, FileText, Calendar,
@@ -41,7 +42,7 @@ const PRE_LEDGER = ['draft', 'pending', 'rejected'];
 
 const blankItem = () => ({ description: '', quantity: 1, unit_price: '', gst_rate: 18 });
 const EMPTY_FORM = () => ({
-  id: null, supplier_id: '', po_id: '', bill_number: '', reference: '',
+  id: null, supplier_id: '', po_id: '', bill_number: '', reference: '', department: '', campaign_id: '',
   bill_date: today(), payment_terms: 30, due_date: addDays(today(), 30),
   currency: 'INR', exchange_rate: 1, gst_type: 'intra',
   items: [blankItem()],
@@ -58,6 +59,7 @@ export default function SupplierBills({ setPage }) {
   const [sp, setSp] = useSearchParams();
   const [bills, setBills] = useState([]);
   const [suppliers, setSuppliers] = useState([]);
+  const [campaigns, setCampaigns] = useState([]);   // marketing spend picker (8 Dec 26)
   const [banks, setBanks] = useState([]);
   const [tdsMaster, setTdsMaster] = useState({});
   const [forexRates, setForexRates] = useState([]);
@@ -107,6 +109,7 @@ export default function SupplierBills({ setPage }) {
   // Masters — once.
   useEffect(() => {
     api.get('/finance/parties', { params: { party_type: 'Supplier' } }).then(r => setSuppliers(Array.isArray(r.data) ? r.data : [])).catch(() => {});
+    api.get('/marketing/campaigns/options').then(r => setCampaigns(Array.isArray(r.data) ? r.data : [])).catch(() => setCampaigns([]));
     api.get('/finance/bank-accounts').then(r => setBanks((Array.isArray(r.data) ? r.data : r.data?.data || []).filter(b => b.is_active !== false))).catch(() => {});
     api.get('/tds/sections').then(r => setTdsMaster(r.data || {})).catch(() => {});
     api.get('/forex/rates').then(r => setForexRates(r.data?.rates || [])).catch(() => {});
@@ -139,6 +142,7 @@ export default function SupplierBills({ setPage }) {
   const openEdit = (b) => {
     setForm({
       id: b.id, supplier_id: b.supplier_id || '', po_id: b.po_id || '', bill_number: b.bill_number || '', reference: b.reference || '',
+      department: b.department || '', campaign_id: b.campaign_id || '',
       bill_date: b.bill_date ? toDay(b.bill_date) : today(), payment_terms: b.payment_terms ?? 30,
       due_date: b.due_date ? toDay(b.due_date) : '', currency: b.currency || 'INR', exchange_rate: b.exchange_rate || 1,
       gst_type: Number(b.igst) > 0 ? 'inter' : 'intra',
@@ -175,9 +179,15 @@ export default function SupplierBills({ setPage }) {
 
   const save = async (status) => {
     if (!form.supplier_id) { showToast('Select the supplier', 'error'); return; }
+    // Department: whose spend this is — budgets and department reports count it (2 Dec 26).
+    if (!form.department) { showToast('Choose the department this bill is for', 'error'); return; }
     setSubmitting(true);
     const body = {
       supplier_id: form.supplier_id, po_id: form.po_id || null, bill_number: form.bill_number.trim() || null,
+      department: form.department,
+      // Marketing spend (8 Dec 26): the campaign this bill paid for counts it
+      // in that campaign's spend once the bill is approved.
+      campaign_id: form.campaign_id || null,
       reference: form.reference, bill_date: form.bill_date, payment_terms: form.payment_terms, due_date: form.due_date,
       currency: form.currency, exchange_rate: form.exchange_rate, gst_type: form.gst_type,
       items: form.items.map(i => ({ description: i.description, quantity: i.quantity, unit_price: i.unit_price, gst_rate: i.gst_rate })),
@@ -444,6 +454,8 @@ export default function SupplierBills({ setPage }) {
                   <h4>Bill</h4>
                   <Row k="Supplier invoice #" v={view.bill_number} />
                   <Row k="Bill date" v={fmtDate(view.bill_date)} />
+                  <Row k="Department" v={view.department || '—'} />
+                  <Row k="Marketing campaign" v={view.campaign_name || '—'} />
                   <Row k="Due date" v={fmtDate(view.due_date)} />
                   <Row k="Payment terms" v={view.payment_terms != null ? (Number(view.payment_terms) === 0 ? 'Due on receipt' : `Net ${view.payment_terms}`) : '—'} />
                   <Row k="Purchase order" v={view.po_number || '—'} />
@@ -614,10 +626,17 @@ export default function SupplierBills({ setPage }) {
                     <option value="">— Select supplier —</option>
                     {suppliers.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
                   </select></div>
+                <div className="sb-field"><label htmlFor="sb-department">Department *</label>
+                  <DepartmentSelect id="sb-department" value={form.department} onChange={v => setF({ department: v })} /></div>
+                <div className="sb-field"><label htmlFor="sb-campaign" title="Counts this bill (before GST) as that campaign's spend once approved">Marketing campaign</label>
+                  <select id="sb-campaign" value={form.campaign_id} onChange={e => setF({ campaign_id: e.target.value })}>
+                    <option value="">— Not campaign spend —</option>
+                    {campaigns.map(c => <option key={c.id} value={c.id}>{c.campaign_code ? `${c.campaign_code} · ` : ''}{c.name}{c.status && !['active', 'paused', 'draft'].includes(c.status) ? ` (${c.status})` : ''}</option>)}
+                  </select></div>
                 <div className="sb-field"><label>Supplier invoice #</label>
                   <input value={form.bill_number} onChange={e => setF({ bill_number: e.target.value })} placeholder="As printed on their invoice" /></div>
                 <div className="sb-field"><label>Against purchase order</label>
-                  <select value={form.po_id} onChange={e => setF({ po_id: e.target.value })} disabled={!form.supplier_id}>
+                  <select value={form.po_id} onChange={e => { const p = pos.find(x => String(x.id) === e.target.value); setF({ po_id: e.target.value, ...(p?.department ? { department: p.department } : {}) }); }} disabled={!form.supplier_id}>
                     <option value="">{form.supplier_id ? (pos.length ? '— No PO (non-PO spend) —' : 'No approved POs for this supplier') : 'Select the supplier first'}</option>
                     {pos.map(p => <option key={p.id} value={p.id}>{p.po_number} · {fmtDate(p.po_date)} · {fmt(p.total_amount)}</option>)}
                   </select></div>

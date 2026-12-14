@@ -5,6 +5,18 @@ import api from '@/services/api/client';
 import { formatINR, Badge } from './salesUtils';
 import ConfirmDialog from '@/components/core/ConfirmDialog';
 import { PageHero } from '@/components/pulse-ui';
+import { useToast } from '@/context/ToastContext';
+
+// A search box for the three list tabs (9 Dec 26 — they had none).
+function SearchBox({ value, onChange, placeholder }) {
+  return (
+    <input value={value} onChange={e => onChange(e.target.value)} placeholder={placeholder} aria-label={placeholder}
+      style={{ width: 280, maxWidth: '100%', padding: '8px 12px', border: '1px solid #e5e7eb', borderRadius: 8, fontSize: 13, marginBottom: 14, boxSizing: 'border-box' }} />
+  );
+}
+const hit = (q, ...vals) => !q.trim() || vals.some(v => String(v ?? '').toLowerCase().includes(q.trim().toLowerCase()));
+const todayStr = () => new Date().toISOString().slice(0, 10);
+const validToday = (r) => (!r.valid_from || String(r.valid_from).slice(0, 10) <= todayStr()) && (!r.valid_to || String(r.valid_to).slice(0, 10) >= todayStr());
 
 const PURPLE = '#6B3FDB';
 const LIGHT = '#f5f3ff';
@@ -101,11 +113,23 @@ function PriceListsTab() {
   const [showModal, setShowModal] = useState(false);
   const [editItem, setEditItem] = useState(null);
   const [drawerList, setDrawerList] = useState(null);
+  const [q, setQ] = useState('');
   const [drawerItems, setDrawerItems] = useState([]);
   const [drawerSearch, setDrawerSearch] = useState('');
   const [drawerChanged, setDrawerChanged] = useState(false);
-  const [form, setForm] = useState({ name: '', currency: 'INR', applicable_to: 'all', customer_ids: '', valid_from: '', valid_to: '', is_default: false });
+  // customer_ids = party UUIDs (the customer id quotations and orders carry).
+  // It was a typed list run through Number(), which turned every UUID into null.
+  const [form, setForm] = useState({ name: '', currency: 'INR', applicable_to: 'all', customer_ids: [], valid_from: '', valid_to: '', is_default: false });
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState('');
+  const [customers, setCustomers] = useState([]);
+  const [invItems, setInvItems] = useState([]);
+  const [custSearch, setCustSearch] = useState('');
+  useEffect(() => {
+    api.get('/finance/parties', { params: { type: 'customer' } }).then(r => setCustomers(Array.isArray(r.data) ? r.data : (r.data?.data || []))).catch(() => {});
+    api.get('/inventory/items').then(r => setInvItems(Array.isArray(r.data) ? r.data : (r.data?.data || []))).catch(() => {});
+  }, []);
+  const toggleCustomer = (id) => setForm(p => ({ ...p, customer_ids: p.customer_ids.includes(id) ? p.customer_ids.filter(x => x !== id) : [...p.customer_ids, id] }));
 
   const abortRef = useRef(null);
   const isMounted = useRef(true);
@@ -150,10 +174,20 @@ function PriceListsTab() {
   };
 
   const saveDrawerItems = async () => {
-    await Promise.allSettled([api.post(`/pricing/price-lists/${drawerList.id}/items`, drawerItems.filter(i => i.item_id))]);
+    setSaveError('');
+    const bad = drawerItems.find(i => i.item_id && i.min_price !== '' && i.min_price != null && Number(i.min_price) > Number(i.base_price || 0));
+    if (bad) { setSaveError(`${bad.item_name || bad.item_id}: the minimum price is above the base price`); return; }
+    try { await api.post(`/pricing/price-lists/${drawerList.id}/items`, drawerItems.filter(i => i.item_id)); }
+    catch (e) { setSaveError(e.response?.data?.error || 'Could not save the items'); return; }
     if (!isMounted.current) return;
     setDrawerChanged(false);
     load();
+  };
+  // Picking an inventory item fills its id and name, so quotations can match it.
+  const pickItem = (idx, id) => {
+    const it = invItems.find(x => String(x.id) === String(id));
+    setDrawerItems(prev => prev.map((r, i) => i === idx ? { ...r, item_id: String(id), item_name: it ? (it.item_name || it.name) : r.item_name, uom: r.uom || it?.unit || 'Nos' } : r));
+    setDrawerChanged(true);
   };
 
   const toggleActive = async (pl) => {
@@ -177,22 +211,28 @@ function PriceListsTab() {
     load();
   };
 
-  const openNew = () => { setEditItem(null); setForm({ name: '', currency: 'INR', applicable_to: 'all', customer_ids: '', valid_from: '', valid_to: '', is_default: false }); setShowModal(true); };
-  const openEdit = (pl) => { setEditItem(pl); setForm({ name: pl.name, currency: pl.currency, applicable_to: pl.applicable_to, customer_ids: (pl.customer_ids || []).join(', '), valid_from: pl.valid_from || '', valid_to: pl.valid_to || '', is_default: pl.is_default }); setShowModal(true); };
+  const openNew = () => { setEditItem(null); setSaveError(''); setForm({ name: '', currency: 'INR', applicable_to: 'all', customer_ids: [], valid_from: '', valid_to: '', is_default: false }); setShowModal(true); };
+  const openEdit = (pl) => { setEditItem(pl); setSaveError(''); setForm({ name: pl.name, currency: pl.currency, applicable_to: pl.applicable_to === 'specific' ? 'specific' : 'all', customer_ids: (pl.customer_ids || []).filter(Boolean).map(String), valid_from: pl.valid_from ? String(pl.valid_from).slice(0, 10) : '', valid_to: pl.valid_to ? String(pl.valid_to).slice(0, 10) : '', is_default: pl.is_default }); setShowModal(true); };
 
   const save = async () => {
     if (saving) return;
     setSaving(true);
-    const payload = { ...form, customer_ids: form.customer_ids ? form.customer_ids.split(',').map(s => s.trim()).filter(Boolean).map(Number) : [] };
-    if (editItem) await Promise.allSettled([api.put(`/pricing/price-lists/${editItem.id}`, payload)]);
-    else await Promise.allSettled([api.post('/pricing/price-lists', payload)]);
+    setSaveError('');
+    if (!form.name.trim()) { setSaving(false); setSaveError('Name is required'); return; }
+    if (form.applicable_to === 'specific' && !form.customer_ids.length) { setSaving(false); setSaveError('Pick at least one customer'); return; }
+    if (form.valid_from && form.valid_to && form.valid_to < form.valid_from) { setSaving(false); setSaveError('Valid To is before Valid From'); return; }
+    const payload = { ...form, customer_ids: form.applicable_to === 'specific' ? form.customer_ids : [] };
+    try {
+      if (editItem) await api.put(`/pricing/price-lists/${editItem.id}`, payload);
+      else await api.post('/pricing/price-lists', payload);
+    } catch (e) { setSaving(false); setSaveError(e.response?.data?.error || 'Save failed'); return; }
     if (!isMounted.current) return;
     setSaving(false);
     setShowModal(false);
     load();
   };
 
-  const filtered = drawerItems.filter(it => !drawerSearch || it.item_name?.toLowerCase().includes(drawerSearch.toLowerCase()) || it.item_id?.toLowerCase().includes(drawerSearch.toLowerCase()));
+  const filtered = drawerItems.filter(it => !drawerSearch || String(it.item_name || '').toLowerCase().includes(drawerSearch.toLowerCase()) || String(it.item_id || '').toLowerCase().includes(drawerSearch.toLowerCase()));
 
   return (
     <div>
@@ -214,6 +254,13 @@ function PriceListsTab() {
         <StatCard label="Default List" value={stats?.default_name ?? '—'} />
         <StatCard label="Active Lists" value={stats?.active ?? lists.filter(l => l.is_active).length} />
       </div>
+      {!loading && lists.length > 0 && !lists.some(l => l.is_default && l.is_active && validToday(l)) && (
+        <div style={{ marginBottom: 16, padding: '10px 14px', background: '#fef3c7', border: '1px solid #fde68a', borderRadius: 8, fontSize: 13, color: '#92400e' }}>
+          No default price list is valid today{lists.find(l => l.is_default) ? ` — "${lists.find(l => l.is_default).name}" ended ${String(lists.find(l => l.is_default).valid_to || '').slice(0, 10) || 'or is switched off'}` : ''}.
+          Quotation and order lines get no list price or minimum until a default list covers today.
+        </div>
+      )}
+      <SearchBox value={q} onChange={setQ} placeholder="Search price lists…" />
 
       <div style={{ background: '#fff', border: '1px solid #f0f0f4', borderRadius: 12, overflow: 'hidden' }}>
         <table style={{ width: '100%', borderCollapse: 'collapse' }}>
@@ -227,7 +274,7 @@ function PriceListsTab() {
           <tbody>
             {loading ? (
               <tr><td colSpan={8} style={{ padding: 32, textAlign: 'center', color: '#9ca3af' }}>Loading...</td></tr>
-            ) : lists.map((pl, i) => (
+            ) : lists.filter(pl => hit(q, pl.name, pl.currency, pl.applicable_to)).map((pl, i) => (
               <tr key={pl.id} style={{ borderTop: i > 0 ? '1px solid #f0f0f4' : 'none' }}>
                 <td style={{ padding: '12px 16px', fontWeight: 600, color: '#1a1a2e' }}>{pl.name}</td>
                 <td style={{ padding: '12px 16px', color: '#374151' }}>{pl.currency}</td>
@@ -268,10 +315,19 @@ function PriceListsTab() {
           </Select>
         </FormField>
         {form.applicable_to === 'specific' && (
-          <FormField label="Customer IDs (comma separated)">
-            <Input value={form.customer_ids} onChange={e => setForm(p => ({ ...p, customer_ids: e.target.value }))} placeholder="101, 102, 103" />
+          <FormField label={`Customers (${form.customer_ids.length} picked)`}>
+            <Input value={custSearch} onChange={e => setCustSearch(e.target.value)} placeholder="Search customers…" style={{ marginBottom: 6 }} />
+            <div style={{ maxHeight: 180, overflowY: 'auto', border: `1px solid ${BORDER}`, borderRadius: 8, padding: 6 }}>
+              {customers.filter(c => !custSearch || String(c.name || '').toLowerCase().includes(custSearch.toLowerCase())).map(c => (
+                <label key={c.id} style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '4px 6px', fontSize: 13, cursor: 'pointer' }}>
+                  <input type="checkbox" checked={form.customer_ids.includes(String(c.id))} onChange={() => toggleCustomer(String(c.id))} /> {c.name}
+                </label>
+              ))}
+              {customers.length === 0 && <div style={{ fontSize: 12, color: '#9ca3af', padding: 6 }}>No customers</div>}
+            </div>
           </FormField>
         )}
+        {saveError && showModal && <div style={{ background: '#fee2e2', color: '#b91c1c', padding: '8px 12px', borderRadius: 8, fontSize: 13, marginBottom: 12 }}>{saveError}</div>}
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
           <FormField label="Valid From"><Input type="date" value={form.valid_from} onChange={e => setForm(p => ({ ...p, valid_from: e.target.value }))} /></FormField>
           <FormField label="Valid To"><Input type="date" value={form.valid_to} onChange={e => setForm(p => ({ ...p, valid_to: e.target.value }))} /></FormField>
@@ -292,7 +348,7 @@ function PriceListsTab() {
           <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
             <thead>
               <tr style={{ background: LIGHT }}>
-                {['Item ID', 'Item Name', 'Base Price', 'Min Price', 'UOM', 'Start ₹', 'Δ vs Start'].map(h => (
+                {['Item', 'Item Name', 'Base Price', 'Min Price', 'UOM', 'Start ₹', 'Δ vs Start'].map(h => (
                   <th key={h} style={{ padding: '8px 10px', textAlign: 'left', fontSize: 11, fontWeight: 700, color: '#6b7280', textTransform: 'uppercase' }}>{h}</th>
                 ))}
               </tr>
@@ -300,7 +356,12 @@ function PriceListsTab() {
             <tbody>
               {filtered.map((it, i) => (
                 <tr key={it.id} style={{ borderTop: i > 0 ? '1px solid #f0f0f4' : 'none' }}>
-                  <td style={{ padding: '6px 10px' }}><Input value={it.item_id} onChange={e => updateDrawerItem(i, 'item_id', e.target.value)} style={{ fontSize: 12, padding: '4px 6px' }} /></td>
+                  <td style={{ padding: '6px 10px' }}>
+                    <Select value={invItems.some(x => String(x.id) === String(it.item_id)) ? String(it.item_id) : ''} onChange={e => pickItem(i, e.target.value)} style={{ fontSize: 12, padding: '4px 6px', minWidth: 140 }}>
+                      <option value="">{it.item_id ? `${it.item_id} (not in inventory)` : '— Pick item —'}</option>
+                      {invItems.map(x => <option key={x.id} value={String(x.id)}>{[x.item_code, x.item_name || x.name].filter(Boolean).join(' · ')}</option>)}
+                    </Select>
+                  </td>
                   <td style={{ padding: '6px 10px' }}><Input value={it.item_name} onChange={e => updateDrawerItem(i, 'item_name', e.target.value)} style={{ fontSize: 12, padding: '4px 6px' }} /></td>
                   <td style={{ padding: '6px 10px' }}><Input type="number" value={it.base_price} onChange={e => updateDrawerItem(i, 'base_price', e.target.value)} style={{ fontSize: 12, padding: '4px 6px', width: 80 }} /></td>
                   <td style={{ padding: '6px 10px' }}><Input type="number" value={it.min_price} onChange={e => updateDrawerItem(i, 'min_price', e.target.value)} style={{ fontSize: 12, padding: '4px 6px', width: 80 }} /></td>
@@ -323,6 +384,7 @@ function PriceListsTab() {
         </div>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <Btn size="sm" variant="ghost" onClick={addDrawerItem}>+ Add Item</Btn>
+          {saveError && !showModal && <span style={{ color: "#b91c1c", fontSize: 12 }}>{saveError}</span>}
           {drawerChanged && <Btn size="sm" onClick={saveDrawerItems}>Save Changes</Btn>}
         </div>
       </Drawer>
@@ -410,6 +472,7 @@ function ComputeWidget() {
 
 function DiscountRulesTab() {
   const [rules, setRules] = useState([]);
+  const [ruleQ, setRuleQ] = useState('');
   const [loading, setLoading] = useState(false);
   const [showModal, setShowModal] = useState(false);
   const [editItem, setEditItem] = useState(null);
@@ -496,6 +559,7 @@ function DiscountRulesTab() {
         <h2 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: '#1a1a2e' }}>Discount Rules</h2>
         <Btn onClick={openNew}>+ New Rule</Btn>
       </div>
+      <SearchBox value={ruleQ} onChange={setRuleQ} placeholder="Search discount rules…" />
 
       <div style={{ background: '#fff', border: '1px solid #f0f0f4', borderRadius: 12, overflow: 'hidden' }}>
         <table style={{ width: '100%', borderCollapse: 'collapse' }}>
@@ -509,7 +573,7 @@ function DiscountRulesTab() {
           <tbody>
             {loading ? (
               <tr><td colSpan={7} style={{ padding: 32, textAlign: 'center', color: '#9ca3af' }}>Loading...</td></tr>
-            ) : rules.map((r, i) => (
+            ) : rules.filter(r => hit(ruleQ, r.name, r.type)).map((r, i) => (
               <tr key={r.id} style={{ borderTop: i > 0 ? '1px solid #f0f0f4' : 'none' }}>
                 <td style={{ padding: '12px 16px', fontWeight: 600, color: '#1a1a2e' }}>{r.name}</td>
                 <td style={{ padding: '12px 16px' }}><Badge color={typeColor[r.type] || 'grey'}>{r.type}</Badge></td>
@@ -601,8 +665,17 @@ function PromotionsTab() {
   const [showModal, setShowModal] = useState(false);
   const [editItem, setEditItem] = useState(null);
   const [pendingDeletePromo, setPendingDeletePromo] = useState(null);
-  const [form, setForm] = useState({ name: '', type: 'seasonal', discount_value: 0, valid_from: '', valid_to: '', max_usage: 1000, conditions: '{}' });
+  // conditions as fields (9 Dec 26 — it was a raw JSON box):
+  // item_ids (empty = every item), min_qty (blank = any).
+  const [form, setForm] = useState({ name: '', type: 'seasonal', discount_value: 0, valid_from: '', valid_to: '', max_usage: 1000, item_ids: [], min_qty: '' });
   const [saving, setSaving] = useState(false);
+  const [promoQ, setPromoQ] = useState('');
+  const [promoState, setPromoState] = useState('all');
+  const [invItems, setInvItems] = useState([]);
+  const toast = useToast();
+  useEffect(() => {
+    api.get('/inventory/items').then(r => setInvItems(Array.isArray(r.data) ? r.data : (r.data?.data || []))).catch(() => {});
+  }, []);
 
   const abortRef = useRef(null);
   const isMounted = useRef(true);
@@ -640,28 +713,38 @@ function PromotionsTab() {
 
   const openNew = () => {
     setEditItem(null);
-    setForm({ name: '', type: 'seasonal', discount_value: 0, valid_from: '', valid_to: '', max_usage: 1000, conditions: '{}' });
+    setForm({ name: '', type: 'seasonal', discount_value: 0, valid_from: '', valid_to: '', max_usage: 1000, item_ids: [], min_qty: '' });
     setShowModal(true);
   };
 
   const openEdit = (p) => {
     setEditItem(p);
-    setForm({ name: p.name, type: p.type, discount_value: p.discount_value, valid_from: p.valid_from || '', valid_to: p.valid_to || '', max_usage: p.max_usage, conditions: JSON.stringify(p.conditions || {}) });
+    const c = p.conditions && typeof p.conditions === 'object' ? p.conditions : {};
+    setForm({ name: p.name, type: p.type, discount_value: p.discount_value, valid_from: p.valid_from ? String(p.valid_from).slice(0, 10) : '', valid_to: p.valid_to ? String(p.valid_to).slice(0, 10) : '',
+      max_usage: p.max_usage, item_ids: Array.isArray(c.item_ids) ? c.item_ids.map(String) : [], min_qty: c.min_qty ?? '' });
     setShowModal(true);
   };
 
   const save = async () => {
     if (saving) return;
     setSaving(true);
-    let cond = {};
-    try { cond = JSON.parse(form.conditions); } catch {}
-    const payload = { ...form, conditions: cond };
-    if (editItem) await Promise.allSettled([api.put(`/pricing/promotions/${editItem.id}`, payload)]);
-    else await Promise.allSettled([api.post('/pricing/promotions', payload)]);
-    if (!isMounted.current) return;
-    setSaving(false);
-    setShowModal(false);
-    load();
+    const cond = {};
+    if (form.item_ids.length) cond.item_ids = form.item_ids;
+    if (form.min_qty !== '' && Number(form.min_qty) > 0) cond.min_qty = Number(form.min_qty);
+    const { item_ids: _i, min_qty: _m, ...rest } = form;
+    const payload = { ...rest, conditions: cond };
+    try {
+      if (editItem) await api.put(`/pricing/promotions/${editItem.id}`, payload);
+      else await api.post('/pricing/promotions', payload);
+      if (!isMounted.current) return;
+      setShowModal(false);
+      load();
+    } catch (err) {
+      // It used to close silently whatever happened (allSettled).
+      toast.error?.(err?.response?.data?.error || 'Could not save the promotion');
+    } finally {
+      if (isMounted.current) setSaving(false);
+    }
   };
 
   const typeConfig = { seasonal: { color: 'purple', label: 'Seasonal' }, bogo: { color: 'green', label: 'BOGO' }, bundle: { color: 'blue', label: 'Bundle' } };
@@ -681,11 +764,22 @@ function PromotionsTab() {
         <h2 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: '#1a1a2e' }}>Promotions</h2>
         <Btn onClick={openNew}>+ New Promotion</Btn>
       </div>
+      <p style={{ fontSize: 12, color: '#6b7280', margin: '0 0 12px' }}>
+        A running seasonal promotion starts quotation and order lines at the offer price (list price less the %). Buy-one-get-one and bundle offers are applied by hand.
+      </p>
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+        <SearchBox value={promoQ} onChange={setPromoQ} placeholder="Search promotions…" />
+        {[['all', 'All'], ['running', 'Running'], ['ended', 'Ended']].map(([k, label]) => (
+          <button key={k} onClick={() => setPromoState(k)} style={{ marginBottom: 14, padding: '6px 12px', borderRadius: 16, border: 'none', fontSize: 12, fontWeight: 600, cursor: 'pointer',
+            background: promoState === k ? PURPLE : '#f3f4f6', color: promoState === k ? '#fff' : '#374151' }}>{label}</button>
+        ))}
+      </div>
       {loading ? (
         <div style={{ padding: 40, textAlign: 'center', color: '#9ca3af' }}>Loading...</div>
       ) : (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: 20 }}>
-          {promos.map(promo => {
+          {promos.filter(p => hit(promoQ, p.name, p.type)
+              && (promoState === 'all' || (promoState === 'running' ? (p.is_active && validToday(p)) : !(p.is_active && validToday(p))))).map(promo => {
             const tc = typeConfig[promo.type] || { color: 'grey', label: promo.type };
             const usagePct = promo.max_usage > 0 ? Math.min(100, (promo.usage_count / promo.max_usage) * 100) : 0;
             return (
@@ -737,9 +831,14 @@ function PromotionsTab() {
           <FormField label="Valid To"><Input type="date" value={form.valid_to} onChange={e => setForm(p => ({ ...p, valid_to: e.target.value }))} /></FormField>
         </div>
         <FormField label="Max Usage"><Input type="number" value={form.max_usage} onChange={e => setForm(p => ({ ...p, max_usage: parseInt(e.target.value) || 1000 }))} /></FormField>
-        <FormField label="Conditions (JSON)">
-          <textarea value={form.conditions} onChange={e => setForm(p => ({ ...p, conditions: e.target.value }))} style={{ width: '100%', padding: '8px 12px', border: `1px solid ${BORDER}`, borderRadius: 8, fontSize: 13, minHeight: 80, boxSizing: 'border-box', fontFamily: 'monospace' }} />
+        <FormField label="Applies to items (none picked = every item)">
+          <select multiple value={form.item_ids} onChange={e => setForm(p => ({ ...p, item_ids: [...e.target.selectedOptions].map(o => o.value) }))}
+            style={{ width: '100%', padding: '6px 8px', border: `1px solid ${BORDER}`, borderRadius: 8, fontSize: 13, minHeight: 110, boxSizing: 'border-box' }}>
+            {invItems.map(it => <option key={it.id} value={String(it.id)}>{[it.item_code, it.item_name].filter(Boolean).join(' · ')}</option>)}
+          </select>
+          <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 4 }}>Ctrl/⌘-click to pick several.{form.item_ids.length ? ` ${form.item_ids.length} picked.` : ''}</div>
         </FormField>
+        <FormField label="Minimum quantity on the line (blank = any)"><Input type="number" min="0" value={form.min_qty} onChange={e => setForm(p => ({ ...p, min_qty: e.target.value }))} /></FormField>
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 12 }}>
           <Btn variant="ghost" onClick={() => setShowModal(false)}>Cancel</Btn>
           <Btn onClick={save} disabled={saving}>{saving ? 'Saving…' : 'Save'}</Btn>
@@ -756,6 +855,7 @@ function ApprovalsTab() {
   const [analytics, setAnalytics] = useState(null);
   const [loading, setLoading] = useState(false);
   const [remarks, setRemarks] = useState({});
+  const [decideError, setDecideError] = useState('');
 
   const abortRef = useRef(null);
   const isMounted = useRef(true);
@@ -780,11 +880,19 @@ function ApprovalsTab() {
 
   useEffect(() => { load(); return () => abortRef.current?.abort(); }, [load]);
 
+  // A refusal (e.g. approving your own request) used to vanish silently.
   const decide = async (id, status) => {
-    await Promise.allSettled([api.put(`/pricing/discount-approvals/${id}`, { status, reason: remarks[id] || '' })]);
+    setDecideError('');
+    try { await api.put(`/pricing/discount-approvals/${id}`, { status, reason: remarks[id] || '' }); }
+    catch (e) { if (isMounted.current) setDecideError(e.response?.data?.error || 'Could not record the decision'); }
     if (!isMounted.current) return;
     load();
   };
+  // What a request is for: a discount (rule + %), or — 7 Dec 26 — a quotation
+  // above the Sales Settings approval limit, or a line below its minimum price.
+  const what = (a) => a.kind === 'value' ? 'Above approval limit'
+    : a.kind === 'min_price' ? 'Below minimum price'
+    : `${a.rule_name || 'Discount'} · ${a.requested_discount_pct ?? 0}%`;
 
   const pending = approvals.filter(a => a.status === 'pending');
   const history = approvals.filter(a => a.status !== 'pending');
@@ -800,11 +908,12 @@ function ApprovalsTab() {
     <div style={{ display: 'flex', gap: 24, alignItems: 'flex-start' }}>
       <div style={{ flex: 1, minWidth: 0 }}>
         <h2 style={{ margin: '0 0 16px', fontSize: 20, fontWeight: 700, color: '#1a1a2e' }}>Pending Approvals</h2>
+        {decideError && <div style={{ background: '#fee2e2', color: '#b91c1c', padding: '8px 12px', borderRadius: 8, fontSize: 13, marginBottom: 12 }}>{decideError}</div>}
         <div style={{ background: '#fff', border: '1px solid #f0f0f4', borderRadius: 12, overflow: 'hidden', marginBottom: 28 }}>
           <table style={{ width: '100%', borderCollapse: 'collapse' }}>
             <thead>
               <tr style={{ background: LIGHT }}>
-                {['Sales Rep', 'Quotation', 'Rule', 'Order Value', 'Req. Discount', 'Net Impact', 'Requested At', 'Actions'].map(h => (
+                {['Sales Rep', 'Quotation', 'Reason', 'Order Value', 'Req. Discount', 'Net Impact', 'Requested At', 'Actions'].map(h => (
                   <th key={h} style={{ padding: '12px 14px', textAlign: 'left', fontSize: 11, fontWeight: 700, color: '#6b7280', textTransform: 'uppercase' }}>{h}</th>
                 ))}
               </tr>
@@ -816,7 +925,7 @@ function ApprovalsTab() {
                 <tr><td colSpan={8} style={{ padding: 32, textAlign: 'center', color: '#9ca3af' }}>No pending approvals</td></tr>
               ) : pending.map((a, i) => {
                 const orderVal = a.order_value || 0;
-                const netImpact = (orderVal * a.requested_discount_pct) / 100;
+                const netImpact = (orderVal * (a.requested_discount_pct || 0)) / 100;
                 return (
                   <tr key={a.id} style={{ borderTop: i > 0 ? '1px solid #f0f0f4' : 'none', verticalAlign: 'top' }}>
                     <td style={{ padding: '12px 14px', fontWeight: 600, color: '#1a1a2e' }}>{a.requested_by}</td>
@@ -828,12 +937,15 @@ function ApprovalsTab() {
                         </>
                       ) : <span style={{ color: '#9ca3af' }}>—</span>}
                     </td>
-                    <td style={{ padding: '12px 14px', fontSize: 13, color: '#6b7280' }}>{a.rule_name}</td>
+                    <td style={{ padding: '12px 14px', fontSize: 13, color: '#6b7280', maxWidth: 260 }}>
+                      <div style={{ fontWeight: 600, color: '#374151' }}>{what(a)}</div>
+                      {a.request_note && <div style={{ fontSize: 12, marginTop: 2 }}>{a.request_note}</div>}
+                    </td>
                     <td style={{ padding: '12px 14px' }}>{formatINR(orderVal)}</td>
                     <td style={{ padding: '12px 14px' }}>
-                      <span style={{ color: PURPLE, fontWeight: 700 }}>{a.requested_discount_pct}%</span>
+                      {a.kind && a.kind !== 'discount' ? <span style={{ color: '#9ca3af' }}>—</span> : <span style={{ color: PURPLE, fontWeight: 700 }}>{a.requested_discount_pct}%</span>}
                     </td>
-                    <td style={{ padding: '12px 14px', color: '#dc2626', fontWeight: 600 }}>-{formatINR(netImpact)}</td>
+                    <td style={{ padding: '12px 14px', color: '#dc2626', fontWeight: 600 }}>{a.kind && a.kind !== 'discount' ? '—' : `-${formatINR(netImpact)}`}</td>
                     <td style={{ padding: '12px 14px', fontSize: 12, color: '#9ca3af' }}>{new Date(a.requested_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' })}</td>
                     <td style={{ padding: '10px 14px' }}>
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -856,7 +968,7 @@ function ApprovalsTab() {
           <table style={{ width: '100%', borderCollapse: 'collapse' }}>
             <thead>
               <tr style={{ background: LIGHT }}>
-                {['Sales Rep', 'Rule', 'Discount %', 'Approved By', 'Status', 'Decision Date'].map(h => (
+                {['Sales Rep', 'Quotation', 'Reason', 'Approved By', 'Status', 'Decision Date'].map(h => (
                   <th key={h} style={{ padding: '12px 14px', textAlign: 'left', fontSize: 11, fontWeight: 700, color: '#6b7280', textTransform: 'uppercase' }}>{h}</th>
                 ))}
               </tr>
@@ -867,8 +979,8 @@ function ApprovalsTab() {
               ) : history.map((a, i) => (
                 <tr key={a.id} style={{ borderTop: i > 0 ? '1px solid #f0f0f4' : 'none' }}>
                   <td style={{ padding: '12px 14px', fontWeight: 600, color: '#1a1a2e' }}>{a.requested_by}</td>
-                  <td style={{ padding: '12px 14px', fontSize: 13, color: '#6b7280' }}>{a.rule_name}</td>
-                  <td style={{ padding: '12px 14px', fontWeight: 700, color: PURPLE }}>{a.requested_discount_pct}%</td>
+                  <td style={{ padding: '12px 14px', fontSize: 13 }}>{a.quotation_number || '—'}</td>
+                  <td style={{ padding: '12px 14px', fontSize: 13, color: '#6b7280' }}>{what(a)}</td>
                   <td style={{ padding: '12px 14px', color: '#374151' }}>{a.approved_by || '—'}</td>
                   <td style={{ padding: '12px 14px' }}><Badge color={a.status === 'approved' ? 'green' : 'red'}>{a.status}</Badge></td>
                   <td style={{ padding: '12px 14px', fontSize: 12, color: '#9ca3af' }}>{a.approved_at ? new Date(a.approved_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—'}</td>

@@ -1,5 +1,5 @@
 import { lazy } from 'react';
-import { GitBranch as IcGitBranch, ListTree as IcListTree, Upload as IcUpload } from 'lucide-react';
+import { ListTree as IcListTree, Upload as IcUpload } from 'lucide-react';
 import { TabHub } from '@/components/pulse-ui';
 
 /**
@@ -12,12 +12,13 @@ import { TabHub } from '@/components/pulse-ui';
  * own row. TabHub re-checks each tab with canRoleOpenPage() before drawing it.
  */
 const BOMBuilder = lazy(() => import('./BOMBuilder'));
-const BOMModeling = lazy(() => import('./BOMModeling'));
-const UploadBOM = lazy(() => import('../../projects/pages/UploadBOM'));
+const UploadBOM = lazy(() => import('./UploadBOM'));
 
+// BOM Modeling (phantom flag + co-/by-products) is now the "Phantom & Outputs"
+// tab inside each BOM in the builder — it was a second BOM list for the same
+// records. ?tab=modeling keeps working via the alias.
 export const TABS = [
-  { id: 'builder', label: 'BOM Builder', icon: IcListTree, page: 'BOMBuilder', Component: BOMBuilder },
-  { id: 'modeling', label: 'BOM Modeling', icon: IcGitBranch, page: 'BOMModeling', Component: BOMModeling },
+  { id: 'builder', label: 'BOM Builder', icon: IcListTree, page: 'BOMBuilder', Component: BOMBuilder, aliases: ['modeling'] },
   { id: 'upload', label: 'Upload BOM', icon: IcUpload, page: 'UploadBOM', Component: UploadBOM },
 ];
 
@@ -27,7 +28,7 @@ export default function BOMCenter({ setPage }) {
       icon={IcListTree}
       eyebrow="Production"
       title="BOM Management"
-      subtitle="Build, model and bulk-upload bills of material"
+      subtitle="Build bills of material (components, routing, phantom & co-products) or bulk-upload them"
       tabs={TABS}
       setPage={setPage}
     />

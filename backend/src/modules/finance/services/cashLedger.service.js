@@ -19,7 +19,12 @@ import journalRepo from '../repositories/journal.repository.js';
 import { getPaymentGlMapping } from './paymentGlMapping.service.js';
 
 export const CASH_DEFAULT_CODE = '1001';
-export const AR_CODE = '1002';
+// Accounts Receivable is 1010 — the account invoices debit (invoice.service.js),
+// credit notes and forex use. It was '1002', which the default chart defines as
+// a BANK account, so every receipt and invoice mark-paid credited a bank ledger
+// (or, on the older live chart, a second unused "Accounts Receivable") and the
+// receivable never came down (Finance review, 2 Dec 26).
+export const AR_CODE = '1010';
 export const AP_CODE = '2001';
 export const BANK_CHARGES_CODE = '5030';
 export const OPENING_EQUITY_CODE = '3005';

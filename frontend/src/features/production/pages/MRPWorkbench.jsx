@@ -52,9 +52,26 @@ export default function MRPWorkbench() {
   const [forecasts, setForecasts] = useState([]);
   const [items, setItems] = useState([]);
   const [mpsForm, setMpsForm] = useState({ product_id: '', product_name: '', due_date: '', quantity: '' });
+  // filters / dialogs (12 Dec 26 audit: no filters on planned orders or exceptions; MPS and forecasts could not be edited)
+  const [pq, setPq] = useState({ q: '', type: '', status: '' });
+  const [eq, setEq] = useState({ q: '', severity: '' });
+  const [fq, setFq] = useState({ q: '', from: '', to: '', limit: 50 });
+  const [poView, setPoView] = useState(null);
+  const [editMps, setEditMps] = useState(null);
+  const [editFc, setEditFc] = useState(null);
+  const [mpsGenBusy, setMpsGenBusy] = useState(false);
   const [fcForm, setFcForm] = useState({ item_id: '', forecast_date: '', quantity: '' });
 
   const [shortages, setShortages] = useState(null);
+  // Which stock MRP nets against: '' = Production Store (default), 'all' = every
+  // store, or one store's id. Other departments' stores are separate stock.
+  const [stockFrom, setStockFrom] = useState('');
+  const [stores, setStores] = useState([]);
+  useEffect(() => {
+    api.get('/inventory/warehouses', { params: { scope: 'all' } })
+      .then(r => setStores(Array.isArray(r.data) ? r.data : []))
+      .catch(() => setStores([]));   // no inventory access → default + all only
+  }, []);
 
   const loadRuns = useCallback(async () => {
     try { setRuns((await api.get('/mrp/runs')).data || []); } catch { /* */ }
@@ -90,6 +107,7 @@ export default function MRPWorkbench() {
     try {
       const { data } = await api.post('/mrp/run', {
         horizon_days: Number(horizon), bucket_days: Number(bucketDays), include_sales_orders: inc.so, include_mps: inc.mps, include_forecast: inc.fc,
+        planning_warehouse_id: stockFrom || undefined,
       });
       setRun(data.run); setPlanned(data.planned_orders || []); setExceptions(data.exceptions || []); setTimePhased(data.time_phased || []);
       setTab('planned'); loadRuns(); loadShortages();
@@ -142,6 +160,48 @@ export default function MRPWorkbench() {
     } catch (e) { toast.error(e.response?.data?.error || 'Failed'); }
   };
   const delFc = async (id) => { try { await api.delete(`/mrp/forecasts/${id}`); loadDemand(); } catch { toast.error('Delete failed'); } };
+  const generateMps = async () => {
+    setMpsGenBusy(true);
+    try {
+      const { data } = await api.post('/mrp/mps/generate', { horizon_days: Number(horizon) });
+      const s = data.summary || {};
+      toast.success(`MPS proposed — ${s.rows_created || 0} line(s) from orders + forecast${s.rows_superseded ? `, ${s.rows_superseded} old proposal(s) replaced` : ''}`);
+      loadDemand();
+    } catch (e) { toast.error(e.response?.data?.error || 'MPS generation failed'); } finally { setMpsGenBusy(false); }
+  };
+  const firmMps = async (m) => {
+    try { await api.post(`/mrp/mps/${m.id}/firm`); toast.success('MPS line firmed'); loadDemand(); }
+    catch (e) { toast.error(e.response?.data?.error || 'Failed'); }
+  };
+  const saveMps = async () => {
+    const m = editMps;
+    if (!(Number(m.quantity) > 0)) return toast.error('Quantity must be more than zero');
+    try {
+      await api.put(`/mrp/mps/${m.id}`, { due_date: m.due_date || null, quantity: Number(m.quantity), status: m.status || null, notes: m.notes ?? null });
+      setEditMps(null); loadDemand(); toast.success('MPS line updated');
+    } catch (e) { toast.error(e.response?.data?.error || 'Save failed'); }
+  };
+  const saveFc = async () => {
+    const f = editFc;
+    if (!(Number(f.quantity) > 0)) return toast.error('Quantity must be more than zero');
+    try {
+      await api.put(`/mrp/forecasts/${f.id}`, { forecast_date: f.forecast_date || null, quantity: Number(f.quantity), notes: f.notes ?? null });
+      setEditFc(null); loadDemand(); toast.success('Forecast updated');
+    } catch (e) { toast.error(e.response?.data?.error || 'Save failed'); }
+  };
+  const lc = (s) => String(s || '').toLowerCase();
+  const shownPlanned = planned.filter(p =>
+    (!pq.type || p.order_type === pq.type) && (!pq.status || p.status === pq.status) &&
+    (!pq.q || lc(`${p.item_name} ${p.item_code}`).includes(lc(pq.q).trim())));
+  const shownExceptions = exceptions.filter(e =>
+    (!eq.severity || e.severity === eq.severity) &&
+    (!eq.q || lc(`${e.item_name} ${e.exception_type} ${e.message}`).includes(lc(eq.q).trim())));
+  const fcFiltered = forecasts.filter(f => {
+    const d = String(f.forecast_date || '').slice(0, 10);
+    return (!fq.q || lc(`${f.master_item_name} ${f.product_name} ${f.item_code}`).includes(lc(fq.q).trim())) &&
+      (!fq.from || d >= fq.from) && (!fq.to || d <= fq.to);
+  });
+  const fInp = { padding: '6px 8px', border: '1px solid #e9e4ff', borderRadius: 7, fontSize: 12 };
 
   const runATP = async () => {
     if (!atpItem) return toast.error('Select an item');
@@ -185,7 +245,7 @@ export default function MRPWorkbench() {
       <PageHero
         icon={Factory}
         eyebrow="Production"
-        title="🧮 MRP Workbench"
+        title="MRP Workbench"
         subtitle="Regenerative material requirements planning — demand → net requirements → planned orders"
       />
     }>
@@ -203,6 +263,13 @@ export default function MRPWorkbench() {
           <label style={{ fontSize: 12, color: MUT }}>Bucket
             <select value={bucketDays} onChange={e => setBucketDays(e.target.value)} style={{ display: 'block', marginTop: 2, padding: '6px 10px', border: '1px solid #e9e4ff', borderRadius: 7, fontSize: 13 }}>
               <option value={1}>Daily</option><option value={7}>Weekly</option><option value={14}>Fortnightly</option><option value={30}>Monthly</option>
+            </select>
+          </label>
+          <label style={{ fontSize: 12, color: MUT }}>Stock from
+            <select value={stockFrom} onChange={e => setStockFrom(e.target.value)} style={{ display: 'block', marginTop: 2, padding: '6px 10px', border: '1px solid #e9e4ff', borderRadius: 7, fontSize: 13 }}>
+              <option value="">Production Store</option>
+              <option value="all">All stores</option>
+              {stores.map(s => <option key={s.id} value={s.id}>{s.warehouse_name || s.name}</option>)}
             </select>
           </label>
           {[['so', 'Sales Orders'], ['mps', 'MPS'], ['fc', 'Forecast']].map(([k, lbl]) => (
@@ -250,20 +317,30 @@ export default function MRPWorkbench() {
       {/* PLANNED ORDERS */}
       {tab === 'planned' && (
         <div style={card}>
-          {planned.length > 0 && (
-            <div style={{ display: 'flex', gap: 8, marginBottom: 10, justifyContent: 'flex-end' }}>
-              <button style={btnS} onClick={() => convertAll('buy')}>Convert all Buy → PRs</button>
-              <button style={btnS} onClick={() => convertAll('make')}>Convert all Make → Orders</button>
-            </div>
-          )}
+          <div style={{ display: 'flex', gap: 8, marginBottom: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+            <input placeholder="Search item…" value={pq.q} onChange={e => setPq(f => ({ ...f, q: e.target.value }))} style={{ ...fInp, minWidth: 180 }} />
+            <select aria-label="Type" value={pq.type} onChange={e => setPq(f => ({ ...f, type: e.target.value }))} style={fInp}>
+              <option value="">All types</option><option value="make">Make</option><option value="buy">Buy</option>
+            </select>
+            <select aria-label="Status" value={pq.status} onChange={e => setPq(f => ({ ...f, status: e.target.value }))} style={fInp}>
+              <option value="">All statuses</option>{['planned', 'converted', 'ignored'].map(s => <option key={s} value={s}>{s}</option>)}
+            </select>
+            <span style={{ fontSize: 12, color: MUT }}>{shownPlanned.length}{shownPlanned.length !== planned.length ? ` of ${planned.length}` : ''} · click a row for detail</span>
+            {planned.length > 0 && (
+              <div style={{ display: 'flex', gap: 8, marginLeft: 'auto' }}>
+                <button style={btnS} onClick={() => convertAll('buy')}>Convert all Buy → PRs</button>
+                <button style={btnS} onClick={() => convertAll('make')}>Convert all Make → Orders</button>
+              </div>
+            )}
+          </div>
           <div style={{ overflowX: 'auto' }}>
             <table style={{ width: '100%', borderCollapse: 'collapse' }}>
               <thead><tr>
                 {['LLC', 'Type', 'Item', 'Qty', 'UoM', 'Gross', 'On-hand', 'Sched', 'Net', 'Need', 'Start', 'Pegging', 'Status', ''].map(h => <th key={h} style={th}>{h}</th>)}
               </tr></thead>
               <tbody>
-                {planned.map(p => (
-                  <tr key={p.id}>
+                {shownPlanned.map(p => (
+                  <tr key={p.id} style={{ cursor: 'pointer' }} onClick={() => setPoView(p)}>
                     <td style={td}>{p.low_level_code}</td>
                     <td style={td}><span style={orderChip(p.order_type)}>{p.order_type}</span></td>
                     <td style={{ ...td, fontWeight: 600, whiteSpace: 'normal' }}>{p.item_name}<div style={{ fontSize: 11, color: MUT }}>{p.item_code}</div></td>
@@ -279,7 +356,7 @@ export default function MRPWorkbench() {
                       {(p.pegging || []).slice(0, 3).map((x, i) => <span key={i} style={{ ...chip('#f5f3ff', PURPLE), marginRight: 3, marginBottom: 2 }}>{x.source}:{x.qty}</span>)}
                     </td>
                     <td style={td}><span style={statusChip(p.status)}>{p.status}</span></td>
-                    <td style={td}>
+                    <td style={td} onClick={e => e.stopPropagation()}>
                       {p.status === 'planned' && (
                         <div style={{ display: 'flex', gap: 5 }}>
                           <button disabled={busyId === p.id} style={btnS} onClick={() => convert(p.id)}>{busyId === p.id ? '…' : 'Convert'}</button>
@@ -290,7 +367,7 @@ export default function MRPWorkbench() {
                     </td>
                   </tr>
                 ))}
-                {planned.length === 0 && <tr><td style={{ ...td, color: MUT }} colSpan={14}>No planned orders. Run MRP to generate.</td></tr>}
+                {shownPlanned.length === 0 && <tr><td style={{ ...td, color: MUT }} colSpan={14}>{planned.length ? 'No planned order matches the filter.' : 'No planned orders. Run MRP to generate.'}</td></tr>}
               </tbody>
             </table>
           </div>
@@ -300,10 +377,17 @@ export default function MRPWorkbench() {
       {/* EXCEPTIONS */}
       {tab === 'exceptions' && (
         <div style={card}>
+          <div style={{ display: 'flex', gap: 8, marginBottom: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+            <input placeholder="Search item, type, message…" value={eq.q} onChange={e => setEq(f => ({ ...f, q: e.target.value }))} style={{ ...fInp, minWidth: 220 }} />
+            <select aria-label="Severity" value={eq.severity} onChange={e => setEq(f => ({ ...f, severity: e.target.value }))} style={fInp}>
+              <option value="">All severities</option>{[...new Set(exceptions.map(x => x.severity).filter(Boolean))].map(s => <option key={s} value={s}>{s}</option>)}
+            </select>
+            <span style={{ fontSize: 12, color: MUT }}>{shownExceptions.length}{shownExceptions.length !== exceptions.length ? ` of ${exceptions.length}` : ''}</span>
+          </div>
           <table style={{ width: '100%', borderCollapse: 'collapse' }}>
             <thead><tr>{['Severity', 'Type', 'Item', 'Need Date', 'Message'].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
             <tbody>
-              {exceptions.map(e => (
+              {shownExceptions.map(e => (
                 <tr key={e.id}>
                   <td style={td}><span style={SEV[e.severity] || SEV.info}>{e.severity}</span></td>
                   <td style={td}>{e.exception_type}</td>
@@ -312,7 +396,7 @@ export default function MRPWorkbench() {
                   <td style={{ ...td, whiteSpace: 'normal' }}>{e.message}</td>
                 </tr>
               ))}
-              {exceptions.length === 0 && <tr><td style={{ ...td, color: MUT }} colSpan={5}>No exceptions.</td></tr>}
+              {shownExceptions.length === 0 && <tr><td style={{ ...td, color: MUT }} colSpan={5}>{exceptions.length ? 'No exception matches the filter.' : 'No exceptions.'}</td></tr>}
             </tbody>
           </table>
         </div>
@@ -496,7 +580,13 @@ export default function MRPWorkbench() {
       {tab === 'demand' && (
         <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
           <div style={{ ...card, flex: '1 1 380px' }}>
-            <h3 style={{ margin: '0 0 10px', color: HEAD, fontSize: 15 }}>Master Production Schedule</h3>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, gap: 8, flexWrap: 'wrap' }}>
+              <h3 style={{ margin: 0, color: HEAD, fontSize: 15 }}>Master Production Schedule</h3>
+              <button style={btnS} disabled={mpsGenBusy} onClick={generateMps} title={`Propose MPS lines from open sales orders and forecasts over the next ${horizon} days`}>
+                {mpsGenBusy ? 'Generating…' : 'Generate from demand'}
+              </button>
+            </div>
+            <p style={{ margin: '0 0 10px', fontSize: 11.5, color: MUT }}>Generated lines arrive as proposals — firm the ones you commit to. Add manual lines below.</p>
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10, alignItems: 'flex-end' }}>
               <select value={mpsForm.product_id} onChange={e => { const it = items.find(i => String(i.id) === e.target.value); setMpsForm(f => ({ ...f, product_id: e.target.value, product_name: it?.item_name || f.product_name })); }}
                 style={{ padding: '6px 8px', border: '1px solid #e9e4ff', borderRadius: 7, fontSize: 12, flex: '1 1 140px' }}>
@@ -508,19 +598,34 @@ export default function MRPWorkbench() {
               <button style={btnP} onClick={addMps}>Add</button>
             </div>
             <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-              <thead><tr>{['Product', 'Due', 'Qty', 'Status', ''].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
+              <thead><tr>{['Product', 'Due', 'Qty', 'Source', 'Status', ''].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
               <tbody>
                 {mps.map(m => (
                   <tr key={m.id}><td style={td}>{m.product_name}</td><td style={td}>{fmtDate(m.due_date)}</td><td style={td}>{Number(m.quantity)}</td>
+                    <td style={td}>{m.demand_source || '—'}</td>
                     <td style={td}><span style={chip('#f5f3ff', PURPLE)}>{m.status}</span></td>
-                    <td style={td}><button style={{ ...btnS, background: '#fee2e2', color: '#dc2626' }} onClick={() => delMps(m.id)}>✕</button></td></tr>
+                    <td style={td}>
+                      <div style={{ display: 'flex', gap: 4 }}>
+                        {m.status !== 'firm' && m.status !== 'completed' && <button style={btnS} onClick={() => firmMps(m)}>Firm</button>}
+                        <button style={btnS} onClick={() => setEditMps({ ...m, due_date: String(m.due_date || '').slice(0, 10) })}>Edit</button>
+                        <button style={{ ...btnS, background: '#fee2e2', color: '#dc2626' }} onClick={() => delMps(m.id)}>Remove</button>
+                      </div>
+                    </td></tr>
                 ))}
-                {mps.length === 0 && <tr><td style={{ ...td, color: MUT }} colSpan={5}>No MPS entries.</td></tr>}
+                {mps.length === 0 && <tr><td style={{ ...td, color: MUT }} colSpan={6}>No MPS entries.</td></tr>}
               </tbody>
             </table>
           </div>
           <div style={{ ...card, flex: '1 1 380px' }}>
-            <h3 style={{ margin: '0 0 10px', color: HEAD, fontSize: 15 }}>Demand Forecast</h3>
+            <h3 style={{ margin: '0 0 4px', color: HEAD, fontSize: 15 }}>Demand Forecast</h3>
+            <p style={{ margin: '0 0 10px', fontSize: 11.5, color: MUT }}>
+              One forecast list for the company: statistical forecasts run and approved in Inventory → Planning → Demand Planning land here too. Add manual lines below.
+            </p>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+              <input placeholder="Search item…" value={fq.q} onChange={e => setFq(f => ({ ...f, q: e.target.value, limit: 50 }))} style={{ ...fInp, flex: '1 1 120px' }} />
+              <input type="date" aria-label="From" value={fq.from} onChange={e => setFq(f => ({ ...f, from: e.target.value, limit: 50 }))} style={fInp} />
+              <input type="date" aria-label="To" value={fq.to} onChange={e => setFq(f => ({ ...f, to: e.target.value, limit: 50 }))} style={fInp} />
+            </div>
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10, alignItems: 'flex-end' }}>
               <select value={fcForm.item_id} onChange={e => setFcForm(f => ({ ...f, item_id: e.target.value }))}
                 style={{ padding: '6px 8px', border: '1px solid #e9e4ff', borderRadius: 7, fontSize: 12, flex: '1 1 140px' }}>
@@ -532,17 +637,92 @@ export default function MRPWorkbench() {
               <button style={btnP} onClick={addFc}>Add</button>
             </div>
             <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-              <thead><tr>{['Item', 'Date', 'Qty', ''].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
+              <thead><tr>{['Item', 'Date', 'Qty', 'Source', ''].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
               <tbody>
-                {forecasts.map(f => (
+                {fcFiltered.slice(0, fq.limit).map(f => (
                   <tr key={f.id}><td style={td}>{f.master_item_name || f.product_name || f.item_code}</td><td style={td}>{fmtDate(f.forecast_date)}</td><td style={td}>{Number(f.quantity)}</td>
-                    <td style={td}><button style={{ ...btnS, background: '#fee2e2', color: '#dc2626' }} onClick={() => delFc(f.id)}>✕</button></td></tr>
+                    <td style={td}>{f.source || 'manual'}</td>
+                    <td style={td}>
+                      <div style={{ display: 'flex', gap: 4 }}>
+                        <button style={btnS} onClick={() => setEditFc({ ...f, forecast_date: String(f.forecast_date || '').slice(0, 10) })}>Edit</button>
+                        <button style={{ ...btnS, background: '#fee2e2', color: '#dc2626' }} onClick={() => delFc(f.id)}>Remove</button>
+                      </div>
+                    </td></tr>
                 ))}
-                {forecasts.length === 0 && <tr><td style={{ ...td, color: MUT }} colSpan={4}>No forecasts.</td></tr>}
+                {fcFiltered.length === 0 && <tr><td style={{ ...td, color: MUT }} colSpan={5}>{forecasts.length ? 'No forecast matches the filter.' : 'No forecasts.'}</td></tr>}
               </tbody>
             </table>
+            {fcFiltered.length > fq.limit && (
+              <div style={{ marginTop: 8, fontSize: 12, color: MUT, display: 'flex', gap: 10, alignItems: 'center' }}>
+                Showing {fq.limit} of {fcFiltered.length}
+                <button style={btnS} onClick={() => setFq(f => ({ ...f, limit: f.limit + 100 }))}>Show more</button>
+              </div>
+            )}
           </div>
         </div>
+      )}
+
+      {poView && (
+        <MiniDialog title={`Planned ${poView.order_type} — ${poView.item_name}`} onClose={() => setPoView(null)}>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px 18px', fontSize: 13, marginBottom: 12 }}>
+            {[['Item code', poView.item_code], ['Quantity', `${Number(poView.quantity)} ${poView.uom || ''}`], ['Gross requirement', Number(poView.gross_requirement)],
+              ['On hand', Number(poView.on_hand)], ['Scheduled receipts', Number(poView.scheduled_receipts)], ['Net requirement', Number(poView.net_requirement)],
+              ['Need date', fmtDate(poView.need_date)], ['Start date', fmtDate(poView.start_date)], ['Low-level code', poView.low_level_code],
+              ['Status', poView.status], ['Converted to', poView.converted_ref || '—']].map(([k, v]) => (
+              <div key={k}><span style={{ color: MUT }}>{k}: </span><strong>{v ?? '—'}</strong></div>
+            ))}
+          </div>
+          <div style={{ fontWeight: 700, color: HEAD, fontSize: 13, marginBottom: 6 }}>Pegging — what this order covers</div>
+          <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+            <thead><tr>{['Source', 'Reference', 'Qty', 'Date'].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
+            <tbody>
+              {(poView.pegging || []).map((x, i) => (
+                <tr key={i}><td style={td}>{x.source}</td><td style={td}>{x.ref || x.reference || x.source_id || '—'}</td><td style={td}>{x.qty}</td><td style={td}>{x.date ? fmtDate(x.date) : '—'}</td></tr>
+              ))}
+              {!(poView.pegging || []).length && <tr><td style={{ ...td, color: MUT }} colSpan={4}>No pegging detail.</td></tr>}
+            </tbody>
+          </table>
+          {poView.status === 'planned' && (
+            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 14 }}>
+              <button style={{ ...btnS, background: '#f3f4f6', color: MUT }} onClick={() => { ignore(poView.id); setPoView(null); }}>Ignore</button>
+              <button style={btnP} onClick={() => { convert(poView.id); setPoView(null); }}>Convert</button>
+            </div>
+          )}
+        </MiniDialog>
+      )}
+
+      {editMps && (
+        <MiniDialog title={`Edit MPS — ${editMps.product_name}`} onClose={() => setEditMps(null)} width={420}>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            <label style={{ fontSize: 12, color: MUT }}>Due date<input type="date" value={editMps.due_date || ''} onChange={e => setEditMps(m => ({ ...m, due_date: e.target.value }))} style={{ ...fInp, display: 'block', width: '100%', boxSizing: 'border-box', marginTop: 3 }} /></label>
+            <label style={{ fontSize: 12, color: MUT }}>Quantity<input type="number" min="0" value={editMps.quantity ?? ''} onChange={e => setEditMps(m => ({ ...m, quantity: e.target.value }))} style={{ ...fInp, display: 'block', width: '100%', boxSizing: 'border-box', marginTop: 3 }} /></label>
+            <label style={{ fontSize: 12, color: MUT }}>Status
+              <select value={editMps.status || ''} onChange={e => setEditMps(m => ({ ...m, status: e.target.value }))} style={{ ...fInp, display: 'block', width: '100%', marginTop: 3 }}>
+                {[...new Set(['planned', 'firm', 'completed', 'cancelled', editMps.status].filter(Boolean))].map(s => <option key={s} value={s}>{s}</option>)}
+              </select></label>
+          </div>
+          <label style={{ fontSize: 12, color: MUT, display: 'block', marginTop: 10 }}>Notes
+            <textarea rows={2} value={editMps.notes || ''} onChange={e => setEditMps(m => ({ ...m, notes: e.target.value }))} style={{ ...fInp, display: 'block', width: '100%', boxSizing: 'border-box', marginTop: 3 }} /></label>
+          <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 14 }}>
+            <button style={{ ...btnS, background: '#f3f4f6', color: MUT }} onClick={() => setEditMps(null)}>Cancel</button>
+            <button style={btnP} onClick={saveMps}>Save</button>
+          </div>
+        </MiniDialog>
+      )}
+
+      {editFc && (
+        <MiniDialog title={`Edit forecast — ${editFc.master_item_name || editFc.product_name || editFc.item_code}`} onClose={() => setEditFc(null)} width={400}>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            <label style={{ fontSize: 12, color: MUT }}>Date<input type="date" value={editFc.forecast_date || ''} onChange={e => setEditFc(f => ({ ...f, forecast_date: e.target.value }))} style={{ ...fInp, display: 'block', width: '100%', boxSizing: 'border-box', marginTop: 3 }} /></label>
+            <label style={{ fontSize: 12, color: MUT }}>Quantity<input type="number" min="0" value={editFc.quantity ?? ''} onChange={e => setEditFc(f => ({ ...f, quantity: e.target.value }))} style={{ ...fInp, display: 'block', width: '100%', boxSizing: 'border-box', marginTop: 3 }} /></label>
+          </div>
+          <label style={{ fontSize: 12, color: MUT, display: 'block', marginTop: 10 }}>Notes
+            <textarea rows={2} value={editFc.notes || ''} onChange={e => setEditFc(f => ({ ...f, notes: e.target.value }))} style={{ ...fInp, display: 'block', width: '100%', boxSizing: 'border-box', marginTop: 3 }} /></label>
+          <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 14 }}>
+            <button style={{ ...btnS, background: '#f3f4f6', color: MUT }} onClick={() => setEditFc(null)}>Cancel</button>
+            <button style={btnP} onClick={saveFc}>Save</button>
+          </div>
+        </MiniDialog>
       )}
 
       {/* ITEM PLANNING */}
@@ -561,6 +741,21 @@ export default function MRPWorkbench() {
         </div>
       )}
     </PageShell>
+  );
+}
+
+function MiniDialog({ title, onClose, children, width = 640 }) {
+  return (
+    <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.35)', zIndex: 1100, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24 }} onClick={onClose}>
+      <div role="dialog" aria-label={title} onClick={e => e.stopPropagation()}
+        style={{ background: '#fff', borderRadius: 12, padding: 22, width, maxWidth: '100%', maxHeight: 'calc(100vh - 48px)', overflowY: 'auto', boxShadow: '0 8px 30px rgba(0,0,0,0.15)' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
+          <h3 style={{ margin: 0, fontSize: 15, color: HEAD }}>{title}</h3>
+          <button onClick={onClose} aria-label="Close" style={{ background: 'none', border: 'none', fontSize: 20, cursor: 'pointer', color: MUT }}>×</button>
+        </div>
+        {children}
+      </div>
+    </div>
   );
 }
 

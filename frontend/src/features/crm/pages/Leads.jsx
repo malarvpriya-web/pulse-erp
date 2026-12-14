@@ -8,10 +8,6 @@
  */
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import {
-  BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip,
-  ResponsiveContainer, PieChart, Pie, Cell,
-} from 'recharts';
-import {
   Search, Plus, RefreshCw, X, Users, ArrowUpRight, Edit2,
   Upload, UserCheck, Trash2, CheckSquare, Square, Filter, Download,
   ChevronUp, ChevronDown, MessageSquare, Handshake,
@@ -22,13 +18,16 @@ import {
   exportLeads, getLeadActivities, addLeadActivity,
 } from '../services/crmService';
 import { getEmployees } from '@/services/employeeService';
+import api from '@/services/api/client';
 import { usePageAccess } from '@/hooks/usePageAccess';
 import ReadOnlyBanner from '@/components/ReadOnlyBanner';
 import { fmtL } from '@/utils/format';
 import { fmtDate } from '@/utils/dateFormatter';
 import './Leads.css';
+import '@/features/marketing/marketing.css';
 import { PageHero, PageShell } from '@/components/pulse-ui';
 import VocabSelect from '@/components/core/VocabSelect';
+import useOpenRecord from '@/hooks/useOpenRecord';
 
 // The SOURCES array that stood here is now the lead-source master. Its note is
 // worth keeping: it had been extended by hand to include Direct / Phone /
@@ -47,18 +46,15 @@ import VocabSelect from '@/components/core/VocabSelect';
 // from this list — 8 of 15 live enquiries carried one of them and were therefore
 // unreachable through the status tabs. 'Shelved' is an enquiry parked for later:
 // deliberately distinct from Lost, and counted separately in the summary.
-const STATUSES = [
-  'New', 'Contacted', 'Qualified', 'Negotiation',
-  'Won', 'Lost', 'Shelved', 'Unqualified', 'Converted',
-];
+// An enquiry never wins or loses — its opportunity does (owner, 3 Dec 26).
+// Converted is set only by Convert to Opportunity, so it is a tab, not a choice.
+const STATUSES = ['New', 'Contacted', 'Qualified', 'Unqualified', 'Shelved', 'Converted'];
+const EDITABLE_STATUSES = STATUSES.filter(s => s !== 'Converted');
 
 const STATUS_META = {
   new:         { bg: '#eef2ff', color: '#4338ca', label: 'New' },
   contacted:   { bg: '#ede9fe', color: '#5b21b6', label: 'Contacted' },
   qualified:   { bg: '#f0fdf4', color: '#15803d', label: 'Qualified' },
-  negotiation: { bg: '#ede9fe', color: '#5b21b6', label: 'Negotiation' },
-  won:         { bg: '#dcfce7', color: '#15803d', label: 'Won' },
-  lost:        { bg: '#fef2f2', color: '#dc2626', label: 'Lost' },
   shelved:     { bg: '#f1f5f9', color: '#475569', label: 'Shelved' },
   unqualified: { bg: '#fef2f2', color: '#dc2626', label: 'Unqualified' },
   converted:   { bg: '#d1fae5', color: '#065f46', label: 'Converted' },
@@ -80,16 +76,7 @@ const SOURCE_META = {
 };
 const srcm = s => SOURCE_META[(s || '').toLowerCase()] || SOURCE_META.manual;
 
-// Zone hues match SalesDashboard exactly so a zone keeps one identity across the
-// app. "Unassigned" stays neutral — it is an absence, not a region.
-const ZONE_COLORS = {
-  North: '#6B3FDB', South: '#6d28d9', East: '#0d9488',
-  West: '#db2777', Central: '#0284c7', Unassigned: '#9ca3af',
-};
 const ZONES = ['North', 'South', 'East', 'West', 'Central'];
-const BRAND = '#6B3FDB';
-const GRID  = { strokeDasharray: '3 3', stroke: '#f0f0f4' };
-const TICK  = { fontSize: 11, fill: '#6b7280' };
 
 // Lakh-denominated, matching the reference's "Value (Lac)" columns.
 const toLac = n => (parseFloat(n) || 0) / 100000;
@@ -110,6 +97,7 @@ const COLUMNS = [
   { key: 'partner_name',   label: 'Partner',     align: 'left'  },
   { key: 'contact_person', label: 'Contact',     align: 'left'  },
   { key: 'lead_source',    label: 'Source Type', align: 'left'  },
+  { key: 'campaign_name',  label: 'Campaign',    align: 'left'  },
   { key: 'phone',          label: 'Phone',       align: 'left'  },
   { key: 'email',          label: 'Email',       align: 'left'  },
   { key: 'lead_value',     label: 'Value',       align: 'right', numeric: true },
@@ -121,17 +109,17 @@ const emptyForm = () => ({
   company_name: '', contact_person: '', email: '', phone: '',
   lead_source: 'Website', industry: '', status: 'New',
   lead_score: 50, location: '', notes: '', assigned_to: '',
-  zone: '', estimated_value: '', partner_id: '', probability: '',
+  zone: '', estimated_value: '', partner_id: '', probability: '', campaign_id: '', account_id: '',
 });
 
-const emptyFilters = () => ({ user: '', partner: '', zone: '', fy: '', minValue: '', maxValue: '', probFrom: '', probTo: '' });
+const emptyFilters = () => ({ user: '', partner: '', campaign: '', zone: '', fy: '', minValue: '', maxValue: '', probFrom: '', probTo: '' });
 
 export default function Leads({ setPage }) {
   const { readOnly } = usePageAccess();
   const [leads,      setLeads]      = useState([]);
   const [summary,    setSummary]    = useState({ conversion_rate: 0, rows: [] });
   const [an,         setAn]         = useState(null);
-  const [opts,       setOpts]       = useState({ users: [], partners: [], zones: [], fiscal_years: [] });
+  const [opts,       setOpts]       = useState({ users: [], partners: [], campaigns: [], zones: [], fiscal_years: [] });
   const [employees,  setEmployees]  = useState([]);
   const [loading,    setLoading]    = useState(false);
   const [search,     setSearch]     = useState('');
@@ -154,7 +142,7 @@ export default function Leads({ setPage }) {
   const [pageSize,   setPageSize]   = useState(25);
 
   const [convertModal, setConvertModal] = useState(null);
-  const [convertForm,  setConvertForm]  = useState({ opportunity_name: '', expected_value: '', stage: 'Qualification', probability_percentage: 50 });
+  const [convertForm,  setConvertForm]  = useState({ opportunity_name: '', expected_value: '', stage: 'Qualification', probability_percentage: 50, expected_closing_date: '' });
   const [converting,   setConverting]   = useState(false);
 
   const [selected,   setSelected]   = useState(new Set());
@@ -183,6 +171,7 @@ export default function Leads({ setPage }) {
     if (fStatus)          p.status      = fStatus;
     if (applied.user)     p.assigned_to = applied.user;
     if (applied.partner)  p.partner_id  = applied.partner;
+    if (applied.campaign) p.campaign_id = applied.campaign;
     if (applied.zone)     p.zone        = applied.zone;
     if (applied.fy)       p.fy          = applied.fy;
     if (applied.minValue !== '') p.min_value = applied.minValue;
@@ -266,6 +255,7 @@ export default function Leads({ setPage }) {
     const out = [];
     if (applied.user)    out.push({ k: 'user',    label: `User: ${nameOf(opts.users, applied.user)}` });
     if (applied.partner) out.push({ k: 'partner', label: `Partner: ${nameOf(opts.partners, applied.partner)}` });
+    if (applied.campaign) out.push({ k: 'campaign', label: `Campaign: ${nameOf(opts.campaigns, applied.campaign)}` });
     if (applied.zone)    out.push({ k: 'zone',    label: `Zone: ${applied.zone}` });
     // The Year chip is always present and is not removable — there is no
     // all-years state for this page to fall back to.
@@ -296,8 +286,25 @@ export default function Leads({ setPage }) {
   };
 
   // ── CRUD ──────────────────────────────────────────────────────────────────
+  // Existing customers to pick from, and the possible-duplicate check (8 Dec 26:
+  // the same company could be entered twice with no warning).
+  const [custList, setCustList] = useState([]);
+  const [dupHits,  setDupHits]  = useState({ leads: [], accounts: [] });
+  useEffect(() => { api.get('/crm/accounts').then(r => setCustList(r.data?.accounts || [])).catch(() => {}); }, []);
+  useEffect(() => {
+    if (!drawer) { setDupHits({ leads: [], accounts: [] }); return; }
+    const t = setTimeout(() => {
+      const params = { name: form.company_name || '', email: form.email || '', phone: form.phone || '' };
+      if (drawer !== 'create' && drawer?.id) params.exclude_id = drawer.id;
+      if (!params.name && !params.email && String(params.phone).replace(/\D/g, '').length < 8) { setDupHits({ leads: [], accounts: [] }); return; }
+      api.get('/crm/leads/duplicate-check', { params }).then(r => setDupHits(r.data || { leads: [], accounts: [] })).catch(() => {});
+    }, 400);
+    return () => clearTimeout(t);
+  }, [drawer, form.company_name, form.email, form.phone]);
   const openCreate = () => { setForm(emptyForm()); setDrawer('create'); };
   const openEdit   = lead => { setForm({ ...emptyForm(), ...lead }); setDrawer(lead); };
+  // ?open=<id> opens that record (links from Marketing and other pages, 7 Dec 26).
+  useOpenRecord(leads, openEdit);
 
   const handleSubmit = async () => {
     if (!form.company_name || !form.contact_person) return showToast('Company and contact required', 'error');
@@ -326,12 +333,16 @@ export default function Leads({ setPage }) {
       expected_value: lead.estimated_value ?? '',
       stage: 'Qualification',
       probability_percentage: lead.probability ?? 50,
+      expected_closing_date: '',
     });
     setConvertModal(lead);
   };
 
   const handleConvert = async () => {
     if (!convertForm.opportunity_name.trim()) return showToast('Opportunity name is required', 'error');
+    // CRM Settings → required fields: the close date is required by default, and
+    // this dialog never asked for it, so every conversion was refused (3 Dec 26).
+    if (!convertForm.expected_closing_date) return showToast('Expected close date is required', 'error');
     setConverting(true);
     try {
       await convertLead(convertModal.id, convertForm);
@@ -460,17 +471,8 @@ export default function Leads({ setPage }) {
     else setSelected(new Set(pageRows.map(l => l.id)));
   };
 
-  // ── Chart data ────────────────────────────────────────────────────────────
-  const monthly  = an?.monthly   || [];
-  const byZone   = an?.by_zone   || [];
+  // Status-tab counts (FY-scoped analytics).
   const byStatus = an?.by_status || [];
-  const hasMonthly  = monthly.some(m => m.count > 0);
-  const hasZone     = byZone.some(z => z.count > 0);
-  const hasStatus   = byStatus.some(s => s.count > 0);
-
-  const Empty = ({ msg }) => (
-    <div className="ld-chart-empty">{msg}</div>
-  );
 
   return (
     <PageShell dock={
@@ -533,6 +535,13 @@ export default function Leads({ setPage }) {
               </select>
             </div>
             <div className="ld-field">
+              <label>Campaign</label>
+              <select value={draft.campaign} onChange={e => setDraft(d => ({ ...d, campaign: e.target.value }))}>
+                <option value="">All campaigns</option>
+                {(opts.campaigns || []).map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+              </select>
+            </div>
+            <div className="ld-field">
               <label>Zone</label>
               <select value={draft.zone} onChange={e => setDraft(d => ({ ...d, zone: e.target.value }))}>
                 <option value="">All zones</option>
@@ -575,104 +584,15 @@ export default function Leads({ setPage }) {
         </div>
       )}
 
-      {/* ── Summary widgets ─────────────────────────────────────────────── */}
-      <div className="ld-widgets">
-        <div className="ld-widget">
-          <h4>IEM Monthwise</h4>
-          {hasMonthly ? (
-            <ResponsiveContainer width="100%" height={190}>
-              <BarChart data={monthly} margin={{ top: 4, right: 8, left: 0, bottom: 4 }}>
-                <CartesianGrid {...GRID} vertical={false} />
-                <XAxis dataKey="month" tick={TICK} axisLine={false} tickLine={false} />
-                <YAxis tick={TICK} axisLine={false} tickLine={false} allowDecimals={false} width={30} />
-                <Tooltip formatter={v => [v, 'Enquiries']} />
-                <Bar dataKey="count" fill={BRAND} radius={[3, 3, 0, 0]} maxBarSize={26} />
-              </BarChart>
-            </ResponsiveContainer>
-          ) : <Empty msg="No enquiries in this period" />}
-        </div>
-
-        <div className="ld-widget">
-          <h4>IEM by Zone</h4>
-          {/* Slice labels are not enough on their own: recharts drops them once the
-              slices get thin, which left six unlabelled wedges and no way to tell
-              which zone was which. The legend carries the mapping instead. */}
-          {hasZone ? (
-            <div className="ld-donut">
-              <ResponsiveContainer width="100%" height={140}>
-                <PieChart>
-                  <Pie data={byZone} dataKey="count" nameKey="zone" cx="50%" cy="50%"
-                    innerRadius={34} outerRadius={60} paddingAngle={2}>
-                    {byZone.map(z => (
-                      <Cell key={z.zone} fill={ZONE_COLORS[z.zone] || '#9ca3af'} />
-                    ))}
-                  </Pie>
-                  <Tooltip formatter={(v, n) => [`${v} enquiries`, n]} />
-                </PieChart>
-              </ResponsiveContainer>
-              <ul className="ld-legend">
-                {byZone.map(z => (
-                  <li key={z.zone}>
-                    <span className="ld-legend-dot" style={{ background: ZONE_COLORS[z.zone] || '#9ca3af' }} />
-                    {z.zone}<strong>{z.count}</strong>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          ) : <Empty msg="No zone data" />}
-        </div>
-
-        <div className="ld-widget">
-          <h4>IEM Status</h4>
-          {hasStatus ? (
-            <ResponsiveContainer width="100%" height={190}>
-              <BarChart data={byStatus} layout="vertical" margin={{ top: 4, right: 40, left: 4, bottom: 4 }}>
-                <CartesianGrid {...GRID} horizontal={false} />
-                <XAxis type="number" tick={TICK} axisLine={false} tickLine={false} allowDecimals={false} />
-                <YAxis type="category" dataKey="status" tick={TICK} axisLine={false} tickLine={false} width={78} />
-                <Tooltip formatter={v => [v, 'Enquiries']} />
-                <Bar dataKey="count" radius={[0, 3, 3, 0]} maxBarSize={18}>
-                  {byStatus.map(s => (
-                    <Cell key={s.status} fill={sm(s.status).color} />
-                  ))}
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
-          ) : <Empty msg="No status data" />}
-        </div>
-
-        {/* Value / Estimate summary. Value is the opportunity-revalued figure;
-            Estimate is what the enquiry was judged to be worth at entry. */}
-        <div className="ld-widget">
-          <h4>Value Summary</h4>
-          <div className="ld-conv">
-            <span>Conversion rate</span>
-            <strong>{summary.conversion_rate ?? 0}%</strong>
-          </div>
-          <table className="ld-summary-table">
-            <thead>
-              <tr>
-                <th />
-                <th className="num">Count</th>
-                <th className="num">Value (Lac)</th>
-                <th className="num">Estimate (Lac)</th>
-              </tr>
-            </thead>
-            <tbody>
-              {summary.rows.map(r => (
-                <tr key={r.key} className={r.key === 'total' ? 'ld-sum-total' : ''}>
-                  <td>{r.label}</td>
-                  <td className="num">{r.count}</td>
-                  <td className="num">{fmtLac(r.value)}</td>
-                  <td className="num">{fmtLac(r.estimate)}</td>
-                </tr>
-              ))}
-              {!summary.rows.length && (
-                <tr><td colSpan={4} className="ld-sum-empty">No data</td></tr>
-              )}
-            </tbody>
-          </table>
-        </div>
+      {/* One-line summary (8 Dec 26). The three charts that sat here — by month,
+          by zone, by status — repeated the CRM Dashboard; charts live there only. */}
+      <div className="mk-card" style={{ padding: '10px 14px', marginBottom: 12, display: 'flex', gap: 22, flexWrap: 'wrap', alignItems: 'center', fontSize: 13 }}>
+        {summary.rows.map(r => (
+          <span key={r.key}>{r.label} <strong>{r.count}</strong>{Number(r.value) ? <span className="mk-muted"> · {fmtLac(r.value)} L</span> : null}</span>
+        ))}
+        <span>Conversion <strong>{summary.conversion_rate ?? 0}%</strong></span>
+        <span className="mk-spacer" />
+        {setPage && <button type="button" className="mk-link" onClick={() => setPage('SalesDashboard')}>Charts on the CRM Dashboard →</button>}
       </div>
 
       {/* Status tabs */}
@@ -813,7 +733,7 @@ export default function Leads({ setPage }) {
                     <td>
                       {lead.partner_name ? (
                         <button className="ld-partner-link"
-                          onClick={() => setPage && setPage('SalesPartners')}
+                          onClick={() => setPage && setPage('SalesMarket', { tab: 'partners' })}
                           title="Open Partner Details">
                           <Handshake size={11} /> {lead.partner_name}
                         </button>
@@ -830,6 +750,7 @@ export default function Leads({ setPage }) {
                         {lead.lead_source || '—'}
                       </span>
                     </td>
+                    <td>{lead.campaign_name || <span className="ld-muted">—</span>}</td>
 
                     <td><span className="ld-mono">{lead.phone || '—'}</span></td>
                     <td><span className="ld-email">{lead.email || '—'}</span></td>
@@ -1021,8 +942,14 @@ export default function Leads({ setPage }) {
               <div className="ld-field">
                 <label>Pipeline Stage</label>
                 <select value={convertForm.stage} onChange={e => setConvertForm(f => ({ ...f, stage: e.target.value }))}>
-                  {['Prospecting', 'Qualification', 'Proposal', 'Negotiation', 'Won'].map(s => <option key={s}>{s}</option>)}
+                  {/* Won is not a starting stage: closing a deal goes through the board's close form. */}
+                  {['Prospecting', 'Qualification', 'Proposal', 'Negotiation'].map(s => <option key={s}>{s}</option>)}
                 </select>
+              </div>
+              <div className="ld-field">
+                <label>Expected Close Date *</label>
+                <input type="date" value={convertForm.expected_closing_date || ''}
+                  onChange={e => setConvertForm(f => ({ ...f, expected_closing_date: e.target.value }))} />
               </div>
             </div>
             <div className="ld-drawer-ft">
@@ -1047,10 +974,27 @@ export default function Leads({ setPage }) {
               {drawer !== 'create' && drawer.iem_no && (
                 <div className="ld-iem-badge">IEM ID · {drawer.iem_no}</div>
               )}
+              <div className="ld-field">
+                <label>Existing customer</label>
+                <select value={form.account_id || ''} onChange={e => {
+                  const id = e.target.value;
+                  const c = custList.find(x => String(x.id) === id);
+                  setForm(f => ({ ...f, account_id: id, company_name: c ? c.name : f.company_name, industry: f.industry || c?.industry || '' }));
+                }}>
+                  <option value="">New company — type the name below</option>
+                  {custList.map(c => <option key={c.id} value={c.id}>{c.name}{c.party_code ? ` · ${c.party_code}` : ''}</option>)}
+                </select>
+              </div>
+              {(dupHits.leads?.length > 0 || (dupHits.accounts?.length > 0 && !form.account_id)) && (
+                <div className="mk-error" style={{ marginBottom: 10 }}>
+                  {dupHits.leads?.length > 0 && <div><strong>Possible duplicate:</strong> {dupHits.leads.map(l => `${l.iem_no || '#' + l.id} ${l.company_name} (${l.status}, ${l.reason.toLowerCase()})`).join('; ')}</div>}
+                  {dupHits.accounts?.length > 0 && !form.account_id && <div>{dupHits.accounts[0].name} is already a customer — pick it under “Existing customer”.</div>}
+                </div>
+              )}
               <div className="ld-row2">
                 <div className="ld-field">
                   <label>Company Name *</label>
-                  <input value={form.company_name}
+                  <input value={form.company_name} disabled={!!form.account_id}
                     onChange={e => setForm(f => ({ ...f, company_name: e.target.value }))} placeholder="Company…" />
                 </div>
                 <div className="ld-field">
@@ -1086,6 +1030,14 @@ export default function Leads({ setPage }) {
                   </select>
                 </div>
               </div>
+              <div className="ld-field">
+                <label>Campaign</label>
+                <select value={form.campaign_id || ''}
+                  onChange={e => setForm(f => ({ ...f, campaign_id: e.target.value }))}>
+                  <option value="">None</option>
+                  {(opts.campaigns || []).map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                </select>
+              </div>
               <div className="ld-row2">
                 <div className="ld-field">
                   <label>Industry</label>
@@ -1095,7 +1047,7 @@ export default function Leads({ setPage }) {
                 <div className="ld-field">
                   <label>Status</label>
                   <select value={form.status} onChange={e => setForm(f => ({ ...f, status: e.target.value }))}>
-                    {STATUSES.map(s => <option key={s}>{s}</option>)}
+                    {(form.status === 'Converted' ? STATUSES : EDITABLE_STATUSES).map(s => <option key={s}>{s}</option>)}
                   </select>
                 </div>
               </div>

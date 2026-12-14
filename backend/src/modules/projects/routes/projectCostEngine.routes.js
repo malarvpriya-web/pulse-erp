@@ -11,6 +11,8 @@ import { logAudit } from '../../../services/AuditService.js';
 import { companyOf } from '../../../shared/scope.js';
 import { resolveRange, dimension } from '../../../shared/dashboardFilters.js';
 import { captureBefore } from '../../../middlewares/captureBefore.js';
+import { recalculateProjectCost } from '../services/projectCostRollup.service.js';
+import { refreshStaleProjectCosts, LIVE_PROJECT } from '../services/projectFinancials.service.js';
 
 const router = express.Router();
 const cid = (req) => req.scope?.company_id ?? companyOf(req);
@@ -54,18 +56,18 @@ function checkUnallocated(body) {
 // column shape was independently found again in project360.routes.js's cost
 // widget and a 4th unrelated cost computation in project-profitability.routes.js,
 // both flagged there, not fixed (out of scope for this pass).
+// 14 Dec 26: headline numbers are the STORED rollup (projectFinancials.service.js)
+// — revenue = contract + AMC, cost = pcs.total_cost, profit = pcs.profit. This
+// used to rebuild cost from 9 of the columns and revenue from order_value, so it
+// disagreed with Costing/EVM and the dashboard for the same project.
 function buildProfitability(p, pcs, prs) {
   const budget   = parseFloat(p?.budget_amount || p?.budget || 0);
-  const revenue  = parseFloat(prs?.order_value || pcs?.total_revenue || pcs?.revenue || budget);
+  const revenue  = parseFloat(pcs?.total_revenue ?? budget);
   const invoiced = parseFloat(prs?.invoice_value || pcs?.revenue || 0);
   const collected = parseFloat(prs?.collection_value || 0);
   const retention = parseFloat(prs?.retention_value || 0);
   const pending   = parseFloat(prs?.pending_collection || Math.max(0, invoiced - collected));
 
-  // Sourced directly from the real rollup columns, named to match them (no
-  // inventory/FAT/"other"/transport/app-engineering equivalent exists in the
-  // real rollup, so those categories are simply gone rather than reading a
-  // column nothing populates).
   const travel        = parseFloat(pcs?.travel_cost || 0);
   const labour        = parseFloat(pcs?.labour_cost || 0);
   const procurement   = parseFloat(pcs?.procurement_overhead || 0);
@@ -75,11 +77,10 @@ function buildProfitability(p, pcs, prs) {
   const installation  = parseFloat(pcs?.installation_cost || 0);
   const commissioning = parseFloat(pcs?.commissioning_cost || 0);
   const service       = parseFloat(pcs?.service_cost || 0);
+  const other         = parseFloat(pcs?.other_cost || 0);
 
-  const totalCost = travel + labour + procurement + material +
-    manufacturing + quality + installation + commissioning + service;
-
-  const grossProfit = revenue - totalCost;
+  const totalCost = parseFloat(pcs?.total_cost || 0);
+  const grossProfit = pcs?.profit != null ? parseFloat(pcs.profit) : revenue - totalCost;
   const grossMarginPct = revenue > 0 ? (grossProfit / revenue) * 100 : 0;
   const budgetVariance = budget - totalCost;
   const costVariance = revenue - totalCost;
@@ -91,7 +92,7 @@ function buildProfitability(p, pcs, prs) {
     pending_collection: pending,
     cost_breakdown: {
       travel, labour, procurement, material, manufacturing,
-      quality, installation, commissioning, service,
+      quality, installation, commissioning, service, other,
     },
     total_cost: totalCost,
     gross_profit: grossProfit,
@@ -363,6 +364,13 @@ router.put('/revenue/:project_id', requirePermission('projects', 'edit'), async 
 router.get('/profitability/:project_id', requirePermission('projects', 'view'), async (req, res) => {
   try {
     const pid = req.params.project_id;
+    const own = await pool.query(
+      `SELECT 1 FROM projects p WHERE p.id=$1 AND ($2::int IS NULL OR p.company_id=$2) AND ${LIVE_PROJECT}`,
+      [pid, cid(req)]
+    );
+    if (!own.rows.length) return res.status(404).json({ error: 'Project not found' });
+    // The headline is the stored rollup — make sure it is current for this project.
+    await recalculateProjectCost(pid).catch(() => {});
 
     const [projRes, pcsRes, prsRes, txRes, invRes] = await Promise.allSettled([
       pool.query(
@@ -457,6 +465,7 @@ router.get('/profitability/:project_id', requirePermission('projects', 'view'), 
 router.get('/dashboard', requirePermission('projects', 'view'), async (req, res) => {
   try {
     const companyId = cid(req);
+    await refreshStaleProjectCosts(companyId);
 
     // Dashboard filter bar: ?period / ?from / ?to / ?status / ?project_type.
     // The project-level queries and the cost-transaction queries hit different
@@ -469,7 +478,7 @@ router.get('/dashboard', requirePermission('projects', 'view'), async (req, res)
     // Projects: filter by overlap with the window, matching /projects/projects —
     // a long-running job is still "in" a quarter it spans.
     const projParams = [];
-    let projWhere = 'WHERE TRUE';
+    let projWhere = `WHERE ${LIVE_PROJECT}`;
     if (companyId)   { projParams.push(companyId);   projWhere += ` AND p.company_id=$${projParams.length}`; }
     if (status)      { projParams.push(status);      projWhere += ` AND p.status=$${projParams.length}`; }
     if (projectType) { projParams.push(projectType); projWhere += ` AND p.project_type=$${projParams.length}`; }
@@ -498,12 +507,13 @@ router.get('/dashboard', requirePermission('projects', 'view'), async (req, res)
           COUNT(CASE WHEN p.status='active' THEN 1 END)::int    AS active_projects,
           COUNT(CASE WHEN p.status='completed' THEN 1 END)::int AS completed_projects,
           COALESCE(SUM(COALESCE(p.budget_amount, p.budget, 0)),0)        AS total_contract_value,
+          COALESCE(SUM(COALESCE(pcs.total_revenue, p.budget_amount, p.budget, 0)),0) AS total_revenue,
           COALESCE(SUM(COALESCE(pcs.total_cost, 0)),0)                   AS total_cost,
           COALESCE(SUM(COALESCE(pcs.revenue, 0)),0)                      AS total_invoiced,
           COALESCE(SUM(COALESCE(pcs.profit, 0)),0)                       AS total_profit,
           COALESCE(
             SUM(COALESCE(pcs.profit,0)) /
-            NULLIF(SUM(COALESCE(p.budget_amount, p.budget, 0)),0) * 100
+            NULLIF(SUM(COALESCE(pcs.total_revenue, p.budget_amount, p.budget, 0)),0) * 100
           , 0)                                                            AS avg_margin_pct,
           COUNT(CASE WHEN COALESCE(pcs.total_cost,0) > COALESCE(p.budget_amount, p.budget,0)*1.05 THEN 1 END)::int AS over_budget_count,
           COUNT(CASE WHEN COALESCE(pcs.profit,0) < 0 THEN 1 END)::int   AS loss_projects
@@ -519,7 +529,9 @@ router.get('/dashboard', requirePermission('projects', 'view'), async (req, res)
           COALESCE(p.customer_name, p.client_name) AS customer_name,
           COALESCE(p.budget_amount, p.budget, 0)             AS contract_value,
           COALESCE(pcs.total_cost, 0)                        AS total_cost,
-          COALESCE(pcs.revenue, pcs.total_revenue, 0)        AS invoiced,
+          COALESCE(pcs.total_revenue, p.budget_amount, p.budget, 0) AS revenue,
+          COALESCE(pcs.revenue, 0)                           AS invoiced,
+          COALESCE(pcs.other_cost, 0)                        AS other_cost,
           COALESCE(pcs.profit, 0)                            AS profit,
           COALESCE(pcs.margin_pct, 0)                        AS margin_pct,
           COALESCE(pcs.labour_cost, 0)                       AS labour_cost,
@@ -592,6 +604,7 @@ router.get('/dashboard', requirePermission('projects', 'view'), async (req, res)
         active_projects:     parseInt(ov.active_projects || 0),
         completed_projects:  parseInt(ov.completed_projects || 0),
         total_contract_value: numFmt(ov.total_contract_value),
+        total_revenue:       numFmt(ov.total_revenue),
         total_cost:          numFmt(ov.total_cost),
         total_invoiced:      numFmt(ov.total_invoiced),
         total_profit:        numFmt(ov.total_profit),
@@ -602,6 +615,7 @@ router.get('/dashboard', requirePermission('projects', 'view'), async (req, res)
       projects: projects.map(p => ({
         ...p,
         contract_value: numFmt(p.contract_value),
+        revenue:        numFmt(p.revenue),
         total_cost:     numFmt(p.total_cost),
         invoiced:       numFmt(p.invoiced),
         profit:         numFmt(p.profit),
@@ -625,7 +639,9 @@ router.get('/dashboard', requirePermission('projects', 'view'), async (req, res)
 router.get('/ceo-command-center', requirePermission('projects', 'view'), async (req, res) => {
   try {
     const companyId = cid(req);
-    const cFilter = companyId ? 'AND p.company_id=$1' : '';
+    await refreshStaleProjectCosts(companyId);
+    // Deleted projects never count (14 Dec 26) — the top-10 used to list a deleted test project.
+    const cFilter = (companyId ? 'AND p.company_id=$1 ' : '') + `AND ${LIVE_PROJECT}`;
     const txFilter = companyId ? 'AND company_id=$1' : '';
     const params = companyId ? [companyId] : [];
 
@@ -657,7 +673,8 @@ router.get('/ceo-command-center', requirePermission('projects', 'view'), async (
           COALESCE(SUM(COALESCE(p.budget_amount,p.budget,0)),0)  AS total_order_value,
           COALESCE(SUM(COALESCE(pcs.total_cost,0)),0)            AS total_actual_cost,
           COALESCE(SUM(COALESCE(pcs.profit,0)),0)                AS total_profit,
-          COALESCE(SUM(COALESCE(pcs.profit,0))/NULLIF(SUM(COALESCE(p.budget_amount,p.budget,0)),0)*100,0) AS portfolio_margin,
+          COALESCE(SUM(COALESCE(pcs.total_revenue,p.budget_amount,p.budget,0)),0) AS total_revenue,
+          COALESCE(SUM(COALESCE(pcs.profit,0))/NULLIF(SUM(COALESCE(pcs.total_revenue,p.budget_amount,p.budget,0)),0)*100,0) AS portfolio_margin,
           COUNT(CASE WHEN COALESCE(pcs.profit,0)<0 THEN 1 END)::int AS loss_projects,
           COUNT(CASE WHEN COALESCE(pcs.total_cost,0)>COALESCE(p.budget_amount,p.budget,0)*1.1 THEN 1 END)::int AS over_budget
         FROM projects p
@@ -699,7 +716,7 @@ router.get('/ceo-command-center', requirePermission('projects', 'view'), async (
                COALESCE(p.customer_name,p.client_name) AS customer_name,
                COALESCE(pcs.profit,0)      AS profit,
                COALESCE(pcs.margin_pct,0)  AS margin_pct,
-               COALESCE(pcs.revenue,0)     AS revenue
+               COALESCE(pcs.total_revenue,0) AS revenue
         FROM projects p
         JOIN project_cost_summary pcs ON pcs.project_id=p.id
         WHERE COALESCE(pcs.profit,0)>0 ${cFilter}
@@ -754,6 +771,7 @@ router.get('/ceo-command-center', requirePermission('projects', 'view'), async (
       total_projects:        parseInt(kpi.total_projects || 0),
       active_projects:       parseInt(kpi.active_projects || 0),
       total_order_value:     n(kpi.total_order_value),
+      total_revenue:         n(kpi.total_revenue),
       total_actual_cost:     n(kpi.total_actual_cost),
       total_profit:          n(kpi.total_profit),
       portfolio_margin_pct:  parseFloat(n(kpi.portfolio_margin).toFixed(2)),

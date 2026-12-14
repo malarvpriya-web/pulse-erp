@@ -1,4 +1,5 @@
 import pool from "../../config/db.js";
+import { computeBalanceSheet } from "../finance/services/balanceSheet.service.js";
 import { reminderDaysFor, probationEndingSoonSql } from "../../shared/probationDates.js";
 import { resolveRange, assertDateParams, PERIOD_PRESETS as SHARED_PERIOD_PRESETS, FY_START_SQL as FY_START } from "../../shared/dashboardFilters.js";
 import { analyticsQuery } from "../../shared/analyticsQuery.js";
@@ -1872,9 +1873,19 @@ export const getCFODashboard = async (req, res) => {
     // EBITDA = operating profit + D&A, both taken from real posted accounts.
     const ebitda            = glPosted ? glOperatingProfit + glDep : null;
 
-    const cashBalance = safeFloat(receiptsRow?.total) - safeFloat(paymentsRow?.total);
-    const ar          = safeFloat(arRow?.total);
-    const ap          = safeFloat(apRow?.total);
+    // Cash, receivables and payables are THE BOOKS (Finance review, 2 Dec 26):
+    // the Balance Sheet as of today — the same figures as Financial Reports,
+    // the Overview tab and AP/AR ageing. They used to be all-time receipts
+    // minus payments (cash −₹20,000 while the bank held ₹75,000) and the gross
+    // total of open bills (₹97,000 against ₹1,56,700 owed).
+    let bs = null;
+    try { bs = await computeBalanceSheet(pool, { asOfDate: todayStr, companyId: cid }); } catch { bs = null; }
+    const sumWhere = (rows, pred) => (rows || []).filter(pred).reduce((t, a) => t + (Number(a.balance) || 0), 0);
+    const isCash = (a) => ['cash', 'bank'].includes(String(a.sub_type || '').toLowerCase()) || a.code === '1001';
+    const cashBalance = bs ? sumWhere(bs.current_assets, isCash) : safeFloat(receiptsRow?.total) - safeFloat(paymentsRow?.total);
+    const ar          = bs ? sumWhere(bs.current_assets, a => a.code === '1010') : safeFloat(arRow?.total);
+    const ap          = bs ? sumWhere(bs.current_liabilities, a => a.code === '2001') : safeFloat(apRow?.total);
+    const bsInventory = bs ? sumWhere(bs.current_assets, a => String(a.sub_type || '').toLowerCase() === 'inventory') : 0;
 
     // DSO = AR / (Revenue / daysInPeriod)
     const dso = revenue > 0 ? Math.round(ar / (revenue / daysInPeriod)) : 0;
@@ -1889,8 +1900,12 @@ export const getCFODashboard = async (req, res) => {
     // ── Financial Ratios ───────────────────────────────────────────────────────
     // Margins that depend on GL figures return null (not 0) when nothing is
     // posted, so "no data" and "zero margin" stay distinguishable.
-    const currentRatio  = ap > 0 ? Math.round((ar / ap) * 10) / 10 : null;
-    const quickRatio    = ap > 0 ? Math.round(((cashBalance + ar) / ap) * 10) / 10 : null;
+    // Current / quick ratio on the whole current side of the Balance Sheet (as
+    // Financial Reports → Ratios), not receivables over payables.
+    const curLiab       = bs ? Number(bs.total_current_liabilities) || 0 : ap;
+    const curAssets     = bs ? Number(bs.total_current_assets) || 0 : cashBalance + ar;
+    const currentRatio  = curLiab > 0 ? Math.round((curAssets / curLiab) * 10) / 10 : null;
+    const quickRatio    = curLiab > 0 ? Math.round(((curAssets - bsInventory) / curLiab) * 10) / 10 : null;
     const grossMargin   = revenue > 0 ? Math.round((grossProfit / revenue) * 1000) / 10 : null;
     const netMargin     = glPosted && glRevenue > 0 ? Math.round((netProfit / glRevenue) * 1000) / 10 : null;
     const ebitdaMargin  = glPosted && glRevenue > 0 ? Math.round((ebitda / glRevenue) * 1000) / 10 : null;

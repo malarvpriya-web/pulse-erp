@@ -7,7 +7,7 @@ import {
   Unlink, Upload, Landmark, Link2,
 } from 'lucide-react';
 import './BankAccounts.css';
-import BankLedgerLinks from '../components/BankLedgerLinks';
+import { useNavigate } from 'react-router-dom';
 import api from '@/services/api/client';
 import { fmt, fmtFull, today } from '../financeUtils';
 import { statementLinesFromCsv } from '../bankStatementCsv';
@@ -47,6 +47,7 @@ const EMPTY_FORM = {
 };
 
 export default function BankAccounts({ embedded = false }) {
+  const navigate = useNavigate();
   const [accounts,       setAccounts]       = useState([]);
   const [loading,        setLoading]        = useState(true);
   const [activeAcct,     setActiveAcct]     = useState(null);
@@ -56,6 +57,9 @@ export default function BankAccounts({ embedded = false }) {
   const [recAcct,        setRecAcct]        = useState(null);
   const [stmtLines,      setStmtLines]      = useState([]);
   const [bookTxns,       setBookTxns]       = useState([]);
+  const [recFrom,        setRecFrom]        = useState('');
+  const [recTo,          setRecTo]          = useState('');
+  const [recUnmatched,   setRecUnmatched]   = useState(false);
   const [checkedStmt,    setCheckedStmt]    = useState({});
   const [checkedBook,    setCheckedBook]    = useState({});
   const [drawer,         setDrawer]         = useState(null);  // 'create' | 'edit'
@@ -280,6 +284,10 @@ export default function BankAccounts({ embedded = false }) {
   };
 
   // ── Stats ────────────────────────────────────────────────────────────────────
+  // Date / unmatched filter on both reconciliation lists (2 Dec 26).
+  const inRange = (d) => { const v = String(d || '').slice(0, 10); return (!recFrom || v >= recFrom) && (!recTo || v <= recTo); };
+  const stmtShown = stmtLines.filter(l => inRange(l.stmt_date) && (!recUnmatched || !l.reconciled));
+  const bookShown = bookTxns.filter(t => inRange(t.transaction_date));
   const matchedStmt   = stmtLines.filter(s => s.reconciled).length;
   const unmatchedStmt = stmtLines.filter(s => !s.reconciled).length;
   const bookBalance   = parseFloat(recAcct?.current_balance || 0);
@@ -367,14 +375,14 @@ export default function BankAccounts({ embedded = false }) {
           <RotateCcw size={14} /> Reconciliation
           {totalUnrecon > 0 && <span className="ba-tab-badge">{totalUnrecon}</span>}
         </button>
-        <button className={`ba-tab${activeTab === 'ledger' ? ' active' : ''}`}
-          onClick={() => setActiveTab('ledger')}>
-          <Link2 size={14} /> Ledger links
+        {/* Ledger links moved to Finance → Settings → Posting accounts (2 Dec 26). */}
+        <button className="ba-tab" onClick={() => navigate('/FinanceSettings?open=paymap')}
+          title="Opens Finance Settings → Posting accounts">
+          <Link2 size={14} /> Ledger links ↗
         </button>
       </div>
 
       {/* ── LEDGER LINKS TAB (§275) ───────────────────────── */}
-      {activeTab === 'ledger' && <BankLedgerLinks onChanged={loadAccounts} />}
 
       {/* ── ACCOUNTS TAB ──────────────────────────────────── */}
       {activeTab === 'accounts' && (
@@ -391,7 +399,7 @@ export default function BankAccounts({ embedded = false }) {
               </button>
               <ul className="ba-empty-tips">
                 <li>Add your primary operating account first</li>
-                <li>Then link it to its ledger account on the Ledger links tab</li>
+                <li>Then link it to its ledger account in Finance Settings → Posting accounts</li>
                 <li>Opening balance = current bank balance as of today</li>
               </ul>
             </div>
@@ -543,7 +551,12 @@ export default function BankAccounts({ embedded = false }) {
               <div className="ba-rs-item amber"><Unlink size={13} /><span>{unmatchedStmt} unmatched</span></div>
               <div className="ba-rs-item"><FileText size={13} /><span>{stmtLines.length} statement lines</span></div>
             </div>
-            <div className="ba-recon-actions">
+            <div className="ba-recon-actions" style={{ flexWrap: 'wrap' }}>
+              <input type="date" value={recFrom} onChange={e => setRecFrom(e.target.value)} aria-label="From date" className="ba-bp-input" style={{ width: 140 }} />
+              <input type="date" value={recTo} onChange={e => setRecTo(e.target.value)} aria-label="To date" className="ba-bp-input" style={{ width: 140 }} />
+              <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 4 }}>
+                <input type="checkbox" checked={recUnmatched} onChange={e => setRecUnmatched(e.target.checked)} /> Unmatched only
+              </label>
               <label className="ba-btn-outline ba-upload-label">
                 <Upload size={13} /> Upload Statement (CSV)
                 <input type="file" accept=".csv" style={{ display: 'none' }} onChange={handleImportCSV} />
@@ -580,7 +593,7 @@ export default function BankAccounts({ embedded = false }) {
                     </tr>
                   </thead>
                   <tbody>
-                    {stmtLines.map(line => (
+                    {stmtShown.map(line => (
                       <tr key={line.id}
                         className={`ba-recon-tr ${line.reconciled ? 'ba-tr-matched' : ''} ${checkedStmt[line.id] ? 'ba-tr-checked' : ''}`}>
                         <td>
@@ -641,7 +654,7 @@ export default function BankAccounts({ embedded = false }) {
                     </tr>
                   </thead>
                   <tbody>
-                    {bookTxns.map(txn => (
+                    {bookShown.map(txn => (
                       <tr key={txn.id}
                         className={`ba-recon-tr ${checkedBook[txn.id] ? 'ba-tr-checked' : ''}`}>
                         <td>

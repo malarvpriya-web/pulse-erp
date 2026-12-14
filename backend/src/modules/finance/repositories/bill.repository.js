@@ -60,7 +60,9 @@ class BillRepository {
               COALESCE(p.name, b.party_name) AS supplier_name,
               p.email AS supplier_email, p.phone AS supplier_phone, p.gstin AS supplier_gstin,
               po.po_number,
-              u.name AS approved_by_name
+              u.name AS approved_by_name,
+              (SELECT COALESCE(cc.department, cc.name) FROM cost_centers cc WHERE cc.id = b.cost_center_id) AS department,
+              (SELECT COALESCE(mc.campaign_code || ' · ', '') || mc.name FROM marketing_campaigns mc WHERE mc.id = b.campaign_id) AS campaign_name
        FROM bills b
        LEFT JOIN parties p ON p.id = b.supplier_id
        LEFT JOIN purchase_orders po ON po.id = b.po_id
@@ -75,7 +77,9 @@ class BillRepository {
     let query = `
       SELECT b.*,
              COALESCE(p.name, b.party_name) AS supplier_name,
-             po.po_number
+             po.po_number,
+             (SELECT COALESCE(cc.department, cc.name) FROM cost_centers cc WHERE cc.id = b.cost_center_id) AS department,
+              (SELECT COALESCE(mc.campaign_code || ' · ', '') || mc.name FROM marketing_campaigns mc WHERE mc.id = b.campaign_id) AS campaign_name
       FROM bills b
       LEFT JOIN parties p ON p.id = b.supplier_id
       LEFT JOIN purchase_orders po ON po.id = b.po_id

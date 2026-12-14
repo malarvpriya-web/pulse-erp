@@ -145,6 +145,30 @@ async function committedByDept(companyId, fy, db) {
 }
 
 /**
+ * Carried forward INTO this FY, by department (3 Dec 26): approved year-end
+ * carry-forwards (open orders / ongoing projects) from last year's budgets.
+ * Added to what a department may spend this year, shown apart from the fresh
+ * budget. Table missing (migration not run) → nothing carried.
+ */
+export async function carriedInByDept(companyId, fyLabel, db = pool) {
+  const { rows } = await db.query(
+    `SELECT cf.id, LOWER(TRIM(cf.department)) AS dept, cf.kind, cf.po_id, po.po_number, cf.description,
+            cf.amount::float AS amount, cf.from_financial_year, cf.from_budget_id
+       FROM budget_carry_forwards cf LEFT JOIN purchase_orders po ON po.id = cf.po_id
+      WHERE cf.cancelled_at IS NULL AND cf.to_financial_year = $2 AND cf.kind <> 'overspend'   -- an overspend reduces next year's allocation, it is not money to spend
+        AND ($1::int IS NULL OR cf.company_id = $1::int)
+      ORDER BY cf.id`, [companyId ?? null, fyLabel]).catch(() => ({ rows: [] }));
+  const out = new Map();
+  for (const r of rows) {
+    const cur = out.get(r.dept) || { amount: 0, items: [] };
+    cur.amount += r.amount;
+    cur.items.push({ id: r.id, kind: r.kind, po_id: r.po_id, po_number: r.po_number, description: r.description, amount: r2(r.amount), from_financial_year: r.from_financial_year, from_budget_id: r.from_budget_id });
+    out.set(r.dept, cur);
+  }
+  return out;
+}
+
+/**
  * Budget positions for one company and FY.
  *   statuses   which budgets to return (default: counted only)
  *   department optional filter (exact, case-insensitive)
@@ -174,8 +198,9 @@ export async function budgetPositions({ companyId, financialYear, department = n
       FROM budget_line_items li LEFT JOIN chart_of_accounts coa ON coa.id = li.account_id
      WHERE li.budget_id = ANY($1::int[]) ORDER BY li.id`, [ids]) : { rows: [] };
 
-  const [{ byDept, deptOfCc }, ledger, committed] = await Promise.all([
+  const [{ byDept, deptOfCc }, ledger, committed, carried] = await Promise.all([
     costCentreMap(companyId, db), ledgerExpense(companyId, fy, db), committedByDept(companyId, fy, db),
+    carriedInByDept(companyId, fy.label, db),
   ]);
 
   // Ledger by department.
@@ -199,6 +224,10 @@ export async function budgetPositions({ companyId, financialYear, department = n
     const actual = r2(spend.total);
     const comm = committed.get(dept);
     const committedAmt = r2(comm?.amount || 0);
+    // Carried forward from last year is spendable on top of the fresh budget.
+    const cin = carried.get(dept);
+    const carriedIn = r2(cin?.amount || 0);
+    const spendable = total + carriedIn;
     const used = actual + committedAmt;
     const lineRows = myLines.map(l => {
       const budgetAmt = Number(l.annual_amount) || 0;
@@ -210,6 +239,17 @@ export async function budgetPositions({ companyId, financialYear, department = n
     });
     const onLines = lineRows.reduce((s, l) => s + l.actual, 0);
     const monthly = fy.months.map(m => ({ month: m, actual: r2(spend.months[m] || 0) }));
+    // Quarterly limits (3 Dec 26): each quarter's budget is the line items'
+    // Q1–Q4 amounts (else a quarter of the total); spend is the posted ledger of
+    // the quarter's three months. A quarter over its limit is flagged.
+    const qSum = (k) => myLines.reduce((t, l) => t + (Number(l[k]) || 0), 0);
+    const hasQ = myLines.some(l => ['q1_amount', 'q2_amount', 'q3_amount', 'q4_amount'].some(k => Number(l[k]) > 0));
+    const qElapsed = Math.ceil(elapsed / 3);
+    const quarters = [0, 1, 2, 3].map(i => {
+      const budgetQ = r2(hasQ ? qSum(`q${i + 1}_amount`) : total / 4);
+      const actualQ = r2(fy.months.slice(i * 3, i * 3 + 3).reduce((t, m) => t + (spend.months[m] || 0), 0));
+      return { quarter: `Q${i + 1}`, budget: budgetQ, actual: actualQ, left: r2(budgetQ - actualQ), over: actualQ > budgetQ + 0.005, current: i + 1 === qElapsed };
+    });
 
     // Forecast: actual to date + average of the last 3 COMPLETE months × months left.
     const done = Math.max(0, elapsed - 1);
@@ -219,21 +259,24 @@ export async function budgetPositions({ companyId, financialYear, department = n
     const monthsLeft = 12 - elapsed;
     const forecast = r2(actual + trendAvg * monthsLeft);
     const alertPct = Number(b.alert_pct) || 90;
-    const usedPct = total > 0 ? r2(used / total * 100) : null;
+    const usedPct = spendable > 0 ? r2(used / spendable * 100) : null;
 
     return {
       ...b,
       total_amount: r2(total),
       cost_centre_count: (byDept.get(dept) || []).length,
       budget_to_date: budgetToDate(total, myLines, elapsed),
-      actual, committed: committedAmt, available: r2(total - used),
+      actual, committed: committedAmt, available: r2(spendable - used),
+      carried_in: carriedIn, carried_items: cin?.items || [],
       used_pct: usedPct,
-      health: total <= 0 ? 'none' : used > total ? 'over' : usedPct >= alertPct ? 'warning' : 'ok',
+      health: spendable <= 0 ? 'none' : used > spendable ? 'over' : usedPct >= alertPct ? 'warning' : 'ok',
       other_accounts_actual: myLines.length ? r2(actual - onLines) : null,
       lines: lineRows,
       monthly,
+      quarters,
+      quarter_over: quarters.some(q => q.over),
       committed_pos: comm?.pos || [],
-      forecast: { trend_avg: r2(trendAvg), months_left: monthsLeft, year_end: forecast, variance: r2(total - forecast - committedAmt) },
+      forecast: { trend_avg: r2(trendAvg), months_left: monthsLeft, year_end: forecast, variance: r2(spendable - forecast - committedAmt) },
     };
   });
 
@@ -249,7 +292,7 @@ export async function budgetPositions({ companyId, financialYear, department = n
     budgets: out,
     totals: {
       budget: sum('total_amount'), budget_to_date: sum('budget_to_date'), actual: sum('actual'),
-      committed: sum('committed'), available: sum('available'),
+      committed: sum('committed'), available: sum('available'), carried_in: sum('carried_in'),
       forecast: r2(counted.reduce((s, b) => s + b.forecast.year_end, 0)),
       used_pct: sum('total_amount') > 0 ? r2((sum('actual') + sum('committed')) / sum('total_amount') * 100) : null,
       over_count: counted.filter(b => b.health === 'over').length,
@@ -270,21 +313,27 @@ export async function budgetCheck({ companyId, department, amount, date = new Da
   const d = date instanceof Date ? date : new Date(`${String(date).slice(0, 10)}T00:00:00`);
   const fy = currentFy(Number.isNaN(d.getTime()) ? new Date() : d);
   if (!dept) return { status: 'no_department', financial_year: fy.label, message: 'Pick a department to check this against its budget.' };
-  const pos = await budgetPositions({ companyId, financialYear: fy.label, department: dept, db });
+  const pos = await budgetPositions({ companyId, financialYear: fy.label, department: dept, asOf: Number.isNaN(d.getTime()) ? new Date() : d, db });
   const b = pos.budgets.find(x => !x.superseded_by);
   if (!b) return { status: 'no_budget', financial_year: fy.label, department: dept, message: `${dept} has no approved budget for FY ${fy.label}.` };
   let committed = b.committed;
   if (excludePoId) committed -= Number(b.committed_pos.find(p => String(p.id) === String(excludePoId))?.open_amount || 0);
-  const available = r2(b.total_amount - b.actual - committed);
+  const available = r2(b.total_amount + Number(b.carried_in || 0) - b.actual - committed);
   const after = r2(available - amt);
   const fmt = (v) => `₹${Math.round(v).toLocaleString('en-IN')}`;
+  // The current quarter's limit (3 Dec 26): a warning of its own.
+  const cq = (b.quarters || []).find(q => q.current);
+  const quarterOver = cq ? r2(cq.left - amt) < 0 : false;
   return {
-    status: after < 0 ? 'over' : 'ok',
+    status: after < 0 ? 'over' : quarterOver ? 'quarter_over' : 'ok',
+    quarter: cq ? { ...cq, left_after: r2(cq.left - amt) } : null,
     financial_year: fy.label, department: b.department, budget_id: b.id, budget_name: b.name,
     budget: b.total_amount, actual: b.actual, committed: r2(committed), available, amount: r2(amt), available_after: after,
     message: after < 0
       ? `Over budget: ${b.department} has ${fmt(available)} left for FY ${fy.label}; this takes it ${fmt(-after)} over. You can still go ahead.`
-      : `Within budget: ${fmt(available)} left in ${b.department}'s FY ${fy.label} budget; ${fmt(after)} after this.`,
+      : quarterOver
+        ? `Over this quarter's limit: ${b.department} has ${fmt(cq.left)} left for ${cq.quarter} (${fmt(available)} for the year). You can still go ahead.`
+        : `Within budget: ${fmt(available)} left in ${b.department}'s FY ${fy.label} budget; ${fmt(after)} after this.`,
   };
 }
 

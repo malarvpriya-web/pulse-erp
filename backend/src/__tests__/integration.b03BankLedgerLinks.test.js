@@ -30,7 +30,7 @@ if (!process.env.DATABASE_URL) {
 const { default: pool }             = await import('../config/db.js');
 const { verifyToken }               = await import('../middlewares/auth.middleware.js');
 const { buildApp }                  = await import('./helpers/testApp.js');
-const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser, paymentApprovalOff } = await import('./helpers/isolatedCompany.js');
+const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser, grantFinanceSettings, paymentApprovalOff } = await import('./helpers/isolatedCompany.js');
 const { verifiedVendorFixture, dropBeneficiaryFixtures } = await import('./helpers/paymentGlFixture.js');
 const { default: financeRoutes }    = await import('../modules/finance/routes/extended.routes.js');
 const { default: accountingRoutes } = await import('../modules/finance/accounting.routes.js');
@@ -100,6 +100,7 @@ beforeAll(async () => {
   U.fmA = await addUser(pool, co, { label: 'fm', roleCode: 'finance_manager' });
   U.fmA2 = await addUser(pool, co, { label: 'fm2', roleCode: 'finance_manager' });
   U.fmB = await addUser(pool, other, { label: 'fm', roleCode: 'finance_manager' });
+  for (const u of [U.fmA, U.fmA2, U.fmB]) await grantFinanceSettings(pool, u);   // mappings are a Finance setting (2 Dec 26)
   A.bank = await bankAccount(co);
   A.bank2 = await bankAccount(co);
   B.bank = await bankAccount(other);

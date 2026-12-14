@@ -1,15 +1,15 @@
 import { useState, useEffect } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { TrendingUp, Filter, Target, ShoppingCart, CheckSquare } from 'lucide-react';
+import { TrendingUp, Target, ShoppingCart, CheckSquare } from 'lucide-react';
 import SalesConversionAnalytics from './SalesConversionAnalytics';
-import SalesFunnel from './SalesFunnel';
 import SalesForecasts from './SalesForecasts';
 import ForecastCommit from './ForecastCommit';
 import { PageHero, PageShell } from '@/components/pulse-ui';
 
 const TABS = [
+  // 'Sales Funnel' folded in here (3 Dec 26): it drew the same five stages from
+  // the same three /sales-funnel endpoints. Old ?tab=funnel links land here.
   { id: 'conversion', label: 'Conversion Analytics', icon: TrendingUp },
-  { id: 'funnel',     label: 'Sales Funnel',         icon: Filter     },
   { id: 'forecasts',  label: 'Forecasts',            icon: Target     },
   // The computed roll-up (Forecasts) and the forecast a person STATES are
   // different questions, so they are different tabs rather than one screen
@@ -21,7 +21,7 @@ const IDS = TABS.map(t => t.id);
 export default function SalesIntelligence() {
   const [sp, setSp] = useSearchParams();
   const urlTab = sp.get('tab');
-  const [active, setActive] = useState(IDS.includes(urlTab) ? urlTab : IDS[0]);
+  const [active, setActive] = useState(IDS.includes(urlTab) ? urlTab : IDS[0]);  // unknown/old tab (funnel) → Conversion
 
   useEffect(() => {
     if (IDS.includes(urlTab) && urlTab !== active) setActive(urlTab);
@@ -35,11 +35,11 @@ export default function SalesIntelligence() {
         icon={ShoppingCart}
         eyebrow="Sales"
         title="Sales Intelligence"
-        subtitle="Conversion analytics, sales funnel and forecasting — all your sales insights in one view"
+        subtitle="Conversion funnel, forecasts and the numbers your team commits to"
         actions={TABS.map(({ id, label, icon: Icon }) => {
             const on = active === id;
             return (
-              <button className="plh-cta" key={id} onClick={() => go(id)}>
+              <button className={`plh-cta${on ? '' : ' plh-cta--ghost'}`} key={id} aria-selected={on} onClick={() => go(id)}>
                 <Icon size={14} />{label}
               </button>
             );
@@ -53,7 +53,6 @@ export default function SalesIntelligence() {
           Analytics" directly under this page's own title. */}
       <div>
         {active === 'conversion' && <SalesConversionAnalytics embedded />}
-        {active === 'funnel'     && <SalesFunnel embedded />}
         {active === 'forecasts'  && <SalesForecasts embedded />}
         {active === 'commit'     && <ForecastCommit embedded />}
       </div>

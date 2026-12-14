@@ -5,6 +5,17 @@ import { requirePermission } from '../../middlewares/auth.middleware.js';
 import { postStock } from '../production/subcontracting.routes.js';
 import { captureBefore } from '../../middlewares/captureBefore.js';
 import { companyOf } from '../../shared/scope.js';
+import { assertStoreAccess, storeFilter, resolveStoreForWrite } from '../inventory/services/storeAccess.service.js';
+
+/** Load a bin of the caller's company and check the caller may work its store. */
+async function binForWrite(req, binId, db = pool) {
+  const { rows: [bin] } = await db.query(
+    `SELECT b.* FROM warehouse_bins b
+      WHERE b.id = $1 AND ($2::int IS NULL OR b.company_id = $2)`, [binId, companyOf(req)]);
+  if (!bin) throw Object.assign(new Error('Bin not found'), { status: 404 });
+  await assertStoreAccess(req, bin.warehouse_id, db);
+  return bin;
+}
 import { logAudit } from '../../services/AuditService.js';
 import { respondError } from '../../shared/pgErrors.js';
 import { WorkflowError, lockPickList, applyPicks, cancelPickList, packPickList, unpackPickList, dispatchPickList, diagnosePickListPostings } from './pickListWorkflow.service.js';
@@ -113,6 +124,9 @@ router.get('/bins', requirePermission('inventory', 'view'), async (req, res) => 
        WHERE ($1::int IS NULL OR b.company_id = $1)
     `;
     if (zone_id) { params.push(zone_id); q += ` AND b.zone_id = $${params.length}`; }
+    if (req.query.warehouse_id) { params.push(parseInt(req.query.warehouse_id, 10)); q += ` AND b.warehouse_id = $${params.length}`; }
+    const stores = await storeFilter(req);
+    if (stores) { params.push(stores); q += ` AND b.warehouse_id = ANY($${params.length}::int[])`; }
     q += ' ORDER BY w.name, b.row_code, b.shelf_code, b.bin_code';
 
     const { rows } = await pool.query(q, params);
@@ -137,13 +151,17 @@ router.get('/bins', requirePermission('inventory', 'view'), async (req, res) => 
 /* ── GET /zones ── */
 router.get('/zones', requirePermission('inventory', 'view'), async (req, res) => {
   try {
+    const stores = await storeFilter(req, req.query.warehouse_id);
     const { rows } = await pool.query(`
-      SELECT z.*, w.name as warehouse_name,
-        (SELECT COUNT(*) FROM warehouse_bins WHERE zone_id=z.id) as bin_count
+      SELECT z.*, COALESCE(w.warehouse_name, w.name) as warehouse_name,
+        (SELECT COUNT(*)::int FROM warehouse_bins WHERE zone_id=z.id) as bin_count
       FROM warehouse_zones z
       JOIN warehouses w ON w.id = z.warehouse_id
+      WHERE w.deleted_at IS NULL
+        AND ($1::int IS NULL OR w.company_id = $1)
+        AND ($2::int[] IS NULL OR w.id = ANY($2::int[]))
       ORDER BY w.name, z.name
-    `);
+    `, [companyOf(req), stores]);
     res.json(rows);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -464,8 +482,8 @@ router.delete('/bins/:id', requirePermission('inventory', 'delete'), async (req,
 router.post('/bins/assign', requirePermission('inventory', 'edit'), async (req, res) => {
   try {
     const { bin_id, item_name, qty, unit } = req.body;
-    const { rows: [bin] } = await pool.query('SELECT * FROM warehouse_bins WHERE id=$1', [bin_id]);
-    if (!bin) return res.status(404).json({ error: 'Bin not found' });
+    const bin = await binForWrite(req, bin_id);
+    if (!(parseFloat(qty) > 0)) return res.status(422).json({ error: 'Quantity must be greater than zero' });
     const items = Array.isArray(bin.current_items) ? [...bin.current_items] : [];
     const existing = items.findIndex(i => i.item === item_name);
     if (existing >= 0) {
@@ -478,7 +496,7 @@ router.post('/bins/assign', requirePermission('inventory', 'edit'), async (req, 
       [JSON.stringify(items), bin_id]
     );
     res.json(rows[0]);
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 /* ── POST /inward ── */
@@ -490,11 +508,7 @@ router.post('/inward', requirePermission('inventory', 'add'), async (req, res) =
 
     let warehouseId = null;
     if (bin_id) {
-      const { rows: [loc] } = await client.query(
-        `SELECT b.warehouse_id FROM warehouse_bins b
-           JOIN warehouse_zones z ON z.id = b.zone_id
-         WHERE b.id = $1`, [bin_id]
-      );
+      const loc = await binForWrite(req, bin_id, client);
       warehouseId = loc?.warehouse_id ?? null;
     }
 
@@ -759,9 +773,11 @@ router.get('/cycle-count', requirePermission('inventory', 'view'), async (req, r
       LEFT JOIN warehouses w ON w.id = h.warehouse_id
       LEFT JOIN warehouse_zones z ON z.id = h.zone_id
       LEFT JOIN cycle_count_lines l ON l.header_id = h.id
+      WHERE ($1::int IS NULL OR w.company_id = $1)
+        AND ($2::int[] IS NULL OR h.warehouse_id = ANY($2::int[]))
       GROUP BY h.id, w.name, z.name
-      ORDER BY h.scheduled_date DESC LIMIT 20
-    `);
+      ORDER BY h.scheduled_date DESC LIMIT 50
+    `, [companyOf(req), await storeFilter(req, req.query.warehouse_id)]);
     res.json(rows);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -783,40 +799,64 @@ router.post('/cycle-count', requirePermission('inventory', 'add'), async (req, r
     if (!resolvedWarehouseId) {
       await client.query('ROLLBACK');
       return res.status(422).json({
-        error: 'warehouse_id is required and could not be resolved from zone_id.',
+        error: 'Pick the store to count.',
       });
+    }
+    const store = await resolveStoreForWrite(req, resolvedWarehouseId, client);
+    if (zone_id) {
+      const { rows: [z] } = await client.query('SELECT warehouse_id FROM warehouse_zones WHERE id = $1', [zone_id]);
+      if (!z || Number(z.warehouse_id) !== Number(store.id)) {
+        await client.query('ROLLBACK');
+        return res.status(422).json({ error: 'That zone is not in this store.' });
+      }
     }
 
     const { rows: [header] } = await client.query(
       `INSERT INTO cycle_count_headers (warehouse_id, zone_id, scheduled_date, counted_by)
        VALUES ($1, $2, $3, $4) RETURNING *`,
-      [resolvedWarehouseId, zone_id, scheduled_date, counted_by]
+      [store.id, zone_id || null, scheduled_date || new Date().toISOString().slice(0, 10), counted_by || null]
     );
 
-    const { rows: bins } = await client.query(
-      `SELECT * FROM warehouse_bins WHERE zone_id = $1`, [zone_id]
-    );
-    for (const bin of bins) {
-      const binItems = Array.isArray(bin.current_items) ? bin.current_items : [];
-      for (const item of binItems) {
-        const { rows: [invItem] } = await client.query(
-          `SELECT id FROM inventory_items WHERE item_name ILIKE $1 AND deleted_at IS NULL LIMIT 1`,
-          [item.item]
-        );
-        await client.query(
-          `INSERT INTO cycle_count_lines
-             (header_id, item_id, item_name, bin_location_id, bin_code, system_qty)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
-          [header.id, invItem?.id ?? null, item.item, bin.id, bin.bin_code, item.qty]
-        );
-      }
+    // The book quantity the count is checked against. It used to come from the
+    // hand-kept bin JSON (warehouse_bins.current_items, matched to items by
+    // NAME) while the variance was posted to the stock ledger — so a count could
+    // "correct" the ledger towards a number the ledger never held. Now:
+    //   · whole store → each item's ledger balance in the store;
+    //   · one zone    → the lots put away in that zone's bins (a part of the
+    //                   store balance, so its variance is a real ledger change).
+    const { rows: book } = zone_id
+      ? await client.query(
+          `SELECT ib.item_id, ii.item_name, b.id AS bin_id, b.bin_code,
+                  SUM(COALESCE(ib.quantity_available, 0)) AS qty
+             FROM inventory_batches ib
+             JOIN warehouse_bins b ON b.id = ib.bin_id
+             JOIN inventory_items ii ON ii.id = ib.item_id
+            WHERE b.zone_id = $1 AND ib.deleted_at IS NULL AND COALESCE(ib.quantity_available, 0) > 0
+            GROUP BY ib.item_id, ii.item_name, b.id, b.bin_code
+            ORDER BY b.bin_code, ii.item_name`, [zone_id])
+      : await client.query(
+          `SELECT sl.item_id, ii.item_name, NULL::int AS bin_id, NULL::text AS bin_code,
+                  SUM(COALESCE(sl.quantity_in, 0) - COALESCE(sl.quantity_out, 0)) AS qty
+             FROM stock_ledger sl
+             JOIN inventory_items ii ON ii.id = sl.item_id
+            WHERE sl.warehouse_id = $1 AND ii.deleted_at IS NULL
+            GROUP BY sl.item_id, ii.item_name
+           HAVING ABS(SUM(COALESCE(sl.quantity_in, 0) - COALESCE(sl.quantity_out, 0))) > 0.0001
+            ORDER BY ii.item_name`, [store.id]);
+    for (const l of book) {
+      await client.query(
+        `INSERT INTO cycle_count_lines
+           (header_id, item_id, item_name, bin_id, bin_code, system_qty)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [header.id, l.item_id, l.item_name, l.bin_id, l.bin_code, l.qty]
+      );
     }
 
     await client.query('COMMIT');
-    res.status(201).json(header);
+    res.status(201).json({ ...header, lines: book.length });
   } catch (e) {
     await client.query('ROLLBACK');
-    res.status(500).json({ error: e.message });
+    res.status(e.status || 500).json({ error: e.message });
   } finally {
     client.release();
   }
@@ -830,12 +870,22 @@ router.post('/cycle-count/:id/submit', requirePermission('inventory', 'approve')
     await client.query('BEGIN');
 
     const { rows: [header] } = await client.query(
-      `SELECT warehouse_id, zone_id FROM cycle_count_headers WHERE id = $1`, [req.params.id]
+      `SELECT h.warehouse_id, h.zone_id, h.status, w.company_id
+         FROM cycle_count_headers h LEFT JOIN warehouses w ON w.id = h.warehouse_id
+        WHERE h.id = $1 FOR UPDATE OF h`, [req.params.id]
     );
-    if (!header) {
+    if (!header || (companyOf(req) != null && Number(header.company_id) !== companyOf(req))) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: `Cycle count #${req.params.id} not found` });
     }
+    // A completed count has already posted its variances; posting them again
+    // would double every correction.
+    if (String(header.status || '').toLowerCase() === 'completed') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'This cycle count is already completed.' });
+    }
+    try { await assertStoreAccess(req, header.warehouse_id, client); }
+    catch (err) { await client.query('ROLLBACK'); return res.status(err.status).json({ error: err.message }); }
 
     let warehouseId = header.warehouse_id;
     if (!warehouseId && header.zone_id) {
@@ -860,11 +910,10 @@ router.post('/cycle-count/:id/submit', requirePermission('inventory', 'approve')
     // stale book figure, so the adjustment silently absorbed whatever had moved
     // in between.
     //
-    // The frozen figure is the right one here rather than a live balance: these
-    // lines are BIN-level (system_qty is captured from
-    // warehouse_bins.current_items when the count is raised) while stock_ledger
-    // is item x warehouse, so re-deriving from the ledger would compare one
-    // bin's count against every bin's stock.
+    // The frozen figure is the right one here rather than a live balance: a
+    // zone count's lines are the lots in that zone's bins (a part of the store
+    // balance), so re-deriving from the ledger would compare one zone's count
+    // against the whole store's stock.
     const { rows: bookLines } = await client.query(
       `SELECT id, item_id, item_name, COALESCE(system_qty, 0) AS system_qty
          FROM cycle_count_lines WHERE header_id = $1`,
@@ -950,7 +999,7 @@ router.post('/cycle-count/:id/submit', requirePermission('inventory', 'approve')
         refId: req.params.id,
         remarks: `Cycle Count #${req.params.id} variance: ${variance > 0 ? '+' : ''}${variance}`,
         createdBy: req.user?.employee_id ?? null,
-        companyId: req.scope?.company_id ?? null,
+        companyId: header.company_id ?? companyOf(req),
       });
     }
 
@@ -972,13 +1021,14 @@ router.post('/cycle-count/:id/submit', requirePermission('inventory', 'approve')
 /* ── PUT /bins/:id/clear ── */
 router.put('/bins/:id/clear', requirePermission('inventory', 'edit'), captureBefore('warehouse_bins'), async (req, res) => {
   try {
+    await binForWrite(req, req.params.id);
     const { rows } = await pool.query(
       `UPDATE warehouse_bins SET current_items = '[]'::jsonb WHERE id = $1 RETURNING *`,
       [req.params.id]
     );
     if (!rows[0]) return res.status(404).json({ error: 'Bin not found' });
     res.json({ ...rows[0], item_count: 0, total_qty: 0, occupancy: 'empty' });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 /* ── GET /inward-qc  (GRNs pending quality inspection) ── */

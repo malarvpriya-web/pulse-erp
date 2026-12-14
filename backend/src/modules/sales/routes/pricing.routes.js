@@ -1,9 +1,11 @@
 // backend/src/modules/sales/routes/pricing.routes.js
 import { Router } from 'express';
 import pool from '../../../config/db.js';
+import { pickPriceList, priceForItem } from '../services/priceLookup.service.js';
 import { logAudit } from '../../../services/AuditService.js';
 import { companyOf, employeeOf } from '../../../shared/scope.js';
-import { requirePermission } from '../../../middlewares/auth.middleware.js';
+import { requirePermission, rolesOf } from '../../../middlewares/auth.middleware.js';
+import { notifyRequester } from '../services/discountApprovals.service.js';
 import { authorizeManagerApproval, DENIED_MESSAGE } from '../../../shared/managerApprovalAuthz.js';
 import { captureBefore } from '../../../middlewares/captureBefore.js';
 
@@ -199,27 +201,26 @@ router.post('/price-lists/:id/items', canSetPrice, async (req, res) => {
 // ── Compute ──────────────────────────────────────────────────────────────────
 
 // GET /compute
+// GET /item-price?customer_id=<party uuid>&item_id=<inventory item id> — the
+// price a quotation line starts at (priceLookup.service.js, 7 Dec 26).
+router.get('/item-price', canRead, async (req, res) => {
+  try {
+    const { customer_id, item_id, item_code, item_name, qty } = req.query;
+    const hit = await priceForItem(pool, companyOf(req), customer_id || null, { item_id, item_code, item_name, qty });
+    res.json(hit || { price_list_id: null });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 router.get('/compute', canRead, async (req, res) => {
   const cid = companyOf(req);
   try {
     const { customer_id, items: itemsParam } = req.query;
     const items = itemsParam ? JSON.parse(itemsParam) : [];
 
-    let priceListId = null;
-    if (customer_id) {
-      const specific = await pool.query(
-        `SELECT id FROM price_lists WHERE company_id=$1 AND is_active=true AND customer_ids @> $2::jsonb ORDER BY id LIMIT 1`,
-        [cid, JSON.stringify([parseInt(customer_id)])]
-      );
-      if (specific.rows.length > 0) priceListId = specific.rows[0].id;
-    }
-    if (!priceListId) {
-      const def = await pool.query(
-        `SELECT id FROM price_lists WHERE company_id=$1 AND is_default=true AND is_active=true LIMIT 1`,
-        [cid]
-      );
-      if (def.rows.length > 0) priceListId = def.rows[0].id;
-    }
+    // Customer ids are party UUIDs; parseInt() of one is NaN, so a customer's
+    // own list never matched. One rule now: priceLookup.service.js.
+    const picked = await pickPriceList(pool, cid, customer_id || null);
+    const priceListId = picked?.id ?? null;
 
     const today = new Date().toISOString().split('T')[0];
     const discountRules = await pool.query(
@@ -243,14 +244,8 @@ router.get('/compute', canRead, async (req, res) => {
       let itemName = item.item_id;
 
       if (priceListId) {
-        const pli = await pool.query(
-          `SELECT * FROM price_list_items WHERE price_list_id=$1 AND item_id=$2 LIMIT 1`,
-          [priceListId, item.item_id]
-        );
-        if (pli.rows.length > 0) {
-          unitPrice = parseFloat(pli.rows[0].base_price);
-          itemName = pli.rows[0].item_name;
-        }
+        const hit = await priceForItem(pool, cid, customer_id || null, { item_id: item.item_id });
+        if (hit?.list_price != null) { unitPrice = hit.list_price; }
       }
 
       const lineValue = unitPrice * item.qty;
@@ -418,13 +413,30 @@ router.put('/discount-approvals/:id', requirePermission('sales', 'approve'), asy
   const cid = companyOf(req);
   try {
     const { id } = req.params;
-    const { status, reason } = req.body;
+    const { status } = req.body;
+    const reason = String(req.body.reason || '').trim() || null;
 
     const { rows: [existing] } = await pool.query(
-      `SELECT requested_by_employee_id FROM discount_approvals WHERE id=$1 AND company_id=$2`,
+      `SELECT * FROM discount_approvals WHERE id=$1 AND company_id=$2`,
       [id, cid]
     );
     if (!existing) return res.status(404).json({ error: 'Discount approval not found' });
+    // 9 Dec 26: any string used to be written as the status, and a decided
+    // request could be decided again.
+    if (!['approved', 'rejected'].includes(status)) {
+      return res.status(400).json({ error: 'status must be approved or rejected' });
+    }
+    if (existing.status !== 'pending') {
+      return res.status(409).json({ error: `Already ${existing.status}.` });
+    }
+    if (status === 'rejected' && !reason) {
+      return res.status(400).json({ error: 'Give a reason for refusing.' });
+    }
+    const actorUserId = req.user?.userId ?? req.user?.id ?? null;
+    const isOwner = rolesOf(req).some(r => ['super_admin', 'superadmin'].includes(String(r).toLowerCase()));
+    if (!isOwner && existing.requested_by_user_id != null && String(existing.requested_by_user_id) === String(actorUserId)) {
+      return res.status(403).json({ error: 'You cannot approve your own request.' });
+    }
 
     const auth = await authorizeManagerApproval({
       actorEmployeeId: req.user?.employee_id ?? null,
@@ -447,10 +459,13 @@ router.put('/discount-approvals/:id', requirePermission('sales', 'approve'), asy
     const result = await pool.query(
       `UPDATE discount_approvals
        SET status=$1, reason=$2, approved_by=$3,
-           approved_at=CASE WHEN $1::varchar='approved' THEN NOW() ELSE approved_at END
-       WHERE id=$4 AND company_id=$5 RETURNING *`,
-      [status, reason, approvedBy, id, cid]
+           approved_at=CASE WHEN $1::varchar='approved' THEN NOW() ELSE approved_at END,
+           decided_by_user_id=$6, decided_at=NOW()
+       WHERE id=$4 AND company_id=$5 AND status='pending' RETURNING *`,
+      [status, reason, approvedBy, id, cid, actorUserId]
     );
+    if (!result.rows.length) return res.status(409).json({ error: 'Already decided.' });
+    notifyRequester({ approval: result.rows[0], decision: status, reason });
     logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'Sales', recordId: id, recordType: 'discount_approval', action: 'approve', newData: result.rows[0], req });
     res.json(result.rows[0]);
   } catch (err) {

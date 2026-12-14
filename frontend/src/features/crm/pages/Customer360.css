@@ -1,0 +1,186 @@
+/* Customer 360° Command Center — page styles.
+   Every rule is prefixed with .c360 (and .page-content where it competes with
+   global-overrides.css), see the page-content specificity trap. */
+
+/* ── Toolbar under the hero: picker + quick actions (frozen with the dock) ── */
+.c360-toolbar {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  background: #fff; border: 1px solid #ece8fb; border-radius: 12px;
+  padding: 10px 14px; margin-bottom: 12px;
+}
+.c360-toolbar-label {
+  font-size: 11px; font-weight: 700; letter-spacing: .5px; text-transform: uppercase;
+  color: #6b7280; white-space: nowrap;
+}
+.c360-picker { flex: 1 1 320px; min-width: 240px; max-width: 460px; display: flex; }
+.c360-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-left: auto; }
+.c360-loading {
+  display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: #6b7280;
+}
+.c360-spin {
+  width: 14px; height: 14px; border-radius: 50%; display: inline-block;
+  border: 2px solid #e9e4ff; border-top-color: var(--color-primary, #6B3FDB);
+  animation: c360spin .7s linear infinite;
+}
+.c360-spin--lg { width: 40px; height: 40px; border-width: 3px; }
+@keyframes c360spin { to { transform: rotate(360deg); } }
+
+/* Quick action — one style for all of them (was a rainbow of outlines). */
+.page-content .c360 button.c360-action,
+.c360 button.c360-action {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 7px 12px; border-radius: 8px;
+  font-size: 12px; font-weight: 600; white-space: nowrap; cursor: pointer;
+  background: #fff; color: var(--color-primary, #6B3FDB);
+  border: 1px solid #ddd6fe;
+  transition: background .15s, border-color .15s;
+}
+.c360 button.c360-action:hover:not(:disabled) { background: #f5f3ff; border-color: var(--color-primary, #6B3FDB); }
+.c360 button.c360-action:disabled { opacity: .55; cursor: not-allowed; }
+.c360 button.c360-action:focus-visible,
+.c360 button.c360-nav-item:focus-visible,
+.c360 button.c360-link:focus-visible,
+.c360 .c360-attn-row:focus-visible {
+  outline: 2px solid var(--color-primary, #6B3FDB); outline-offset: 2px;
+}
+
+/* ── Body: section nav + content ─────────────────────────────────────────── */
+.c360-layout { display: grid; grid-template-columns: 210px minmax(0, 1fr); gap: 18px; align-items: start; }
+.c360-content { min-width: 0; }
+.c360-content-head {
+  display: flex; align-items: center; gap: 10px; margin: 2px 0 14px;
+}
+.c360-content-head h2 { margin: 0; font-size: 17px; font-weight: 800; color: #111827; }
+.c360-content-head .c360-crumb { font-size: 12px; color: #9ca3af; font-weight: 600; }
+
+.c360-nav {
+  position: sticky; top: 0;
+  background: #fff; border: 1px solid #ece8fb; border-radius: 12px; padding: 8px;
+}
+.c360-nav-group + .c360-nav-group { margin-top: 6px; padding-top: 6px; border-top: 1px solid #f3f1fb; }
+.c360-nav-title {
+  font-size: 10px; font-weight: 800; letter-spacing: .7px; text-transform: uppercase;
+  color: #9ca3af; padding: 6px 10px 4px;
+}
+.page-content .c360 button.c360-nav-item,
+.c360 button.c360-nav-item {
+  width: 100%; display: flex; align-items: center; gap: 9px;
+  padding: 7px 10px; border: none; border-radius: 8px; background: transparent;
+  font-size: 13px; font-weight: 600; color: #4b5563; text-align: left; cursor: pointer;
+  transition: background .12s, color .12s;
+}
+.c360 button.c360-nav-item:hover { background: #f8f7fd; color: #111827; }
+.c360 button.c360-nav-item[aria-selected="true"] {
+  background: #f1ecfe; color: var(--color-primary, #6B3FDB);
+  box-shadow: inset 3px 0 0 var(--color-primary, #6B3FDB);
+}
+.c360-nav-item svg { flex-shrink: 0; opacity: .85; }
+.c360-nav-count {
+  margin-left: auto; font-size: 10.5px; font-weight: 700; color: #6b7280;
+  background: #f3f4f6; border-radius: 10px; padding: 0 7px; line-height: 18px;
+}
+.c360-nav-item[aria-selected="true"] .c360-nav-count { background: #fff; color: var(--color-primary, #6B3FDB); }
+
+/* ── Overview ────────────────────────────────────────────────────────────── */
+.c360-ov { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 16px; align-items: start; }
+.c360-ov-main, .c360-ov-side { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.c360-ov-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+
+.c360-card { background: #fff; border: 1px solid #f0f0f4; border-radius: 12px; }
+.c360-card-head {
+  display: flex; align-items: center; gap: 8px;
+  padding: 12px 16px; border-bottom: 1px solid #f3f1fb;
+  font-size: 13.5px; font-weight: 700; color: #111827;
+}
+.c360-card-head svg { color: var(--color-primary, #6B3FDB); }
+.page-content .c360 button.c360-link,
+.c360 button.c360-link {
+  margin-left: auto; border: none; background: none; padding: 2px 4px; cursor: pointer;
+  font-size: 12px; font-weight: 600; color: var(--color-primary, #6B3FDB);
+  display: inline-flex; align-items: center; gap: 2px;
+}
+.c360 button.c360-link:hover { text-decoration: underline; }
+
+.c360-health { display: flex; align-items: center; gap: 12px; padding: 8px 16px 14px; flex-wrap: wrap; }
+.c360-health-bars { flex: 1; min-width: 160px; display: flex; flex-direction: column; gap: 9px; }
+.c360-bar-row { display: grid; grid-template-columns: 96px 1fr 40px; align-items: center; gap: 8px; font-size: 12px; }
+.c360-bar-row > span:first-child { color: #6b7280; }
+.c360-bar-row > span:last-child { font-weight: 700; text-align: right; color: #111827; }
+.c360-bar { height: 7px; border-radius: 4px; background: #f0f0f4; overflow: hidden; }
+.c360-bar > i { display: block; height: 100%; border-radius: 4px; }
+
+.c360-attn-list { list-style: none; margin: 0; padding: 4px 0; }
+.page-content .c360 .c360-attn-row,
+.c360 .c360-attn-row {
+  width: 100%; display: flex; align-items: center; gap: 10px;
+  padding: 9px 16px; border: none; background: none; cursor: pointer; text-align: left;
+  font-size: 13px; color: #374151;
+}
+.c360 .c360-attn-row:hover { background: #f8f7fd; }
+.c360-attn-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+.c360-attn-row strong { color: #111827; }
+.c360-attn-row svg:last-child { margin-left: auto; color: #c4b5fd; }
+.c360-allclear { display: flex; align-items: center; gap: 8px; padding: 16px; font-size: 13px; color: #15803d; }
+
+.c360-profile { padding: 6px 16px 10px; margin: 0; }
+.c360-profile > div { display: flex; justify-content: space-between; gap: 12px; padding: 6px 0; border-bottom: 1px solid #f8f8fc; }
+.c360-profile > div:last-child { border-bottom: none; }
+.c360-profile dt { font-size: 12px; color: #9ca3af; }
+.c360-profile dd { margin: 0; font-size: 12.5px; font-weight: 600; color: #111827; text-align: right; overflow-wrap: anywhere; }
+
+.c360-contact { display: flex; align-items: center; gap: 10px; padding: 9px 16px; border-bottom: 1px solid #f8f8fc; }
+.c360-contact:last-child { border-bottom: none; }
+.c360-avatar {
+  width: 32px; height: 32px; border-radius: 50%; flex-shrink: 0;
+  display: flex; align-items: center; justify-content: center;
+  background: #ede9fe; color: var(--color-primary, #6B3FDB); font-size: 12px; font-weight: 700;
+}
+.c360-contact-name { font-size: 13px; font-weight: 600; color: #111827; }
+.c360-contact-sub { font-size: 11.5px; color: #6b7280; overflow-wrap: anywhere; }
+
+.c360-recent { list-style: none; margin: 0; padding: 4px 0; }
+.c360-recent li { display: flex; align-items: center; gap: 10px; padding: 8px 16px; font-size: 12.5px; border-bottom: 1px solid #f8f8fc; }
+.c360-recent li:last-child { border-bottom: none; }
+.c360-recent .c360-recent-title { flex: 1; min-width: 0; color: #111827; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.c360-recent time { color: #9ca3af; font-size: 11.5px; flex-shrink: 0; }
+
+/* ── Empty / error ───────────────────────────────────────────────────────── */
+.c360-empty {
+  background: #fff; border: 1px dashed #ddd6fe; border-radius: 14px;
+  padding: 56px 24px; text-align: center;
+}
+.c360-empty-icon {
+  width: 56px; height: 56px; border-radius: 16px; margin: 0 auto 14px;
+  display: flex; align-items: center; justify-content: center;
+  background: #f1ecfe; color: var(--color-primary, #6B3FDB);
+}
+.c360-empty h2 { margin: 0 0 6px; font-size: 18px; font-weight: 800; color: #111827; }
+.c360-empty p { margin: 0 auto; max-width: 440px; font-size: 13.5px; color: #6b7280; }
+.c360-chips { margin-top: 18px; display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
+.c360-chips span {
+  padding: 4px 12px; border-radius: 20px; font-size: 12px; font-weight: 600;
+  background: #f5f3ff; color: var(--color-primary, #6B3FDB); border: 1px solid #e9e4ff;
+}
+
+/* ── Responsive ──────────────────────────────────────────────────────────── */
+@media (max-width: 1200px) {
+  .c360-ov { grid-template-columns: minmax(0, 1fr); }
+  .c360-ov-side { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 900px) {
+  .c360-layout { grid-template-columns: minmax(0, 1fr); }
+  /* Nav turns into one horizontal scroll strip. */
+  .c360-nav { position: relative; overflow-x: auto; padding: 6px; }
+  .c360-nav [role="tablist"] { display: flex; gap: 4px; }
+  .c360-nav-group, .c360-nav-group + .c360-nav-group { display: contents; }
+  .c360-nav-title { display: none; }
+  .page-content .c360 button.c360-nav-item,
+  .c360 button.c360-nav-item { width: auto; white-space: nowrap; flex-shrink: 0; }
+  .page-content .c360 button.c360-nav-item[aria-selected="true"],
+  .c360 button.c360-nav-item[aria-selected="true"] { box-shadow: inset 0 -2px 0 var(--color-primary, #6B3FDB); }
+  /* Hero + toolbar together are ~300px tall here — frozen, they would eat a
+     third of a tablet screen. Let them scroll away on narrow widths. */
+  .c360.plh-page > .plh-dock { position: static; }
+  .c360-ov-row, .c360-ov-side { grid-template-columns: minmax(0, 1fr); display: flex; flex-direction: column; }
+  .c360-actions { margin-left: 0; }
+}

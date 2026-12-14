@@ -4,11 +4,12 @@ import { logAudit } from '../../services/AuditService.js';
 import { nextProdOrderNumber } from '../../shared/docNumber.js';
 import { requirePermission, hasRole } from '../../middlewares/auth.middleware.js';
 import { postStock } from './subcontracting.routes.js';
-import prRepo from '../procurement/repositories/purchaseRequest.repository.js';
 import { employeeOf, companyOf } from '../../shared/scope.js';
 import { captureBefore } from '../../middlewares/captureBefore.js';
 import { finiteSchedule, sequenceWorkCentre, currentSchedule } from './productionScheduler.service.js';
 import { reportProductionToMPS } from './mpsGeneration.service.js';
+import { getProductionSettings } from './productionSettings.js';
+import { REMAINING_OP_HOURS, FULL_OP_HOURS, OPEN_OP_ON_OPEN_ORDER, WEEKLY_CAPACITY, DAILY_CAPACITY } from './capacitySql.js';
 
 const router = Router();
 
@@ -54,6 +55,24 @@ async function assertNotReservedElsewhere(client, { itemId, qty, reservationId, 
        AND ($2::int IS NULL OR m.id <> $2)
        AND ($3::int IS NULL OR m.production_order_id IS DISTINCT FROM $3)
      ORDER BY m.id`, [itemId, reservationId ?? null, productionOrderId ?? null]);
+
+  // Store reservations (Inventory → Stock Control → Reservations) are claims
+  // too. They lived in a second table this check never read, so production
+  // could issue material a store had promised elsewhere. Production's supply
+  // here is company-wide, so store claims across the company's stores count.
+  const { rows: storeClaims } = await client.query(`
+    SELECT r.id, COALESCE(r.quantity_remaining, 0) AS outstanding,
+           COALESCE(w.warehouse_name, w.name) AS store
+      FROM inventory_reservations r
+      JOIN warehouses w ON w.id = r.warehouse_id
+      JOIN inventory_items ii ON ii.id = r.item_id
+     WHERE r.item_id = $1
+       AND r.status IN ('active', 'partially_consumed')
+       AND w.company_id = ii.company_id
+       AND COALESCE(r.quantity_remaining, 0) > 0`, [itemId]);
+  for (const s of storeClaims) {
+    claims.push({ id: `store-${s.id}`, outstanding: s.outstanding, production_order_no: `store reservation #${s.id} (${s.store})` });
+  }
 
   const othersHold = claims.reduce((t, c) => t + Number(c.outstanding || 0), 0);
   const available = Number(supply.available || 0);
@@ -259,12 +278,12 @@ async function backflushMaterials(client, orderId, companyId, operationId, actor
     // so production consumption was invisible to the ledger-driven Inventory
     // screens the moment any batch was backflushed.
     if (res.item_id) {
-      await postStock(client, {
+      await postStock(client, { department: 'production',
         itemId: res.item_id, outQty: toConsume, txnType: 'production_consumption',
         refType: 'production_order', refId: orderId,
         remarks: `Backflush consumption — order #${orderId}`,
         createdBy: employeeId ?? null, companyId,
-      }).catch(() => {}); // non-fatal if inventory table differs
+      });
     }
   }
 }
@@ -296,12 +315,12 @@ async function receiveFG(client, order, actorId, actorName, employeeId) {
   // Dual-written to stock_ledger + inventory_items.current_stock (see
   // backflushMaterials above) so finished-goods receipt is visible to the
   // same ledger-driven Inventory reports that raw-material consumption now is.
-  await postStock(client, {
+  await postStock(client, { department: 'production',
     itemId: productId, inQty: fgQty, txnType: 'production_receipt',
     refType: 'production_order', refId: order.id,
     remarks: `FG receipt — order #${order.id} (${order.product_name || ''})`,
     createdBy: employeeId ?? null, companyId: order.company_id,
-  }).catch(() => {}); // non-fatal
+  });
 
   await client.query(`
     INSERT INTO wip_transactions
@@ -330,13 +349,9 @@ router.get('/dashboard', requirePermission('production', 'view'), async (req, re
     const { from_date, to_date, status } = req.query;
 
     // ── Configurable delay thresholds (from company_settings, module='production') ──
-    const { rows: setRows } = await pool.query(
-      `SELECT settings FROM company_settings WHERE company_id = $1 AND module = 'production' LIMIT 1`,
-      [cid]
-    ).catch(() => ({ rows: [] }));
-    const cfg = setRows[0]?.settings || {};
-    const criticalDays = Number(cfg.delay_critical_days) > 0 ? Number(cfg.delay_critical_days) : 7;
-    const warningDays   = Number(cfg.delay_warning_days) >= 0 ? Number(cfg.delay_warning_days) : 3;
+    const cfg = await getProductionSettings(pool, cid);
+    const criticalDays = cfg.delay_critical_days > 0 ? cfg.delay_critical_days : 7;
+    const warningDays   = cfg.delay_warning_days;
 
     // ── Shared production-order filter (company + optional date range + status) ──
     // A production order IS the production "batch" — one order tracks one build lot.
@@ -440,15 +455,23 @@ router.get('/dashboard', requirePermission('production', 'view'), async (req, re
         [cid]),
 
       // ── Resource / work-centre capacity utilization (horizontal bars) ──
+      // Open work still to do on each work centre (setup + per-unit time × units
+      // to go, capacitySql.js) against one week of its capacity — the figure
+      // CRP and the Schedule use. It used to sum routing-step times over every
+      // BOM, drafts included, with no orders involved.
       pool.query(`
         SELECT w.id, w.name,
-          w.capacity_hours_per_day * 5 AS week_capacity,
-          COALESCE(SUM(rs.std_time_hrs), 0) AS week_load
+          ${WEEKLY_CAPACITY} AS week_capacity,
+          COALESCE((
+            SELECT SUM(${REMAINING_OP_HOURS})
+              FROM production_operations o
+              JOIN production_orders p ON p.id = o.production_order_id AND p.company_id = $1
+              LEFT JOIN routing_steps rs ON rs.id = o.routing_step_id
+             WHERE o.work_centre_id = w.id AND ${OPEN_OP_ON_OPEN_ORDER}
+          ), 0) AS week_load
         FROM work_centres w
-        LEFT JOIN routing_steps rs ON rs.work_centre_id = w.id
-        LEFT JOIN bom_headers bh ON bh.id = rs.bom_id AND bh.status = 'active'
         WHERE (w.company_id = $1 OR w.company_id IS NULL) AND w.status = 'active'
-        GROUP BY w.id, w.name, w.capacity_hours_per_day`,
+        ORDER BY w.name`,
         [cid]),
 
       // ── Production lines tab: live load per work centre ──
@@ -527,7 +550,7 @@ router.get('/dashboard', requirePermission('production', 'view'), async (req, re
       week_capacity: parseFloat(w.week_capacity) || 0,
       week_load: parseFloat(w.week_load) || 0,
       utilization_pct: parseFloat(w.week_capacity) > 0
-        ? Math.min(100, Math.round((parseFloat(w.week_load) / parseFloat(w.week_capacity)) * 100))
+        ? Math.round((parseFloat(w.week_load) / parseFloat(w.week_capacity)) * 100)   // >100% = overloaded; not capped
         : 0,
     }));
 
@@ -657,7 +680,16 @@ router.get('/orders', requirePermission('production', 'view'), async (req, res) 
       `SELECT po.*,
          (SELECT COUNT(*) FROM production_operations op WHERE op.production_order_id = po.id) AS total_operations,
          (SELECT COUNT(*) FROM production_operations op WHERE op.production_order_id = po.id AND op.status = 'completed') AS completed_operations,
-         (SELECT COALESCE(SUM(op.std_time_hrs), 0) FROM production_operations op WHERE op.production_order_id = po.id) AS total_std_hrs,
+         -- setup + per-unit time × quantity (capacitySql.js); was per-unit time only
+         (SELECT COALESCE(SUM(${FULL_OP_HOURS}), 0)
+            FROM production_operations o JOIN production_orders p ON p.id = o.production_order_id
+            LEFT JOIN routing_steps rs ON rs.id = o.routing_step_id
+           WHERE o.production_order_id = po.id) AS total_std_hrs,
+         (SELECT COALESCE(SUM(${REMAINING_OP_HOURS}), 0)
+            FROM production_operations o JOIN production_orders p ON p.id = o.production_order_id
+            LEFT JOIN routing_steps rs ON rs.id = o.routing_step_id
+           WHERE o.production_order_id = po.id
+             AND LOWER(COALESCE(o.status,'pending')) NOT IN ('completed','cancelled','skipped')) AS remaining_hrs,
          (SELECT wc.name FROM production_operations op2
           JOIN work_centres wc ON wc.id = op2.work_centre_id
           WHERE op2.production_order_id = po.id LIMIT 1) AS work_centre_name,
@@ -684,19 +716,37 @@ router.post('/orders', requirePermission('production', 'add'), async (req, res) 
       planned_start_date, planned_end_date,
       notes, serial_number, batch_number, customer_ref, company_id,
     } = req.body;
-    if (!product_name || !quantity_planned)
-      return res.status(400).json({ error: 'product_name and quantity_planned are required' });
+    const qtyNum = Number(quantity_planned);
+    if (!Number.isFinite(qtyNum) || qtyNum <= 0) return res.status(400).json({ error: 'Quantity must be more than zero' });
+    if (planned_start_date && planned_end_date && String(planned_end_date) < String(planned_start_date)) {
+      return res.status(400).json({ error: 'Planned end is before planned start' });
+    }
 
     await client.query('BEGIN');
     const cid = await resolveCompanyId(client, req.scope, company_id);
+    const linkErr = await orderLinkError(client, cid, { bom_id, project_id, sales_order_id });
+    if (linkErr) { await client.query('ROLLBACK'); return res.status(422).json({ error: linkErr }); }
+    // Product: the picked item, else the BOM's product. The name follows the item.
+    let productId = product_id != null && product_id !== '' ? product_id : null;
+    let productName = product_name;
+    if (!productId && bom_id) {
+      const { rows: [b] } = await client.query(`SELECT product_id, product_name FROM bom_headers WHERE id = $1`, [bom_id]);
+      productId = b?.product_id ?? null;
+      productName = productName || b?.product_name;
+    }
+    if (!productName && productId) {
+      const { rows: [it] } = await client.query(`SELECT item_name FROM inventory_items WHERE id = $1`, [productId]);
+      productName = it?.item_name;
+    }
+    if (!productName) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'Pick the product (or a BOM)' }); }
     // product_id references inventory_items (FK, migration 20261028000005); it
     // must also be this company's item — the FK cannot check that.
-    if (product_id != null && product_id !== '') {
+    if (productId != null) {
       const { rows: [it] } = await client.query(
-        `SELECT id FROM inventory_items WHERE id = $1 AND ($2::int IS NULL OR company_id = $2)`, [product_id, cid]);
+        `SELECT id FROM inventory_items WHERE id = $1 AND ($2::int IS NULL OR company_id = $2)`, [productId, cid]);
       if (!it) {
         await client.query('ROLLBACK');
-        return res.status(422).json({ error: `Product ${product_id} is not an item of this company.`, code: 'PRODUCT_NOT_FOUND' });
+        return res.status(422).json({ error: `Product ${productId} is not an item of this company.`, code: 'PRODUCT_NOT_FOUND' });
       }
     }
     const no      = await nextProdOrderNumber(client);
@@ -709,41 +759,20 @@ router.post('/orders', requirePermission('production', 'add'), async (req, res) 
          serial_number, batch_number, customer_ref)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
        RETURNING *`,
-      [no, cid, project_id || null, sales_order_id || null, bom_id || null, product_id || null,
-       product_name, quantity_planned, priority, planned_start_date || null, planned_end_date || null,
+      [no, cid, project_id || null, sales_order_id || null, bom_id || null, productId || null,
+       productName, qtyNum, priority, planned_start_date || null, planned_end_date || null,
        notes || null, creator.id, serial_number || null, batch_number || null, customer_ref || null]
     );
     const order = created.rows[0];
 
     if (bom_id) {
-      const steps = await client.query(
-        `SELECT r.id, r.step_no, r.operation, r.work_centre_id, r.std_time_hrs, r.is_inspection,
-                w.name AS work_centre_name
-         FROM routing_steps r
-         LEFT JOIN work_centres w ON w.id = r.work_centre_id
-         WHERE r.bom_id = $1
-         ORDER BY r.step_no, r.id`,
-        [bom_id]
-      );
-      for (const s of steps.rows) {
-        await client.query(
-          // company_id from the parent order, in the statement — correct for every
-          // caller and needs no extra parameter. A tenant-less operation row is
-          // invisible to company-scoped shop-floor reads.
-          `INSERT INTO production_operations
-            (production_order_id, routing_step_id, step_no, operation, work_centre_id, work_centre_name, std_time_hrs, status, is_inspection, company_id)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',$8,(SELECT company_id FROM production_orders WHERE id = $1))`,
-          [order.id, s.id, s.step_no, s.operation, s.work_centre_id || null,
-           s.work_centre_name || null, s.std_time_hrs || 0, s.is_inspection || false]
-        );
-      }
-      // Compute standard cost
-      await upsertOrderCosts(client, order.id, cid, bom_id, quantity_planned);
+      await createOperationsFromBom(client, order.id, bom_id);
+      await upsertOrderCosts(client, order.id, cid, bom_id, qtyNum);
     }
 
     await client.query('COMMIT');
     logAudit({ userId: creator.id, module: 'production', recordId: order.id, recordType: 'production_order',
-      action: 'create', newData: { production_order_no: order.production_order_no, product_name, quantity_planned, priority, bom_id: bom_id ?? null }, req });
+      action: 'create', newData: { production_order_no: order.production_order_no, product_name: productName, quantity_planned: qtyNum, priority, bom_id: bom_id ?? null }, req });
     res.status(201).json(order);
   } catch (e) {
     await client.query('ROLLBACK');
@@ -779,7 +808,9 @@ router.patch('/orders/:id/plan', requirePermission('production', 'edit'), captur
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-/* ── PATCH /orders/:id/start — directly start an order (in_progress) ── */
+/* ── PATCH /orders/:id/start — start a released order (or resume one on hold) ──
+ * Planned orders are NOT startable here any more: starting one skipped Release,
+ * and with it the material-availability gate and the auto-reservation. */
 router.patch('/orders/:id/start', requirePermission('production', 'edit'), async (req, res) => {
   try {
     if (req.scope === null) return res.status(403).json({ error: 'Company scope required' });
@@ -799,155 +830,202 @@ router.patch('/orders/:id/start', requirePermission('production', 'edit'), async
            actual_start_at = COALESCE(actual_start_at, NOW()),
            updated_at = NOW()
        WHERE id = $1 AND company_id = $2
-         AND status IN ('planned','released','on_hold')
+         AND status IN ('released','on_hold')
        RETURNING *`,
       [req.params.id, cid]
     );
-    if (!rows.length) return res.status(404).json({ error: 'Order not found or not in a startable state' });
+    if (!rows.length) {
+      if (curRows[0]?.status === 'planned') return res.status(400).json({ error: 'Release the order first — release checks and reserves the material' });
+      return res.status(404).json({ error: 'Order not found or not in a startable state' });
+    }
     logAudit({ userId: a.id, module: 'production', recordId: req.params.id,
       recordType: 'production_order', action: 'update',
-      oldData: { status: 'planned' }, newData: { status: 'in_progress' }, req });
+      oldData: { status: curRows[0]?.status }, newData: { status: 'in_progress' }, req });
     res.json(rows[0]);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-/* ── PATCH /orders/:id/complete — mark order completed + update inventory ── */
+/* ── Order completion — ONE path (12 Dec 26) ─────────────────────────────────
+ * There used to be two, each doing half the job:
+ *   • PATCH /orders/:id/complete (the list page's Complete button) completed an
+ *     order straight from planned or released, with no open-NCR check, no check
+ *     that the operations were done, no material consumption — and still put the
+ *     finished goods into stock. It alone did MPS report-back, co-/by-products
+ *     and the sales-order "ready to dispatch" notice.
+ *   • the last POST /operations/:id/complete auto-closed the order with the
+ *     gates and backflush, but none of the three follow-ups above.
+ * Both now go through completionBlocker() + finishOrder().
+ */
+
+/** Why this order cannot complete yet, or null if it can. */
+async function completionBlocker(client, orderId, companyId) {
+  const { rows: [{ n: pending }] } = await client.query(
+    `SELECT COUNT(*)::int AS n FROM production_operations
+      WHERE production_order_id = $1 AND status NOT IN ('completed','skipped')`, [orderId]);
+  if (pending > 0) {
+    return `${pending} operation${pending === 1 ? ' is' : 's are'} not finished — complete or skip ${pending === 1 ? 'it' : 'them'} on the Operations tab or the Shop Floor first`;
+  }
+  if (await hasOpenNcr(client, orderId)) {
+    return 'An NCR against this order is still open — close it in Quality first';
+  }
+  const settings = await getProductionSettings(client, companyId);
+  if (settings.qc_checkpoint_required) {
+    const { rows: [qc] } = await client.query(`
+      SELECT
+        (SELECT COUNT(*)::int FROM production_operations
+          WHERE production_order_id = $1 AND is_inspection = true AND status = 'completed') AS inspections,
+        (SELECT COUNT(*)::int FROM test_runs
+          WHERE production_order_id = $1 AND LOWER(COALESCE(overall_result,'')) = 'pass') AS passed_tests`,
+      [orderId]);
+    if (!qc.inspections && !qc.passed_tests) {
+      return 'QC checkpoint required (Production → Settings): finish an inspection step or record a passed test run before completing';
+    }
+  }
+  return null;
+}
+
+/**
+ * Close a production order: consume reserved material, mark completed, receive
+ * finished goods + co-/by-products, report to the MPS line, tell sales.
+ * Caller holds the transaction and has already passed completionBlocker().
+ */
+async function finishOrder(client, orderId, { companyId, actorId, actorName, employeeId, operationId = null, producedQty = null }) {
+  await backflushMaterials(client, orderId, companyId, operationId, actorId, actorName, employeeId);
+
+  const { rows: [order] } = await client.query(
+    `UPDATE production_orders
+        SET status = 'completed',
+            actual_end_at = COALESCE(actual_end_at, NOW()),
+            quantity_completed = CASE
+              WHEN $2::numeric IS NOT NULL THEN $2::numeric
+              WHEN COALESCE(quantity_completed, 0) > 0 THEN quantity_completed
+              ELSE quantity_planned END,
+            updated_at = NOW()
+      WHERE id = $1
+      RETURNING *`,
+    [orderId, producedQty]);
+  if (!order) return null;
+
+  await receiveFG(client, order, actorId, actorName, employeeId);
+  const qty = parseFloat(order.quantity_completed || order.quantity_planned) || 0;
+
+  // Co-/by-products declared on the BOM (BOM Builder → Outputs).
+  if (order.bom_id && qty > 0) {
+    const { rows: outs } = await client.query(
+      `SELECT item_id, item_name, uom, output_type, qty_per_parent FROM bom_outputs WHERE bom_id = $1`, [order.bom_id]);
+    for (const o of outs) {
+      const outQty = parseFloat(o.qty_per_parent || 0) * qty;
+      if (outQty <= 0) continue;
+      if (o.item_id) {
+        await postStock(client, { department: 'production',
+          itemId: o.item_id, inQty: outQty, txnType: 'production_receipt',
+          refType: 'production_order', refId: order.id,
+          remarks: `Co/by-product receipt — order ${order.production_order_no || order.id}`,
+          createdBy: employeeId ?? null, companyId: order.company_id,
+        });
+      }
+      await client.query(`
+        INSERT INTO wip_transactions
+          (company_id, production_order_id, transaction_type, item_id, item_name, quantity, unit, actor_id, actor_name, to_location)
+        VALUES ($1,$2,'complete',$3,$4,$5,$6,$7,$8,'Finished Goods Store')`,
+        [order.company_id, order.id, o.item_id, `${o.item_name} (${o.output_type === 'by' ? 'by' : 'co'}-product)`,
+         outQty, o.uom || 'pcs', actorId, actorName]);
+    }
+  }
+
+  // MPS report-back: attach to the open MPS line for this product, report the
+  // quantity, close the line once it is fully produced.
+  let mpsId = order.mps_id;
+  if (!mpsId && order.product_id) {
+    const { rows: [open] } = await client.query(`
+      SELECT id FROM master_production_schedule
+       WHERE product_id = $1 AND company_id = $2
+         AND COALESCE(quantity,0) - COALESCE(quantity_produced,0) > 0
+         AND LOWER(COALESCE(status,'')) NOT IN ('cancelled','closed')
+       ORDER BY due_date NULLS LAST, id LIMIT 1`, [order.product_id, order.company_id]);
+    mpsId = open?.id ?? null;
+  }
+  if (mpsId) {
+    await client.query(`UPDATE production_orders SET mps_id = $2 WHERE id = $1 AND mps_id IS NULL`, [order.id, mpsId]);
+    await reportProductionToMPS({ productionOrderId: order.id, companyId: order.company_id, client });
+    await client.query(`
+      UPDATE master_production_schedule
+         SET status = CASE WHEN COALESCE(quantity_produced,0) >= COALESCE(quantity,0) THEN 'closed' ELSE status END,
+             updated_at = NOW()
+       WHERE id = $1`, [mpsId]);
+  }
+
+  // Sales order: stamp production complete, tell sales/admins OF THIS COMPANY.
+  // (Was users.role — a drifted single-role column — across every company.)
+  if (order.sales_order_id) {
+    const { rows: [so] } = await client.query(
+      `UPDATE sales_orders SET production_completed_at = NOW(), updated_at = NOW()
+        WHERE id = $1 AND company_id = $2 RETURNING order_number, customer_name`,
+      [order.sales_order_id, order.company_id]);
+    if (so) {
+      const { rows: receivers } = await client.query(`
+        SELECT DISTINCT u.id
+          FROM users u
+          JOIN user_roles ur ON ur.user_id = u.id
+          JOIN roles r ON r.id = ur.role_id
+          LEFT JOIN user_scope us ON us.user_id = u.id
+          LEFT JOIN employees e ON e.id = u.employee_id
+         WHERE u.is_active = true
+           AND LOWER(r.code) IN ('admin','super_admin','sales_manager','sales_exec')
+           AND COALESCE(us.company_id, e.company_id, u.company_id) = $1`, [order.company_id]);
+      for (const r of receivers) {
+        await client.query(
+          `INSERT INTO notifications (user_id, title, message, module_name, reference_id, notification_type)
+           VALUES ($1,$2,$3,'sales',$4,'production_completed')`,
+          [r.id, 'Production Completed — Ready to Dispatch',
+           `Sales Order ${so.order_number}${so.customer_name ? ` (${so.customer_name})` : ''} — production order ${order.production_order_no || order.id} is complete.`,
+           order.sales_order_id]);
+      }
+    }
+  }
+  return order;
+}
+
+/* ── PATCH /orders/:id/complete — the list page's Complete button ──
+ * Same rules as the Shop Floor: the order must be running, its operations done,
+ * no open NCR, and the QC checkpoint met when Settings asks for one. */
 router.patch('/orders/:id/complete', requirePermission('production', 'edit'), async (req, res) => {
   const client = await pool.connect();
   try {
     if (req.scope === null) return res.status(403).json({ error: 'Company scope required' });
     const cid = req.scope?.company_id;
-    const { produced_qty } = req.body;
     const a = actor(req);
+    const producedRaw = req.body?.produced_qty;
+    const producedQty = producedRaw === undefined || producedRaw === null || producedRaw === '' ? null : Number(producedRaw);
+    if (producedQty !== null && (!Number.isFinite(producedQty) || producedQty < 0)) {
+      return res.status(400).json({ error: 'Produced quantity must be zero or more' });
+    }
     await client.query('BEGIN');
-    const { rows } = await client.query(
-      `UPDATE production_orders
-       SET status = 'completed',
-           actual_end_at = COALESCE(actual_end_at, NOW()),
-           quantity_completed = COALESCE($1::numeric, quantity_planned),
-           updated_at = NOW()
-       WHERE id = $2 AND company_id = $3
-         AND status IN ('in_progress','released','planned')
-       RETURNING *`,
-      [produced_qty || null, req.params.id, cid]
-    );
-    if (!rows.length) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Order not found or cannot be completed' }); }
-    const order = rows[0];
-    const qty = parseFloat(produced_qty || order.quantity_planned);
-
-    if (order.product_id) {
-      // Dual-written to stock_ledger + inventory_items.current_stock (see
-      // backflushMaterials/receiveFG above) — this order-level completion path
-      // previously updated current_stock directly, bypassing the ledger.
-      await postStock(client, {
-        itemId: order.product_id, inQty: qty, txnType: 'production_receipt',
-        refType: 'production_order', refId: order.id,
-        remarks: `Order completion FG receipt — order #${order.id}`,
-        createdBy: req.user?.employee_id ?? null, companyId: cid,
-      }).catch(() => {});
+    const { rows: [cur] } = await client.query(
+      `SELECT * FROM production_orders WHERE id = $1 AND company_id = $2 FOR UPDATE`, [req.params.id, cid]);
+    if (!cur) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Order not found' }); }
+    if (cur.status !== 'in_progress') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: `Only an order in progress can be completed (this one is ${String(cur.status).replace('_', ' ')})` });
     }
-    await client.query(`
-      INSERT INTO wip_transactions
-        (company_id, production_order_id, transaction_type, item_id, item_name, quantity, unit, actor_id, actor_name, to_location)
-      VALUES ($1,$2,'complete',$3,$4,$5,'pcs',$6,$7,'Finished Goods Store')
-    `, [cid, order.id, order.product_id, order.product_name, qty, a.id, a.name]).catch(() => {});
-
-    // ── Report completion back to the master schedule ───────────────────────
-    // master_production_schedule.quantity_produced was written ONLY by a manual
-    // PUT, so "MPS vs actual production" compared a planned figure against a
-    // hand-typed one and could never be true. Worse, somebody had typed it equal
-    // to quantity on every row, which nets MPS demand to zero and is the direct
-    // cause of fourteen MRP runs planning nothing.
-    //
-    // Completion now reports itself. An order linked to an MPS line updates that
-    // line; an unlinked order falls back to the oldest open MPS line for the same
-    // product, which is how a planner would attribute it by hand.
-    try {
-      let mpsId = order.mps_id;
-      if (!mpsId && order.product_id) {
-        const { rows: [open] } = await client.query(`
-          SELECT id FROM master_production_schedule
-           WHERE product_id = $1 AND ($2::int IS NULL OR company_id = $2)
-             AND COALESCE(quantity,0) - COALESCE(quantity_produced,0) > 0
-             AND LOWER(COALESCE(status,'')) NOT IN ('cancelled','closed')
-           ORDER BY due_date NULLS LAST, id LIMIT 1`, [order.product_id, cid]);
-        mpsId = open?.id ?? null;
-      }
-      if (mpsId) {
-        await client.query(
-          `UPDATE production_orders SET mps_id = $2 WHERE id = $1 AND mps_id IS NULL`, [order.id, mpsId]);
-        // Recomputed from the linked orders rather than incremented. An
-        // increment is right exactly once and wrong every time completion is
-        // reported twice — and quantity_produced is the column whose drift
-        // started this whole audit.
-        await reportProductionToMPS({ productionOrderId: order.id, companyId: cid, client });
-        await client.query(`
-          UPDATE master_production_schedule
-             SET status = CASE WHEN COALESCE(quantity_produced,0) >= COALESCE(quantity,0)
-                               THEN 'closed' ELSE status END,
-                 updated_at = NOW()
-           WHERE id = $1`, [mpsId]);
-      }
-    } catch (e) { console.warn('[production/complete] MPS report-back skipped:', e.message); }
-
-    // Co-/by-products: stock in the additional outputs of this BOM at completion.
-    if (order.bom_id) {
-      try {
-        const { rows: outs } = await client.query(
-          `SELECT item_id, item_name, uom, output_type, qty_per_parent FROM bom_outputs WHERE bom_id = $1`, [order.bom_id]);
-        for (const o of outs) {
-          const outQty = parseFloat(o.qty_per_parent || 0) * qty;
-          if (outQty <= 0) continue;
-          if (o.item_id) await postStock(client, {
-            itemId: o.item_id, inQty: outQty, txnType: 'production_receipt',
-            refType: 'production_order', refId: order.id,
-            remarks: `Co/by-product receipt — order #${order.id}`,
-            createdBy: req.user?.employee_id ?? null, companyId: cid,
-          }).catch(() => {});
-          await client.query(`
-            INSERT INTO wip_transactions
-              (company_id, production_order_id, transaction_type, item_id, item_name, quantity, unit, actor_id, actor_name, to_location)
-            VALUES ($1,$2,'complete',$3,$4,$5,$6,$7,$8,$9)`,
-            [cid, order.id, o.item_id, `${o.item_name} (${o.output_type === 'by' ? 'by' : 'co'}-product)`, outQty, o.uom || 'pcs', a.id, a.name, 'Finished Goods Store']);
-        }
-      } catch (e) { /* bom_outputs optional pre-migration */ }
+    if (producedQty !== null && producedQty > parseFloat(cur.quantity_planned)) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: `Produced quantity cannot exceed the planned ${Number(cur.quantity_planned)}` });
     }
+    const blocker = await completionBlocker(client, cur.id, cid);
+    if (blocker) { await client.query('ROLLBACK'); return res.status(400).json({ error: blocker }); }
 
-    // Completion previously never reached back to the originating Sales Order —
-    // dispatch had no signal production was actually done. Stamp the SO
-    // (additive column, no existing order_status semantics touched) and notify
-    // sales/dispatch so it isn't a silent handoff.
-    if (order.sales_order_id) {
-      const { rows: soRows } = await client.query(
-        `UPDATE sales_orders SET production_completed_at = NOW(), updated_at = NOW()
-         WHERE id = $1 RETURNING order_number, customer_name`,
-        [order.sales_order_id]
-      ).catch(() => ({ rows: [] }));
-      const so = soRows[0];
-      if (so) {
-        const { rows: receivers } = await client.query(
-          `SELECT id FROM users WHERE is_active = true
-             AND LOWER(role) IN ('admin','super_admin','superadmin','manager','sales','sales_manager')`
-        ).catch(() => ({ rows: [] }));
-        for (const r of receivers) {
-          await client.query(
-            `INSERT INTO notifications (user_id, title, message, module_name, reference_id, notification_type)
-             VALUES ($1,$2,$3,'sales',$4,'production_completed')`,
-            [r.id, 'Production Completed — Ready to Dispatch',
-             `Sales Order ${so.order_number}${so.customer_name ? ` (${so.customer_name})` : ''} — production order #${order.id} is complete.`,
-             order.sales_order_id]
-          ).catch(() => {});
-        }
-      }
-    }
-
+    const order = await finishOrder(client, cur.id, {
+      companyId: cid, actorId: a.id, actorName: a.name,
+      employeeId: req.user?.employee_id ?? null, producedQty,
+    });
     await client.query('COMMIT');
     logAudit({ userId: a.id, module: 'production', recordId: req.params.id,
       recordType: 'production_order', action: 'update',
-      oldData: { status: order.status }, newData: { status: 'completed', quantity_completed: qty }, req });
-    res.json(rows[0]);
+      oldData: { status: cur.status }, newData: { status: 'completed', quantity_completed: order?.quantity_completed }, req });
+    res.json(order);
   } catch (e) {
-    await client.query('ROLLBACK');
+    await client.query('ROLLBACK').catch(() => {});
     res.status(500).json({ error: e.message });
   } finally { client.release(); }
 });
@@ -977,18 +1055,18 @@ router.patch('/orders/:id/issue-materials', requirePermission('production', 'edi
       if (rsv.item_id) {
         // Dual-written to stock_ledger + inventory_items.current_stock (see
         // backflushMaterials above).
-        await postStock(client, {
+        await postStock(client, { department: 'production',
           itemId: rsv.item_id, outQty: remaining, txnType: 'production_issue',
           refType: 'production_order', refId: req.params.id,
           remarks: `Bulk material issue — order #${req.params.id}`,
           createdBy: req.user?.employee_id ?? null, companyId: cid,
-        }).catch(() => {});
+        });
       }
       await client.query(`
         INSERT INTO wip_transactions
           (company_id, production_order_id, transaction_type, item_id, item_name, quantity, unit, reservation_id, actor_id, actor_name, from_location, to_location)
         VALUES ($1,$2,'issue',$3,$4,$5,$6,$7,$8,$9,'Raw Materials Store','Shop Floor')
-      `, [cid, req.params.id, rsv.item_id, rsv.item_name, remaining, rsv.unit, rsv.id, a.id, a.name]).catch(() => {});
+      `, [cid, req.params.id, rsv.item_id, rsv.item_name, remaining, rsv.unit, rsv.id, a.id, a.name]);
     }
 
     await client.query('COMMIT');
@@ -1007,7 +1085,7 @@ router.put('/orders/:id', requirePermission('production', 'edit'), captureBefore
 
     // Check current status — block edits on active/completed orders
     const { rows: [current] } = await pool.query(
-      `SELECT status FROM production_orders WHERE id=$1 AND company_id=$2`, [req.params.id, cid]
+      `SELECT * FROM production_orders WHERE id=$1 AND company_id=$2`, [req.params.id, cid]
     );
     if (!current) return res.status(404).json({ error: 'Production order not found' });
     if (['released', 'in_progress', 'completed'].includes(current.status)) {
@@ -1016,29 +1094,115 @@ router.put('/orders/:id', requirePermission('production', 'edit'), captureBefore
         return res.status(400).json({ error: `Cannot edit a ${current.status} production order. Contact administrator.` });
     }
 
-    const {
-      product_name, quantity_planned, priority,
-      planned_start_date, planned_end_date, notes, bom_id,
-      serial_number, batch_number, customer_ref,
-    } = req.body;
-    const { rows } = await pool.query(
-      `UPDATE production_orders
-       SET product_name=$1, quantity_planned=$2, priority=$3,
-           planned_start_date=$4, planned_end_date=$5, notes=$6,
-           bom_id=$7, serial_number=$8, batch_number=$9, customer_ref=$10,
-           updated_at=NOW()
-       WHERE id=$11 AND company_id=$12
-       RETURNING *`,
-      [product_name, quantity_planned, priority || 'medium',
-       planned_start_date || null, planned_end_date || null, notes || null, bom_id || null,
-       serial_number ?? null, batch_number ?? null, customer_ref ?? null, req.params.id, cid]
-    );
-    if (!rows.length) return res.status(404).json({ error: 'Production order not found' });
-    res.json(rows[0]);
+    // Partial: a field left out keeps its value. (It overwrote every column, so
+    // the list page had to resend the whole record just to save a remark.)
+    const b = req.body || {};
+    const has = (k) => Object.prototype.hasOwnProperty.call(b, k);
+    const next = { ...current };
+    for (const k of ['product_name', 'priority', 'notes', 'serial_number', 'batch_number', 'customer_ref']) {
+      if (has(k)) next[k] = b[k] === '' ? null : b[k];
+    }
+    for (const k of ['planned_start_date', 'planned_end_date', 'bom_id', 'project_id', 'sales_order_id', 'product_id']) {
+      if (has(k)) next[k] = b[k] === '' || b[k] === undefined ? null : b[k];
+    }
+    if (has('quantity_planned')) {
+      const q = Number(b.quantity_planned);
+      if (!Number.isFinite(q) || q <= 0) return res.status(400).json({ error: 'Quantity must be more than zero' });
+      next.quantity_planned = q;
+    }
+    const day = (v) => (v ? (v instanceof Date ? v.toISOString() : String(v)).slice(0, 10) : null);
+    if (next.planned_start_date && next.planned_end_date && day(next.planned_end_date) < day(next.planned_start_date)) {
+      return res.status(400).json({ error: 'Planned end is before planned start' });
+    }
+    const linkErr = await orderLinkError(pool, cid, {
+      bom_id: has('bom_id') ? next.bom_id : null,
+      project_id: has('project_id') ? next.project_id : null,
+      sales_order_id: has('sales_order_id') ? next.sales_order_id : null,
+    });
+    if (linkErr) return res.status(422).json({ error: linkErr });
+    if (has('product_id') && next.product_id != null) {
+      const { rows: [it] } = await pool.query(
+        `SELECT item_name FROM inventory_items WHERE id = $1 AND (company_id = $2 OR company_id IS NULL)`, [next.product_id, cid]);
+      if (!it) return res.status(422).json({ error: 'That product is not an item of this company' });
+      if (!has('product_name')) next.product_name = it.item_name;
+    }
+    if (!next.product_name || !String(next.product_name).trim()) return res.status(400).json({ error: 'Product name is required' });
+
+    const bomChanged = String(next.bom_id ?? '') !== String(current.bom_id ?? '');
+    const qtyChanged = Number(next.quantity_planned) !== Number(current.quantity_planned);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query(
+        `UPDATE production_orders
+         SET product_name=$1, quantity_planned=$2, priority=$3,
+             planned_start_date=$4, planned_end_date=$5, notes=$6,
+             bom_id=$7, serial_number=$8, batch_number=$9, customer_ref=$10,
+             project_id=$11, sales_order_id=$12, product_id=$13,
+             updated_at=NOW()
+         WHERE id=$14 AND company_id=$15
+         RETURNING *`,
+        [next.product_name, next.quantity_planned, next.priority || 'medium',
+         next.planned_start_date || null, next.planned_end_date || null, next.notes || null, next.bom_id || null,
+         next.serial_number ?? null, next.batch_number ?? null, next.customer_ref ?? null,
+         next.project_id || null, next.sales_order_id || null, next.product_id || null, req.params.id, cid]);
+      // A planned order whose BOM changed gets the new routing as its operations
+      // (none has started — planned orders cannot run) and a fresh standard cost.
+      if (current.status === 'planned' && bomChanged) {
+        await client.query(`DELETE FROM production_operations WHERE production_order_id = $1 AND status = 'pending'`, [current.id]);
+        if (next.bom_id) await createOperationsFromBom(client, current.id, next.bom_id);
+      }
+      if (next.bom_id && (bomChanged || qtyChanged)) {
+        await upsertOrderCosts(client, current.id, cid, next.bom_id, next.quantity_planned);
+      }
+      await client.query('COMMIT');
+      res.json(rows[0]);
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw e;
+    } finally { client.release(); }
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
 });
+
+/** Copy a BOM's routing onto an order as its operations. */
+async function createOperationsFromBom(client, orderId, bomId) {
+  const steps = await client.query(
+    `SELECT r.id, r.step_no, r.operation, r.work_centre_id, r.std_time_hrs, r.is_inspection,
+            w.name AS work_centre_name
+     FROM routing_steps r
+     LEFT JOIN work_centres w ON w.id = r.work_centre_id
+     WHERE r.bom_id = $1
+     ORDER BY r.step_no, r.id`,
+    [bomId]
+  );
+  for (const s of steps.rows) {
+    await client.query(
+      // company_id from the parent order, in the statement — a tenant-less
+      // operation row is invisible to company-scoped shop-floor reads.
+      `INSERT INTO production_operations
+        (production_order_id, routing_step_id, step_no, operation, work_centre_id, work_centre_name, std_time_hrs, status, is_inspection, company_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',$8,(SELECT company_id FROM production_orders WHERE id = $1))`,
+      [orderId, s.id, s.step_no, s.operation, s.work_centre_id || null,
+       s.work_centre_name || null, s.std_time_hrs || 0, s.is_inspection || false]
+    );
+  }
+  return steps.rows.length;
+}
+
+/** The BOM / project / sales order an order points at must be this company's. */
+async function orderLinkError(db, companyId, { bom_id, project_id, sales_order_id }) {
+  if (companyId == null) return null;
+  const chk = async (sql, id, label) => {
+    if (id === null || id === undefined || id === '') return null;
+    const { rows } = await db.query(sql, [id, companyId]);
+    return rows.length ? null : `That ${label} is not in this company`;
+  };
+  return (await chk(`SELECT 1 FROM bom_headers WHERE id = $1 AND company_id = $2`, bom_id, 'BOM'))
+      || (await chk(`SELECT 1 FROM projects WHERE id = $1 AND (company_id = $2 OR company_id IS NULL)`, project_id, 'project'))
+      || (await chk(`SELECT 1 FROM sales_orders WHERE id = $1 AND (company_id = $2 OR company_id IS NULL)`, sales_order_id, 'sales order'));
+}
 
 // FIXED: GRN gate + material reservation + std cost snapshot
 router.post('/orders/:id/release', requirePermission('production', 'approve'), async (req, res) => {
@@ -1063,12 +1227,10 @@ router.post('/orders/:id/release', requirePermission('production', 'approve'), a
       // 20260819000008); this read used module/settings, which never existed,
       // and the .catch() turned that into a silent false. Kept as a guarded
       // read because a missing settings row legitimately means "not configured".
-      const { rows: [setting] } = await client.query(
-        `SELECT settings_data FROM module_settings
-          WHERE module_name='production' AND ($1::int IS NULL OR company_id=$1) LIMIT 1`,
-        [cid]
-      );
-      const allowPartial = setting?.settings_data?.allow_partial_issue === true;
+      // Read through productionSettings.js (company_settings, where the
+      // Settings page saves). module_settings never held a production row, so
+      // this switch was always off whatever the page showed.
+      const allowPartial = (await getProductionSettings(client, cid)).allow_partial_issue;
 
       if (!allowPartial) {
         const { rows: shortages } = await client.query(`
@@ -1283,13 +1445,36 @@ router.get('/orders/:id', requirePermission('production', 'view'), async (req, r
       pool.query(`SELECT * FROM production_scrap WHERE production_order_id=$1 ORDER BY scrapped_at DESC`, [req.params.id]),
     ]);
     if (!orderRes.rows.length) return res.status(404).json({ error: 'Production order not found' });
+    const ord = orderRes.rows[0];
+    // What this order connects to, so the detail page can link out (it showed
+    // a bare "BOM ID" number and nothing else).
+    const [bomL, projL, soL, imrL, scL, itemL, reworkL, instL] = await Promise.all([
+      ord.bom_id ? pool.query(`SELECT id, bom_number, product_name, version, status, frozen_at FROM bom_headers WHERE id = $1`, [ord.bom_id]) : { rows: [] },
+      ord.project_id ? pool.query(`SELECT id, project_name, project_code FROM projects WHERE id = $1`, [ord.project_id]).catch(() => ({ rows: [] })) : { rows: [] },
+      ord.sales_order_id ? pool.query(`SELECT id, order_number, customer_name FROM sales_orders WHERE id = $1`, [ord.sales_order_id]).catch(() => ({ rows: [] })) : { rows: [] },
+      pool.query(`SELECT id, imr_no, status FROM module_production_requests WHERE production_order_id = $1 ORDER BY id DESC`, [ord.id]).catch(() => ({ rows: [] })),
+      pool.query(`SELECT id, sc_number, vendor_name, item_name, quantity_ordered, status FROM subcontract_orders WHERE production_order_id = $1 ORDER BY id DESC`, [ord.id]).catch(() => ({ rows: [] })),
+      ord.product_id ? pool.query(`SELECT id, item_code, item_name FROM inventory_items WHERE id = $1`, [ord.product_id]) : { rows: [] },
+      pool.query(`SELECT * FROM rework_records WHERE production_order_id = $1 ORDER BY id DESC`, [ord.id]).catch(() => ({ rows: [] })),
+      pool.query(`SELECT * FROM component_installations WHERE production_order_id = $1 ORDER BY id DESC`, [ord.id]).catch(() => ({ rows: [] })),
+    ]);
     res.json({
-      ...orderRes.rows[0],
+      ...ord,
       operations:   opRes.rows,
       logs:         logsRes.rows,
       reservations: reservRes.rows,
       costs:        costRes.rows[0] || null,
       scrap:        scrapRes.rows,
+      rework:       reworkL.rows,
+      installations: instL.rows,
+      links: {
+        bom: bomL.rows[0] || null,
+        project: projL.rows[0] || null,
+        sales_order: soL.rows[0] || null,
+        product: itemL.rows[0] || null,
+        batch_requests: imrL.rows,
+        subcontract_orders: scL.rows,
+      },
     });
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -1637,7 +1822,7 @@ router.post('/orders/:id/issue-material', requirePermission('production', 'edit'
       // it. One row per lot rather than one per issue, so a multi-lot issue
       // reconciles line-for-line against material_issue_logs instead of
       // presenting an average that matches neither lot.
-      await postStock(client, {
+      await postStock(client, { department: 'production',
         itemId: res_row.item_id,
         outQty: lot.qty,
         txnType: 'production_issue',
@@ -1737,12 +1922,12 @@ router.post('/orders/:id/return-material', requirePermission('production', 'edit
     const totalCost = unitCost * qty_returned;
 
     if (rsv.item_id) {
-      await postStock(client, {
+      await postStock(client, { department: 'production',
         itemId: rsv.item_id, inQty: qty_returned, txnType: 'production_return',
         refType: 'production_order', refId: req.params.id, rate: unitCost,
         remarks: remarks || `Material return — order #${req.params.id}`,
         createdBy: req.user?.employee_id ?? null, companyId: cid,
-      }).catch(() => {});
+      });
     }
 
     // Negative row on the issue log — nets out against the original issue so
@@ -1861,13 +2046,19 @@ router.post('/operations/:id/start', requirePermission('production', 'edit'), as
       );
       if (!existingTest.length) {
         const a = actor(req);
-        await client.query(
-          `INSERT INTO quality_tests
-             (company_id, source_type, source_id, production_order_id, operation_id,
-              stage, test_name, is_mandatory, created_by)
-           VALUES ($1,'production_operation',$2,$3,$4,'IPQC',$5,true,$6)`,
-          [cid, row.id, row.production_order_id, row.id, `In-process inspection — ${row.operation}`, a.id]
-        ).catch(() => {});
+        await client.query('SAVEPOINT ipqc_test');
+        try {
+          await client.query(
+            `INSERT INTO quality_tests
+               (company_id, source_type, source_id, production_order_id, operation_id,
+                stage, test_name, is_mandatory, created_by)
+             VALUES ($1,'production_operation',$2,$3,$4,'IPQC',$5,true,$6)`,
+            [cid, row.id, row.production_order_id, row.id, `In-process inspection — ${row.operation}`, a.id]);
+          await client.query('RELEASE SAVEPOINT ipqc_test');
+        } catch (qtErr) {
+          await client.query('ROLLBACK TO SAVEPOINT ipqc_test');
+          console.warn('[production] IPQC test row not created:', qtErr.message);
+        }
       }
     }
 
@@ -2021,32 +2212,27 @@ router.post('/operations/:id/complete', requirePermission('production', 'edit'),
       await recomputeActualCosts(client, op.production_order_id, cid);
     }
 
-    // Check if all operations complete → close order. Gated on no open NCRs —
-    // previously this fired purely on operation count, so an order could
-    // auto-complete and receive finished goods even when its last inspection
-    // step had just scrapped material and raised an NCR above.
+    // Last operation done → close the order through the ONE completion path
+    // (completionBlocker + finishOrder): no open NCR, QC checkpoint met when
+    // Settings asks, then backflush, finished goods, co-/by-products, MPS
+    // report-back and the sales notice. When something still blocks it, the
+    // order stays in progress and the reason comes back to the screen.
     const pending = await client.query(
       `SELECT COUNT(*)::INT AS n FROM production_operations
        WHERE production_order_id=$1 AND status NOT IN ('completed','skipped')`,
       [op.production_order_id]
     );
-    // Auto-NCRs from quality.routes.js's inspection/test-fail paths are raised
-    // with reference_type='production_operation' (or 'grn'), not
-    // 'production_order' — this gate used to only ever match the NCRs raised
-    // directly above (scrap-at-inspection), so a quality-module NCR against
-    // one of this order's operations never actually blocked completion.
-    if ((pending.rows[0]?.n || 0) === 0 && !(await hasOpenNcr(client, op.production_order_id))) {
-      // Backflush materials
-      await backflushMaterials(client, op.production_order_id, cid, op.id, a.id, a.name, req.user?.employee_id ?? null);
-
-      const { rows: [completedOrder] } = await client.query(
-        `UPDATE production_orders
-         SET status='completed', actual_end_at=NOW(), updated_at=NOW()
-         WHERE id=$1 RETURNING *`,
-        [op.production_order_id]
-      );
-      // Receive finished goods
-      if (completedOrder) await receiveFG(client, completedOrder, a.id, a.name, req.user?.employee_id ?? null);
+    if ((pending.rows[0]?.n || 0) === 0) {
+      const blocker = await completionBlocker(client, op.production_order_id, cid);
+      if (blocker) {
+        op.order_completion_blocked = blocker;
+      } else {
+        const done = await finishOrder(client, op.production_order_id, {
+          companyId: cid, actorId: a.id, actorName: a.name,
+          employeeId: req.user?.employee_id ?? null, operationId: op.id,
+        });
+        op.order_completed = !!done;
+      }
     }
 
     await client.query('COMMIT');
@@ -2102,6 +2288,16 @@ router.delete('/orders/:id', requirePermission('production', 'delete'), async (r
       await client.query('ROLLBACK');
       return res.status(400).json({ error: 'Only planned or cancelled orders can be deleted' });
     }
+    // A cancelled order that moved stock keeps its record: deleting it would
+    // wipe the WIP trail behind real stock movements. Cancelled is final enough.
+    const { rows: [{ moved }] } = await client.query(
+      `SELECT COUNT(*)::int AS moved FROM stock_ledger
+        WHERE production_order_id = $1
+           OR (reference_type = 'production_order' AND reference_id::text = $1::text)`, [req.params.id]);
+    if (moved > 0) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'This order moved stock, so it is kept for the record — leave it cancelled' });
+    }
     await client.query('DELETE FROM material_reservations WHERE production_order_id=$1', [req.params.id]);
     await client.query('DELETE FROM production_scrap WHERE production_order_id=$1', [req.params.id]);
     await client.query('DELETE FROM wip_transactions WHERE production_order_id=$1', [req.params.id]);
@@ -2109,6 +2305,8 @@ router.delete('/orders/:id', requirePermission('production', 'delete'), async (r
     await client.query('DELETE FROM production_operations WHERE production_order_id=$1', [req.params.id]);
     await client.query('DELETE FROM production_orders WHERE id=$1', [req.params.id]);
     await client.query('COMMIT');
+    logAudit({ userId: req.user?.id, module: 'production', recordId: req.params.id, recordType: 'production_order',
+      action: 'delete', oldData: { status: rows[0].status }, req });
     res.json({ success: true });
   } catch (e) {
     await client.query('ROLLBACK');
@@ -2144,10 +2342,12 @@ router.get('/shop-floor', requirePermission('production', 'view'), async (req, r
   try {
     if (req.scope === null) return res.status(403).json({ error: 'Company scope required' });
     const cid = req.scope?.company_id;
-    const { work_centre_id, status = 'ready,in_progress' } = req.query;
+    const { work_centre_id, status = 'pending,ready,in_progress,on_hold' } = req.query;
     const statuses = status.split(',').map(s => s.trim());
     const params = [cid];
-    let where = 'AND po.company_id = $1';
+    // Only work that may actually be done: a planned order's steps can't be started
+    // (release first), and finished/cancelled orders have nothing left.
+    let where = "AND po.company_id = $1 AND po.status IN ('released','in_progress','on_hold')";
     if (work_centre_id) { params.push(work_centre_id); where += ` AND op.work_centre_id = $${params.length}`; }
     params.push(statuses);
     const { rows } = await pool.query(`
@@ -2196,77 +2396,81 @@ router.get('/wip-summary', requirePermission('production', 'view'), async (req, 
   }
 });
 
-/* ── GET /work-centres/schedule ── */
+/* ── GET /work-centres/schedule — daily load per work centre ──
+ * 12 Dec 26: hours are the work still LEFT on each operation (setup + per-unit
+ * time × units to go — capacitySql.js, same as CRP and the Schedule), spread
+ * over the order's whole planned span; only the days inside the asked range are
+ * returned. It used to sum per-unit time as whole-operation time, and spread an
+ * order over just the visible days, so narrowing the range piled the whole
+ * order onto them. Capacity = hours/day × efficiency × machines. */
 router.get('/work-centres/schedule', requirePermission('production', 'view'), async (req, res) => {
   try {
     if (req.scope === null) return res.status(403).json({ error: 'Company scope required' });
     const cid = req.scope?.company_id;
     const { from_date, to_date } = req.query;
-    const startDate = from_date || new Date().toISOString().split('T')[0];
-    const endDate   = to_date   || new Date(Date.now() + 7 * 86400000).toISOString().split('T')[0];
+    const iso = (d) => d.toISOString().split('T')[0];
+    const startDate = from_date || iso(new Date());
+    const endDate   = to_date   || iso(new Date(Date.now() + 7 * 86400000));
+    if (endDate < startDate) return res.status(400).json({ error: 'The end date is before the start date' });
 
     const { rows: wcs } = await pool.query(`
-      SELECT id, name, COALESCE(capacity_hours_per_day, 8) AS capacity_hours_per_day
-      FROM work_centres
-      WHERE (company_id = $1 OR company_id IS NULL) AND status = 'active'
-      ORDER BY name
-    `, [cid]);
-
+      SELECT w.id, w.name, ${DAILY_CAPACITY} AS daily_capacity
+        FROM work_centres w
+       WHERE (w.company_id = $1 OR w.company_id IS NULL) AND w.status = 'active'
+       ORDER BY w.name`, [cid]);
     if (!wcs.length) return res.json([]);
 
-    // Sum routing-step hours per work centre per order, within the date range
     const { rows: ops } = await pool.query(`
-      SELECT op.work_centre_id,
-             SUM(op.std_time_hrs) AS op_hrs,
-             prod.planned_start_date::date AS start_date,
-             prod.planned_end_date::date   AS end_date
-      FROM production_operations op
-      JOIN production_orders prod ON prod.id = op.production_order_id
-      WHERE prod.company_id = $1
-        AND prod.status IN ('planned','released','in_progress')
-        AND op.work_centre_id IS NOT NULL
-        AND prod.planned_start_date IS NOT NULL
-        AND prod.planned_start_date::date <= $3::date
-        AND (prod.planned_end_date IS NULL OR prod.planned_end_date::date >= $2::date)
-      GROUP BY op.work_centre_id, prod.id, prod.planned_start_date, prod.planned_end_date
-    `, [cid, startDate, endDate]);
+      SELECT o.work_centre_id,
+             SUM(${REMAINING_OP_HOURS}) AS op_hrs,
+             p.planned_start_date::text AS start_date,
+             COALESCE(p.planned_end_date, p.planned_start_date)::text AS end_date
+        FROM production_operations o
+        JOIN production_orders p ON p.id = o.production_order_id
+        LEFT JOIN routing_steps rs ON rs.id = o.routing_step_id
+       WHERE p.company_id = $1
+         AND ${OPEN_OP_ON_OPEN_ORDER}
+         AND o.work_centre_id IS NOT NULL
+         AND p.planned_start_date IS NOT NULL
+         AND p.planned_start_date::date <= $3::date
+         AND COALESCE(p.planned_end_date, p.planned_start_date)::date >= $2::date
+       GROUP BY o.work_centre_id, p.id, p.planned_start_date, p.planned_end_date`,
+      [cid, startDate, endDate]);
 
+    // Working days Mon–Fri, computed on calendar dates (no time zone involved).
     function bizDays(start, end) {
       const days = [];
-      const d = new Date(start), e = new Date(end);
+      const d = new Date(`${start.slice(0, 10)}T00:00:00Z`), e = new Date(`${end.slice(0, 10)}T00:00:00Z`);
       while (d <= e) {
-        const dow = d.getDay();
-        if (dow !== 0 && dow !== 6) days.push(d.toISOString().split('T')[0]);
-        d.setDate(d.getDate() + 1);
+        const dow = d.getUTCDay();
+        if (dow !== 0 && dow !== 6) days.push(iso(d));
+        d.setUTCDate(d.getUTCDate() + 1);
       }
       return days;
     }
 
-    // Distribute op hours across business days that fall in the window
     const dayLoad = {};
     for (const op of ops) {
-      const windowStart = op.start_date < startDate ? startDate : op.start_date;
-      const windowEnd   = op.end_date && op.end_date < endDate ? op.end_date : endDate;
-      const days = bizDays(windowStart, windowEnd);
-      if (!days.length) continue;
-      const hrsPerDay = parseFloat(op.op_hrs || 0) / days.length;
-      for (const day of days) {
+      const span = bizDays(op.start_date, op.end_date < op.start_date ? op.start_date : op.end_date);
+      if (!span.length) continue;
+      const hrsPerDay = parseFloat(op.op_hrs || 0) / span.length;
+      for (const day of span) {
+        if (day < startDate || day > endDate) continue;
         const key = `${day}:${op.work_centre_id}`;
         dayLoad[key] = (dayLoad[key] || 0) + hrsPerDay;
       }
     }
 
-    const allDays = bizDays(startDate, endDate);
     const result = [];
-    for (const date of allDays) {
+    for (const date of bizDays(startDate, endDate)) {
       for (const wc of wcs) {
         const planned  = dayLoad[`${date}:${wc.id}`] || 0;
-        const capacity = parseFloat(wc.capacity_hours_per_day);
+        const capacity = Math.round(parseFloat(wc.daily_capacity) * 100) / 100;
         result.push({
           date,
           work_centre_id:   wc.id,
           work_centre_name: wc.name,
-          planned_hours:    parseFloat(planned.toFixed(2)),
+          planned_hours:    Math.round(planned * 100) / 100,
           capacity_hours:   capacity,
           utilization_pct:  capacity > 0 ? Math.round((planned / capacity) * 100) : 0,
         });
@@ -2276,113 +2480,17 @@ router.get('/work-centres/schedule', requirePermission('production', 'view'), as
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-/* ── GET /mrp/requirements ── */
-router.get('/mrp/requirements', requirePermission('production', 'view'), async (req, res) => {
-  try {
-    if (req.scope === null) return res.status(403).json({ error: 'Company scope required' });
-    const cid = req.scope?.company_id;
-    const { from_date, to_date } = req.query;
-
-    let whereClause = `WHERE po.company_id=$1 AND po.status IN ('planned','released','in_progress') AND po.bom_id IS NOT NULL`;
-    const params = [cid];
-    if (from_date) { params.push(from_date); whereClause += ` AND po.planned_start_date::date >= $${params.length}::date`; }
-    if (to_date)   { params.push(to_date);   whereClause += ` AND (po.planned_start_date IS NULL OR po.planned_start_date::date <= $${params.length}::date)`; }
-
-    const { rows: orders } = await pool.query(`SELECT * FROM production_orders po ${whereClause}`, params);
-    if (!orders.length) {
-      return res.json({ orders_count: 0, requirements: [], summary: { total_items: 0, shortage_items: 0, total_cost: 0 } });
-    }
-
-    // Aggregate BOM lines across all orders
-    const agg = {};
-    for (const order of orders) {
-      const { rows: lines } = await pool.query(
-        `SELECT component_name, qty, unit, COALESCE(unit_cost, 0) AS unit_cost FROM bom_lines WHERE bom_id=$1`,
-        [order.bom_id]
-      );
-      for (const line of lines) {
-        const required = parseFloat(line.qty) * parseFloat(order.quantity_planned);
-        if (agg[line.component_name]) {
-          agg[line.component_name].required_qty += required;
-        } else {
-          agg[line.component_name] = { item_name: line.component_name, unit: line.unit, unit_cost: parseFloat(line.unit_cost), required_qty: required };
-        }
-      }
-    }
-
-    // Compare with inventory stock
-    const requirements = [];
-    for (const item of Object.values(agg)) {
-      let available = 0;
-      try {
-        const { rows: stock } = await pool.query(
-          `SELECT COALESCE(SUM(current_stock), 0) AS qty FROM inventory_items WHERE item_name ILIKE $1 AND (company_id=$2 OR company_id IS NULL)`,
-          [`%${item.item_name}%`, cid]
-        );
-        available = parseFloat(stock[0]?.qty || 0);
-      } catch { available = 0; }
-      const shortage = Math.max(0, item.required_qty - available);
-      requirements.push({
-        item_name:        item.item_name,
-        unit:             item.unit,
-        unit_cost:        item.unit_cost,
-        required_qty:     parseFloat(item.required_qty.toFixed(2)),
-        available_qty:    available,
-        shortage_qty:     parseFloat(shortage.toFixed(2)),
-        suggested_po_qty: shortage > 0 ? Math.ceil(shortage * 1.1) : 0,
-      });
-    }
-    requirements.sort((a, b) => b.shortage_qty - a.shortage_qty);
-
-    res.json({
-      orders_count: orders.length,
-      requirements,
-      summary: {
-        total_items:    requirements.length,
-        shortage_items: requirements.filter(r => r.shortage_qty > 0).length,
-        total_cost:     parseFloat(requirements.reduce((s, r) => s + r.required_qty * r.unit_cost, 0).toFixed(2)),
-      },
-    });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+/* ── /mrp/requirements — RETIRED 12 Dec 26 ──
+ * A third MRP (order-window explosion + its own PR raiser) behind BOM Builder's
+ * "MRP Requirements" tab. It duplicated Production → Planning → MRP — the
+ * time-phased, lot-sized, pegged engine at /api/mrp — and disagreed with it.
+ * The tab is gone; these answer 410 so a stale client is told where to go. */
+const mrpRetired = (req, res) => res.status(410).json({
+  error: 'This MRP view was retired. Use Production → Planning → MRP Workbench.',
+  code: 'USE_MRP_WORKBENCH',
 });
-
-/* ── POST /mrp/requirements/generate-prs ── */
-router.post('/mrp/requirements/generate-prs', requirePermission('production', 'add'), async (req, res) => {
-  try {
-    if (req.scope === null) return res.status(403).json({ error: 'Company scope required' });
-    const cid = req.scope?.company_id;
-    const { requirements = [], from_date, to_date } = req.body;
-    const a = actor(req);
-    const shortages = requirements.filter(r => r.shortage_qty > 0);
-    if (!shortages.length) return res.json({ created: 0, prs: [] });
-
-    const prs = [];
-    // Resolved once outside the loop — one DB round trip, not one per shortage.
-    const requesterEmpId = await employeeOf(req, pool);
-    for (const item of shortages) {
-      try {
-        // `a.id` is a users.id and requested_by_employee_id FKs employees(id):
-        // this INSERT raised a foreign key violation for every account whose
-        // users.id was not coincidentally a valid employees.id — 55 of the 62 in
-        // this database — and the bare catch below swallowed it, so the action
-        // reported success and raised nothing. employeeOf() returns the caller's
-        // real employees.id, or NULL when they have no employee record.
-        // It also minted no request_number, leaving the row blank in the register.
-        const pr = await prRepo.createSystemRequest(pool, {
-          company_id: cid,
-          item_name: item.item_name,
-          quantity: item.suggested_po_qty,
-          unit: item.unit,
-          estimated_cost: item.suggested_po_qty * item.unit_cost,
-          requested_by_employee_id: requesterEmpId,
-          notes: `MRP requirement: ${item.required_qty} ${item.unit} needed${from_date ? ` from ${from_date}` : ''}${to_date ? ` to ${to_date}` : ''}`,
-        });
-        prs.push({ pr_id: pr.id, item: item.item_name, qty: item.suggested_po_qty });
-      } catch { /* non-fatal: skip item */ }
-    }
-    res.json({ created: prs.length, prs });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
+router.get('/mrp/requirements', requirePermission('production', 'view'), mrpRetired);
+router.post('/mrp/requirements/generate-prs', requirePermission('production', 'add'), mrpRetired);
 
 /* ── FREEZE THE BOM THIS ORDER IS BUILT AGAINST ─────────────────────────────
  *
@@ -2592,7 +2700,7 @@ router.post('/orders/:id/rework', requirePermission('production', 'edit'), async
                 quantity_consumed  = GREATEST(COALESCE(quantity_consumed,0) - $2, 0),
                 updated_at = NOW()
           WHERE id = $1`, [orig.batch_id, Number(orig.qty_issued) || 0]);
-      await postStock(client, {
+      await postStock(client, { department: 'production',
         itemId: orig.item_id, inQty: Number(orig.qty_issued) || 0,
         txnType: 'rework_return', refType: 'production_order', refId: req.params.id,
         rate: Number(orig.unit_cost) || 0, remarks: `Rework removal — ${reason}`,
@@ -2670,7 +2778,7 @@ router.post('/orders/:id/rework', requirePermission('production', 'edit'), async
          `REWORK replacement for issue #${orig.id} — ${reason}`, serialId, replacementSerialId]);
       replacementLogId = newLog.id;
 
-      await postStock(client, {
+      await postStock(client, { department: 'production',
         itemId: orig.item_id, outQty: qty, txnType: 'rework_issue',
         refType: 'production_order', refId: req.params.id,
         rate: Number(orig.unit_cost) || 0, remarks: `Rework replacement — ${reason}`,

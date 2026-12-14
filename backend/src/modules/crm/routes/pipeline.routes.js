@@ -4,6 +4,8 @@ import { requirePermission } from '../../../middlewares/auth.middleware.js';
 import { companyOf } from '../../../shared/scope.js';
 import { logAudit } from '../../../services/AuditService.js';
 import { captureBefore } from '../../../middlewares/captureBefore.js';
+import { softFail } from '../../../shared/softFail.js';
+import { rescoreAll } from '../services/leadScoring.service.js';
 
 /**
  * Every mutation in this file changes CRM *configuration*, not a record — the
@@ -179,6 +181,18 @@ router.post('/lead-scoring-rules', requirePermission('crm', 'add'), async (req, 
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+});
+
+// POST /lead-scoring-rules/rescore — apply today's rules to every open
+// enquiry (8 Dec 26: rules used to touch only enquiries created after them).
+router.post('/lead-scoring-rules/rescore', requirePermission('crm', 'edit'), async (req, res) => {
+  try {
+    const companyId = companyOf(req);
+    if (companyId == null) return res.status(400).json({ error: 'Choose a company first' });
+    const r = await rescoreAll(companyId);
+    audit(req, 'crm_lead_scoring_rule', 'rescore', null, null, r);
+    res.json({ data: r, message: `${r.changed} of ${r.checked} open enquiries re-scored` });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 router.put('/lead-scoring-rules/:id', requirePermission('crm', 'edit'), captureBefore('crm_lead_scoring_rules'), async (req, res) => {
@@ -416,7 +430,7 @@ router.get('/win-loss-analysis', requirePermission('crm', 'view'), async (req, r
         ) h ON true
        WHERE o.deleted_at IS NULL AND LOWER(o.stage) = 'lost' ${cw ? 'AND o.company_id = $1' : ''}
        GROUP BY 1 ORDER BY count DESC LIMIT 20
-    `, params).catch(() => ({ rows: [] }));
+    `, params).catch(softFail('crm.pipeline'));
     const totalLost = parseInt(s.lost) || 1;
     const loss_reasons = lossResult.rows.map(r => ({
       reason: r.reason,
@@ -437,7 +451,7 @@ router.get('/win-loss-analysis', requirePermission('crm', 'view'), async (req, r
         ${cw}
       GROUP BY DATE_TRUNC('month', COALESCE(closed_date, updated_at))
       ORDER BY month_start ASC
-    `, params).catch(() => ({ rows: [] }));
+    `, params).catch(softFail('crm.pipeline'));
     const monthly = monthlyResult.rows.map(r => {
       const won = parseInt(r.won) || 0;
       const lost = parseInt(r.lost) || 0;
@@ -460,7 +474,7 @@ router.get('/win-loss-analysis', requirePermission('crm', 'view'), async (req, r
         FROM crm_pipeline_stages
        WHERE is_active = true ${companyId != null ? 'AND company_id = $1' : ''}
        ORDER BY sort_order ASC
-    `, params).catch(() => ({ rows: [] }));
+    `, params).catch(softFail('crm.pipeline'));
 
     const ordered = stageOrderRes.rows.length
       ? stageOrderRes.rows.map(r => ({ label: r.name, key: (r.stage_key || r.name).toLowerCase() }))
@@ -473,7 +487,7 @@ router.get('/win-loss-analysis', requirePermission('crm', 'view'), async (req, r
         FROM opportunity_stage_history h
        WHERE 1=1 ${companyId != null ? 'AND h.company_id = $1' : ''}
        GROUP BY LOWER(to_stage)
-    `, params).catch(() => ({ rows: [] }));
+    `, params).catch(softFail('crm.pipeline'));
     const reached = {};
     reachedRes.rows.forEach(r => { reached[r.stage] = r.n; });
 

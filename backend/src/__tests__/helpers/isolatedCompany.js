@@ -74,6 +74,7 @@ export async function dropIsolatedCompany(pool, companyId) {
   await soft(`DELETE FROM access_denials WHERE user_id IN ${users}`);
   await pool.query(`DELETE FROM user_roles WHERE user_id IN ${users}`, [companyId]);
   await soft(`DELETE FROM user_scope WHERE user_id IN ${users}`);
+  await pool.query(`DELETE FROM permissions WHERE user_id IN (SELECT id FROM users WHERE company_id = $1)`, [companyId]).catch(() => {});
   await pool.query(`DELETE FROM users WHERE company_id = $1`, [companyId]);
   // talent.routes.js seeds interview_questions into every company when it is
   // imported in the same worker; without this the company cannot be deleted.
@@ -96,4 +97,18 @@ export async function leftoverCompanies(pool, prefix) {
 export async function paymentApprovalOff(pool, companyId) {
   await pool.query(`DELETE FROM company_settings WHERE company_id = $1 AND module = 'daily_payment_approval'`, [companyId]);
   await pool.query(`INSERT INTO company_settings (company_id, module, settings, updated_at) VALUES ($1, 'daily_payment_approval', '{"required": false}'::jsonb, NOW())`, [companyId]);
+}
+
+/**
+ * Let a test user change Finance settings (2 Dec 26). Since the Finance review
+ * that is its own permission (finance_settings) — super admin by default, granted
+ * per role or per user — so a suite whose finance manager sets an account mapping
+ * grants it explicitly, the way the super admin would. User-level row: it never
+ * widens the role for other suites running in parallel.
+ */
+export async function grantFinanceSettings(pool, user) {
+  await pool.query(
+    `INSERT INTO permissions (user_id, module, can_view, can_add, can_edit, can_delete, can_approve, can_export)
+     VALUES ($1, 'finance_settings', true, false, true, false, false, false)
+     ON CONFLICT (user_id, module) DO UPDATE SET can_view = true, can_edit = true`, [user.userId]);
 }

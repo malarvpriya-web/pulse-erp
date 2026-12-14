@@ -3,8 +3,10 @@ import {
   RefreshCw, ChevronDown, ChevronRight, Search, Download,
   ArrowUp, ArrowDown, Trophy, X, Filter,
 } from 'lucide-react';
+import { useSearchParams } from 'react-router-dom';
 import { fmtDate } from '@/utils/dateFormatter';
 import { fmtL } from '@/utils/format';
+import '@/features/marketing/marketing.css';
 import { getWonLostLeads, getWonLostLeadsFilters, exportWonLostLeads } from '../services/crmService';
 import { PageHero, PageShell } from '@/components/pulse-ui';
 
@@ -61,33 +63,40 @@ function Select({ value, onChange, children, width }) {
 }
 
 const COLUMNS = [
-  { key: 'iem_no',     label: 'IEM No',     sortType: 'string', align: 'left' },
-  { key: 'customer',   label: 'Customer',   sortType: 'string', align: 'left' },
-  { key: 'created_at', label: 'Created On', sortType: 'date',   align: 'left' },
+  { key: 'iem_no',     label: 'IEM / Deal', sortType: 'string', align: 'left' },
+  { key: 'customer',   label: 'Deal / customer', sortType: 'string', align: 'left' },
+  { key: 'closed_date', label: 'Closed On', sortType: 'date',   align: 'left' },
   { key: 'status',     label: 'Status',     sortType: 'string', align: 'left' },
   { key: 'value',      label: 'Value',      sortType: 'number', align: 'right' },
   { key: 'contact',    label: 'Contact',    sortType: 'string', align: 'left' },
   { key: 'phone',      label: 'Phone',      sortType: 'string', align: 'left' },
   { key: 'email',      label: 'Email',      sortType: 'string', align: 'left' },
   { key: 'channel',    label: 'Channel',    sortType: 'string', align: 'left' },
+  { key: 'close_reason', label: 'Reason',     sortType: 'string', align: 'left' },
+  { key: 'competitor', label: 'Competitor', sortType: 'string', align: 'left' },
 ];
 
-export default function WonLostLeads() {
+export default function WonLostLeads({ setPage: goTo } = {}) {
+  // Row → the deal itself, in Opportunities → Table (8 Dec 26: rows only expanded).
+  const openDeal = (r) => goTo && goTo('Opportunities', { tab: 'table', open: r.id });
   // Draft filter state (applied on Load)
   const [dUser,   setDUser]   = useState('');
   const [dStatus, setDStatus] = useState('');
   const [dRange,  setDRange]  = useState('');
   const [dFy,     setDFy]     = useState('');
+  // ?campaign=<id> — Marketing → Analytics → Won / Lost opens this report on one campaign.
+  const [sp] = useSearchParams();
+  const [dCampaign, setDCampaign] = useState(sp.get('campaign') || '');
 
   const [rows,    setRows]    = useState([]);
   const [totals,  setTotals]  = useState({ total_value: 0, won_count: 0, lost_count: 0, count: 0 });
-  const [opts,    setOpts]    = useState({ users: [], fiscal_years: [] });
+  const [opts,    setOpts]    = useState({ users: [], campaigns: [], fiscal_years: [] });
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
 
   // Grid state (client-side)
   const [search,   setSearch]   = useState('');
-  const [sort,     setSort]     = useState({ key: 'created_at', dir: 'desc' });
+  const [sort,     setSort]     = useState({ key: 'closed_date', dir: 'desc' });
   const [page,     setPage]     = useState(1);
   const [pageSize, setPageSize] = useState(25);
   const [expanded, setExpanded] = useState(new Set());
@@ -104,8 +113,9 @@ export default function WonLostLeads() {
     ...(dUser   ? { user: dUser }     : {}),
     ...(dStatus ? { status: dStatus } : {}),
     ...(dFy     ? { fy: dFy }         : {}),
+    ...(dCampaign ? { campaign_id: dCampaign } : {}),
     ...rangeParams(dRange),
-  }), [dUser, dStatus, dFy, dRange]);
+  }), [dUser, dStatus, dFy, dRange, dCampaign]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -194,8 +204,8 @@ export default function WonLostLeads() {
       <PageHero
         icon={Filter}
         eyebrow="CRM"
-        title="IEM Won / Lost Leads"
-        subtitle="Closed enquiries — won and lost — with value, contact and channel."
+        title="Won / Lost Deals"
+        subtitle="Every opportunity closed won or lost — value, reason, competitor and the enquiry it came from."
       />
     }>
       <style>{`@keyframes wl-pulse { 0%,100%{opacity:1} 50%{opacity:.4} } @keyframes wl-spin { to { transform: rotate(360deg) } } .wl-spin { animation: wl-spin 0.8s linear infinite; }`}</style>
@@ -212,6 +222,12 @@ export default function WonLostLeads() {
           <Select value={dUser} onChange={e => setDUser(e.target.value)} width={160}>
             <option value="">All Users</option>
             {opts.users.map(u => <option key={u.id} value={u.id}>{u.name}</option>)}
+          </Select>
+        </FilterField>
+        <FilterField label="Campaign">
+          <Select value={dCampaign} onChange={e => setDCampaign(e.target.value)} width={160}>
+            <option value="">All Campaigns</option>
+            {(opts.campaigns || []).map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
           </Select>
         </FilterField>
         <FilterField label="Status">
@@ -333,8 +349,11 @@ export default function WonLostLeads() {
                             {r.iem_no}
                           </button>
                         </td>
-                        <td style={{ padding: '10px 14px', color: 'var(--color-text-primary)', fontWeight: 500 }}>{r.customer || '—'}</td>
-                        <td style={{ padding: '10px 14px', color: 'var(--color-text-secondary)', whiteSpace: 'nowrap' }}>{fmtDate(r.created_at)}</td>
+                        <td style={{ padding: '10px 14px', color: 'var(--color-text-primary)', fontWeight: 500 }}>
+                          {goTo ? <button type="button" className="mk-link" title="Open this deal" onClick={() => openDeal(r)}>{r.opportunity_name || r.customer || '—'}</button> : (r.customer || '—')}
+                          {goTo && r.opportunity_name && <div style={{ fontSize: 11, color: 'var(--color-text-secondary)', fontWeight: 400 }}>{r.customer}</div>}
+                        </td>
+                        <td style={{ padding: '10px 14px', color: 'var(--color-text-secondary)', whiteSpace: 'nowrap' }}>{fmtDate(r.closed_date)}</td>
                         <td style={{ padding: '10px 14px' }}>
                           <span style={{ padding: '2px 10px', borderRadius: 10, fontSize: 11, fontWeight: 700, background: sc.bg, color: sc.color }}>{r.status}</span>
                         </td>
@@ -345,6 +364,8 @@ export default function WonLostLeads() {
                         <td style={{ padding: '10px 14px' }}>
                           <span style={{ padding: '2px 8px', borderRadius: 10, fontSize: 11, fontWeight: 600, background: 'var(--color-background-secondary)', color: 'var(--color-text-secondary)', border: '0.5px solid var(--color-border-tertiary)' }}>{r.channel || '—'}</span>
                         </td>
+                        <td style={{ padding: '10px 14px', color: 'var(--color-text-secondary)' }}>{r.close_reason || r.lost_reason || '—'}</td>
+                        <td style={{ padding: '10px 14px', color: 'var(--color-text-secondary)' }}>{r.competitor || '—'}</td>
                       </tr>
                       {isOpen && (
                         <tr style={{ borderBottom: '0.5px solid var(--color-border-tertiary)', background: 'var(--color-background-secondary)' }}>
@@ -356,7 +377,9 @@ export default function WonLostLeads() {
                               <Detail label="Zone"        value={r.zone} />
                               <Detail label="Lead Score"  value={r.lead_score != null ? String(r.lead_score) : null} />
                               <Detail label="Owner"       value={r.assigned_to_name} />
-                              <Detail label="Closed On"   value={r.closed_date ? fmtDate(r.closed_date) : null} />
+                              <Detail label="Opportunity" value={[r.opportunity_number, r.opportunity_name].filter(Boolean).join(' · ') || null} />
+                              <Detail label="Campaign"    value={r.campaign_name} />
+                              <Detail label="Created On"  value={r.created_at ? fmtDate(r.created_at) : null} />
                               <Detail label="Notes"       value={r.notes} wide />
                             </div>
                           </td>
@@ -371,7 +394,7 @@ export default function WonLostLeads() {
               <tfoot>
                 <tr style={{ background: 'var(--color-background-secondary)', borderTop: '1.5px solid var(--color-border-tertiary)' }}>
                   <td colSpan={5} style={{ padding: '12px 14px', fontWeight: 700, color: 'var(--color-text-primary)', textAlign: 'right' }}>
-                    Total ({filtered.length} lead{filtered.length !== 1 ? 's' : ''})
+                    Total ({filtered.length} deal{filtered.length !== 1 ? 's' : ''})
                   </td>
                   <td style={{ padding: '12px 14px', textAlign: 'right', fontWeight: 800, color: 'var(--color-primary)', whiteSpace: 'nowrap' }}>{fmtINR(footerTotal)}</td>
                   <td colSpan={3} />

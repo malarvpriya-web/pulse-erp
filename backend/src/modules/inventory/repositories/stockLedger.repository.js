@@ -122,6 +122,12 @@ class StockLedgerRepository {
       query += ` AND w.id = $${params.length}`;
     }
 
+    // The stores this user may work (storeAccess.storeFilter); null = all.
+    if (Array.isArray(filters.warehouse_ids)) {
+      params.push(filters.warehouse_ids);
+      query += ` AND w.id = ANY($${params.length}::int[])`;
+    }
+
     if (filters.item_type) {
       params.push(filters.item_type);
       query += ` AND ii.item_type = $${params.length}`;
@@ -167,15 +173,16 @@ class StockLedgerRepository {
     return result.rows;
   }
 
-  async getStockMovement(itemId, warehouseId, startDate, endDate) {
+  async getStockMovement(itemId, warehouseId, startDate, endDate, companyId = null) {
     const result = await pool.query(
       `SELECT sl.*, ii.item_code, ii.item_name
        FROM stock_ledger sl
        JOIN inventory_items ii ON sl.item_id = ii.id
        WHERE sl.item_id = $1 AND sl.warehouse_id = $2
        AND sl.transaction_date BETWEEN $3 AND $4
+       AND ($5::int IS NULL OR ii.company_id = $5)
        ORDER BY sl.transaction_date DESC, sl.created_at DESC`,
-      [itemId, warehouseId, startDate, endDate]
+      [itemId, warehouseId, startDate, endDate, companyId]
     );
     return result.rows;
   }
@@ -183,7 +190,7 @@ class StockLedgerRepository {
   // Flexible movement query used by dashboard and stock movements list.
   // All params optional; returns fields aliased to what both pages expect.
   async getRecentMovements(filters = {}) {
-    const { item_id, warehouse_id, start_date, end_date, search, limit = 50 } = filters;
+    const { item_id, warehouse_id, warehouse_ids, company_id, movement_type, start_date, end_date, search, limit = 50 } = filters;
     const params = [];
     let query = `
       SELECT
@@ -201,11 +208,21 @@ class StockLedgerRepository {
         sl.created_by,
         ii.item_code,
         ii.item_name,
-        ii.unit_of_measure                                             AS unit
+        ii.unit_of_measure                                             AS unit,
+        sl.warehouse_id,
+        COALESCE(w.warehouse_name, w.name)                             AS warehouse_name
       FROM stock_ledger sl
       JOIN inventory_items ii ON sl.item_id = ii.id
+      LEFT JOIN warehouses w  ON w.id = sl.warehouse_id
       WHERE 1=1
     `;
+
+    // Company: this list had no tenant filter at all — every company's
+    // movements were returned to every caller.
+    if (company_id != null) { params.push(company_id); query += ` AND ii.company_id = $${params.length}`; }
+    if (Array.isArray(warehouse_ids)) { params.push(warehouse_ids); query += ` AND sl.warehouse_id = ANY($${params.length}::int[])`; }
+    if (movement_type === 'IN')  query += ' AND sl.quantity_in > 0';
+    if (movement_type === 'OUT') query += ' AND sl.quantity_out > 0';
 
     if (item_id)    { params.push(item_id);     query += ` AND sl.item_id      = $${params.length}`; }
     if (warehouse_id) { params.push(warehouse_id); query += ` AND sl.warehouse_id = $${params.length}`; }

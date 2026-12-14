@@ -109,7 +109,7 @@ export default function GrowthPanel({ fy }) {
   const oc = d.operating_cost;
 
   return (
-    <div style={{ display: 'grid', gap: 16 }}>
+    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 16 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
         <div>
           <h3 style={{ ...h3, fontSize: 17 }}>Growth &amp; performance — FY {d.financial_year}</h3>
@@ -139,7 +139,7 @@ export default function GrowthPanel({ fy }) {
       </div>
 
       {/* 2. Expected vs achieved, and the growth rate */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 12 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(300px, 100%), 1fr))', gap: 12 }}>
         <div style={card}>
           <h3 style={h3}>Expected vs achieved</h3>
           {!x ? (
@@ -193,7 +193,7 @@ export default function GrowthPanel({ fy }) {
       </div>
 
       {/* 4. Operating cost */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 12 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(320px, 100%), 1fr))', gap: 12 }}>
         <div style={card}>
           <h3 style={h3}>Is operating cost rising faster than revenue?</h3>
           <p style={sub}>
@@ -230,6 +230,7 @@ export default function GrowthPanel({ fy }) {
                   <Bar dataKey="amount" name="This year" fill={THIS_YEAR} radius={[0, 4, 4, 0]} />
                 </BarChart>
               </ResponsiveContainer>
+              <div style={{ overflowX: 'auto' }}>
               <table style={{ width: '100%', borderCollapse: 'collapse', marginTop: 8 }}>
                 <thead><tr><th style={th}>Department</th><th style={{ ...th, textAlign: 'right' }}>This year</th><th style={{ ...th, textAlign: 'right' }}>Same months last year</th><th style={{ ...th, textAlign: 'right' }}>Change</th></tr></thead>
                 <tbody>{oc.departments.map(r => (
@@ -237,6 +238,7 @@ export default function GrowthPanel({ fy }) {
                     <td style={{ ...tdR, color: tone(r.growth_pct, false) }}>{pctTxt(r.growth_pct)}</td></tr>
                 ))}</tbody>
               </table>
+              </div>
             </>
           )}
         </div>

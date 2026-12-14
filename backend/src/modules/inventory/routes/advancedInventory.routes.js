@@ -50,7 +50,8 @@ import { companyOf, employeeOf } from '../../../shared/scope.js';
 // The one helper that writes a stock_ledger row, updates current_stock and runs
 // reorder-breach detection. A batch created without it is stock the ledger has
 // no record of.
-import { postStock } from '../../production/subcontracting.routes.js';
+import { postStock, resolveDefaultWarehouseId } from '../../production/subcontracting.routes.js';
+import { assertStoreAccess, storeFilter } from '../services/storeAccess.service.js';
 
 const router = express.Router();
 
@@ -116,6 +117,7 @@ router.post('/batches', requirePermission('inventory', 'add'), async (req, res) 
         WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2)`,
       [warehouseId, companyId]);
     if (!wh) return res.status(404).json({ error: 'Warehouse not found.' });
+    await assertStoreAccess(req, warehouseId, client);
 
     const receivedDate = b.received_date || new Date().toISOString().slice(0, 10);
     // stock_ledger.created_by FKs employees(id), not users(id).
@@ -166,7 +168,8 @@ router.post('/batches', requirePermission('inventory', 'add'), async (req, res) 
 router.get('/batches', requirePermission('inventory', 'view'), async (req, res) => {
   try {
     const batches = await repo.getBatches({ ...req.query, company_id: companyOf(req) });
-    res.json(batches);
+    const stores = await storeFilter(req);
+    res.json(stores ? batches.filter(b => stores.includes(Number(b.warehouse_id))) : batches);
   } catch (error) {
     res.status(error.status || 500).json({ error: error.message });
   }
@@ -175,6 +178,8 @@ router.get('/batches', requirePermission('inventory', 'view'), async (req, res) 
 router.put('/batches/:id/consume', requirePermission('inventory', 'edit'), async (req, res) => {
   try {
     const { quantity } = req.body;
+    const { rows: [lot] } = await pool.query('SELECT warehouse_id FROM inventory_batches WHERE id = $1', [req.params.id]);
+    if (lot) await assertStoreAccess(req, lot.warehouse_id);
     const batch = await repo.updateBatchQuantity(req.params.id, quantity, 'consume', companyOf(req));
     res.json(batch);
   } catch (error) {
@@ -185,8 +190,59 @@ router.put('/batches/:id/consume', requirePermission('inventory', 'edit'), async
 // =====================================================
 // RESERVATIONS
 // =====================================================
+async function assertReservationStore(req, id) {
+  const { rows: [r] } = await pool.query('SELECT warehouse_id FROM inventory_reservations WHERE id = $1', [id]);
+  if (r) await assertStoreAccess(req, r.warehouse_id);
+}
+
+// Production reservations shaped like store reservations for the one list.
+const PROD_STATUS = { reserved: 'active', partially_issued: 'partially_consumed', fully_issued: 'fully_consumed', cancelled: 'cancelled' };
+async function productionReservations(req) {
+  const cid = companyOf(req);
+  const { status } = req.query;
+  const { rows } = await pool.query(
+    `SELECT m.id, m.item_id, ii.item_code, COALESCE(ii.item_name, m.item_name) AS item_name,
+            m.qty_reserved AS quantity_reserved, COALESCE(m.qty_issued, 0) AS quantity_consumed,
+            GREATEST(COALESCE(m.qty_reserved,0) - COALESCE(m.qty_issued,0), 0) AS quantity_remaining,
+            LOWER(COALESCE(m.status, '')) AS raw_status, m.created_at AS reserved_date,
+            po.production_order_no AS reference_number, m.company_id
+       FROM material_reservations m
+       LEFT JOIN inventory_items ii ON ii.id = m.item_id
+       LEFT JOIN production_orders po ON po.id = m.production_order_id
+      WHERE ($1::int IS NULL OR m.company_id = $1)
+        AND ($2::int IS NULL OR m.item_id = $2)
+      ORDER BY m.created_at DESC
+      LIMIT 500`,
+    [cid, req.query.item_id ? parseInt(req.query.item_id, 10) : null]);
+  const storeCache = new Map();
+  const out = [];
+  for (const r of rows) {
+    const st = PROD_STATUS[r.raw_status] || r.raw_status;
+    if (status && st !== status) continue;
+    if (!storeCache.has(r.company_id)) {
+      const id = await resolveDefaultWarehouseId(r.company_id, 'production');
+      const { rows: [w] } = id
+        ? await pool.query('SELECT COALESCE(warehouse_name, name) AS name FROM warehouses WHERE id = $1', [id])
+        : { rows: [] };
+      storeCache.set(r.company_id, { id, name: w?.name || null });
+    }
+    const store = storeCache.get(r.company_id);
+    if (req.query.warehouse_id && Number(req.query.warehouse_id) !== Number(store.id)) continue;
+    out.push({
+      id: `P${r.id}`, production_reservation_id: r.id, source: 'production', read_only: true,
+      item_id: r.item_id, item_code: r.item_code, item_name: r.item_name,
+      warehouse_id: store.id, warehouse_name: store.name,
+      reservation_type: 'production_order', reference_number: r.reference_number,
+      quantity_reserved: r.quantity_reserved, quantity_consumed: r.quantity_consumed,
+      quantity_remaining: r.quantity_remaining, reserved_date: r.reserved_date, status: st,
+    });
+  }
+  return out;
+}
 router.post('/reservations', requirePermission('inventory', 'add'), async (req, res) => {
   try {
+    if (!req.body?.warehouse_id) return res.status(422).json({ error: 'Pick the store to reserve from' });
+    await assertStoreAccess(req, req.body.warehouse_id);
     const reservation = await repo.createReservation({
       ...req.body,
       reserved_by: req.user.userId ?? req.user.id,
@@ -200,8 +256,15 @@ router.post('/reservations', requirePermission('inventory', 'add'), async (req, 
 
 router.get('/reservations', requirePermission('inventory', 'view'), async (req, res) => {
   try {
-    const reservations = await repo.getReservations({ ...req.query, company_id: companyOf(req) });
-    res.json(reservations);
+    const reservations = (await repo.getReservations({ ...req.query, company_id: companyOf(req) }))
+      .map(r => ({ ...r, source: 'store' }));
+    // Production holds material for its orders in material_reservations. They are
+    // claims on the Production Store's stock just like these, so they are listed
+    // here as well (read-only — they are released from the production order).
+    const prod = req.query.source === 'store' ? [] : await productionReservations(req);
+    const stores = await storeFilter(req);
+    const all = [...reservations, ...prod];
+    res.json(stores ? all.filter(r => r.warehouse_id == null || stores.includes(Number(r.warehouse_id))) : all);
   } catch (error) {
     res.status(error.status || 500).json({ error: error.message });
   }
@@ -210,6 +273,7 @@ router.get('/reservations', requirePermission('inventory', 'view'), async (req, 
 router.post('/reservations/:id/consume', requirePermission('inventory', 'edit'), async (req, res) => {
   try {
     const { quantity_consumed } = req.body;
+    await assertReservationStore(req, req.params.id);
     const reservation = await repo.consumeReservation(req.params.id, quantity_consumed, companyOf(req));
     res.json(reservation);
   } catch (error) {
@@ -219,6 +283,7 @@ router.post('/reservations/:id/consume', requirePermission('inventory', 'edit'),
 
 router.post('/reservations/:id/cancel', requirePermission('inventory', 'edit'), async (req, res) => {
   try {
+    await assertReservationStore(req, req.params.id);
     const reservation = await repo.cancelReservation(req.params.id, companyOf(req));
     // Was returning `undefined` as a 200 with an empty body for a reservation that
     // does not exist — and now, for one belonging to another tenant. Both are 404.

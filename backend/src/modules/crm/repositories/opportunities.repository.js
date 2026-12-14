@@ -15,6 +15,9 @@ const OPP_COLUMNS = new Set([
   // the historical backlog was permanently untaggable and the Sales Command
   // Center's Top Competitors panel could only ever describe future closes.
   'competitor', 'lost_reason', 'close_reason', 'product_line',
+  // Customer and campaign can be corrected after creation (3 Dec 26). The route
+  // checks both belong to the caller's company before they reach here.
+  'account_id', 'campaign_id',
 ]);
 
 // Columns the Pursuits grid may sort on. Whitelisted so the client-supplied
@@ -59,9 +62,12 @@ const opportunitiesRepository = {
     const cid = filters.company_id != null ? filters.company_id : null;
     let query = `
       SELECT o.*,
-        l.company_name,
+        -- A deal raised without an enquiry still has a customer: its account.
+        COALESCE(l.company_name, acc.name, acc.account_name) AS company_name,
         l.contact_person,
         l.zone,
+        l.iem_no,
+        mc.name AS campaign_name,
         e.name  as assigned_to_name,
         h.name  as held_by_name,
         CASE WHEN o.expected_closing_date < CURRENT_DATE
@@ -69,6 +75,8 @@ const opportunitiesRepository = {
              THEN true ELSE false END AS is_overdue
       FROM opportunities o
       LEFT JOIN leads l ON o.lead_id = l.id
+      LEFT JOIN accounts acc ON acc.id = o.account_id
+      LEFT JOIN marketing_campaigns mc ON mc.id = o.campaign_id
       LEFT JOIN employees e ON e.id = o.assigned_to
         AND ${sqlEmployeeActive('e.status')}
       LEFT JOIN employees h ON h.id = o.held_by
@@ -156,7 +164,7 @@ const opportunitiesRepository = {
     // Numeric/date/FK columns reject '' — a blank from the form clears them.
     const NULLABLE = new Set([
       'estimate_value', 'held_by', 'follow_up_date', 'assigned_to',
-      'expected_value', 'expected_closing_date', 'lead_id',
+      'expected_value', 'expected_closing_date', 'lead_id', 'campaign_id',
       // Clearing a mis-typed competitor has to reach the column as NULL, not
       // as '' — an empty string is a tag, and would group as its own row.
       'competitor', 'lost_reason', 'close_reason', 'product_line',
@@ -255,14 +263,18 @@ const opportunitiesRepository = {
     }
     const result = await pool.query(`
       SELECT o.*,
-        l.company_name,
+        -- the customer is the account; the enquiry name is the fallback (8 Dec 26)
+        COALESCE(ac.name, l.company_name) AS company_name,
         l.contact_person,
+        mc.name AS campaign_name,
         e.name as assigned_to_name,
         CASE WHEN o.expected_closing_date < CURRENT_DATE
              AND LOWER(o.stage) NOT IN ('won','lost')
              THEN true ELSE false END AS is_overdue
       FROM opportunities o
       LEFT JOIN leads l ON o.lead_id = l.id
+      LEFT JOIN accounts ac ON ac.id = o.account_id AND ac.deleted_at IS NULL
+      LEFT JOIN marketing_campaigns mc ON mc.id = o.campaign_id
       LEFT JOIN employees e ON e.id = o.assigned_to
         AND ${sqlEmployeeActive('e.status')}
       WHERE o.deleted_at IS NULL${cidClause}

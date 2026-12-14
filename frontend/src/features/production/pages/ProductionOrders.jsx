@@ -8,6 +8,7 @@ import ReadOnlyBanner from '@/components/ReadOnlyBanner';
 import { fmtDate } from '@/utils/dateFormatter';
 import { Download, FileText, ListChecks, History, MessageSquare, ShoppingCart } from 'lucide-react';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import PickList, { useProductionLookups, itemLabel, itemSub } from '../components/PickList';
 
 const fmt = (n) => (parseFloat(n) || 0).toLocaleString('en-IN', { maximumFractionDigits: 3 });
 
@@ -35,8 +36,9 @@ const PRIORITIES = ['low', 'medium', 'high', 'critical'];
 const EDITABLE_STATUSES = ['planned', 'released', 'on_hold'];
 
 const emptyForm = {
-  product_name: '', quantity_planned: '', priority: 'medium',
+  product_id: '', product_name: '', quantity_planned: '', priority: 'medium',
   planned_start_date: '', planned_end_date: '', bom_id: '', batch_number: '', notes: '',
+  project_id: '', sales_order_id: '', customer_ref: '',
 };
 
 const todayISO = () => {
@@ -102,6 +104,10 @@ export default function ProductionOrders({ setPage, setSelectedProduction }) {
   const [loading, setLoading]   = useState(true);
   const [statusFilter, setFilter] = useState('');
   const [search,  setSearch]    = useState('');
+  const [priorityFilter, setPriorityFilter] = useState('');
+  const [delayedOnly, setDelayedOnly] = useState(false);
+  const [wcFilter, setWcFilter] = useState('');
+  const lookups = useProductionLookups();
   const [drawer,  setDrawer]    = useState(null);
   const [form,    setForm]      = useState(emptyForm);
   const [boms,    setBoms]      = useState([]);
@@ -140,7 +146,11 @@ export default function ProductionOrders({ setPage, setSelectedProduction }) {
   const sorted = useMemo(() => {
     const { key, dir } = sort;
     const col = COLUMNS.find(c => c.key === key);
-    return [...orders].sort((a, b) => {
+    const shown = orders.filter(o =>
+      (!priorityFilter || o.priority === priorityFilter) &&
+      (!wcFilter || (o.work_centre_name || '') === wcFilter) &&
+      (!delayedOnly || isDelayed(o)));
+    return shown.sort((a, b) => {
       const va = sortValue(a, key, col);
       const vb = sortValue(b, key, col);
       const ea = va === '' || va == null;
@@ -151,7 +161,8 @@ export default function ProductionOrders({ setPage, setSelectedProduction }) {
       const c = col?.num ? va - vb : String(va).localeCompare(String(vb));
       return dir === 'asc' ? c : -c;
     });
-  }, [orders, sort]);
+  }, [orders, sort, priorityFilter, wcFilter, delayedOnly]);
+  const workCentres = useMemo(() => [...new Set(orders.map(o => o.work_centre_name).filter(Boolean))].sort(), [orders]);
 
   const { page, totalPages, slice, next, prev, goTo, pageSize, setPageSize, total } = usePagination(sorted, 20);
 
@@ -166,6 +177,10 @@ export default function ProductionOrders({ setPage, setSelectedProduction }) {
 
   const openEdit = (o) => {
     setForm({
+      product_id:         o.product_id || '',
+      project_id:         o.project_id || '',
+      sales_order_id:     o.sales_order_id || '',
+      customer_ref:       o.customer_ref || '',
       product_name:       o.product_name || '',
       quantity_planned:   o.quantity_planned || '',
       priority:           o.priority || 'medium',
@@ -186,11 +201,19 @@ export default function ProductionOrders({ setPage, setSelectedProduction }) {
   };
 
   const handleSubmit = async () => {
-    if (!form.product_name || !form.quantity_planned) return toast.error('Product name and quantity are required');
+    if (!(form.product_name || form.product_id || form.bom_id)) return toast.error('Pick the product (or a BOM)');
+    if (!(parseFloat(form.quantity_planned) > 0)) return toast.error('Quantity must be more than zero');
+    if (form.planned_start_date && form.planned_end_date && form.planned_end_date < form.planned_start_date) {
+      return toast.error('Planned end is before planned start');
+    }
     setSaving(true);
     try {
       const payload = {
         ...form,
+        product_id:      form.product_id || null,
+        project_id:      form.project_id || null,
+        sales_order_id:  form.sales_order_id || null,
+        customer_ref:    form.customer_ref || null,
         bom_id:          form.bom_id ? form.bom_id : null,
         batch_number:    form.batch_number || null,
         quantity_planned: parseFloat(form.quantity_planned),
@@ -213,22 +236,10 @@ export default function ProductionOrders({ setPage, setSelectedProduction }) {
     }
   };
 
-  // PUT /orders/:id overwrites every column from the body — sending only `notes`
-  // would null out product_name and the dates. Always send the whole record.
+  // PUT /orders/:id is a partial update — only the fields sent are changed.
   const saveNotes = async (o, text) => {
     try {
-      await api.put(`/production/orders/${o.id}`, {
-        product_name:       o.product_name,
-        quantity_planned:   o.quantity_planned,
-        priority:           o.priority,
-        planned_start_date: o.planned_start_date,
-        planned_end_date:   o.planned_end_date,
-        bom_id:             o.bom_id,
-        serial_number:      o.serial_number,
-        batch_number:       o.batch_number,
-        customer_ref:       o.customer_ref,
-        notes:              text,
-      });
+      await api.put(`/production/orders/${o.id}`, { notes: text });
       toast.success('Remarks saved');
       setNotesRow(null);
       load();
@@ -260,10 +271,16 @@ export default function ProductionOrders({ setPage, setSelectedProduction }) {
       } else if (action === 'resume') {
         await api.post(`/production/orders/${order.id}/resume`);
         toast.success('Order resumed');
+      } else if (action === 'delete') {
+        await api.delete(`/production/orders/${order.id}`);
+        toast.success(`Order ${order.production_order_no} deleted`);
+        if (selectedId === order.id) setSelectedId(null);
       }
       load();
+      return true;
     } catch (e) {
       toast.error(e?.response?.data?.error || `Action failed: ${action}`);
+      return false;
     }
   };
 
@@ -380,6 +397,23 @@ export default function ProductionOrders({ setPage, setSelectedProduction }) {
           onChange={e => setSearch(e.target.value)}
           style={{ flex: 1, minWidth: 220, padding: '8px 12px', border: '1px solid #e5e7eb', borderRadius: 8, fontSize: 13, boxSizing: 'border-box' }}
         />
+        <select aria-label="Priority" value={priorityFilter} onChange={e => setPriorityFilter(e.target.value)}
+          style={{ padding: '8px 10px', border: '1px solid #e5e7eb', borderRadius: 8, fontSize: 13 }}>
+          <option value="">All priorities</option>
+          {PRIORITIES.map(p => <option key={p} value={p}>{p}</option>)}
+        </select>
+        <select aria-label="Work centre" value={wcFilter} onChange={e => setWcFilter(e.target.value)}
+          style={{ padding: '8px 10px', border: '1px solid #e5e7eb', borderRadius: 8, fontSize: 13 }}>
+          <option value="">All work centres</option>
+          {workCentres.map(w => <option key={w} value={w}>{w}</option>)}
+        </select>
+        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13, color: '#374151' }}>
+          <input type="checkbox" checked={delayedOnly} onChange={e => setDelayedOnly(e.target.checked)} /> Delayed only
+        </label>
+        {(priorityFilter || wcFilter || delayedOnly || search || statusFilter) && (
+          <button onClick={() => { setPriorityFilter(''); setWcFilter(''); setDelayedOnly(false); setSearch(''); setFilter(''); }}
+            style={{ padding: '7px 12px', border: '1px solid #e5e7eb', borderRadius: 8, background: '#fff', fontSize: 12.5, cursor: 'pointer', color: '#6b7280' }}>Clear filters</button>
+        )}
       </div>
 
       {/* Status Filter Pills */}
@@ -402,7 +436,7 @@ export default function ProductionOrders({ setPage, setSelectedProduction }) {
         <div style={{ textAlign: 'center', padding: 40, color: '#9ca3af' }}>Loading…</div>
       ) : slice.length === 0 ? (
         <div style={{ textAlign: 'center', padding: 40, color: '#9ca3af' }}>
-          {statusFilter || search ? 'No batches match the filter.' : 'No production batches yet. Create one to get started.'}
+          {statusFilter || search || priorityFilter || wcFilter || delayedOnly ? 'No batches match the filter.' : 'No production batches yet. Create one to get started.'}
         </div>
       ) : (
         <div style={{ background: '#fff', borderRadius: 12, border: '1px solid #f0f0f4', overflow: 'hidden' }}>
@@ -486,10 +520,10 @@ export default function ProductionOrders({ setPage, setSelectedProduction }) {
                             <ActionBtn label="View Details" color="#6B3FDB" onClick={() => openDetail(o)} />
                           ) : (<>
                           {o.status === 'planned' && <>
-                            <ActionBtn label="Start"     color="#8b5cf6" onClick={() => doAction('start', o)} />
                             <ActionBtn label="Release"   color="#0ea5e9" onClick={() => doAction('release', o)} />
                             <ActionBtn label="Edit"      color="#6b7280" onClick={() => openEdit(o)} />
                             <ActionBtn label="Cancel"    color="#ef4444" onClick={() => setConfirm({ action: 'cancel', order: o })} />
+                            <ActionBtn label="Delete"    color="#991b1b" onClick={() => setConfirm({ action: 'delete', order: o })} />
                           </>}
                           {o.status === 'released' && <>
                             <ActionBtn label="Start"           color="#8b5cf6" onClick={() => doAction('start', o)} />
@@ -507,6 +541,10 @@ export default function ProductionOrders({ setPage, setSelectedProduction }) {
                           </>}
                           {o.status === 'completed' && <>
                             <ActionBtn label="View Details" color="#6B3FDB" onClick={() => openDetail(o)} />
+                          </>}
+                          {o.status === 'cancelled' && <>
+                            <ActionBtn label="View Details" color="#6B3FDB" onClick={() => openDetail(o)} />
+                            <ActionBtn label="Delete" color="#991b1b" onClick={() => setConfirm({ action: 'delete', order: o })} />
                           </>}
                           </>)}
                         </div>
@@ -545,8 +583,16 @@ export default function ProductionOrders({ setPage, setSelectedProduction }) {
               <button onClick={() => setDrawer(null)} style={{ background: 'none', border: 'none', fontSize: 20, cursor: 'pointer', color: '#6b7280' }}>×</button>
             </div>
 
+            <div style={{ marginBottom: 14 }}>
+              <label style={{ fontSize: 12, fontWeight: 600, color: '#374151', display: 'block', marginBottom: 4 }}>Product *</label>
+              <PickList options={lookups.items} value={form.product_id} freeText textValue={form.product_name}
+                getLabel={itemLabel} getSub={itemSub} placeholder="Pick the item being made…"
+                onChange={(id, row, text) => setForm(p => ({ ...p, product_id: id || '', product_name: row ? itemLabel(row) : (text ?? '') }))} />
+              {!form.product_id && form.product_name && (
+                <div style={{ fontSize: 11.5, color: '#b45309', marginTop: 4 }}>Not linked to an Item Master record — finished goods will not be received into stock.</div>
+              )}
+            </div>
             {[
-              { key: 'product_name', label: 'Product Name *', type: 'text', placeholder: 'e.g. HVDC Converter Unit' },
               { key: 'quantity_planned', label: 'Planned Quantity *', type: 'number', placeholder: '10' },
               { key: 'batch_number', label: 'Batch No', type: 'text', placeholder: 'e.g. B-2026-001' },
             ].map(({ key, label, type, placeholder }) => (
@@ -560,13 +606,41 @@ export default function ProductionOrders({ setPage, setSelectedProduction }) {
 
             <div style={{ marginBottom: 14 }}>
               <label style={{ fontSize: 12, fontWeight: 600, color: '#374151', display: 'block', marginBottom: 4 }}>BOM (optional)</label>
-              <select value={form.bom_id} onChange={e => setForm(p => ({ ...p, bom_id: e.target.value }))}
+              <select value={form.bom_id} onChange={e => {
+                  const b = boms.find(x => String(x.id) === e.target.value);
+                  setForm(p => ({ ...p, bom_id: e.target.value,
+                    ...(b && !p.product_id && !p.product_name ? { product_id: b.product_id || '', product_name: b.product_name || '' } : {}) }));
+                }}
                 style={{ width: '100%', padding: '8px 10px', border: '1px solid #e5e7eb', borderRadius: 8, fontSize: 13 }}>
                 <option value="">— No BOM —</option>
-                {boms.map(b => (
-                  <option key={b.id} value={b.id}>{b.product_name} v{b.version}</option>
+                {boms.filter(b => b.status !== 'obsolete' || String(b.id) === String(form.bom_id)).map(b => (
+                  <option key={b.id} value={b.id}>{b.product_name} v{b.version}{b.status && b.status !== 'active' ? ` (${b.status})` : ''}</option>
                 ))}
               </select>
+              <div style={{ fontSize: 11.5, color: '#9ca3af', marginTop: 4 }}>The BOM's routing becomes the order's operations.</div>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 14 }}>
+              <div>
+                <label style={{ fontSize: 12, fontWeight: 600, color: '#374151', display: 'block', marginBottom: 4 }}>Project</label>
+                <PickList options={lookups.projects} value={form.project_id}
+                  getLabel={p => p.name || p.code} getSub={p => [p.code, p.customer_name].filter(Boolean).join(' · ')}
+                  placeholder="None" onChange={id => setForm(p => ({ ...p, project_id: id || '' }))} />
+              </div>
+              <div>
+                <label style={{ fontSize: 12, fontWeight: 600, color: '#374151', display: 'block', marginBottom: 4 }}>Sales Order</label>
+                <PickList options={lookups.sales_orders} value={form.sales_order_id}
+                  getLabel={s => s.code || `SO ${s.id}`} getSub={s => [s.customer_name, s.status].filter(Boolean).join(' · ')}
+                  placeholder="None" onChange={(id, row) => setForm(p => ({ ...p, sales_order_id: id || '',
+                    customer_ref: row && !p.customer_ref ? (row.customer_name || '') : p.customer_ref }))} />
+              </div>
+            </div>
+
+            <div style={{ marginBottom: 14 }}>
+              <label style={{ fontSize: 12, fontWeight: 600, color: '#374151', display: 'block', marginBottom: 4 }}>Customer / Reference</label>
+              <input value={form.customer_ref} onChange={e => setForm(p => ({ ...p, customer_ref: e.target.value }))}
+                placeholder="e.g. customer name or their PO no"
+                style={{ width: '100%', padding: '8px 10px', border: '1px solid #e5e7eb', borderRadius: 8, fontSize: 13, boxSizing: 'border-box' }} />
             </div>
 
             <div style={{ marginBottom: 14 }}>
@@ -595,7 +669,7 @@ export default function ProductionOrders({ setPage, setSelectedProduction }) {
 
             <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
               <button onClick={() => setDrawer(null)} style={{ padding: '8px 16px', border: '1px solid #e5e7eb', borderRadius: 8, background: '#fff', cursor: 'pointer', fontSize: 13 }}>Cancel</button>
-              <button onClick={handleSubmit} disabled={saving || !form.product_name || !form.quantity_planned}
+              <button onClick={handleSubmit} disabled={saving || !(form.product_name || form.product_id || form.bom_id) || !form.quantity_planned}
                 style={{ padding: '8px 20px', background: saving ? '#c4b5fd' : '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8,
                   cursor: saving ? 'not-allowed' : 'pointer', fontSize: 13, fontWeight: 600 }}>
                 {saving ? 'Saving…' : 'Save Batch'}
@@ -609,9 +683,28 @@ export default function ProductionOrders({ setPage, setSelectedProduction }) {
       {confirmModal?.action === 'complete' && (
         <CompleteModal
           order={confirmModal.order}
-          onConfirm={(produced_qty) => { doAction('complete', confirmModal.order, { produced_qty }); setConfirm(null); }}
+          onConfirm={async (produced_qty) => { if (await doAction('complete', confirmModal.order, { produced_qty })) setConfirm(null); }}
           onClose={() => setConfirm(null)}
         />
+      )}
+
+      {/* Delete Confirm Modal */}
+      {confirmModal?.action === 'delete' && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.4)', zIndex: 2000, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          <div style={{ background: '#fff', borderRadius: 12, padding: 28, width: 400, boxShadow: '0 20px 60px rgba(0,0,0,0.2)' }}>
+            <h3 style={{ margin: '0 0 12px', color: '#991b1b', fontSize: 16 }}>Delete Production Batch?</h3>
+            <p style={{ fontSize: 13, color: '#6b7280', margin: '0 0 20px' }}>
+              Delete <strong>{confirmModal.order.production_order_no}</strong> — {confirmModal.order.product_name}?
+              Its operations go with it. A batch that has moved stock cannot be deleted; leave it cancelled instead.
+            </p>
+            <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
+              <button onClick={() => setConfirm(null)}
+                style={{ padding: '8px 16px', border: '1px solid #e5e7eb', borderRadius: 8, background: '#fff', cursor: 'pointer', fontSize: 13 }}>Keep</button>
+              <button onClick={() => { doAction('delete', confirmModal.order); setConfirm(null); }}
+                style={{ padding: '8px 20px', background: '#991b1b', color: '#fff', border: 'none', borderRadius: 8, cursor: 'pointer', fontSize: 13, fontWeight: 600 }}>Delete</button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Cancel Confirm Modal */}
@@ -716,11 +809,14 @@ function CompleteModal({ order, onConfirm, onClose }) {
           <strong>{order.production_order_no}</strong> — {order.product_name}
         </p>
         <label style={{ fontSize: 12, fontWeight: 600, color: '#374151', display: 'block', marginBottom: 6 }}>Produced Quantity</label>
-        <input type="number" value={qty} onChange={e => setQty(e.target.value)} min={0}
-          style={{ width: '100%', padding: '8px 10px', border: '1px solid #e5e7eb', borderRadius: 8, fontSize: 14, boxSizing: 'border-box', marginBottom: 20 }} />
+        <input type="number" value={qty} onChange={e => setQty(e.target.value)} min={0} max={order.quantity_planned}
+          style={{ width: '100%', padding: '8px 10px', border: '1px solid #e5e7eb', borderRadius: 8, fontSize: 14, boxSizing: 'border-box', marginBottom: 8 }} />
+        <p style={{ fontSize: 11.5, color: '#9ca3af', margin: '0 0 18px' }}>
+          Every operation must be completed or skipped, no NCR may be open, and — when the QC checkpoint is on in Production Settings — the batch needs a passed inspection or test. If anything is missing, the reason is shown and the batch stays open.
+        </p>
         <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
           <button onClick={onClose} style={{ padding: '8px 16px', border: '1px solid #e5e7eb', borderRadius: 8, background: '#fff', cursor: 'pointer', fontSize: 13 }}>Cancel</button>
-          <button onClick={() => onConfirm(parseFloat(qty) || order.quantity_planned)}
+          <button onClick={() => onConfirm(qty === '' ? order.quantity_planned : parseFloat(qty))}
             style={{ padding: '8px 20px', background: '#10b981', color: '#fff', border: 'none', borderRadius: 8, cursor: 'pointer', fontSize: 13, fontWeight: 600 }}>
             Mark Complete
           </button>

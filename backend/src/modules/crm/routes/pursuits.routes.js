@@ -11,6 +11,7 @@ import express from 'express';
 import XLSX from 'xlsx';
 import pool from '../../shared/db.js';
 import { requirePermission } from '../../../middlewares/auth.middleware.js';
+import { softFail } from '../../../shared/softFail.js';
 
 const router = express.Router();
 
@@ -22,7 +23,7 @@ async function resolveFy(cid, fyQuery) {
   if (cid != null) {
     const { rows } = await pool
       .query('SELECT fiscal_year_start_month FROM crm_settings WHERE company_id = $1', [cid])
-      .catch(() => ({ rows: [] }));
+      .catch(softFail('crm.pursuits'));
     const m = parseInt(rows[0]?.fiscal_year_start_month, 10);
     if (m >= 1 && m <= 12) fyStartMonth = m;
   }
@@ -37,7 +38,7 @@ async function resolveFy(cid, fyQuery) {
       WHERE deleted_at IS NULL AND ($1::int IS NULL OR company_id = $1)
       ORDER BY 1 DESC`,
     [cid, fyStartMonth]
-  ).catch(() => ({ rows: [] }));
+  ).catch(softFail('crm.pursuits'));
 
   const fyOptions = fyRows.map(r => r.fy);
   const fyRaw = parseInt(fyQuery, 10);
@@ -171,7 +172,7 @@ router.get('/pursuits/analytics', requirePermission('crm', 'view'), async (req, 
                AND ($1::int IS NULL OR o.company_id = $1))
         ORDER BY e.name`,
       [cid]
-    ).catch(() => ({ rows: [] }));
+    ).catch(softFail('crm.pursuits'));
 
     const r = rows[0] || {};
     res.json({
@@ -190,77 +191,12 @@ router.get('/pursuits/analytics', requirePermission('crm', 'view'), async (req, 
   }
 });
 
-// ── GET /pursuits/forecast ────────────────────────────────────────────────────
-// Probability-weighted pipeline by expected-close month for the selected FY,
-// plus committed (Won) / best-case (open) / weighted headline totals.
-router.get('/pursuits/forecast', requirePermission('crm', 'view'), async (req, res) => {
-  try {
-    const cid = req.scope?.company_id ?? null;
-    const { fyStartMonth, fy, currentFy, fyOptions } = await resolveFy(cid, req.query.fy);
-    const f = parseFilters(req.query);
-    if (f.error) return res.status(400).json({ error: f.error });
-
-    const openList = OPEN_STAGES.map(s => `'${s.toLowerCase()}'`).join(',');
-    const params = [cid, fy, fyStartMonth, f.assignedTo];
-
-    const { rows } = await pool.query(
-      `
-      WITH b AS (
-        SELECT make_date($2::int, $3::int, 1)                             AS fy_start,
-               (make_date($2::int, $3::int, 1) + INTERVAL '1 year')::date AS fy_end
-      ),
-      months AS (
-        SELECT generate_series(
-                 (SELECT fy_start FROM b)::timestamp,
-                 (SELECT fy_end   FROM b)::timestamp - INTERVAL '1 day',
-                 INTERVAL '1 month'
-               )::date AS m
-      ),
-      op AS (
-        SELECT o.stage,
-               COALESCE(o.expected_value, 0)::numeric                     AS val,
-               COALESCE(o.probability_percentage, 0)::numeric / 100.0     AS p,
-               COALESCE(o.expected_closing_date, o.created_at::date)      AS close_date
-          FROM opportunities o
-         WHERE o.deleted_at IS NULL
-           AND ($1::int IS NULL OR o.company_id = $1)
-           AND COALESCE(o.expected_closing_date, o.created_at::date) >= (SELECT fy_start FROM b)
-           AND COALESCE(o.expected_closing_date, o.created_at::date) <  (SELECT fy_end   FROM b)
-           AND ($4::int IS NULL OR o.assigned_to = $4::int)
-      )
-      SELECT
-        (SELECT COALESCE(json_agg(t), '[]'::json) FROM (
-           SELECT to_char(m.m, 'Mon YY') AS month,
-                  COALESCE(SUM(op.val) FILTER (WHERE LOWER(op.stage) IN (${openList})), 0)::float8       AS best_case,
-                  COALESCE(SUM(op.val * op.p) FILTER (WHERE LOWER(op.stage) IN (${openList})), 0)::float8 AS weighted,
-                  COALESCE(SUM(op.val) FILTER (WHERE LOWER(op.stage) = 'won'), 0)::float8                 AS committed
-             FROM months m
-             LEFT JOIN op ON date_trunc('month', op.close_date)::date = m.m
-            GROUP BY m.m
-            ORDER BY m.m
-        ) t) AS monthly,
-        COALESCE(SUM(val) FILTER (WHERE LOWER(stage) IN (${openList})), 0)::float8        AS best_case_total,
-        COALESCE(SUM(val * p) FILTER (WHERE LOWER(stage) IN (${openList})), 0)::float8    AS weighted_total,
-        COALESCE(SUM(val) FILTER (WHERE LOWER(stage) = 'won'), 0)::float8                 AS committed_total
-      FROM op
-      `,
-      params
-    );
-
-    const r = rows[0] || {};
-    res.json({
-      fy,
-      current_fy: currentFy,
-      fy_options: fyOptions,
-      monthly:         r.monthly || [],
-      best_case_total: r.best_case_total || 0,
-      weighted_total:  r.weighted_total  || 0,
-      committed_total: r.committed_total || 0,
-    });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
+// ── GET /pursuits/forecast — REMOVED 3 Dec 26 ───────────────────────────────
+// One computed forecast lives in Sales → Intelligence → Forecasts (/sales/forecasts/*)
+// beside Forecast & Commit; this second roll-up of the same opportunities was dropped
+// (owner decision). Old clients get 410 rather than a silent 404.
+router.get('/pursuits/forecast', requirePermission('crm', 'view'), (req, res) =>
+  res.status(410).json({ error: 'Moved: use Sales → Intelligence → Forecasts', moved_to: '/sales/forecasts/summary' }));
 
 // ── GET /pursuits/export ──────────────────────────────────────────────────────
 // Real .xlsx of the pursuit grid, respecting the same scope + filters.

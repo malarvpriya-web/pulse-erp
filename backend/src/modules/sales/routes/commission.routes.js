@@ -8,6 +8,20 @@ import { captureBefore } from '../../../middlewares/captureBefore.js';
 
 const router = Router();
 
+// RETIRED for new work (9 Dec 26, owner: "commission will be paid by the target
+// achieved"). There is one system: the yearly incentive on target achievement
+// (salesIncentive.service.js — slabs in Payroll Center → Settings → Sales
+// incentive, shown on Sales → Targets & Commission → Commission, paid through
+// payroll). Per-order plans / payouts would pay a second time, so nothing new is
+// written here; the old rows stay readable as history.
+router.use((req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD') return next();
+  return res.status(410).json({
+    code: 'COMMISSION_ON_TARGET',
+    error: 'Commission is paid on the yearly target achieved. Set the slabs in Payroll Center → Settings → Sales incentive; see Sales → Targets & Commission → Commission.',
+  });
+});
+
 /**
  * Authorization for this router.
  *
@@ -46,6 +60,15 @@ async function canReadStatement(req, res, next) {
 }
 
 // ── GET /stats — KPI cards ────────────────────────────────────────────────────
+// A plan is running when switched on AND today is inside its dates (9 Dec 26):
+// plans whose end date had passed were still counted and shown as Active.
+const PLAN_RUNNING = `(is_active AND (effective_from IS NULL OR effective_from <= CURRENT_DATE)
+                        AND (effective_to IS NULL OR effective_to >= CURRENT_DATE))`;
+const PLAN_STATE = `CASE WHEN NOT is_active THEN 'inactive'
+                         WHEN effective_to IS NOT NULL AND effective_to < CURRENT_DATE THEN 'ended'
+                         WHEN effective_from IS NOT NULL AND effective_from > CURRENT_DATE THEN 'upcoming'
+                         ELSE 'active' END`;
+
 router.get('/stats', canRead, async (req, res) => {
   try {
     const cid = companyOf(req);
@@ -53,7 +76,8 @@ router.get('/stats', canRead, async (req, res) => {
     const fyYear = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
     const fyStart = `${fyYear}-04-01`; // Indian FY: Apr–Mar, corrected for Jan–Mar
 
-    const [earnedR, pendingR, paidR, plansR] = await Promise.allSettled([
+    // Promise.all (9 Dec 26): allSettled turned a failed query into ₹0.
+    const [earnedR, pendingR, paidR, plansR] = await Promise.all([
       pool.query(
         `SELECT COALESCE(SUM(commission_amount),0) AS total
          FROM commission_entries
@@ -76,16 +100,16 @@ router.get('/stats', canRead, async (req, res) => {
       ),
       pool.query(
         `SELECT COUNT(*) AS total FROM commission_plans
-         WHERE company_id=$1 AND is_active=true`,
+         WHERE company_id=$1 AND ${PLAN_RUNNING}`,
         [cid]
       ),
     ]);
 
     res.json({
-      total_earned:   earnedR.status  === 'fulfilled' ? parseFloat(earnedR.value.rows[0].total)  : 0,
-      pending_payout: pendingR.status === 'fulfilled' ? parseFloat(pendingR.value.rows[0].total) : 0,
-      paid_ytd:       paidR.status    === 'fulfilled' ? parseFloat(paidR.value.rows[0].total)    : 0,
-      active_plans:   plansR.status   === 'fulfilled' ? parseInt(plansR.value.rows[0].total)     : 0,
+      total_earned:   parseFloat(earnedR.rows[0].total),
+      pending_payout: parseFloat(pendingR.rows[0].total),
+      paid_ytd:       parseFloat(paidR.rows[0].total),
+      active_plans:   parseInt(plansR.rows[0].total, 10),
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -97,9 +121,9 @@ router.get('/plans', canRead, async (req, res) => {
   try {
     const cid = companyOf(req);
     const result = await pool.query(
-      `SELECT * FROM commission_plans
+      `SELECT *, ${PLAN_STATE} AS state FROM commission_plans
        WHERE company_id=$1
-       ORDER BY is_active DESC, created_at DESC`,
+       ORDER BY (${PLAN_RUNNING}) DESC, created_at DESC`,
       [cid]
     );
     res.json(result.rows);

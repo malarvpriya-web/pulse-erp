@@ -129,7 +129,7 @@ export async function runSOP({ companyId, horizonDays = 168, bucketDays = 28 }) 
   const po = (await pool.query(`SELECT product_id,product_name,(COALESCE(quantity_planned,0)-COALESCE(quantity_completed,0)-COALESCE(quantity_scrapped,0)) qty, COALESCE(planned_end_date,planned_start_date) due FROM production_orders WHERE ${scopeExpr(companyId)} AND status IN ('planned','released','in_progress','on_hold') AND (COALESCE(quantity_planned,0)-COALESCE(quantity_completed,0)-COALESCE(quantity_scrapped,0))>0`)).rows;
   for (const r of po) { const b = biOf(r.due); if (b < 0 || !r.product_id) continue; const it = itemRows.find(x => x.id === r.product_id); P(r.product_id, r.product_name, num(it?.current_stock)).supply[b] += num(r.qty); }
   try {
-    const { rows: [lastMrp] } = await pool.query(`SELECT id FROM mrp_runs WHERE ${scopeExpr(companyId)} ORDER BY created_at DESC LIMIT 1`);
+    const { rows: [lastMrp] } = await pool.query(`SELECT id FROM mrp_runs WHERE ${scopeExpr(companyId)} AND scenario_id IS NULL ORDER BY created_at DESC LIMIT 1`);
     if (lastMrp) {
       const pl = (await pool.query(`SELECT item_id,item_name,quantity,need_date FROM mrp_planned_orders WHERE run_id=$1 AND order_type='make' AND status IN ('planned','firmed')`, [lastMrp.id])).rows;
       for (const r of pl) { const b = biOf(r.need_date); if (b < 0 || !r.item_id) continue; const it = itemRows.find(x => x.id === r.item_id); P(r.item_id, r.item_name, num(it?.current_stock)).supply[b] += num(r.quantity); }

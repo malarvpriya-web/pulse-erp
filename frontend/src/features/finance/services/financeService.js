@@ -67,9 +67,11 @@ export const createParty = async (data) => {
   }
 };
 
+// A PATCH: send only the fields that change (02 Dec 26 — the old PUT rewrote
+// every column, so callers had to resend the whole row).
 export const updateParty = async (id, data) => {
   try {
-    const res = await api.put(`/finance/parties/${id}`, data);
+    const res = await api.patch(`/finance/parties/${id}`, data);
     return res.data;
   } catch (err) {
     console.error('updateParty failed:', err.message);
@@ -77,24 +79,27 @@ export const updateParty = async (id, data) => {
   }
 };
 
-
-export const getPartyTransactions = async (id) => {
-  try {
-    const res = await api.get(`/finance/parties/${id}/transactions`);
-    return res.data || [];
-  } catch {
-    return [];
-  }
+// Customers & Suppliers page: unlike getParties(), these throw, so the page
+// can tell "failed to load" from "nothing here".
+export const listPartiesStrict = async (params = {}) => (await api.get('/finance/parties', { params })).data || [];
+export const getParty = async (id) => (await api.get(`/finance/parties/${id}`)).data;
+export const deleteParty = async (id) => (await api.delete(`/finance/parties/${id}`)).data;
+export const checkPartyDuplicate = async (params) => (await api.get('/finance/parties/check-duplicate', { params })).data?.duplicate || null;
+// Credit limit / terms / hold — the one store, shared with Sales → Credit Control.
+export const setPartyCredit = async (id, body) => (await api.patch(`/finance/parties/${id}/credit`, body)).data;
+export const getPartyLedger =async (id, params = {}) => (await api.get(`/finance/parties/${id}/ledger`, { params })).data;
+export const getPartyAgeing = async (id) => (await api.get(`/finance/parties/${id}/ageing`)).data;
+export const getPartyDocuments = async (id) => (await api.get(`/finance/parties/${id}/documents`)).data;
+export const uploadPartyDocument = async (id, file, docType, notes) => {
+  const fd = new FormData();
+  fd.append('file', file);
+  fd.append('doc_type', docType || 'Other');
+  if (notes) fd.append('notes', notes);
+  return (await api.post(`/finance/parties/${id}/documents`, fd, { headers: { 'Content-Type': 'multipart/form-data' } })).data;
 };
-
-export const getPartyAgeing = async (id) => {
-  try {
-    const res = await api.get(`/finance/parties/${id}/ageing`);
-    return res.data || {};
-  } catch {
-    return {};
-  }
-};
+export const downloadPartyDocument = async (id, docId) =>
+  (await api.get(`/finance/parties/${id}/documents/${docId}/download`, { responseType: 'blob' })).data;
+export const deletePartyDocument = async (id, docId) => (await api.delete(`/finance/parties/${id}/documents/${docId}`)).data;
 
 export const importParties = async (rows) => {
   try {

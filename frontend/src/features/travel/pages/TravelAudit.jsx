@@ -145,7 +145,7 @@ export default function TravelAudit() {
         subtitle="Travel spend reconciled against Finance — claims, journal entries and the travel cost ledger."
       />
     }>
-      <LedgerAccounts />
+      <LedgerAccounts compact />
       <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:20, gap:16, flexWrap:'wrap' }}>
         <div>
 

@@ -9,6 +9,13 @@
  *
  * The old project × day grid with its own Clock In / Clock Out and "Add
  * Entry" drawer is gone: attendance is the clock.
+ *
+ * Marketing campaigns (8 Dec 26) are columns next to the projects: the ones
+ * the employee owns or has a task on. Campaign hours are typed (no
+ * allocation to pre-fill from), optionally against one of the campaign's
+ * tasks; "+ task" adds a second column for the same campaign. They are
+ * submitted and approved with the rest of the week — Marketing has no
+ * separate timesheet any more.
  */
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { ChevronLeft, ChevronRight, RefreshCw, Send, Save, CalendarClock, Clock, Info, RotateCcw } from 'lucide-react';
@@ -53,15 +60,55 @@ const fmtDay = (ymd) => {
 const fmtHrs = (h) => (h > 0 ? `${Number.isInteger(h) ? h : h.toFixed(2).replace(/0$/, '')}h` : '—');
 const EDITABLE = new Set(['not_started', 'draft', 'rejected']);
 
-/** hours[date][projectId] straight from the attendance split (the pre-fill). */
-function prefillHours(week) {
+// Column keys: `p<projectId>` for a project, `c<campaignId>:<n>` for a
+// campaign column (a campaign can have one column per task).
+const pKey = (id) => `p${id}`;
+
+/**
+ * The grid's columns: projects, then campaign columns. A campaign gets one
+ * column per task already booked this week (so a saved week never merges two
+ * tasks into one on re-save), else a single column; `extra` adds the
+ * columns opened with "+ task". Returns { cols, taskOf } where taskOf is the
+ * initial task of each campaign column.
+ */
+function buildColumns(week, extra = {}) {
+  const cols = (week.projects || []).map(p => ({
+    key: pKey(p.id), kind: 'project', id: p.id, code: p.project_code || 'Project', name: p.project_name,
+    allocation: p.allocation_pct,
+  }));
+  const taskOf = {};
+  for (const c of week.campaigns || []) {
+    const booked = [...new Set((week.entries || []).filter(e => Number(e.campaign_id) === Number(c.id))
+      .map(e => e.marketing_task_id || ''))];
+    const tasks = booked.length ? booked : [''];
+    const n = tasks.length + (extra[c.id] || 0);
+    for (let i = 0; i < n; i++) {
+      const key = `c${c.id}:${i}`;
+      cols.push({
+        key, kind: 'campaign', id: c.id, code: c.campaign_code || 'Campaign', name: c.campaign_name,
+        tasks: c.tasks || [], from: c.member_from || null, to: c.member_to || null, bookable: c.bookable !== false,
+        first: i === 0,
+      });
+      taskOf[key] = tasks[i] ?? '';
+    }
+  }
+  return { cols, taskOf };
+}
+
+/** hours[date][colKey] straight from the attendance split (the pre-fill) — projects only. */
+function prefillHours(week, current = {}) {
   const out = {};
-  for (const d of week.days) out[d.date] = { ...(d.split || {}) };
+  for (const d of week.days) {
+    out[d.date] = {};
+    // Campaign hours are typed, never pre-filled: keep what is there.
+    for (const [k, h] of Object.entries(current[d.date] || {})) if (k.startsWith('c')) out[d.date][k] = h;
+    for (const [pid, h] of Object.entries(d.split || {})) out[d.date][pKey(pid)] = h;
+  }
   return out;
 }
 
-/** hours[date][projectId] from saved entries, else from the attendance split. */
-function initialHours(week) {
+/** hours[date][colKey] from saved entries, else from the attendance split. */
+function initialHours(week, taskOf) {
   const out = {};
   for (const d of week.days) out[d.date] = {};
   // Hours saved on a day that has not happened yet are dropped: the box is
@@ -70,20 +117,32 @@ function initialHours(week) {
   const future = new Set(week.days.filter(d => d.source === 'future').map(d => d.date));
   if (week.entries.length) {
     for (const e of week.entries) {
-      if (!e.project_id || !out[e.work_date] || future.has(e.work_date)) continue;
-      out[e.work_date][e.project_id] = (out[e.work_date][e.project_id] || 0) + Number(e.hours_worked || 0);
+      if (!out[e.work_date] || future.has(e.work_date)) continue;
+      let key = null;
+      if (e.project_id) key = pKey(e.project_id);
+      else if (e.campaign_id) {
+        key = Object.keys(taskOf).find(k => k.startsWith(`c${e.campaign_id}:`) && taskOf[k] === (e.marketing_task_id || '')) || null;
+      }
+      if (!key) continue;
+      out[e.work_date][key] = (out[e.work_date][key] || 0) + Number(e.hours_worked || 0);
     }
   } else {
-    for (const d of week.days) for (const [pid, h] of Object.entries(d.split || {})) out[d.date][pid] = h;
+    for (const d of week.days) for (const [pid, h] of Object.entries(d.split || {})) out[d.date][pKey(pid)] = h;
   }
   return out;
 }
+
+/** Can this campaign column take hours on `date` (inside the campaign's run)? */
+const campaignOpen = (col, date) => col.kind !== 'campaign'
+  || (col.bookable && (!col.from || col.from <= date) && (!col.to || col.to >= date));
 
 export default function MyTimesheet() {
   const [anchor, setAnchor] = useState(null);           // a date inside the week shown; null = this week
   const [thisWeek, setThisWeek] = useState(null);
   const [week, setWeek] = useState(null);
   const [hours, setHours] = useState({});
+  const [taskOf, setTaskOf] = useState({});          // campaign column → marketing task id ('' = no task)
+  const [extra, setExtra] = useState({});            // campaign id → columns added with "+ task"
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState(null);
@@ -97,8 +156,11 @@ export default function MyTimesheet() {
   };
 
   const apply = useCallback((w) => {
+    const { taskOf: t } = buildColumns(w);
     setWeek(w);
-    setHours(initialHours(w));
+    setExtra({});
+    setTaskOf(t);
+    setHours(initialHours(w, t));
     setThisWeek(cur => cur || w.week_start);
   }, []);
 
@@ -115,10 +177,19 @@ export default function MyTimesheet() {
   }, [anchor, apply]);
   useEffect(() => { load(); }, [load]);
 
-  const projects = useMemo(() => week?.projects || [], [week]);
+  const cols = useMemo(() => (week ? buildColumns(week, extra).cols : []), [week, extra]);
   const editable = !!week && EDITABLE.has(week.status);
   const dayTotal = (date) => Object.values(hours[date] || {}).reduce((s, h) => s + (Number(h) || 0), 0);
-  const projTotal = (pid) => Object.values(hours).reduce((s, d) => s + (Number(d[pid]) || 0), 0);
+  const projTotal = (key) => Object.values(hours).reduce((s, d) => s + (Number(d[key]) || 0), 0);
+  // Summary: one tile per project, one per campaign (all its task columns).
+  const tiles = useMemo(() => {
+    const out = [];
+    for (const c of cols) {
+      if (c.kind === 'project') out.push({ key: c.key, name: c.name, keys: [c.key], allocation: c.allocation });
+      else if (c.first) out.push({ key: `camp${c.id}`, name: `Campaign: ${c.name}`, keys: cols.filter(x => x.kind === 'campaign' && x.id === c.id).map(x => x.key) });
+    }
+    return out;
+  }, [cols]);
   const weekTotal = week ? week.days.reduce((s, d) => s + dayTotal(d.date), 0) : 0;
   const attendanceTotal = week ? week.days.reduce((s, d) => s + (d.hours || 0), 0) : 0;
 
@@ -130,8 +201,12 @@ export default function MyTimesheet() {
   const save = async (submit) => {
     if (!week) return;
     const rows = [];
-    for (const d of week.days) for (const [pid, h] of Object.entries(hours[d.date] || {})) {
-      if (Number(h) > 0) rows.push({ work_date: d.date, project_id: Number(pid), hours: Number(h) });
+    for (const d of week.days) for (const [key, h] of Object.entries(hours[d.date] || {})) {
+      if (!(Number(h) > 0)) continue;
+      if (key.startsWith('p')) rows.push({ work_date: d.date, project_id: Number(key.slice(1)), hours: Number(h) });
+      else if (key.startsWith('c')) {
+        rows.push({ work_date: d.date, campaign_id: Number(key.slice(1).split(':')[0]), marketing_task_id: taskOf[key] || null, hours: Number(h) });
+      }
     }
     setSaving(true);
     try {
@@ -167,7 +242,7 @@ export default function MyTimesheet() {
               onClick={() => setAnchor(addDays(week.week_start, 7))}><ChevronRight size={14} /></button>
           </span>
           <button className="plh-cta plh-cta--ghost plh-cta--icon" onClick={load} title="Refresh"><RefreshCw size={14} /></button>
-          {editable && projects.length > 0 && <>
+          {editable && cols.length > 0 && <>
             <button className="plh-cta plh-cta--ghost" onClick={() => save(false)} disabled={saving}><Save size={13} /> Save draft</button>
             <button className="plh-cta" onClick={() => save(true)} disabled={saving || weekTotal <= 0}>
               <Send size={13} /> {saving ? 'Submitting…' : 'Submit week'}
@@ -182,11 +257,12 @@ export default function MyTimesheet() {
         <div className="mts-loading"><div className="mts-spinner" /><p>Loading…</p></div>
       ) : error ? (
         <div className="mts-empty" role="alert">{error}</div>
-      ) : projects.length === 0 ? (
+      ) : cols.length === 0 ? (
         <div className="mts-empty">
           <Clock size={32} style={{ opacity: 0.4 }} />
-          <p style={{ margin: '8px 0 0', fontWeight: 600 }}>You are not on a project this week.</p>
-          <p style={{ margin: '4px 0 0' }}>Your timesheet starts filling itself once a project manager adds you to a project team.</p>
+          <p style={{ margin: '8px 0 0', fontWeight: 600 }}>You are not on a project or a campaign this week.</p>
+          <p style={{ margin: '4px 0 0' }}>Your timesheet starts filling itself once a project manager adds you to a project team.
+            Marketing campaigns you own or have a task on appear here too.</p>
         </div>
       ) : (<>
         <div className="mts-banner" style={{ background: tone.bg, color: tone.fg }}>
@@ -205,22 +281,23 @@ export default function MyTimesheet() {
             <strong>{fmtHrs(attendanceTotal)}</strong>
           </div>
           <div className="mts-summary-item">
-            <span className="mts-summary-label">Booked to projects</span>
+            <span className="mts-summary-label">Booked</span>
             <strong>{fmtHrs(weekTotal)}</strong>
           </div>
-          {projects.map(p => {
-            const h = projTotal(p.id);
+          {tiles.map(t => {
+            const h = t.keys.reduce((s, k) => s + projTotal(k), 0);
+            const isProject = t.allocation !== undefined;
             return (
-              <div key={p.id} className="mts-summary-item" title={`Your allocation: ${p.allocation_pct || 0}%`}>
-                <span className="mts-summary-label">{p.project_name}</span>
+              <div key={t.key} className="mts-summary-item" title={isProject ? `Your allocation: ${t.allocation || 0}%` : 'Campaign hours you typed'}>
+                <span className="mts-summary-label">{t.name}</span>
                 <strong>{fmtHrs(h)}</strong>
-                <span className="mts-summary-pct">{weekTotal > 0 ? `${Math.round((h / weekTotal) * 100)}% of the week` : `allocation ${p.allocation_pct || 0}%`}</span>
+                <span className="mts-summary-pct">{weekTotal > 0 ? `${Math.round((h / weekTotal) * 100)}% of the week` : (isProject ? `allocation ${t.allocation || 0}%` : 'type the hours')}</span>
               </div>
             );
           })}
-          {editable && (
-            <button className="mts-refill" type="button" onClick={() => setHours(prefillHours(week))}
-              title="Put back the hours worked out from your attendance and allocation">
+          {editable && (week.projects || []).length > 0 && (
+            <button className="mts-refill" type="button" onClick={() => setHours(h => prefillHours(week, h))}
+              title="Put back the project hours worked out from your attendance and allocation (campaign hours are kept)">
               <RotateCcw size={13} /> Refill from attendance
             </button>
           )}
@@ -232,10 +309,26 @@ export default function MyTimesheet() {
               <tr>
                 <th className="mts-th-project">Day</th>
                 <th className="mts-th-day">Attendance</th>
-                {projects.map(p => (
-                  <th key={p.id} className="mts-th-day" title={p.project_name}>
-                    <div className="mts-day-name">{p.project_code || 'Project'}</div>
-                    <div className="mts-day-date">{p.project_name}</div>
+                {cols.map(c => (
+                  <th key={c.key} className="mts-th-day" title={c.name}>
+                    <div className="mts-day-name">{c.code}</div>
+                    <div className="mts-day-date">{c.name}</div>
+                    {c.kind === 'campaign' && (editable && c.bookable ? (
+                      <div style={{ marginTop: 4, display: 'flex', gap: 4, alignItems: 'center', justifyContent: 'center' }}>
+                        <select aria-label={`Task for ${c.name}`} value={taskOf[c.key] || ''} style={{ fontSize: 11, maxWidth: 130 }}
+                          onChange={e => setTaskOf(t => ({ ...t, [c.key]: e.target.value }))}>
+                          <option value="">No task</option>
+                          {c.tasks.map(t => <option key={t.id} value={t.id}>{t.title}</option>)}
+                        </select>
+                        {c.first && c.tasks.length > 0 && (
+                          <button type="button" className="mts-refill" style={{ padding: '1px 6px', fontSize: 11 }}
+                            title="Add a column to book this campaign's hours to another task"
+                            onClick={() => setExtra(x => ({ ...x, [c.id]: (x[c.id] || 0) + 1 }))}>+ task</button>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="mts-day-date">{c.tasks.find(t => String(t.id) === String(taskOf[c.key]))?.title || (taskOf[c.key] ? 'Task' : 'No task')}</div>
+                    ))}
                   </th>
                 ))}
                 <th className="mts-th-total">Total</th>
@@ -253,16 +346,17 @@ export default function MyTimesheet() {
                       <div className="mts-hrs">{fmtHrs(d.hours)}</div>
                       <div className="mts-source">{d.source === 'holiday' && d.note ? d.note : SOURCE_LABEL[d.source] || d.source}</div>
                     </td>
-                    {projects.map(p => {
-                      const v = hours[d.date]?.[p.id] || 0;
+                    {cols.map(c => {
+                      const v = hours[d.date]?.[c.key] || 0;
                       return (
-                        <td key={p.id} className="mts-td-hour">
-                          {editable && d.source !== 'future' ? (
+                        <td key={c.key} className="mts-td-hour">
+                          {editable && d.source !== 'future' && campaignOpen(c, d.date) ? (
                             <input className="mts-cell" type="number" min="0" max="24" step="0.25"
-                              aria-label={`${p.project_name} hours on ${d.date}`}
+                              aria-label={`${c.name} hours on ${d.date}`}
                               value={v === 0 ? '' : v} placeholder="0"
-                              onChange={e => setCell(d.date, p.id, e.target.value)} />
-                          ) : <span className={v > 0 ? 'mts-hrs' : 'mts-hrs-empty'}>{fmtHrs(v)}</span>}
+                              onChange={e => setCell(d.date, c.key, e.target.value)} />
+                          ) : <span className={v > 0 ? 'mts-hrs' : 'mts-hrs-empty'}
+                              title={campaignOpen(c, d.date) ? undefined : 'The campaign was not running on this day'}>{fmtHrs(v)}</span>}
                         </td>
                       );
                     })}
@@ -277,7 +371,7 @@ export default function MyTimesheet() {
               <tr className="mts-foot-row">
                 <td className="mts-td-project mts-foot-label">Week</td>
                 <td className="mts-td-hour mts-foot-total">{fmtHrs(attendanceTotal)}</td>
-                {projects.map(p => <td key={p.id} className="mts-td-hour mts-foot-total">{fmtHrs(projTotal(p.id))}</td>)}
+                {cols.map(c => <td key={c.key} className="mts-td-hour mts-foot-total">{fmtHrs(projTotal(c.key))}</td>)}
                 <td className="mts-td-total mts-foot-total">{fmtHrs(weekTotal)}</td>
               </tr>
             </tfoot>
@@ -287,6 +381,8 @@ export default function MyTimesheet() {
           You don&apos;t need to type anything if the figures are right — just press Submit week.
           * the day&apos;s total differs from attendance. Standard day = a working day with no punch, counted
           as {week.full_day_hours}h. Hours are split across your projects by your allocation; change any figure before submitting.
+          {(week.campaigns || []).length > 0 && <> Marketing campaign hours are not filled in — type them in the campaign
+          column (pick the task if there is one); they go to your manager or the campaign owner with the rest of the week.</>}
         </p>
       </>)}
     </PageShell>

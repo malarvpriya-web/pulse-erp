@@ -22,9 +22,11 @@ import './FinanceDashboard.css';
 import { PageHero, PageShell } from '@/components/pulse-ui';
 import { useAuth } from '@/context/AuthContext';
 import GrowthPanel from '../components/GrowthPanel';
+import CostAnalysisPanel from '../components/CostAnalysisPanel';
+import BreakEvenPanel from '../components/BreakEvenPanel';
 import ExecutivePanel from '../components/ExecutivePanel';
 import {
-  FilterBar, Compare, OpenItemsPanel, BankCashCard, CloseStatusCard,
+  FilterBar, Compare, BankCashCard, CloseStatusCard,
   ComplianceCalendar, buildCalendar, exportDashboardCsv,
 } from '../components/DashboardExtras';
 
@@ -326,9 +328,6 @@ export default function FinanceDashboard({ setPage }) {
   const _tdsQRow    = (tdsData.by_quarter || []).find(r => String(r.quarter).toUpperCase() === _tdsQ) || {};
   const _tdsTotal   = parseFloat(_tdsQRow.total_tds_deducted || 0);
   const _tdsPending = parseFloat(_tdsQRow.pending_deposit || 0);
-  const _tdsSections = (tdsData.by_section || [])
-    .filter(r => String(r.quarter).toUpperCase() === _tdsQ)
-    .map(r => ({ section: r.section || '—', payment: parseFloat(r.total_payment || 0), amount: parseFloat(r.total_tds || 0) }));
   const _tdsStatus = _tdsPending > 0 ? (_now.getDate() > 7 ? 'Overdue' : 'Due') : 'Clear';
 
   const gstData = {
@@ -345,7 +344,6 @@ export default function FinanceDashboard({ setPage }) {
     ],
   };
   // Guarded: with no ITC this divided by zero and drew "NaN%".
-  const itcPct = gstData.itc.available > 0 ? gstData.itc.utilized / gstData.itc.available : 0;
   const unfiledReturns = [['GSTR-1', gstData.gstr1], ['GSTR-3B', gstData.gstr3b]].filter(([, g]) => g.status !== 'Filed');
 
   // ── Invoices ──
@@ -377,14 +375,11 @@ export default function FinanceDashboard({ setPage }) {
 
   const tabs = [
     {id:'overview',    label:'Overview'},
-    {id:'receivables', label:'Receivables'},
-    {id:'payables',    label:'Payables'},
-    {id:'gst',         label:'GST & Tax'},
     {id:'executive',   label:'Executive'},
-    ...(canSeeGrowth ? [{id:'growth', label:'Growth & Performance'}] : []),
+    ...(canSeeGrowth ? [{id:'growth', label:'Growth & Performance'}, {id:'costs', label:'Cost Analysis'}, {id:'breakeven', label:'Break-even'}] : []),
   ];
   const shownTab = tabs.some(t => t.id === activeTab) ? activeTab : 'overview';
-  const usesPeriod = ['overview', 'receivables', 'payables'].includes(shownTab);
+  const usesPeriod = shownTab === 'overview';
 
   const RevExpChart = ({height=220}) => (
     <ResponsiveContainer width="100%" height={height}>
@@ -450,7 +445,7 @@ export default function FinanceDashboard({ setPage }) {
         title="Finance Dashboard"
         subtitle={usesPeriod
           ? `Showing ${range.label} · balances, overdue and alerts are as of today`
-          : shownTab === 'gst' ? `Returns for ${_prevMonYear} · TDS for ${_tdsQ} ${fyLabel}` : undefined}
+          : undefined}
         actions={<>
           <FYSelector compact />
           {usesPeriod && ['month','quarter','year','custom'].map(p=>(
@@ -570,17 +565,17 @@ export default function FinanceDashboard({ setPage }) {
           sub={<>{monthRev ? `Margin: ${profitPct}%` : 'No revenue in this period'} <Compare current={netProfit} previous={prev?.net_profit} label={cmp.label}/></>}/>
         <KPI icon={Banknote}     label="Cash Balance"     value={cashValue}
           color="#3b82f6" sub={cashSub} alert={cashSource === 'bank_record'}
-          onClick={()=>setPage&&setPage('BankAccounts')}/>
+          onClick={()=>setPage&&setPage('BankCash')}/>
         <KPI icon={AlertTriangle} label="Overdue Invoices" value={overdueCount}
           color="#ef4444" alert={overdueCount>0}
           sub={`${fmt(overdueAmt)} at risk`}
-          onClick={()=>setActiveTab('receivables')}/>
+          onClick={()=>setPage&&setPage('ReceivablesPage', { tab: 'outstanding' })}/>
         <KPI icon={Clock}        label="Due in 7 Days"    value={`${dueSoon} invoice${dueSoon===1?'':'s'}`}
           color="#7c5cf0" sub={dueSoon ? 'Customers to follow up' : 'Nothing due this week'}
-          onClick={()=>setActiveTab('receivables')}/>
+          onClick={()=>setPage&&setPage('ReceivablesPage', { tab: 'outstanding' })}/>
         <KPI icon={Receipt}      label="GST Payable"      value={fmt(gstData.summary[2].amount)}
           color="#8b5cf6" sub={`${_prevMonYear} · GSTR-3B ${gstData.gstr3b.status === 'Filed' ? 'filed' : `due ${gstData.gstr3b.due}`}`}
-          onClick={()=>setActiveTab('gst')}/>
+          onClick={()=>setPage&&setPage('TaxManagement', { tab: 'gst' })}/>
         <KPI icon={CheckCircle}  label="Pending Approvals" value={pendingAppr||0}
           color="#7c5cf0" sub={pendingSub}
           onClick={()=>setPage&&setPage('ApprovalCenter')}/>
@@ -592,13 +587,14 @@ export default function FinanceDashboard({ setPage }) {
           <button key={t.id} className={`fd-tab${shownTab===t.id?' active':''}`}
             onClick={()=>setActiveTab(t.id)}>
             {t.label}
-            {t.id==='gst' && (unfiledReturns.length > 0 || gstData.tds.pending > 0) &&
-              <span className="fd-tab-dot"/>}
           </button>
         ))}
       </div>
 
       {shownTab==='growth' && canSeeGrowth && <GrowthPanel fy={growthFy} />}
+      {/* Cost Analysis (3 Dec 26): this year against last, groups, departments, travel vs sales. */}
+      {shownTab==='costs' && canSeeGrowth && <CostAnalysisPanel />}
+      {shownTab==='breakeven' && canSeeGrowth && <BreakEvenPanel />}
 
       {/* ── EXECUTIVE TAB — was the separate CFO Dashboard (merged 30 Nov 26) ── */}
       {shownTab==='executive' && <ExecutivePanel setPage={setPage} />}
@@ -761,7 +757,7 @@ export default function FinanceDashboard({ setPage }) {
           {/* Recent Invoices */}
           <div className="fc6">
             <Card title="Recent Invoices" badge={topInvoices.length||undefined}
-              action={{label:'View All', fn:()=>setPage&&setPage('InvoicesNew')}}>
+              action={{label:'View All', fn:()=>setPage&&setPage('ReceivablesPage', { tab: 'invoices' })}}>
               {topInvoices.length > 0 ? (
                 <div className="fd-inv-list">
                   {topInvoices.map((inv,i)=>(
@@ -807,7 +803,7 @@ export default function FinanceDashboard({ setPage }) {
                 </div>
               )}
               {overdueBillsAmt > 0 && (
-                <div className="fd-alert fd-alert-high" role="button" tabIndex={0} onClick={()=>setActiveTab('payables')}>
+                <div className="fd-alert fd-alert-high" role="button" tabIndex={0} onClick={()=>setPage&&setPage('PayablesPage', { tab: 'outstanding' })}>
                   <AlertTriangle size={14}/>
                   <span>{fmt(overdueBillsAmt)} of supplier bills are past their due date</span>
                 </div>
@@ -855,177 +851,6 @@ export default function FinanceDashboard({ setPage }) {
           <div className="fc4"><BankCashCard banks={insights?.banks} setPage={setPage}/></div>
           <div className="fc4"><CloseStatusCard close={insights?.close} setPage={setPage}/></div>
           <div className="fc4"><ComplianceCalendar rows={calendarRows} setPage={setPage}/></div>
-
-        </div>
-      )}
-
-      {/* ── RECEIVABLES TAB — open invoices: customer filter, clickable buckets, top debtors, DSO ── */}
-      {shownTab==='receivables' && (
-        <>
-          <div className="fd-period-strip">
-            <span>Collected in {range.label}: <strong>{fmt(dash.cash_inflow ?? 0)}</strong></span>
-            <Compare current={dash.cash_inflow ?? 0} previous={prev?.cash_inflow} label={cmp.label}/>
-            <span className="fd-ps-sep"/>
-            <span>Cash balance: <strong>{cashValue}</strong></span>
-            <button className="fd-text-btn" onClick={()=>setPage&&setPage('InvoicesNew')}>Create Invoice</button>
-          </div>
-          <OpenItemsPanel side="ar" items={data.openAR || []} loading={loading && !data.openAR}
-            periodRevenueOrCost={monthRev} periodDays={cmp.days} rangeLabel={range.label} setPage={setPage}/>
-        </>
-      )}
-
-      {/* ── PAYABLES TAB — open bills: supplier filter, clickable buckets, top creditors, DPO ── */}
-      {shownTab==='payables' && (
-        <>
-          <div className="fd-period-strip">
-            <span>Paid in {range.label}: <strong>{fmt(dash.cash_outflow ?? 0)}</strong></span>
-            <Compare current={dash.cash_outflow ?? 0} previous={prev?.cash_outflow} label={cmp.label} invert/>
-            <span className="fd-ps-sep"/>
-            <span>Bills awaiting approval: <strong>{pendingBillsN}</strong></span>
-            <button className="fd-text-btn" onClick={()=>setPage&&setPage('PaymentBatch')}>Payment Batches</button>
-          </div>
-          <OpenItemsPanel side="ap" items={data.openAP || []} loading={loading && !data.openAP}
-            periodRevenueOrCost={monthExp} periodDays={cmp.days} rangeLabel={range.label} setPage={setPage}/>
-        </>
-      )}
-
-      {/* ── GST & TAX TAB ────────────────────────────────────────── */}
-      {shownTab==='gst' && (
-        <div className="fd-grid">
-
-          {/* GST Filing Status — Filed only when marked filed on the Tax page */}
-          <div className="fc8">
-            <Card title="GST Filing Status" action={{label:'Open Tax & Compliance', fn:()=>setPage&&setPage('TaxManagement')}}>
-              <div className="fd-gst-grid">
-                {[
-                  {form:'GSTR-1', desc:'Outward Supplies', ...gstData.gstr1},
-                  {form:'GSTR-3B',desc:'Monthly Return',   ...gstData.gstr3b},
-                  {form:'GSTR-2B',desc:'ITC per purchase bills', status:gstData.gstr2b.status, period:gstData.gstr2b.period, due:gstData.gstr2b.due, liability:gstData.gstr2b.itc, isCredit:true},
-                ].map((g,i)=>{
-                  const cls = g.status.toLowerCase().replace(/\s+/g,'-');
-                  return (
-                    <div key={i} className={`fd-gst-card fd-gst-${cls}`}>
-                      <div className="fd-gst-form">{g.form}</div>
-                      <div className="fd-gst-desc">{g.desc}</div>
-                      <div className="fd-gst-period">{g.period}</div>
-                      <div className="fd-gst-amount">
-                        {fmt(g.liability)}
-                        <span className="fd-gst-amtlbl">{g.isCredit?'ITC Available':'Liability'}</span>
-                      </div>
-                      <div className={`fd-gst-status fd-gst-s-${cls}`}>
-                        {g.status==='Filed' && <CheckCircle size={12}/>}
-                        {(g.status==='Pending'||g.status==='Overdue') && <AlertTriangle size={12}/>}
-                        {g.status}
-                      </div>
-                      {g.due !== '—' && <div className="fd-gst-due">Due: {g.due}</div>}
-                    </div>
-                  );
-                })}
-              </div>
-            </Card>
-          </div>
-
-          {/* ITC Summary */}
-          <div className="fc4">
-            <Card title="Input Tax Credit (ITC)">
-              <div className="fd-itc">
-                <div className="fd-itc-circle">
-                  <svg viewBox="0 0 100 100" width="120" height="120">
-                    <circle cx="50" cy="50" r="40" fill="none" stroke="#f3f4f6" strokeWidth="10"/>
-                    {itcPct > 0 && (
-                      <circle cx="50" cy="50" r="40" fill="none" stroke="#6366f1" strokeWidth="10"
-                        strokeDasharray={`${itcPct*251} 251`}
-                        strokeLinecap="round" transform="rotate(-90 50 50)"/>
-                    )}
-                    <text x="50" y="46" textAnchor="middle" fontSize="13" fontWeight="600" fill="#111827">
-                      {gstData.itc.available > 0 ? `${Math.round(itcPct*100)}%` : '—'}
-                    </text>
-                    <text x="50" y="60" textAnchor="middle" fontSize="9" fill="#9ca3af">set off</text>
-                  </svg>
-                </div>
-                <div className="fd-itc-stats">
-                  <div className="fd-itc-stat">
-                    <span className="fd-itc-label">Available ITC</span>
-                    <span className="fd-itc-val">{fmt(gstData.itc.available)}</span>
-                  </div>
-                  <div className="fd-itc-stat">
-                    <span className="fd-itc-label">Set off vs output tax</span>
-                    <span className="fd-itc-val">{fmt(gstData.itc.utilized)}</span>
-                  </div>
-                  <div className="fd-itc-stat green">
-                    <span className="fd-itc-label">Carried forward</span>
-                    <span className="fd-itc-val green">{fmt(gstData.itc.balance)}</span>
-                  </div>
-                </div>
-              </div>
-            </Card>
-          </div>
-
-          {/* GST Summary Table */}
-          <div className="fc6">
-            <Card title={`GST Summary — ${_prevMonYear}`}>
-              <table className="fd-table">
-                <thead>
-                  <tr><th>Description</th><th>Amount</th><th>Type</th></tr>
-                </thead>
-                <tbody>
-                  {gstData.summary.map((s,i)=>(
-                    <tr key={i} className={i===gstData.summary.length-1?'fd-tr-total':''}>
-                      <td>{s.label}</td>
-                      <td className="fd-td-amt">₹{fmtN(s.amount)}</td>
-                      <td>
-                        <span className="fd-status-badge"
-                          style={{
-                            background:s.type==='credit'?'#dcfce7':s.type==='payable'?'#fee2e2':'#ede9fe',
-                            color:s.type==='credit'?'#16a34a':s.type==='payable'?'#dc2626':'#5b21b6'
-                          }}>
-                          {s.type}
-                        </span>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </Card>
-          </div>
-
-          {/* TDS Summary — current FY quarter */}
-          <div className="fc6">
-            <Card title={`TDS — ${gstData.tds.period}`} action={{label:'Open TDS', fn:()=>setPage&&setPage('TaxManagement')}}>
-              <div className="fd-tds">
-                <div className={`fd-tds-status fd-tds-${gstData.tds.status.toLowerCase()}`}>
-                  {gstData.tds.status==='Clear' ? <CheckCircle size={16}/> : <AlertTriangle size={16}/>}
-                  <div>
-                    <strong>
-                      {gstData.tds.status==='Clear'
-                        ? 'Nothing waiting to be deposited'
-                        : `TDS ${gstData.tds.status} — ${fmt(gstData.tds.pending)} not deposited`}
-                    </strong>
-                    <p>
-                      {gstData.tds.status==='Clear'
-                        ? 'All TDS deducted this quarter has been deposited'
-                        : `Deposit by the 7th of the month after deduction (${gstData.tds.due})`}
-                    </p>
-                  </div>
-                </div>
-                {(_tdsSections.length > 0
-                  ? _tdsSections
-                  : [{ section: '—', payment: 0, amount: 0, empty: true }]
-                ).map((t,i)=>(
-                  <div key={i} className="fd-tds-row">
-                    <span className="fd-tds-section">{t.section}</span>
-                    <span className="fd-tds-desc">{t.empty ? 'No TDS deducted this quarter' : `on payments of ${fmt(t.payment)}`}</span>
-                    <span className="fd-tds-rate"></span>
-                    <span className="fd-tds-amt">{fmt(t.amount)}</span>
-                  </div>
-                ))}
-                <div className="fd-tds-total">
-                  <span>Total TDS deducted</span>
-                  <strong>{fmt(gstData.tds.amount)}</strong>
-                </div>
-              </div>
-            </Card>
-          </div>
 
         </div>
       )}

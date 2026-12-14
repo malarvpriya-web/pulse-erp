@@ -23,7 +23,7 @@ export function usePageAccess(pageOverride) {
 
   const page    = pageOverride || routePage || 'Home';
   const section = getSectionForPage(page);
-  const access  = section ? menuAccess(section) : null;
+  const access  = section && typeof menuAccess === 'function' ? menuAccess(section) : null;
 
   return {
     access,

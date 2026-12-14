@@ -432,7 +432,7 @@ export default function FixedAssets() {
                     ))}
                     {glLine && (
                       <button style={{ ...btn('transparent', '#6B3FDB'), padding:0, marginTop:2 }}
-                        onClick={() => navigate(`/FinanceAccounting?tab=engine&gl=${encodeURIComponent(glLine.account_id)}&from=${String(v.entry_date).slice(0, 10)}&to=${String(v.entry_date).slice(0, 10)}`)}>
+                        onClick={() => navigate(`/FinanceAccounting?tab=ledger&gl=${encodeURIComponent(glLine.account_id)}&from=${String(v.entry_date).slice(0, 10)}&to=${String(v.entry_date).slice(0, 10)}`)}>
                         Open in General Ledger <ExternalLink size={10} />
                       </button>
                     )}
@@ -622,9 +622,8 @@ export default function FixedAssets() {
 
       <div style={{ display:'flex', gap:4, borderBottom:'2px solid #e9e4ff', flexWrap:'wrap' }}>
         {[
-          ['dashboard','Dashboard'],
+          ['dashboard','Summary'],
           ['register','Asset Register'],
-          ['departments','By Department'],
           ['schedule','Depreciation'],
           ['itblocks','Income Tax Blocks'],
           ['dispose','Disposals'],
@@ -640,7 +639,7 @@ export default function FixedAssets() {
               {[
                 { label:'Cost of assets owned',     value: formatINR(kpis?.total_cost),            icon:'🏭', color:'#6B3FDB', go: () => { clearFilters(); setTab('register'); } },
                 { label:'Accumulated depreciation', value: formatINR(kpis?.total_accumulated_dep), icon:'📉', color:'#6d28d9', go: () => setTab('schedule') },
-                { label:'Net book value',           value: formatINR(kpis?.net_book_value),        icon:'📊', color:'#16a34a', go: () => setTab('departments') },
+                { label:'Net book value',           value: formatINR(kpis?.net_book_value),        icon:'📊', color:'#16a34a', go: () => document.getElementById('fa-by-dept')?.scrollIntoView({ behavior: 'smooth' }) },
                 { label:`Assets owned${kpis?.under_maintenance ? ` · ${kpis.under_maintenance} under repair` : ''}`, value: kpis?.total_assets ?? 0, icon:'✅', color:'#0891b2',
                   go: () => { clearFilters(); setTab('register'); } },
               ].map(({ label, value, icon, color, go }) => (
@@ -673,7 +672,7 @@ export default function FixedAssets() {
                   <div style={{ fontSize:12, color:'#6b7280', marginTop:8, display:'flex', gap:12, flexWrap:'wrap' }}>
                     {ledger.accounts.map(a => (
                       <button key={a.id} style={{ ...btn('transparent', '#6B3FDB'), padding:0 }}
-                        onClick={() => { const f = availableFYs.find(x => x.fy === currentFY); navigate(`/FinanceAccounting?tab=engine&gl=${encodeURIComponent(a.id)}&from=2000-01-01&to=${f?.endStr || todayYmd()}`); }}>
+                        onClick={() => { const f = availableFYs.find(x => x.fy === currentFY); navigate(`/FinanceAccounting?tab=ledger&gl=${encodeURIComponent(a.id)}&from=2000-01-01&to=${f?.endStr || todayYmd()}`); }}>
                         {a.code} {a.name}: {fullINR(Math.abs(a.balance))} {a.balance < 0 ? 'Cr' : 'Dr'} <ExternalLink size={10} />
                       </button>
                     ))}
@@ -988,9 +987,10 @@ export default function FixedAssets() {
           </div>
         )}
 
-        {tab === 'departments' && (
-          <div>
-            <div style={{ display:'flex', justifyContent:'flex-end', marginBottom:8 }}>{fyPicker(reportFY, setReportFY)}</div>
+        {/* By Department — was its own tab; it is the summary split by department (2 Dec 26). */}
+        {tab === 'dashboard' && !loading && (
+          <div id="fa-by-dept" style={{ marginTop:20 }}>
+            <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:8 }}><h4 style={{ margin:0, color:'#4c1d95', fontSize:14 }}>By department</h4>{fyPicker(reportFY, setReportFY)}</div>
             <DepartmentAssetsPanel fy={fyKey(reportFY)}
               onPickDepartment={(d) => { clearFilters(); setFilterDept(d); setTab('register'); }} />
           </div>

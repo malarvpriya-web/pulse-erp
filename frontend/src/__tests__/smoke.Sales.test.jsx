@@ -196,7 +196,8 @@ describe('SalesOrders — smoke', () => {
       { id: 1, order_number: 'SO-0001', customer_name: 'Wipro Technologies', order_date: '2026-01-01', delivery_date: '2026-01-20', total_amount: 142000, status: 'confirmed' },
     ]});
     render(<SalesOrders />);
-    await waitFor(() => expect(screen.getByText('Wipro Technologies')).toBeDefined());
+    // The name is also an option in the customer filter (9 Dec 26): look for it in the table.
+    await waitFor(() => expect(screen.getByRole('cell', { name: 'Wipro Technologies' })).toBeDefined());
     expect(screen.getByText('SO-0001')).toBeDefined();
   });
 });
@@ -583,39 +584,26 @@ describe('Subscriptions — smoke', () => {
 });
 
 // ── CommissionManagement ───────────────────────────────────────────────────────
-describe('CommissionManagement — smoke', () => {
-  it('renders without crashing', () => {
-    api.get.mockReturnValue(new Promise(() => {}));
+describe('CommissionManagement — commission on target achieved (9 Dec 26)', () => {
+  it('shows the heading and the no-slab warning', async () => {
+    api.get.mockImplementation((url) => url === '/sales/commission'
+      ? Promise.resolve({ data: { fy: 2026, fy_label: 'FY 2026-27', rule: { slabs: [] }, rows: [], year_closed: false, sees_all: true } })
+      : Promise.resolve({ data: [] }));
     render(<CommissionManagement />);
-    expect(document.body.firstChild).not.toBeNull();
+    expect(screen.getByText(/Commission on target achieved/)).toBeDefined();
+    await waitFor(() => expect(screen.getByText(/No slabs are set yet/)).toBeDefined());
   });
 
-  it('shows "Commission Management" heading', () => {
-    api.get.mockReturnValue(new Promise(() => {}));
+  it('lists each salesperson with target, achievement and amount', async () => {
+    api.get.mockImplementation((url) => url === '/sales/commission'
+      ? Promise.resolve({ data: { fy: 2026, fy_label: 'FY 2026-27', year_closed: false, sees_all: true,
+          rule: { slabs: [{ from_pct: 100, to_pct: null, type: 'pct_sales', amount: 2 }] },
+          rows: [{ employee_id: 7, name: 'Asha Rao', target: 1000000, achieved: 1100000, pct: 110, slab: { from_pct: 100, to_pct: null, type: 'pct_sales', amount: 2 }, amount: 22000, basis: '2% of sales', added_to_payroll: null }] } })
+      : Promise.resolve({ data: [] }));
     render(<CommissionManagement />);
-    expect(screen.getByText('Commission Management')).toBeDefined();
-  });
-
-  it('renders all four tab buttons', () => {
-    api.get.mockReturnValue(new Promise(() => {}));
-    render(<CommissionManagement />);
-    ['Plans', 'Statements', 'Payouts', 'Leaderboard'].forEach(tab =>
-      expect(screen.getByText(tab)).toBeDefined()
-    );
-  });
-
-  it('shows Commission Plans sub-heading on default tab', () => {
-    api.get.mockReturnValue(new Promise(() => {}));
-    render(<CommissionManagement />);
-    expect(screen.getByRole('heading', { name: 'Commission Plans' })).toBeDefined();
-  });
-
-  it('shows empty state in Plans tab when no plans', async () => {
-    stubApi();
-    render(<CommissionManagement />);
-    await waitFor(() =>
-      expect(screen.getByText('No commission plans yet. Create the first one.')).toBeDefined()
-    );
+    await waitFor(() => expect(screen.getByText('Asha Rao')).toBeDefined());
+    expect(screen.getByText('110%')).toBeDefined();
+    expect(screen.getAllByText('₹22,000').length).toBeGreaterThan(0);
   });
 });
 

@@ -72,8 +72,8 @@ const StockReservations = ({ setPage }) => {
       setShowForm(false);
       resetForm();
       fetchReservations();
-    } catch (_error) {
-      toast.error('Error creating reservation');
+    } catch (error) {
+      toast.error(error?.response?.data?.error || 'Error creating reservation');
     }
   };
 
@@ -83,10 +83,10 @@ const StockReservations = ({ setPage }) => {
     setPendingHandleCancel(null);
     try {
       await api.post(`/inventory/advanced/reservations/${id}/cancel`, {});
-      toast.error('Reservation cancelled');
+      toast.success('Reservation cancelled');
       fetchReservations();
-    } catch (_error) {
-      toast.error('Error cancelling reservation');
+    } catch (error) {
+      toast.error(error?.response?.data?.error || 'Error cancelling reservation');
     }
   };
 
@@ -148,6 +148,15 @@ const StockReservations = ({ setPage }) => {
               <option value="sales_order_id">Sales Order</option>
               <option value="production_order_id">Production</option>
               <option value="service_ticket_id">Service</option>
+            </select>
+            <select
+              className="pl-icon-btn"
+              value={filters.source || ''}
+              onChange={(e) => setFilters({ ...filters, source: e.target.value })}
+              aria-label="Source"
+            >
+              <option value="">Store + production</option>
+              <option value="store">Store reservations only</option>
             </select>
           </div>}
         </div>
@@ -263,7 +272,10 @@ const StockReservations = ({ setPage }) => {
               <tr key={res.id}>
                 <td>{res.item_name} ({res.item_code})</td>
                 <td>{res.warehouse_name}</td>
-                <td><span className="type-badge">{res.reservation_type}</span></td>
+                <td>
+                  <span className="type-badge">{String(res.reservation_type || '').replace('_', ' ')}</span>
+                  {res.source === 'production' && <div style={{ fontSize: 11, color: '#6b7280', marginTop: 2 }}>from work order</div>}
+                </td>
                 <td>{res.reference_number}</td>
                 <td>{res.batch_number || 'N/A'}</td>
                 <td>{parseFloat(res.quantity_reserved).toFixed(2)}</td>
@@ -272,9 +284,11 @@ const StockReservations = ({ setPage }) => {
                 <td>{new Date(res.reserved_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' })}</td>
                 <td><span className="status-badge" style={{ background: getStatusColor(res.status) }}>{res.status.replace('_', ' ')}</span></td>
                 <td>
-                  {res.status === 'active' && (
-                    <button className="action-btn-sm danger" onClick={() => setPendingHandleCancel(res.id)}>Cancel</button>
-                  )}
+                  {res.read_only
+                    ? <span style={{ fontSize: 11, color: '#6b7280' }} title="Released or issued from the work order in Production">Managed in Production</span>
+                    : res.status === 'active' && (
+                      <button className="action-btn-sm danger" onClick={() => setPendingHandleCancel(res.id)}>Cancel</button>
+                    )}
                 </td>
               </tr>
             ))}

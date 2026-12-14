@@ -120,7 +120,7 @@ function Modal({ title, onClose, children }) {
 // ═══════════════════════════════════════════════════════════════════════════════
 // TAB 1 — Pipeline Stages
 // ═══════════════════════════════════════════════════════════════════════════════
-function PipelineStagesTab() {
+export function PipelineStagesTab() {
   const [stages, setStages] = useState([]);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -317,7 +317,7 @@ function PipelineStagesTab() {
 const SCORING_FIELDS = ['source', 'industry', 'email', 'phone', 'company', 'job_title'];
 const SCORING_OPERATORS = ['equals', 'contains', 'is_set', 'not_set'];
 
-function LeadScoringTab() {
+export function LeadScoringTab() {
   const [rules, setRules] = useState([]);
   const [loading, setLoading] = useState(false);
   const [showModal, setShowModal] = useState(false);
@@ -462,7 +462,7 @@ function LeadScoringTab() {
 // ═══════════════════════════════════════════════════════════════════════════════
 // TAB 3 — Auto-Assignment
 // ═══════════════════════════════════════════════════════════════════════════════
-function AutoAssignmentTab() {
+export function AutoAssignmentTab() {
   const [rules, setRules] = useState([]);
   const [loading, setLoading] = useState(false);
   const [showModal, setShowModal] = useState(false);
@@ -624,218 +624,11 @@ function AutoAssignmentTab() {
   );
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// TAB 4 — Email Sequences
-// ═══════════════════════════════════════════════════════════════════════════════
-function EmailSequencesTab() {
-  const [sequences, setSequences] = useState([]);
-  const [loading, setLoading] = useState(false);
-  const [selected, setSelected] = useState(null);
-  const [showNewModal, setShowNewModal] = useState(false);
-  const [newSeqForm, setNewSeqForm] = useState({ name: '', trigger: 'Prospecting' });
-  const [showAddStep, setShowAddStep] = useState(false);
-  const [stepForm, setStepForm] = useState({ delay_days: 1, subject: '', body: '' });
-  const [toast, setToast] = useState('');
-  const toastTimer = useRef(null);
-
-  const showToast = msg => { setToast(msg); clearTimeout(toastTimer.current); toastTimer.current = setTimeout(() => setToast(''), 3000); };
-
-  const STAGE_OPTIONS = ['Prospecting', 'Qualification', 'Proposal', 'Negotiation', 'Won'];
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await api.get('/crm/email-sequences');
-      const seqs = res.data?.sequences ?? res.data?.data ?? [];
-      setSequences(Array.isArray(seqs) ? seqs : []);
-      setSelected(seqs[0] || null);
-    } catch {
-      setSequences([]); setSelected(null);
-    } finally { setLoading(false); }
-  }, []);
-
-  useEffect(() => { load(); }, [load]);
-
-  const createSequence = async () => {
-    if (!newSeqForm.name.trim()) return;
-    const payload = { ...newSeqForm, steps: [], is_active: true };
-    try {
-      const res = await api.post('/crm/email-sequences', payload);
-      const newSeq = res.data?.data ?? res.data;
-      setSequences(prev => [...prev, newSeq]);
-      setSelected(newSeq);
-    } catch {
-      const newSeq = { id: Date.now(), ...payload };
-      setSequences(prev => [...prev, newSeq]);
-      setSelected(newSeq);
-    }
-    showToast(`Sequence "${newSeqForm.name}" created`);
-    setShowNewModal(false);
-    setNewSeqForm({ name: '', trigger: 'Prospecting' });
-  };
-
-  const addStep = async () => {
-    if (!stepForm.subject.trim() || !selected) return;
-    const newStep = { id: Date.now(), delay_days: parseInt(stepForm.delay_days) || 1, subject: stepForm.subject.trim(), body: stepForm.body.trim(), step_order: (selected.steps?.length || 0) + 1 };
-    const updatedSeq = { ...selected, steps: [...(selected.steps || []), newStep] };
-    try { await api.put(`/crm/email-sequences/${selected.id}`, { steps: updatedSeq.steps }); } catch { /* local */ }
-    setSequences(prev => prev.map(s => s.id === selected.id ? updatedSeq : s));
-    setSelected(updatedSeq);
-    showToast('Step added');
-    setShowAddStep(false);
-    setStepForm({ delay_days: 1, subject: '', body: '' });
-  };
-
-  const deleteStep = async stepId => {
-    if (!selected) return;
-    const updatedSeq = { ...selected, steps: selected.steps.filter(s => s.id !== stepId) };
-    try { await api.put(`/crm/email-sequences/${selected.id}`, { steps: updatedSeq.steps }); } catch { /* local */ }
-    setSequences(prev => prev.map(s => s.id === selected.id ? updatedSeq : s));
-    setSelected(updatedSeq);
-    showToast('Step removed');
-  };
-
-  const toggleSeqActive = async seq => {
-    const updated = { ...seq, is_active: !seq.is_active };
-    try { await api.put(`/crm/email-sequences/${seq.id}`, { is_active: updated.is_active }); } catch { /* local */ }
-    setSequences(prev => prev.map(s => s.id === seq.id ? updated : s));
-    if (selected?.id === seq.id) setSelected(updated);
-  };
-
-  if (loading) return <div style={{ padding: 40, color: '#9ca3af', textAlign: 'center' }}>Loading sequences…</div>;
-
-  return (
-    <div>
-      <Toast msg={toast} />
-      <div style={{ display: 'flex', gap: 20, minHeight: 500 }}>
-        <div style={{ width: 280, flexShrink: 0 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-            <span style={{ fontWeight: 700, fontSize: 14, color: '#111' }}>Sequences</span>
-            <button style={S.btn} onClick={() => setShowNewModal(true)}>+ New</button>
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {sequences.length === 0 && <p style={{ color: '#9ca3af', fontSize: 13 }}>No sequences yet</p>}
-            {sequences.map(seq => (
-              <div key={seq.id} onClick={() => setSelected(seq)} style={{ ...S.card, padding: '14px 16px', cursor: 'pointer', marginBottom: 0, border: selected?.id === seq.id ? '2px solid #6B3FDB' : '1px solid #f0f0f4', background: selected?.id === seq.id ? '#fafaff' : '#fff', transition: 'all 0.15s' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ fontWeight: 700, fontSize: 13, color: '#111', marginBottom: 4 }}>{seq.name}</div>
-                    <div style={{ fontSize: 11, color: '#9ca3af' }}>Trigger: <span style={{ color: '#6B3FDB', fontWeight: 600 }}>{seq.trigger || seq.trigger_stage || '—'}</span></div>
-                    <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 2 }}>{seq.steps?.length || 0} step{(seq.steps?.length || 0) !== 1 ? 's' : ''}</div>
-                  </div>
-                  <span style={{ background: seq.is_active ? '#dcfce7' : '#f3f4f6', color: seq.is_active ? '#166534' : '#9ca3af', borderRadius: 10, padding: '2px 8px', fontSize: 10, fontWeight: 700, flexShrink: 0 }}>{seq.is_active ? 'ON' : 'OFF'}</span>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-
-        <div style={{ flex: 1 }}>
-          {selected ? (
-            <>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
-                <div>
-                  <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700, color: '#111' }}>{selected.name}</h3>
-                  <p style={{ margin: '4px 0 0', fontSize: 13, color: '#6b7280' }}>
-                    Triggered when lead enters <strong style={{ color: '#6B3FDB' }}>{selected.trigger || selected.trigger_stage}</strong> stage
-                  </p>
-                </div>
-                <div style={{ display: 'flex', gap: 10 }}>
-                  <button style={S.btnGhost} onClick={() => toggleSeqActive(selected)}>{selected.is_active ? 'Deactivate' : 'Activate'}</button>
-                  <button style={S.btn} onClick={() => setShowAddStep(v => !v)}>+ Add Step</button>
-                </div>
-              </div>
-
-              {showAddStep && (
-                <div style={{ ...S.card, background: '#fafaff', border: '1px solid #e9e4ff', marginBottom: 16 }}>
-                  <h4 style={{ margin: '0 0 12px', fontSize: 14, fontWeight: 700, color: '#6B3FDB' }}>New Email Step</h4>
-                  <div style={{ display: 'grid', gridTemplateColumns: '100px 1fr', gap: 12, marginBottom: 12 }}>
-                    <div>
-                      <label style={S.label}>Send on Day</label>
-                      <input style={S.input} type="number" min="1" value={stepForm.delay_days} onChange={e => setStepForm(f => ({ ...f, delay_days: e.target.value }))} />
-                    </div>
-                    <div>
-                      <label style={S.label}>Email Subject</label>
-                      <input style={S.input} value={stepForm.subject} onChange={e => setStepForm(f => ({ ...f, subject: e.target.value }))} placeholder="Subject line…" />
-                    </div>
-                  </div>
-                  <div style={{ marginBottom: 12 }}>
-                    <label style={S.label}>Email Body</label>
-                    <textarea style={{ ...S.input, height: 100, resize: 'vertical', fontFamily: 'inherit' }} value={stepForm.body} onChange={e => setStepForm(f => ({ ...f, body: e.target.value }))} placeholder="Use {name}, {company} for personalisation…" />
-                  </div>
-                  <div style={{ display: 'flex', gap: 10 }}>
-                    <button style={S.btn} onClick={addStep}>Add Step</button>
-                    <button style={S.btnGhost} onClick={() => setShowAddStep(false)}>Cancel</button>
-                  </div>
-                </div>
-              )}
-
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                {(selected.steps || []).length === 0 ? (
-                  <div style={{ ...S.card, textAlign: 'center', padding: 40, color: '#9ca3af' }}>No steps yet. Click "+ Add Step" to create the first email.</div>
-                ) : (
-                  selected.steps.map((step, idx) => (
-                    <div key={step.id} style={{ display: 'flex', gap: 14, alignItems: 'flex-start' }}>
-                      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', paddingTop: 4 }}>
-                        <div style={{ width: 32, height: 32, borderRadius: '50%', background: '#6B3FDB', color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800, fontSize: 13, flexShrink: 0 }}>{idx + 1}</div>
-                        {idx < selected.steps.length - 1 && <div style={{ width: 2, height: 32, background: '#e9e4ff', marginTop: 4 }} />}
-                      </div>
-                      <div style={{ ...S.card, flex: 1, marginBottom: 0, padding: '14px 18px' }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-                          <div style={{ flex: 1 }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 6 }}>
-                              <span style={{ background: '#f5f3ff', color: '#6B3FDB', borderRadius: 6, padding: '2px 10px', fontSize: 11, fontWeight: 700 }}>Day {step.delay_days}</span>
-                              <span style={{ fontWeight: 700, fontSize: 14, color: '#111' }}>{step.subject}</span>
-                            </div>
-                            <p style={{ margin: 0, fontSize: 12, color: '#6b7280', lineHeight: 1.5, maxWidth: 600 }}>
-                              {step.body?.length > 120 ? step.body.slice(0, 120) + '…' : step.body}
-                            </p>
-                          </div>
-                          <button style={{ ...S.btnDanger, marginLeft: 12, flexShrink: 0 }} onClick={() => deleteStep(step.id)}>×</button>
-                        </div>
-                      </div>
-                    </div>
-                  ))
-                )}
-              </div>
-            </>
-          ) : (
-            <div style={{ ...S.card, textAlign: 'center', padding: 60, color: '#9ca3af' }}>
-              Select a sequence from the left panel to view and edit its steps.
-            </div>
-          )}
-        </div>
-      </div>
-
-      {showNewModal && (
-        <Modal title="New Email Sequence" onClose={() => setShowNewModal(false)}>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <div>
-              <label style={S.label}>Sequence Name *</label>
-              <input style={S.input} value={newSeqForm.name} onChange={e => setNewSeqForm(f => ({ ...f, name: e.target.value }))} placeholder="e.g. Enterprise Nurture Sequence" />
-            </div>
-            <div>
-              <label style={S.label}>Trigger Stage</label>
-              <select style={S.input} value={newSeqForm.trigger} onChange={e => setNewSeqForm(f => ({ ...f, trigger: e.target.value }))}>
-                {STAGE_OPTIONS.map(s => <option key={s} value={s}>{s}</option>)}
-              </select>
-            </div>
-            <p style={{ margin: 0, fontSize: 12, color: '#9ca3af' }}>Automatically starts when a lead enters the selected stage.</p>
-            <div style={{ display: 'flex', gap: 10 }}>
-              <button style={S.btn} onClick={createSequence}>Create Sequence</button>
-              <button style={S.btnGhost} onClick={() => setShowNewModal(false)}>Cancel</button>
-            </div>
-          </div>
-        </Modal>
-      )}
-    </div>
-  );
-}
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // TAB 5 — Win/Loss Reasons (configurable, not analytics)
 // ═══════════════════════════════════════════════════════════════════════════════
-function WinLossTab() {
+export function WinLossTab() {
   const [reasons, setReasons] = useState([]);
   const [loading, setLoading] = useState(false);
   const [showModal, setShowModal] = useState(false);
@@ -971,7 +764,6 @@ const TABS = [
   { key: 'stages',     label: 'Stages' },
   { key: 'scoring',    label: 'Lead Scoring' },
   { key: 'assignment', label: 'Auto-Assignment' },
-  { key: 'sequences',  label: 'Email Sequences' },
   { key: 'winloss',    label: 'Win/Loss' },
 ];
 
@@ -1001,7 +793,6 @@ export default function PipelineAutomation() {
         {activeTab === 'stages'     && <PipelineStagesTab />}
         {activeTab === 'scoring'    && <LeadScoringTab />}
         {activeTab === 'assignment' && <AutoAssignmentTab />}
-        {activeTab === 'sequences'  && <EmailSequencesTab />}
         {activeTab === 'winloss'    && <WinLossTab />}
       </div>
     </PageShell>

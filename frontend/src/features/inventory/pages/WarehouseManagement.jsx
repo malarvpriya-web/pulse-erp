@@ -7,6 +7,8 @@ import { usePageAccess } from '@/hooks/usePageAccess';
 import ReadOnlyBanner from '@/components/ReadOnlyBanner';
 import QualityTestsPanel from '@/features/quality/components/QualityTestsPanel';
 import ConfirmDialog from '@/components/core/ConfirmDialog';
+import MasterSelect from '@/components/core/MasterSelect';
+import ListFilters, { useListFilters } from '@/features/procurement/components/ListFilters';
 import { PageLayout, PageHeader, ContentCard, PageHero, PageShell } from '@/components/pulse-ui';
 
 
@@ -615,7 +617,8 @@ function CycleCountTab() {
   const [linesLoading, setLL]   = useState(false);
   const [counted, setCounted]   = useState({});
   const [showSchedule, setSched] = useState(false);
-  const [form, setForm]         = useState({ zone_id: '', scheduled_date: '', counted_by: '' });
+  const [form, setForm]         = useState({ warehouse_id: '', zone_id: '', scheduled_date: '', counted_by: '' });
+  const [ccStores, setCcStores] = useState([]);
   const [submitting, setSubmit] = useState(false);
 
   const loadCounts = useCallback(async () => {
@@ -631,6 +634,9 @@ function CycleCountTab() {
     api.get('/warehouse/zones')
       .then(r => setZones(Array.isArray(r.data) ? r.data : []))
       .catch(() => {});
+    api.get('/inventory/warehouses')
+      .then(r => setCcStores(Array.isArray(r.data) ? r.data : []))
+      .catch(() => {});
   }, []);
 
   // Load real lines when a count is selected
@@ -645,26 +651,18 @@ function CycleCountTab() {
   }, [selected]);
 
   const scheduleCount = async () => {
-    if (!form.zone_id) { toast.error('Please select a zone'); return; }
+    if (!form.warehouse_id) { toast.error('Please select a store'); return; }
     try {
       const res = await api.post('/warehouse/cycle-count', {
-        zone_id: form.zone_id,
+        warehouse_id: form.warehouse_id,
+        zone_id: form.zone_id || null,
         scheduled_date: form.scheduled_date || new Date().toISOString().split('T')[0],
         counted_by: form.counted_by,
       });
-      const zoneName = zones.find(z => z.id === form.zone_id)?.name || 'Zone';
-      setCounts(p => [{
-        id: res.data.id,
-        zone_name: zoneName,
-        scheduled_date: form.scheduled_date,
-        counted_by: form.counted_by,
-        status: 'scheduled',
-        total_lines: 0,
-        counted_lines: 0,
-      }, ...p]);
       setSched(false);
-      setForm({ zone_id: '', scheduled_date: '', counted_by: '' });
-      toast.success('Cycle count scheduled');
+      setForm({ warehouse_id: '', zone_id: '', scheduled_date: '', counted_by: '' });
+      toast.success(`Cycle count scheduled — ${res.data?.lines ?? 0} line${res.data?.lines === 1 ? '' : 's'} to count`);
+      loadCounts();
     } catch (e) {
       toast.error(e?.response?.data?.error || 'Failed to schedule cycle count');
     }
@@ -705,14 +703,27 @@ function CycleCountTab() {
         <div style={{ background: '#faf5ff', border: '1px solid #a78bfa', borderRadius: 10, padding: 16, marginBottom: 14 }}>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(160px,1fr))', gap: 10, marginBottom: 12 }}>
             <div>
-              <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#4c1d95', marginBottom: 4 }}>Zone</label>
+              <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#4c1d95', marginBottom: 4 }}>Store *</label>
+              <select
+                value={form.warehouse_id}
+                onChange={e => setForm(f => ({ ...f, warehouse_id: e.target.value, zone_id: '' }))}
+                style={{ width: '100%', boxSizing: 'border-box', padding: '7px 10px', border: '1px solid #e9e4ff', borderRadius: 7, fontSize: 13, background: '#fff' }}
+              >
+                <option value="">Select store…</option>
+                {ccStores.map(s => <option key={s.id} value={s.id}>{s.warehouse_name || s.name}</option>)}
+              </select>
+            </div>
+            <div>
+              <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#4c1d95', marginBottom: 4 }}>Zone (optional)</label>
               <select
                 value={form.zone_id}
                 onChange={e => setForm(f => ({ ...f, zone_id: e.target.value }))}
+                disabled={!form.warehouse_id}
                 style={{ width: '100%', boxSizing: 'border-box', padding: '7px 10px', border: '1px solid #e9e4ff', borderRadius: 7, fontSize: 13, background: '#fff' }}
               >
-                <option value="">Select zone…</option>
-                {zones.map(z => <option key={z.id} value={z.id}>{z.name} ({z.warehouse_name})</option>)}
+                <option value="">Whole store</option>
+                {zones.filter(z => String(z.warehouse_id) === String(form.warehouse_id))
+                  .map(z => <option key={z.id} value={z.id}>{z.name}</option>)}
               </select>
             </div>
             <div>
@@ -750,7 +761,7 @@ function CycleCountTab() {
       {selected ? (
         <div>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
-            <h4 style={{ margin: 0, color: '#4c1d95' }}>Counting: {selected.zone_name}</h4>
+            <h4 style={{ margin: 0, color: '#4c1d95' }}>Counting: {selected.warehouse_name}{selected.zone_name ? ` · ${selected.zone_name}` : ' · whole store'}</h4>
             <div style={{ display: 'flex', gap: 8 }}>
               {!readOnly && (
                 <button onClick={submitCount} disabled={submitting}
@@ -819,7 +830,7 @@ function CycleCountTab() {
           {counts.map(cc => (
             <div key={cc.id} style={{ background: '#fff', border: '1px solid #e9e4ff', borderRadius: 10, padding: '14px 16px', display: 'flex', alignItems: 'center', gap: 14 }}>
               <div style={{ flex: 1 }}>
-                <div style={{ fontWeight: 700, color: '#1f2937', fontSize: 13 }}>{cc.zone_name}</div>
+                <div style={{ fontWeight: 700, color: '#1f2937', fontSize: 13 }}>{cc.warehouse_name}{cc.zone_name ? ` · ${cc.zone_name}` : ' · whole store'}</div>
                 <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 2 }}>
                   Scheduled: {cc.scheduled_date ? new Date(cc.scheduled_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—'} · By: {cc.counted_by || '—'}
                   {cc.status === 'completed' && ` · Variance: ${cc.total_variance || 0} units`}
@@ -847,26 +858,41 @@ function CycleCountTab() {
 }
 
 /* ── TAB 0: Stores ──
-   The warehouse master itself. Until this existed a store could only be created
-   in the Inventory Setup Wizard and could never be renamed or retired, so ten
-   pages read a list nothing could correct. */
-const EMPTY_STORE = { warehouse_name: '', warehouse_code: '', warehouse_type: '', location: '', department: '', capacity: '' };
+   The store master. Every department can have its own store (Admin, SCM,
+   R&D, Service, Production…) and more are added here whenever needed.
+
+   Who can work a store (move, issue, count, transfer out of it):
+     · inventory admins (super admin, admin, procurement manager, store keeper)
+       — every store;
+     · the store's own department — a store with a department is worked by
+       that department's staff;
+     · people added to the store by name (Members) — e.g. R&D using the SCM
+       store;
+     · a store with NO department is a common store anyone in Inventory uses. */
+const EMPTY_STORE = { warehouse_name: '', warehouse_code: '', warehouse_type: '', location: '', department_id: '', capacity: '', status: 'active' };
+const STORE_TYPES = ['Department store', 'Main', 'Transit', 'Quarantine', 'Scrap'];
 
 function StoresTab() {
   const toast = useToast();
   const { readOnly } = usePageAccess();
   const [stores, setStores]   = useState([]);
   const [loading, setLoading] = useState(true);
+  const [manageAll, setManageAll] = useState(false);
   const [drawer, setDrawer]   = useState(null);   // null | { id? } — open form
   const [form, setForm]       = useState(EMPTY_STORE);
   const [saving, setSaving]   = useState(false);
   const [pendingDelete, setPendingDelete] = useState(null);
+  const [membersOf, setMembersOf] = useState(null);   // store row whose members are open
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await api.get('/inventory/warehouses');
+      const [res, me] = await Promise.all([
+        api.get('/inventory/warehouses', { params: { scope: 'all' } }),
+        api.get('/inventory/store-access/me').catch(() => ({ data: { manage_all: false } })),
+      ]);
       setStores(Array.isArray(res.data) ? res.data : (res.data?.warehouses ?? []));
+      setManageAll(!!me.data?.manage_all);
     } catch (e) {
       toast.error(e?.response?.data?.error || 'Could not load stores');
     } finally {
@@ -876,6 +902,16 @@ function StoresTab() {
 
   useEffect(() => { load(); }, [load]);
 
+  const f = useListFilters(stores, {
+    search: s => [s.warehouse_name, s.name, s.warehouse_code, s.location, s.department_name],
+    selects: [
+      { key: 'dept', label: 'Department', get: s => s.department_name || 'Common (all departments)' },
+      { key: 'status', label: 'Status', plural: 'statuses', get: s => s.status || 'active' },
+    ],
+  });
+
+  const canManage = !readOnly && manageAll;
+
   const openNew  = () => { setForm(EMPTY_STORE); setDrawer({}); };
   const openEdit = (s) => {
     setForm({
@@ -883,8 +919,9 @@ function StoresTab() {
       warehouse_code: s.warehouse_code || '',
       warehouse_type: s.warehouse_type || '',
       location:       s.location || '',
-      department:     s.department || '',
+      department_id:  s.department_id ?? '',
       capacity:       s.capacity ?? '',
+      status:         s.status || 'active',
     });
     setDrawer({ id: s.id });
   };
@@ -894,8 +931,9 @@ function StoresTab() {
     if (!form.warehouse_name.trim()) return toast.error('Store name is required');
     setSaving(true);
     try {
-      if (drawer.id) await api.put(`/inventory/warehouses/${drawer.id}`, form);
-      else           await api.post('/inventory/warehouses', form);
+      const body = { ...form, department_id: form.department_id === '' ? null : form.department_id };
+      if (drawer.id) await api.put(`/inventory/warehouses/${drawer.id}`, body);
+      else           await api.post('/inventory/warehouses', body);
       toast.success(drawer.id ? 'Store updated' : 'Store created');
       setDrawer(null);
       load();
@@ -920,60 +958,89 @@ function StoresTab() {
   };
 
   const cell = { padding: '9px 12px', borderBottom: '1px solid #f0f0f4', fontSize: 13 };
+  const head = { ...cell, fontWeight: 600, color: '#6b7280' };
   const input = { width: '100%', boxSizing: 'border-box', padding: '8px 10px', border: '1px solid #e9e4ff', borderRadius: 7, fontSize: 13 };
+  const label = { display: 'grid', gap: 4, fontSize: 12, fontWeight: 600, color: '#374151' };
+  const who = (s) => s.department_id
+    ? `${s.department_name} staff${s.member_count ? ` + ${s.member_count} member${s.member_count === 1 ? '' : 's'}` : ''}`
+    : 'Everyone in Inventory';
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, gap: 12, flexWrap: 'wrap' }}>
-        <div style={{ fontSize: 13, color: '#6b7280' }}>
-          {loading ? 'Loading…' : `${stores.length} store${stores.length === 1 ? '' : 's'}`}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 8, gap: 12, flexWrap: 'wrap' }}>
+        <div style={{ fontSize: 12, color: '#6b7280', maxWidth: 720, lineHeight: 1.5 }}>
+          Each department can have its own store. A store with a department is used by that department's
+          staff and the members you add; inventory admins see every store. A store with no department is common.
         </div>
-        {!readOnly && (
-          <button type="button" onClick={openNew}
-            style={{ background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8, padding: '8px 16px', cursor: 'pointer', fontWeight: 600, fontSize: 13 }}>
-            Add Store
-          </button>
+        {canManage && (
+          <button type="button" onClick={openNew} className="pulse-btn-primary">Add Store</button>
         )}
       </div>
+
+      <ListFilters f={f} placeholder="Search stores…" />
 
       <div style={{ overflowX: 'auto' }}>
         <table style={{ width: '100%', borderCollapse: 'collapse' }}>
           <thead>
             <tr style={{ background: '#faf9fc', textAlign: 'left' }}>
-              <th style={{ ...cell, fontWeight: 600, color: '#6b7280' }}>Name</th>
-              <th style={{ ...cell, fontWeight: 600, color: '#6b7280' }}>Code</th>
-              <th style={{ ...cell, fontWeight: 600, color: '#6b7280' }}>Type</th>
-              <th style={{ ...cell, fontWeight: 600, color: '#6b7280' }}>Location</th>
-              <th style={{ ...cell, fontWeight: 600, color: '#6b7280' }}>Department</th>
-              <th style={{ ...cell, fontWeight: 600, color: '#6b7280', textAlign: 'right' }}>Capacity</th>
-              {!readOnly && <th style={{ ...cell, fontWeight: 600, color: '#6b7280', width: 120 }}>Actions</th>}
+              <th style={head}>Name</th>
+              <th style={head}>Code</th>
+              <th style={head}>Department</th>
+              <th style={head}>Who can use it</th>
+              <th style={head}>Type</th>
+              <th style={head}>Location</th>
+              <th style={{ ...head, textAlign: 'right' }}>Capacity</th>
+              <th style={head}>Status</th>
+              <th style={{ ...head, width: 190 }}>Actions</th>
             </tr>
           </thead>
           <tbody>
-            {stores.map(s => (
-              <tr key={s.id}>
-                <td style={{ ...cell, fontWeight: 600 }}>{s.warehouse_name || s.name}</td>
+            {f.rows.map(s => (
+              <tr key={s.id} style={{ opacity: s.can_operate === false ? 0.75 : 1 }}>
+                <td style={{ ...cell, fontWeight: 600 }}>
+                  {s.warehouse_name || s.name}
+                  {s.can_operate === false && <span style={{ marginLeft: 6, fontSize: 11, color: '#9ca3af', fontWeight: 400 }}>(not yours)</span>}
+                </td>
                 <td style={cell}>{s.warehouse_code || '—'}</td>
+                <td style={cell}>{s.department_name || <span style={{ color: '#6b7280' }}>Common</span>}</td>
+                <td style={cell}>{who(s)}</td>
                 <td style={cell}>{s.warehouse_type || '—'}</td>
                 <td style={cell}>{s.location || '—'}</td>
-                <td style={cell}>{s.department || '—'}</td>
                 <td style={{ ...cell, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>{s.capacity ?? '—'}</td>
-                {!readOnly && (
-                  <td style={cell}>
-                    <button type="button" onClick={() => openEdit(s)}
-                      style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#6B3FDB', fontWeight: 600, fontSize: 12, padding: 0, marginRight: 12 }}>
-                      Edit
-                    </button>
-                    <button type="button" onClick={() => setPendingDelete(s.id)}
-                      style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#dc2626', fontWeight: 600, fontSize: 12, padding: 0 }}>
-                      Retire
-                    </button>
-                  </td>
-                )}
+                <td style={cell}>
+                  <span style={{ fontSize: 11, fontWeight: 600, padding: '2px 8px', borderRadius: 999,
+                    background: s.status === 'inactive' ? '#f3f4f6' : 'var(--color-success-bg, #dcfce7)',
+                    color: s.status === 'inactive' ? '#6b7280' : 'var(--color-success, #15803d)' }}>
+                    {s.status || 'active'}
+                  </span>
+                </td>
+                <td style={cell}>
+                  <button type="button" onClick={() => setMembersOf(s)}
+                    style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#6B3FDB', fontWeight: 600, fontSize: 12, padding: 0, marginRight: 12 }}>
+                    Members
+                  </button>
+                  {canManage && (
+                    <>
+                      <button type="button" onClick={() => openEdit(s)}
+                        style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#6B3FDB', fontWeight: 600, fontSize: 12, padding: 0, marginRight: 12 }}>
+                        Edit
+                      </button>
+                      <button type="button" onClick={() => setPendingDelete(s.id)}
+                        style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#dc2626', fontWeight: 600, fontSize: 12, padding: 0 }}>
+                        Retire
+                      </button>
+                    </>
+                  )}
+                </td>
               </tr>
             ))}
-            {!loading && stores.length === 0 && (
-              <tr><td colSpan={7} style={{ padding: '32px 16px', textAlign: 'center', color: '#9ca3af' }}>No stores yet</td></tr>
+            {!loading && f.rows.length === 0 && (
+              <tr><td colSpan={9} style={{ padding: '32px 16px', textAlign: 'center', color: '#9ca3af' }}>
+                {stores.length ? 'No store matches the filters' : 'No stores yet'}
+              </td></tr>
+            )}
+            {loading && (
+              <tr><td colSpan={9} style={{ padding: '32px 16px', textAlign: 'center', color: '#9ca3af' }}>Loading…</td></tr>
             )}
           </tbody>
         </table>
@@ -981,57 +1048,166 @@ function StoresTab() {
 
       {drawer && (
         <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.45)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
-          <form onSubmit={save} style={{ background: '#fff', borderRadius: 12, padding: 24, width: '100%', maxWidth: 520, maxHeight: '90vh', overflowY: 'auto' }}>
+          <form onSubmit={save} style={{ background: '#fff', borderRadius: 12, padding: 24, width: '100%', maxWidth: 560, maxHeight: '90vh', overflowY: 'auto' }}>
             <h3 style={{ margin: '0 0 16px', color: '#4c1d95', fontSize: 16 }}>{drawer.id ? 'Edit Store' : 'Add Store'}</h3>
-            <div style={{ display: 'grid', gap: 12 }}>
-              <label style={{ display: 'grid', gap: 4, fontSize: 12, fontWeight: 600, color: '#374151' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+              <label style={{ ...label, gridColumn: '1 / -1' }}>
                 Name *
-                <input value={form.warehouse_name} onChange={e => setForm(f => ({ ...f, warehouse_name: e.target.value }))} style={input} required />
+                <input value={form.warehouse_name} onChange={e => setForm(f => ({ ...f, warehouse_name: e.target.value }))} style={input} placeholder="SCM Store" required />
               </label>
-              <label style={{ display: 'grid', gap: 4, fontSize: 12, fontWeight: 600, color: '#374151' }}>
+              <label style={label}>
                 Code
-                <input value={form.warehouse_code} onChange={e => setForm(f => ({ ...f, warehouse_code: e.target.value }))} style={input} />
+                <input value={form.warehouse_code} onChange={e => setForm(f => ({ ...f, warehouse_code: e.target.value }))} style={input} placeholder="SCM-STR" />
               </label>
-              <label style={{ display: 'grid', gap: 4, fontSize: 12, fontWeight: 600, color: '#374151' }}>
+              <label style={label}>
                 Type
-                <input value={form.warehouse_type} onChange={e => setForm(f => ({ ...f, warehouse_type: e.target.value }))} style={input} placeholder="Main / Transit / Scrap" />
+                <select value={form.warehouse_type} onChange={e => setForm(f => ({ ...f, warehouse_type: e.target.value }))} style={input}>
+                  <option value="">—</option>
+                  {STORE_TYPES.map(t => <option key={t} value={t.toLowerCase().replace(/ /g, '_')}>{t}</option>)}
+                  {form.warehouse_type && !STORE_TYPES.some(t => t.toLowerCase().replace(/ /g, '_') === form.warehouse_type) && (
+                    <option value={form.warehouse_type}>{form.warehouse_type}</option>
+                  )}
+                </select>
               </label>
-              <label style={{ display: 'grid', gap: 4, fontSize: 12, fontWeight: 600, color: '#374151' }}>
+              <label style={{ ...label, gridColumn: '1 / -1' }}>
+                Department (who uses this store)
+                <MasterSelect
+                  endpoint="/master/departments"
+                  label="Department"
+                  value={form.department_id === '' || form.department_id == null ? '' : Number(form.department_id)}
+                  optionValue="id"
+                  onChange={v => setForm(f => ({ ...f, department_id: v ?? '' }))}
+                  selectStyle={input}
+                  placeholder="— Common store (no department) —"
+                />
+                <span style={{ fontWeight: 400, color: '#9ca3af', fontSize: 11 }}>
+                  Leave empty for a common store everyone in Inventory can use.
+                </span>
+              </label>
+              <label style={label}>
                 Location
                 <input value={form.location} onChange={e => setForm(f => ({ ...f, location: e.target.value }))} style={input} />
               </label>
-              <label style={{ display: 'grid', gap: 4, fontSize: 12, fontWeight: 600, color: '#374151' }}>
-                Department
-                <input value={form.department} onChange={e => setForm(f => ({ ...f, department: e.target.value }))} style={input} />
-              </label>
-              <label style={{ display: 'grid', gap: 4, fontSize: 12, fontWeight: 600, color: '#374151' }}>
+              <label style={label}>
                 Capacity
-                <input type="number" value={form.capacity} onChange={e => setForm(f => ({ ...f, capacity: e.target.value }))} style={input} />
+                <input type="number" min="0" value={form.capacity} onChange={e => setForm(f => ({ ...f, capacity: e.target.value }))} style={input} />
               </label>
+              {drawer.id && (
+                <label style={label}>
+                  Status
+                  <select value={form.status} onChange={e => setForm(f => ({ ...f, status: e.target.value }))} style={input}>
+                    <option value="active">Active</option>
+                    <option value="inactive">Inactive</option>
+                  </select>
+                </label>
+              )}
             </div>
-            <div style={{ display: 'flex', gap: 10, marginTop: 18 }}>
-              <button type="submit" disabled={saving}
-                style={{ flex: 1, background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8, padding: '9px 0', cursor: 'pointer', fontWeight: 600 }}>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 20 }}>
+              <button type="button" className="pulse-btn-secondary" onClick={() => setDrawer(null)}>Cancel</button>
+              <button type="submit" className="pulse-btn-primary" disabled={saving}>
                 {saving ? 'Saving…' : drawer.id ? 'Update' : 'Create'}
-              </button>
-              <button type="button" onClick={() => setDrawer(null)}
-                style={{ flex: 1, background: '#e9e4ff', color: '#6B3FDB', border: 'none', borderRadius: 8, padding: '9px 0', cursor: 'pointer', fontWeight: 600 }}>
-                Cancel
               </button>
             </div>
           </form>
         </div>
       )}
 
+      {membersOf && (
+        <StoreMembersDialog store={membersOf} canManage={canManage}
+          onClose={(changed) => { setMembersOf(null); if (changed) load(); }} />
+      )}
+
       <ConfirmDialog
         open={!!pendingDelete}
         title="Retire Store"
-        message="Retire this store? It stays on historical stock records but disappears from every picker."
+        message="Retire this store? It stays on historical stock records but disappears from every picker. A store still holding stock, or with a transfer in transit, is refused."
         confirmLabel="Retire"
         variant="danger"
         onConfirm={doDelete}
         onCancel={() => setPendingDelete(null)}
       />
+    </div>
+  );
+}
+
+/* People given a store outside their own department (e.g. R&D using the SCM store). */
+function StoreMembersDialog({ store, canManage, onClose }) {
+  const toast = useToast();
+  const [members, setMembers] = useState([]);
+  const [people, setPeople]   = useState([]);
+  const [picked, setPicked]   = useState(new Set());
+  const [q, setQ]             = useState('');
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving]   = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    Promise.all([
+      api.get(`/inventory/warehouses/${store.id}/members`),
+      canManage ? api.get('/inventory/store-member-options') : Promise.resolve({ data: [] }),
+    ]).then(([m, p]) => {
+      if (!alive) return;
+      const list = m.data?.members || [];
+      setMembers(list);
+      setPicked(new Set(list.map(x => x.user_id)));
+      setPeople(Array.isArray(p.data) ? p.data : []);
+    }).catch(e => toast.error(e?.response?.data?.error || 'Could not load members'))
+      .finally(() => alive && setLoading(false));
+    return () => { alive = false; };
+  }, [store.id, canManage, toast]);
+
+  const toggle = (id) => setPicked(prev => { const n = new Set(prev); n.has(id) ? n.delete(id) : n.add(id); return n; });
+  const save = async () => {
+    setSaving(true);
+    try {
+      await api.put(`/inventory/warehouses/${store.id}/members`, { user_ids: [...picked] });
+      toast.success('Members saved');
+      onClose(true);
+    } catch (e) {
+      toast.error(e?.response?.data?.error || 'Could not save members');
+    } finally { setSaving(false); }
+  };
+
+  const needle = q.trim().toLowerCase();
+  const shown = people.filter(p => !needle || [p.name, p.email, p.department].filter(Boolean).join(' ').toLowerCase().includes(needle));
+
+  return (
+    <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.45)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+      <div style={{ background: '#fff', borderRadius: 12, padding: 24, width: '100%', maxWidth: 560, maxHeight: '90vh', display: 'flex', flexDirection: 'column' }}>
+        <h3 style={{ margin: '0 0 4px', color: '#4c1d95', fontSize: 16 }}>Members — {store.warehouse_name || store.name}</h3>
+        <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 12, lineHeight: 1.5 }}>
+          {store.department_id
+            ? <>All <b>{store.department_name}</b> staff can already use this store. Add anyone else who needs it.</>
+            : <>This is a common store — everyone in Inventory can already use it. Members are only needed once it has a department.</>}
+        </div>
+        {loading ? <div style={{ padding: 24, textAlign: 'center', color: '#9ca3af' }}>Loading…</div> : canManage ? (
+          <>
+            <input value={q} onChange={e => setQ(e.target.value)} placeholder="Search people…" aria-label="Search people"
+              style={{ padding: '8px 10px', border: '1px solid #e9e4ff', borderRadius: 7, fontSize: 13, marginBottom: 8 }} />
+            <div style={{ overflowY: 'auto', flex: 1, border: '1px solid #f0f0f4', borderRadius: 8 }}>
+              {shown.map(p => (
+                <label key={p.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 12px', borderBottom: '1px solid #f6f6f9', cursor: 'pointer', fontSize: 13 }}>
+                  <input type="checkbox" checked={picked.has(p.id)} onChange={() => toggle(p.id)} />
+                  <span style={{ fontWeight: 600 }}>{p.name}</span>
+                  <span style={{ color: '#9ca3af', fontSize: 12 }}>{p.department || '—'}</span>
+                </label>
+              ))}
+              {shown.length === 0 && <div style={{ padding: 20, textAlign: 'center', color: '#9ca3af', fontSize: 13 }}>Nobody matches</div>}
+            </div>
+            <div style={{ fontSize: 12, color: '#6b7280', marginTop: 8 }}>{picked.size} selected</div>
+          </>
+        ) : (
+          <div style={{ overflowY: 'auto' }}>
+            {members.length === 0
+              ? <div style={{ padding: 20, textAlign: 'center', color: '#9ca3af', fontSize: 13 }}>No extra members</div>
+              : members.map(m => <div key={m.id} style={{ padding: '6px 0', fontSize: 13 }}>{m.name} <span style={{ color: '#9ca3af' }}>{m.department || ''}</span></div>)}
+          </div>
+        )}
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 16 }}>
+          <button type="button" className="pulse-btn-secondary" onClick={() => onClose(false)}>Close</button>
+          {canManage && <button type="button" className="pulse-btn-primary" disabled={saving || loading} onClick={save}>{saving ? 'Saving…' : 'Save members'}</button>}
+        </div>
+      </div>
     </div>
   );
 }
@@ -1063,6 +1239,13 @@ function ZonesBinsTab() {
   const [binForm, setBinForm]       = useState(EMPTY_BIN);
   const [saving, setSaving]         = useState(false);
   const [pendingDelete, setPendingDelete] = useState(null); // { kind, id, label }
+  const zf = useListFilters(zones, {
+    search: z => [z.name, z.zone_type, z.warehouse_name],
+    selects: [
+      { key: 'store', label: 'Store', plural: 'stores', get: z => z.warehouse_name },
+      { key: 'type', label: 'Type', plural: 'types', get: z => z.zone_type },
+    ],
+  });
 
   const loadZones = useCallback(async () => {
     setLoading(true);
@@ -1214,6 +1397,7 @@ function ZonesBinsTab() {
           )}
         </div>
 
+        <ListFilters f={zf} placeholder="Search zone" />
         <div style={{ overflowX: 'auto' }}>
           <table style={{ width: '100%', borderCollapse: 'collapse' }}>
             <thead>
@@ -1226,7 +1410,7 @@ function ZonesBinsTab() {
               </tr>
             </thead>
             <tbody>
-              {zones.map(z => (
+              {zf.rows.map(z => (
                 <tr key={z.id}
                     onClick={() => setSelZone(z)}
                     style={{ cursor: 'pointer', background: selZone?.id === z.id ? '#f5f3ff' : 'transparent' }}>

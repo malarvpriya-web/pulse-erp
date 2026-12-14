@@ -1,280 +1,459 @@
 // backend/src/modules/crm/routes/email.routes.js
 import express from 'express';
-import crypto from 'crypto';
-import nodemailer from 'nodemailer';
 import pool from '../../../config/db.js';
 import { requirePermission } from '../../../middlewares/auth.middleware.js';
 import { companyOf } from '../../../shared/scope.js';
 import { captureBefore } from '../../../middlewares/captureBefore.js';
+import { mailServerFor, sendSavedEmail, logEmailActivity } from '../services/crmEmail.service.js';
+import { sealPassword, openPassword, testConnection, syncMailbox, enquiryFromEmail } from '../services/sharedMailbox.service.js';
 
 const router = express.Router();
 
-// ─── Encryption helpers ────────────────────────────────────────────────────────
-function getEncKey() {
-  const raw = process.env.ENCRYPTION_KEY;
-  if (!raw) throw new Error('ENCRYPTION_KEY env var is not set');
-  return Buffer.from(raw.slice(0, 32).padEnd(32, '0'), 'utf8');
+// ─── CRM Email (8 Dec 26) ───────────────────────────────────────────────────────
+// CRM Email = writing to a customer from the record, filed on that record's
+// trail. It sends through the COMPANY mail server (Settings → Integrations →
+// SMTP) — see services/crmEmail.service.js for why personal mailboxes went.
+const EMAIL_STATUSES = ['draft', 'scheduled', 'sent', 'failed', 'received'];
+const bad = (msg, code = 400) => Object.assign(new Error(msg), { statusCode: code });
+const fail = (res, err) => res.status(err.statusCode || 500).json({ success: false, error: err.message, message: err.message });
+const EMAIL_RE = /^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/;
+const list = v => (Array.isArray(v) ? v : String(v || '').split(/[,;]/)).map(s => String(s).trim()).filter(Boolean);
+
+/** The records an e-mail is filed on — checked against the company — and its customer. */
+async function emailLinks(companyId, b) {
+  const pick = async (sql, id, label) => {
+    if (id === undefined || id === null || id === '') return null;
+    const { rows } = await pool.query(sql, [id, companyId]);
+    if (!rows[0]) throw bad(`${label} not found`);
+    return rows[0];
+  };
+  const lead = await pick(`SELECT id, account_id FROM leads WHERE id=$1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id=$2)`, b.lead_id, 'Enquiry');
+  const opp  = await pick(`SELECT id, account_id, lead_id FROM opportunities WHERE id=$1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id=$2)`, b.opportunity_id, 'Opportunity');
+  const con  = await pick(`SELECT c.id, c.account_id FROM contacts c LEFT JOIN accounts a ON a.id = c.account_id
+                            WHERE c.id=$1 AND c.deleted_at IS NULL AND ($2::int IS NULL OR c.company_id=$2 OR a.company_id=$2)`, b.contact_id, 'Contact');
+  const acc  = await pick(`SELECT id FROM accounts WHERE id=$1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id=$2)`, b.account_id, 'Customer');
+  return {
+    lead_id: lead?.id ?? opp?.lead_id ?? null,
+    opportunity_id: opp?.id ?? null,
+    contact_id: con?.id ?? null,
+    crm_account_id: acc?.id ?? opp?.account_id ?? con?.account_id ?? lead?.account_id ?? null,
+  };
 }
 
-function encryptPassword(plaintext) {
-  const iv = crypto.randomBytes(16);
-  const cipher = crypto.createCipheriv('aes-256-cbc', getEncKey(), iv);
-  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
-  return iv.toString('hex') + ':' + encrypted.toString('hex');
-}
+const EMAIL_SELECT = `
+  SELECT e.id, e.direction, e.status, e.subject, e.body_html, e.body_text, e.from_email, e.to_emails, e.cc_emails,
+         e.sent_at, e.received_at, e.scheduled_at, e.created_at, e.opened_at, e.send_error, e.is_read,
+         e.lead_id, e.opportunity_id, e.contact_id, e.crm_account_id, e.sent_by,
+         e.mailbox_id, e.review_status, e.from_name, mb.address AS mailbox_address,
+         l.company_name AS lead_name, l.iem_no, o.opportunity_name,
+         NULLIF(TRIM(CONCAT_WS(' ', c.first_name, c.last_name)), '') AS contact_name,
+         a.name AS account_name, a.party_id, su.name AS sent_by_name
+    FROM crm_emails e
+    LEFT JOIN leads         l  ON l.id = e.lead_id
+    LEFT JOIN opportunities o  ON o.id = e.opportunity_id
+    LEFT JOIN contacts      c  ON c.id = e.contact_id
+    LEFT JOIN accounts      a  ON a.id = e.crm_account_id
+    LEFT JOIN users         su ON su.id = e.sent_by
+    LEFT JOIN crm_shared_mailboxes mb ON mb.id = e.mailbox_id`;
 
-function decryptPassword(ciphertext) {
-  try {
-    if (!ciphertext) return '';
-    const [ivHex, encHex] = ciphertext.split(':');
-    const iv = Buffer.from(ivHex, 'hex');
-    const enc = Buffer.from(encHex, 'hex');
-    const decipher = crypto.createDecipheriv('aes-256-cbc', getEncKey(), iv);
-    return Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8');
-  } catch {
-    return '';
-  }
-}
-
-function smtpErrorMessage(err) {
-  const msg = err?.message || '';
-  if (/ENOTFOUND|ECONNREFUSED/.test(msg)) return 'Connection refused — check SMTP host and port';
-  if (/auth|535|534|Username|Password/i.test(msg)) return 'Authentication failed — check username and password';
-  if (/ETIMEDOUT|timeout/i.test(msg)) return 'Connection timed out — check host and firewall settings';
-  return msg || 'SMTP connection failed';
-}
-
-// ─── Routes: Email Accounts ────────────────────────────────────────────────────
-
-// GET /crm/email-accounts — list accounts for current user
+// Personal mailboxes are retired — say so instead of pretending.
 router.get('/email-accounts', requirePermission('crm', 'view'), async (req, res) => {
   try {
-    const companyId = companyOf(req);
-    const userId = req.user?.employee_id || req.user?.id;
-    const { rows } = await pool.query(
-      `SELECT id, display_name, email_address, provider, smtp_host, smtp_port,
-              imap_host, imap_port, is_active, last_sync_at, sync_status, sync_error
-       FROM crm_email_accounts
-       WHERE company_id = $1 AND user_id = $2 AND is_active = true
-       ORDER BY display_name, id`,
-      [companyId, userId]
-    );
-    res.json({ success: true, data: rows });
-  } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
-  }
+    const cfg = await mailServerFor(companyOf(req));
+    res.json({ success: true, data: [], company_mail: { configured: !!cfg, from: cfg ? (cfg.SMTP_FROM || cfg.SMTP_USER) : null } });
+  } catch (err) { fail(res, err); }
 });
-
-// POST /crm/email-accounts/connect-smtp — test SMTP and save account
-router.post('/email-accounts/connect-smtp', requirePermission('crm', 'add'), async (req, res) => {
-  const companyId = companyOf(req);
-  const userId = req.user?.employee_id || req.user?.id;
-  const {
-    display_name, email_address, smtp_host, smtp_port,
-    smtp_username, smtp_password, imap_host, imap_port,
-  } = req.body;
-
-  if (!email_address || !smtp_host || !smtp_username || !smtp_password) {
-    return res.status(400).json({ success: false, message: 'email_address, smtp_host, smtp_username and smtp_password are required' });
-  }
-
-  const port = parseInt(smtp_port) || 587;
-  const secure = port === 465;
-
-  // Test SMTP connection before saving
-  try {
-    const transporter = nodemailer.createTransport({
-      host: smtp_host,
-      port,
-      secure,
-      auth: { user: smtp_username, pass: smtp_password },
-      connectionTimeout: 10000,
-      greetingTimeout: 10000,
-      socketTimeout: 10000,
-    });
-    await transporter.verify();
-  } catch (err) {
-    return res.status(400).json({ success: false, message: smtpErrorMessage(err) });
-  }
-
-  // SMTP verified — encrypt and save
-  try {
-    const encrypted = encryptPassword(smtp_password);
-    const { rows } = await pool.query(
-      `INSERT INTO crm_email_accounts
-         (company_id, user_id, provider, display_name, email_address,
-          smtp_host, smtp_port, smtp_secure, smtp_username, smtp_password_encrypted,
-          imap_host, imap_port, imap_username, sync_status)
-       VALUES ($1,$2,'smtp',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'synced')
-       RETURNING id, display_name, email_address, provider, sync_status`,
-      [
-        companyId, userId, display_name || email_address, email_address,
-        smtp_host, port, secure, smtp_username, encrypted,
-        imap_host || smtp_host, parseInt(imap_port) || 993, smtp_username,
-      ]
-    );
-    res.json({ success: true, account_id: rows[0].id, data: rows[0] });
-  } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
-  }
+const MAILBOX_GONE = (req, res) => res.status(410).json({
+  success: false, code: 'USE_COMPANY_MAIL',
+  error: 'Personal mailboxes are no longer used. CRM e-mails go out through the company mail server (Settings → Integrations → SMTP).',
 });
+router.post('/email-accounts/connect-smtp', requirePermission('crm', 'add'), MAILBOX_GONE);
+router.post('/email-accounts/:id/sync', requirePermission('crm', 'edit'), MAILBOX_GONE);
+router.delete('/email-accounts/:id', requirePermission('crm', 'delete'), MAILBOX_GONE);
 
-// DELETE /crm/email-accounts/:id — disconnect account
-router.delete('/email-accounts/:id', requirePermission('crm', 'delete'), captureBefore('crm_email_accounts'), async (req, res) => {
-  try {
-    const companyId = companyOf(req);
-    const userId = req.user?.employee_id || req.user?.id;
-    const { rowCount } = await pool.query(
-      `UPDATE crm_email_accounts SET is_active = false
-       WHERE id = $1 AND company_id = $2 AND user_id = $3`,
-      [req.params.id, companyId, userId]
-    );
-    if (!rowCount) return res.status(404).json({ success: false, message: 'Account not found' });
-    res.json({ success: true, message: 'Account disconnected' });
-  } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
-  }
-});
-
-// POST /crm/email-accounts/:id/sync — trigger IMAP sync
-router.post('/email-accounts/:id/sync', requirePermission('crm', 'edit'), async (req, res) => {
-  try {
-    const companyId = companyOf(req);
-    const { id } = req.params;
-    const { rows } = await pool.query(
-      `SELECT * FROM crm_email_accounts WHERE id = $1 AND company_id = $2 AND is_active = true`,
-      [id, companyId]
-    );
-    if (!rows.length) return res.status(404).json({ success: false, message: 'Email account not found' });
-
-    await pool.query(
-      `UPDATE crm_email_accounts SET last_sync_at = NOW(), sync_status = 'synced' WHERE id = $1`,
-      [id]
-    );
-    res.json({ success: true, message: 'Sync timestamp updated. Live IMAP sync not yet configured.', synced: 0 });
-  } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
-  }
-});
-
-// ─── Routes: Emails ────────────────────────────────────────────────────────────
-
+// GET /emails?folder=sent|drafts|scheduled|failed|received|all&search=&lead_id=&opportunity_id=&contact_id=&account_id=&from=&to=&page=&per_page=
 router.get('/emails', requirePermission('crm', 'view'), async (req, res) => {
   try {
     const companyId = companyOf(req);
-    const { direction, lead_id, page = 1, per_page = 50 } = req.query;
-    const offset = (parseInt(page) - 1) * parseInt(per_page);
-
-    let query = `SELECT e.*, a.display_name AS account_name, a.email_address AS account_email
-                 FROM crm_emails e
-                 LEFT JOIN crm_email_accounts a ON e.account_id = a.id
-                 WHERE e.company_id = $1 AND e.is_draft = false`;
+    const q = req.query;
+    const where = ['($1::int IS NULL OR e.company_id = $1)'];
     const params = [companyId];
+    const add = (sql, v) => { params.push(v); where.push(sql.split('?').join(`$${params.length}`)); };
+    const folder = String(q.folder || 'all');
+    const map = { sent: 'sent', drafts: 'draft', scheduled: 'scheduled', failed: 'failed', received: 'received' };
+    if (map[folder]) add('e.status = ?', map[folder]);
+    if (folder === 'review') where.push("e.review_status = 'to_review'");
+    if (folder === 'received') where.push("COALESCE(e.review_status, 'filed') <> 'ignored'");
+    if (q.mailbox_id) add('e.mailbox_id = ?::int', q.mailbox_id);
+    if (q.direction)      add('e.direction = ?', q.direction);
+    if (q.lead_id)        add('e.lead_id = ?::int', q.lead_id);
+    if (q.opportunity_id) add('e.opportunity_id = ?::int', q.opportunity_id);
+    if (q.contact_id)     add('e.contact_id = ?::int', q.contact_id);
+    if (q.account_id)     add('e.crm_account_id = ?::int', q.account_id);
+    if (q.from)           add('COALESCE(e.sent_at, e.received_at, e.scheduled_at, e.created_at) >= ?::date', q.from);
+    if (q.to)             add(`COALESCE(e.sent_at, e.received_at, e.scheduled_at, e.created_at) < (?::date + INTERVAL '1 day')`, q.to);
+    if (q.search)         add(`(e.subject ILIKE ? OR e.to_emails::text ILIKE ? OR e.from_email ILIKE ? OR l.company_name ILIKE ? OR o.opportunity_name ILIKE ? OR a.name ILIKE ?)`, `%${q.search}%`);
+    const per = Math.min(Math.max(parseInt(q.per_page, 10) || 50, 1), 200);
+    const page = Math.max(parseInt(q.page, 10) || 1, 1);
+    const { rows } = await pool.query(
+      `${EMAIL_SELECT.replace('SELECT e.id,', 'SELECT COUNT(*) OVER() AS total_count, e.id,')}
+        WHERE ${where.join(' AND ')}
+        ORDER BY COALESCE(e.sent_at, e.received_at, e.scheduled_at, e.created_at) DESC NULLS LAST, e.id DESC
+        LIMIT ${per} OFFSET ${(page - 1) * per}`, params);
+    const total = rows[0] ? Number(rows[0].total_count) : 0;
+    rows.forEach(r => delete r.total_count);
+    const { rows: counts } = await pool.query(
+      `SELECT status, COUNT(*)::int AS n FROM crm_emails WHERE ($1::int IS NULL OR company_id = $1) GROUP BY status
+       UNION ALL SELECT 'review', COUNT(*)::int FROM crm_emails WHERE ($1::int IS NULL OR company_id = $1) AND review_status = 'to_review'`, [companyId]);
+    const cfg = await mailServerFor(companyId);
+    res.json({
+      success: true, data: rows, total, page, per_page: per,
+      counts: Object.fromEntries(counts.map(c => [c.status, c.n])),
+      company_mail: { configured: !!cfg, from: cfg ? (cfg.SMTP_FROM || cfg.SMTP_USER) : null },
+    });
+  } catch (err) { fail(res, err); }
+});
 
-    if (direction) { params.push(direction); query += ` AND e.direction = $${params.length}`; }
-    if (lead_id)   { params.push(lead_id);   query += ` AND e.lead_id = $${params.length}`; }
-
-    // crm_emails has no created_at; sent_at/received_at are its only timestamps.
-    // This fragment is appended with `query +=`, so it lives in a separate string
-    // literal that does not begin with a SQL verb — which is exactly why
-    // check-sql-references.mjs never saw it. Concatenated SQL is a blind spot in
-    // that gate; keep whole statements in one literal where you can.
-    query += ` ORDER BY COALESCE(e.sent_at, e.received_at) DESC NULLS LAST, e.id DESC`;
-    params.push(parseInt(per_page)); query += ` LIMIT $${params.length}`;
-    params.push(offset);             query += ` OFFSET $${params.length}`;
-
-    const { rows } = await pool.query(query, params);
+// GET /emails/recipients?search= — people with an e-mail to write to:
+// enquiries, contacts and opportunities (through their enquiry / contact).
+router.get('/emails/recipients', requirePermission('crm', 'view'), async (req, res) => {
+  try {
+    const companyId = companyOf(req);
+    const s = `%${String(req.query.search || '').trim()}%`;
+    const { rows } = await pool.query(
+      `SELECT * FROM (
+         SELECT 'lead' AS kind, l.id, COALESCE(l.iem_no || ' · ', '') || l.company_name AS label,
+                l.contact_person AS person, l.email, l.account_id, NULL::int AS lead_id
+           FROM leads l
+          WHERE l.deleted_at IS NULL AND ($1::int IS NULL OR l.company_id = $1)
+            AND (l.company_name ILIKE $2 OR l.contact_person ILIKE $2 OR l.email ILIKE $2 OR l.iem_no ILIKE $2)
+         UNION ALL
+         SELECT 'contact', c.id, a.name, NULLIF(TRIM(CONCAT_WS(' ', c.first_name, c.last_name)), ''), c.email, c.account_id, NULL
+           FROM contacts c LEFT JOIN accounts a ON a.id = c.account_id
+          WHERE c.deleted_at IS NULL AND ($1::int IS NULL OR c.company_id = $1 OR a.company_id = $1)
+            AND (c.first_name ILIKE $2 OR c.last_name ILIKE $2 OR c.email ILIKE $2 OR a.name ILIKE $2)
+         UNION ALL
+         SELECT 'opportunity', o.id, o.opportunity_name || COALESCE(' · ' || a.name, ''), l.contact_person,
+                COALESCE((SELECT c2.email FROM contacts c2 WHERE c2.account_id = o.account_id AND c2.deleted_at IS NULL
+                           ORDER BY c2.is_primary DESC NULLS LAST, c2.id LIMIT 1), l.email),
+                o.account_id, o.lead_id
+           FROM opportunities o
+           LEFT JOIN accounts a ON a.id = o.account_id
+           LEFT JOIN leads    l ON l.id = o.lead_id
+          WHERE o.deleted_at IS NULL AND ($1::int IS NULL OR o.company_id = $1)
+            AND (o.opportunity_name ILIKE $2 OR a.name ILIKE $2)
+       ) x ORDER BY kind, label LIMIT 60`, [companyId, s]);
     res.json({ success: true, data: rows });
+  } catch (err) { fail(res, err); }
+});
+
+/**
+ * POST /emails — write an e-mail. body.action:
+ *   'send'      send now (default)
+ *   'draft'     keep as a draft
+ *   'schedule'  send at body.scheduled_at (sent by the CRM e-mail cron)
+ * body.id = an existing draft / scheduled / failed e-mail to update instead.
+ * Answers with the row; status 'failed' + send_error when the mail server
+ * refused or is not set up — the screen shows that, never a fake "Sent".
+ */
+async function saveEmail(req, res, forcedAction) {
+  try {
+    const companyId = companyOf(req);
+    const userId = req.user?.userId ?? req.user?.id ?? null;
+    const b = req.body || {};
+    const action = forcedAction || b.action || 'send';
+    if (!['send', 'draft', 'schedule'].includes(action)) throw bad('Unknown action');
+    const to = list(b.to_emails ?? b.to);
+    const cc = list(b.cc_emails ?? b.cc);
+    const badAddr = [...to, ...cc].find(x => !EMAIL_RE.test(x));
+    if (badAddr) throw bad(`"${badAddr}" is not an e-mail address`);
+    if (action !== 'draft' && !to.length) throw bad('Add at least one recipient');
+    if (action !== 'draft' && !String(b.subject || '').trim()) throw bad('Subject is required');
+    let scheduledAt = null;
+    if (action === 'schedule') {
+      scheduledAt = b.scheduled_at ? new Date(b.scheduled_at) : null;
+      if (!scheduledAt || Number.isNaN(scheduledAt.getTime())) throw bad('Choose when to send it');
+      if (scheduledAt.getTime() < Date.now() - 60000) throw bad('The send time is in the past');
+    }
+    const links = await emailLinks(companyId, b);
+    const html = b.body_html ?? b.body ?? '';
+    const text = String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const status = action === 'schedule' ? 'scheduled' : 'draft';
+
+    let row;
+    if (b.id) {
+      const { rows: [cur] } = await pool.query(
+        `SELECT * FROM crm_emails WHERE id = $1 AND ($2::int IS NULL OR company_id = $2)`, [b.id, companyId]);
+      if (!cur) throw bad('E-mail not found', 404);
+      if (!['draft', 'scheduled', 'failed'].includes(cur.status)) throw bad('A sent or received e-mail cannot be changed', 409);
+      ({ rows: [row] } = await pool.query(
+        `UPDATE crm_emails SET to_emails=$1::jsonb, cc_emails=$2::jsonb, subject=$3, body_html=$4, body_text=$5,
+                lead_id=$6, opportunity_id=$7, contact_id=$8, crm_account_id=$9,
+                status=$10, is_draft=$11, scheduled_at=$12, send_error=NULL, sent_by=$13
+          WHERE id=$14 RETURNING *`,
+        [JSON.stringify(to), JSON.stringify(cc), b.subject || null, html, text,
+         links.lead_id, links.opportunity_id, links.contact_id, links.crm_account_id,
+         status, status === 'draft', scheduledAt, userId, cur.id]));
+    } else {
+      ({ rows: [row] } = await pool.query(
+        `INSERT INTO crm_emails
+           (company_id, direction, to_emails, cc_emails, subject, body_html, body_text,
+            lead_id, opportunity_id, contact_id, crm_account_id, status, is_draft, scheduled_at, sent_by, created_at)
+         VALUES ($1,'outbound',$2::jsonb,$3::jsonb,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NOW()) RETURNING *`,
+        [companyId, JSON.stringify(to), JSON.stringify(cc), b.subject || null, html, text,
+         links.lead_id, links.opportunity_id, links.contact_id, links.crm_account_id,
+         status, status === 'draft', scheduledAt, userId]));
+    }
+
+    let tracking;
+    if (action === 'send') {
+      const t = await buildTrackedHtml(html, row.id, companyId);
+      tracking = t.tracking;
+      if (t.html !== html) await pool.query(`UPDATE crm_emails SET body_html = $1 WHERE id = $2`, [t.html, row.id]);
+      row = await sendSavedEmail(row.id, { replyTo: req.user?.email || null, employeeId: req.user?.employee_id ?? null, userId });
+    }
+    const { rows: [out] } = await pool.query(`${EMAIL_SELECT} WHERE e.id = $1`, [row.id]);
+    res.status(b.id ? 200 : 201).json({ success: true, data: out, open_tracking: tracking, send_error: out.send_error || undefined });
+  } catch (err) { fail(res, err); }
+}
+router.post('/emails', requirePermission('crm', 'add'), (req, res) => saveEmail(req, res));
+router.post('/emails/send', requirePermission('crm', 'add'), (req, res) => saveEmail(req, res, 'send'));
+
+// Send a draft / failed / scheduled e-mail now.
+router.post('/emails/:id/send', requirePermission('crm', 'add'), async (req, res) => {
+  try {
+    const companyId = companyOf(req);
+    const { rows: [cur] } = await pool.query(
+      `SELECT * FROM crm_emails WHERE id = $1 AND ($2::int IS NULL OR company_id = $2)`, [req.params.id, companyId]);
+    if (!cur) throw bad('E-mail not found', 404);
+    if (!['draft', 'scheduled', 'failed'].includes(cur.status)) throw bad('This e-mail was already sent', 409);
+    if (!list(cur.to_emails).length || !String(cur.subject || '').trim()) throw bad('Add a recipient and a subject first');
+    await sendSavedEmail(cur.id, { replyTo: req.user?.email || null, employeeId: req.user?.employee_id ?? null, userId: req.user?.userId ?? req.user?.id });
+    const { rows: [out] } = await pool.query(`${EMAIL_SELECT} WHERE e.id = $1`, [cur.id]);
+    res.json({ success: true, data: out, send_error: out.send_error || undefined });
+  } catch (err) { fail(res, err); }
+});
+
+// Log a reply the customer sent to someone's own mailbox, so it is on the record too.
+router.post('/emails/log-received', requirePermission('crm', 'add'), async (req, res) => {
+  try {
+    const companyId = companyOf(req);
+    const b = req.body || {};
+    if (!String(b.subject || '').trim()) throw bad('Subject is required');
+    const from = String(b.from_email || '').trim();
+    if (from && !EMAIL_RE.test(from)) throw bad(`"${from}" is not an e-mail address`);
+    const links = await emailLinks(companyId, b);
+    if (!links.lead_id && !links.opportunity_id && !links.contact_id && !links.crm_account_id) {
+      throw bad('Choose the enquiry, opportunity, contact or customer this e-mail belongs to');
+    }
+    const html = b.body_html ?? b.body ?? '';
+    const { rows: [row] } = await pool.query(
+      `INSERT INTO crm_emails
+         (company_id, direction, from_email, to_emails, subject, body_html, body_text,
+          lead_id, opportunity_id, contact_id, crm_account_id, status, is_draft, received_at, sent_by, created_at, is_read)
+       VALUES ($1,'inbound',$2,'[]'::jsonb,$3,$4,$5,$6,$7,$8,$9,'received',false,COALESCE($10::timestamptz, NOW()),$11,NOW(),true)
+       RETURNING *`,
+      [companyId, from || null, b.subject, html, String(html).replace(/<[^>]+>/g, ' ').trim(),
+       links.lead_id, links.opportunity_id, links.contact_id, links.crm_account_id, b.received_at || null,
+       req.user?.userId ?? req.user?.id ?? null]);
+    await logEmailActivity(pool, row, { employeeId: req.user?.employee_id ?? null, userId: req.user?.userId ?? req.user?.id });
+    const { rows: [out] } = await pool.query(`${EMAIL_SELECT} WHERE e.id = $1`, [row.id]);
+    res.status(201).json({ success: true, data: out });
+  } catch (err) { fail(res, err); }
+});
+
+router.post('/emails/:id/cancel-schedule', requirePermission('crm', 'edit'), async (req, res) => {
+  try {
+    const { rows: [r] } = await pool.query(
+      `UPDATE crm_emails SET status = 'draft', is_draft = true, scheduled_at = NULL
+        WHERE id = $1 AND status = 'scheduled' AND ($2::int IS NULL OR company_id = $2) RETURNING id`,
+      [req.params.id, companyOf(req)]);
+    if (!r) throw bad('Not a scheduled e-mail', 409);
+    res.json({ success: true });
+  } catch (err) { fail(res, err); }
+});
+
+// Delete — drafts, scheduled and failed only; sent and received stay on record.
+router.delete('/emails/:id', requirePermission('crm', 'delete'), async (req, res) => {
+  try {
+    const { rowCount } = await pool.query(
+      `DELETE FROM crm_emails WHERE id = $1 AND status IN ('draft','scheduled','failed') AND ($2::int IS NULL OR company_id = $2)`,
+      [req.params.id, companyOf(req)]);
+    if (!rowCount) throw bad('Only a draft, scheduled or failed e-mail can be deleted', 409);
+    res.json({ success: true });
+  } catch (err) { fail(res, err); }
+});
+
+// ─── Shared mailboxes (8 Dec 26) ────────────────────────────────────────────────
+// Company addresses only (info@, sales@, enquiry@). Set up in CRM Settings →
+// Shared mailboxes; read every few minutes by jobs/crmSharedMailbox.cron.js.
+const MB_PUBLIC = `id, company_id, address, label, purpose, new_sender_action, is_reply_to, imap_host, imap_port,
+  imap_secure, username, folder, first_sync_days, is_active, last_synced_at, last_error, messages_read,
+  read_sent, sent_folder, sent_read,
+  (password_enc IS NOT NULL) AS has_password, created_at, updated_at`;
+
+function mailboxFields(b, { creating }) {
+  const out = {};
+  const s = (k, max) => { if (b[k] !== undefined) out[k] = String(b[k] ?? '').trim().slice(0, max); };
+  s('address', 254); s('label', 80); s('imap_host', 253); s('username', 254); s('folder', 120); s('sent_folder', 120);
+  if (out.sent_folder === '') out.sent_folder = null;   // blank = find the Sent folder automatically
+  if (out.address !== undefined && !EMAIL_RE.test(out.address)) throw bad('Enter the full company address, e.g. sales@manifest.in');
+  if (creating) {
+    if (!out.address) throw bad('Address is required');
+    if (!out.imap_host) throw bad('IMAP server is required (from your e-mail provider, e.g. imap.gmail.com or outlook.office365.com)');
+    if (!out.username) out.username = out.address;
+  }
+  if (b.purpose !== undefined) { if (!['enquiries', 'sales', 'general'].includes(b.purpose)) throw bad('Unknown purpose'); out.purpose = b.purpose; }
+  if (b.new_sender_action !== undefined) { if (!['review', 'enquiry'].includes(b.new_sender_action)) throw bad('Unknown option'); out.new_sender_action = b.new_sender_action; }
+  if (b.imap_port !== undefined) { const p = parseInt(b.imap_port, 10); if (!(p >= 1 && p <= 65535)) throw bad('Port must be 1–65535'); out.imap_port = p; }
+  if (b.first_sync_days !== undefined) { const d = parseInt(b.first_sync_days, 10); if (!(d >= 1 && d <= 365)) throw bad('First read must be 1–365 days'); out.first_sync_days = d; }
+  for (const k of ['imap_secure', 'is_active', 'is_reply_to', 'read_sent']) if (b[k] !== undefined) out[k] = !!b[k];
+  if (b.password) out.password_enc = sealPassword(b.password);
+  return out;
+}
+
+router.get('/shared-mailboxes', requirePermission('crm', 'view'), async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT ${MB_PUBLIC},
+              (SELECT COUNT(*) FROM crm_emails e WHERE e.mailbox_id = m.id AND e.review_status = 'to_review')::int AS to_review
+         FROM crm_shared_mailboxes m
+        WHERE deleted_at IS NULL AND company_id = $1 ORDER BY address`, [companyOf(req)]);
+    res.json({ success: true, data: rows });
+  } catch (err) { fail(res, err); }
+});
+
+async function clearOtherReplyTo(companyId, keepId) {
+  await pool.query(`UPDATE crm_shared_mailboxes SET is_reply_to = false WHERE company_id = $1 AND id <> $2 AND is_reply_to`, [companyId, keepId]);
+}
+
+router.post('/shared-mailboxes', requirePermission('crm', 'edit'), async (req, res) => {
+  try {
+    const companyId = companyOf(req);
+    if (companyId == null) throw bad('Choose a company first');
+    const f = mailboxFields(req.body || {}, { creating: true });
+    if (!f.password_enc) throw bad('Password is required (an app password if the mailbox uses two-step login)');
+    const cols = Object.keys(f);
+    // Only one "customers reply here" address: switch the old one off first.
+    if (f.is_reply_to) await clearOtherReplyTo(companyId, 0);
+    const { rows: [m] } = await pool.query(
+      `INSERT INTO crm_shared_mailboxes (company_id, created_by, ${cols.join(', ')})
+       VALUES ($1, $2, ${cols.map((_, i) => `$${i + 3}`).join(', ')}) RETURNING id`,
+      [companyId, req.user?.userId ?? req.user?.id ?? null, ...cols.map(k => f[k])]);
+    const { rows: [out] } = await pool.query(`SELECT ${MB_PUBLIC} FROM crm_shared_mailboxes WHERE id = $1`, [m.id]);
+    res.status(201).json({ success: true, data: out });
   } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
+    if (err.code === '23505') return res.status(409).json({ success: false, error: 'That address is already connected' });
+    fail(res, err);
   }
 });
 
-router.post('/emails/send', requirePermission('crm', 'add'), async (req, res) => {
+router.put('/shared-mailboxes/:id', requirePermission('crm', 'edit'), async (req, res) => {
   try {
     const companyId = companyOf(req);
-    const { account_id, lead_id, contact_id, opportunity_id, to_emails, cc_emails, subject, body_html, body_text } = req.body;
-    if (!to_emails || !subject) {
-      return res.status(400).json({ success: false, message: 'to_emails and subject are required' });
-    }
-
-    // Load account (must belong to same company)
-    let accountRow = null;
-    if (account_id) {
-      const { rows } = await pool.query(
-        `SELECT * FROM crm_email_accounts WHERE id = $1 AND company_id = $2 AND is_active = true`,
-        [account_id, companyId]
-      );
-      if (rows.length) accountRow = rows[0];
-    }
-
-    // ORDER MATTERS. The row is inserted BEFORE the message is sent, because the
-    // open-tracking pixel has to carry this email's id and that id does not exist
-    // until the row does. The original order — send, then insert — is why nothing
-    // in the codebase ever embedded the pixel: there was no id to put in it, and
-    // the tracking endpoint therefore had no caller at all.
-    const msgId = `<${Date.now()}.${crypto.randomBytes(8).toString('hex')}@pulsetech.in>`;
-    const { rows: [emailRow] } = await pool.query(
-      `INSERT INTO crm_emails
-         (company_id, account_id, lead_id, contact_id, opportunity_id,
-          direction, subject, body_html, body_text, from_email,
-          to_emails, cc_emails, is_read, is_draft, sent_at, message_id)
-       VALUES ($1,$2,$3,$4,$5,'outbound',$6,$7,$8,$9,$10,$11,true,false,NULL,$12)
-       RETURNING *`,
-      [
-        companyId, account_id || null, lead_id || null, contact_id || null, opportunity_id || null,
-        subject, body_html || '', body_text || '',
-        accountRow ? accountRow.email_address : 'sales@pulsetech.in',
-        JSON.stringify(Array.isArray(to_emails) ? to_emails : [to_emails]),
-        JSON.stringify(Array.isArray(cc_emails) ? cc_emails : (cc_emails ? [cc_emails] : [])),
-        msgId,
-      ]
-    );
-
-    const { html: outboundHtml, tracking } = await buildTrackedHtml(body_html || '', emailRow.id, companyId);
-
-    let sendError = null;
-    if (accountRow?.smtp_host) {
-      try {
-        const decrypted = decryptPassword(accountRow.smtp_password_encrypted);
-        const transporter = nodemailer.createTransport({
-          host: accountRow.smtp_host,
-          port: accountRow.smtp_port || 587,
-          secure: accountRow.smtp_port === 465,
-          auth: { user: accountRow.smtp_username, pass: decrypted },
-        });
-        await transporter.sendMail({
-          from: accountRow.email_address,
-          to: Array.isArray(to_emails) ? to_emails.join(',') : to_emails,
-          cc: Array.isArray(cc_emails) ? cc_emails.join(',') : (cc_emails || ''),
-          subject,
-          html: outboundHtml,
-          text: body_text,
-        });
-      } catch (e) {
-        sendError = smtpErrorMessage(e);
-      }
-    }
-
-    // sent_at is stamped only on a successful send. Stamping it unconditionally
-    // would report a message as sent when SMTP rejected it.
-    const { rows } = await pool.query(
-      `UPDATE crm_emails
-          SET body_html = $1,
-              sent_at   = CASE WHEN $2::boolean THEN NOW() ELSE NULL END
-        WHERE id = $3 RETURNING *`,
-      [outboundHtml, !sendError && !!accountRow?.smtp_host, emailRow.id]
-    );
-
-    res.json({
-      success: true,
-      data: rows[0] || emailRow,
-      open_tracking: tracking,
-      send_error: sendError || undefined,
-    });
+    const f = mailboxFields(req.body || {}, { creating: false });
+    // A changed server / login / folder starts reading afresh.
+    const reset = ['imap_host', 'imap_port', 'username', 'folder', 'address'].some(k => f[k] !== undefined);
+    const cols = Object.keys(f);
+    if (!cols.length) throw bad('Nothing to change');
+    if (f.is_reply_to) await clearOtherReplyTo(companyId, Number(req.params.id) || 0);
+    const { rows: [m] } = await pool.query(
+      `UPDATE crm_shared_mailboxes SET ${cols.map((k, i) => `${k} = $${i + 1}`).join(', ')}, updated_at = NOW()
+              ${reset ? ', last_uid = NULL, uid_validity = NULL, sent_last_uid = NULL, sent_uid_validity = NULL' : (f.sent_folder !== undefined ? ', sent_last_uid = NULL, sent_uid_validity = NULL' : '')}
+        WHERE id = $${cols.length + 1} AND company_id = $${cols.length + 2} AND deleted_at IS NULL RETURNING id`,
+      [...cols.map(k => f[k]), req.params.id, companyId]);
+    if (!m) throw bad('Mailbox not found', 404);
+    const { rows: [out] } = await pool.query(`SELECT ${MB_PUBLIC} FROM crm_shared_mailboxes WHERE id = $1`, [m.id]);
+    res.json({ success: true, data: out });
   } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
+    if (err.code === '23505') return res.status(409).json({ success: false, error: 'That address is already connected' });
+    fail(res, err);
   }
+});
+
+router.delete('/shared-mailboxes/:id', requirePermission('crm', 'delete'), async (req, res) => {
+  try {
+    // Stops reading; e-mails already filed stay on their records.
+    const { rowCount } = await pool.query(
+      `UPDATE crm_shared_mailboxes SET deleted_at = NOW(), is_active = false, is_reply_to = false, password_enc = NULL
+        WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL`, [req.params.id, companyOf(req)]);
+    if (!rowCount) throw bad('Mailbox not found', 404);
+    res.json({ success: true });
+  } catch (err) { fail(res, err); }
+});
+
+// Test a connection — saved mailbox (:id) or the form's values before saving (no id).
+router.post('/shared-mailboxes/test', requirePermission('crm', 'edit'), async (req, res) => {
+  try {
+    const b = req.body || {};
+    let mb = { imap_host: b.imap_host, imap_port: b.imap_port || 993, imap_secure: b.imap_secure !== false, username: b.username || b.address, folder: b.folder || 'INBOX' };
+    let password = b.password;
+    if (b.id) {
+      const { rows: [saved] } = await pool.query(
+        `SELECT * FROM crm_shared_mailboxes WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL`, [b.id, companyOf(req)]);
+      if (!saved) throw bad('Mailbox not found', 404);
+      mb = { ...saved, ...Object.fromEntries(Object.entries(mb).filter(([, v]) => v !== undefined && v !== '')) };
+      password = password || openPassword(saved.password_enc);
+    }
+    if (!mb.imap_host || !mb.username || !password) throw bad('Server, username and password are needed to test');
+    res.json({ success: true, data: await testConnection(mb, password) });
+  } catch (err) { fail(res, err); }
+});
+
+router.post('/shared-mailboxes/:id/sync', requirePermission('crm', 'edit'), async (req, res) => {
+  try {
+    const { rows: [m] } = await pool.query(
+      `SELECT id FROM crm_shared_mailboxes WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL`, [req.params.id, companyOf(req)]);
+    if (!m) throw bad('Mailbox not found', 404);
+    res.json({ success: true, data: await syncMailbox(m.id) });
+  } catch (err) { fail(res, err); }
+});
+
+// ── To review: file / make an enquiry / ignore ──────────────────────────────
+async function reviewRow(req) {
+  const { rows: [e] } = await pool.query(
+    `SELECT * FROM crm_emails WHERE id = $1 AND company_id = $2 AND direction = 'inbound'`, [req.params.id, companyOf(req)]);
+  if (!e) throw bad('E-mail not found', 404);
+  return e;
+}
+
+router.post('/emails/:id/file', requirePermission('crm', 'edit'), async (req, res) => {
+  try {
+    const e = await reviewRow(req);
+    const links = await emailLinks(companyOf(req), req.body || {});
+    if (!links.lead_id && !links.opportunity_id && !links.contact_id && !links.crm_account_id) throw bad('Choose where to file it');
+    const { rows: [row] } = await pool.query(
+      `UPDATE crm_emails SET lead_id = $1, opportunity_id = $2, contact_id = $3, crm_account_id = $4, review_status = 'filed'
+        WHERE id = $5 RETURNING *`,
+      [links.lead_id, links.opportunity_id, links.contact_id, links.crm_account_id, e.id]);
+    if (e.review_status !== 'filed') await logEmailActivity(pool, row, { employeeId: req.user?.employee_id ?? null, userId: req.user?.userId ?? req.user?.id });
+    const { rows: [out] } = await pool.query(`${EMAIL_SELECT} WHERE e.id = $1`, [e.id]);
+    res.json({ success: true, data: out });
+  } catch (err) { fail(res, err); }
+});
+
+router.post('/emails/:id/create-enquiry', requirePermission('crm', 'add'), async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const e = await reviewRow(req);
+    if (e.lead_id) throw bad('This e-mail is already on an enquiry', 409);
+    await client.query('BEGIN');
+    const lead = await enquiryFromEmail(client, companyOf(req), e, { createdBy: req.user?.userId ?? req.user?.id ?? null });
+    const { rows: [row] } = await client.query(
+      `UPDATE crm_emails SET lead_id = $1, review_status = 'enquiry_created' WHERE id = $2 RETURNING *`, [lead.id, e.id]);
+    await logEmailActivity(client, row, { employeeId: req.user?.employee_id ?? null, userId: req.user?.userId ?? req.user?.id });
+    await client.query('COMMIT');
+    res.status(201).json({ success: true, data: { email_id: e.id, lead } });
+  } catch (err) { await client.query('ROLLBACK').catch(() => {}); fail(res, err); }
+  finally { client.release(); }
+});
+
+router.post('/emails/:id/ignore', requirePermission('crm', 'edit'), async (req, res) => {
+  try {
+    const e = await reviewRow(req);
+    await pool.query(`UPDATE crm_emails SET review_status = 'ignored' WHERE id = $1`, [e.id]);
+    res.json({ success: true });
+  } catch (err) { fail(res, err); }
 });
 
 /**
@@ -417,12 +596,45 @@ router.delete('/email-templates/:id', requirePermission('crm', 'delete'), captur
 
 // ─── Routes: Email Sequences ───────────────────────────────────────────────────
 
+// A step as the editor sends it → the row crm_email_sequence_steps stores.
+// The editor used to send { day_offset, template_id } while this file stored
+// { delay_days, subject, body_html }: every saved step got delay 0 and an empty
+// email, so a journey sent blank mail on day 0 (fixed 3 Dec 26). A picked
+// template now fills the subject and body; typed values win.
+async function normaliseSteps(db, companyId, steps) {
+  const out = [];
+  for (const [i, raw] of (Array.isArray(steps) ? steps : []).entries()) {
+    const st = raw || {};
+    let subject = st.subject || null;
+    let body = st.body_html || null;
+    if (st.template_id && (!subject || !body)) {
+      const { rows: [t] } = await db.query(
+        'SELECT subject, body_html FROM email_templates WHERE id = $1 AND (company_id = $2 OR company_id IS NULL)',
+        [st.template_id, companyId]);
+      subject = subject || t?.subject || null;
+      body = body || t?.body_html || null;
+    }
+    out.push({
+      step_order: st.step_order ?? i + 1,
+      delay_days: parseInt(st.delay_days ?? st.day_offset ?? 0, 10) || 0,
+      subject, body_html: body,
+    });
+  }
+  return out;
+}
+
 router.get('/email-sequences', requirePermission('crm', 'view'), async (req, res) => {
   try {
     const companyId = companyOf(req);
     const { rows } = await pool.query(
       `SELECT s.*,
-              (SELECT COUNT(*) FROM sequence_enrollments WHERE sequence_id = s.id AND status='active') AS enrolled_count
+              (SELECT COUNT(*) FROM sequence_enrollments WHERE sequence_id = s.id AND status='active') AS enrolled_count,
+              -- Steps, so the editor opens a sequence with its real steps (it
+              -- used to open every sequence as one blank step and save that).
+              COALESCE((SELECT json_agg(json_build_object('step_order', st.step_order, 'delay_days', st.delay_days,
+                                                         'subject', st.subject, 'body_html', st.body_html)
+                                        ORDER BY st.step_order)
+                          FROM crm_email_sequence_steps st WHERE st.sequence_id = s.id), '[]'::json) AS steps
        FROM email_sequences s
        WHERE (s.company_id = $1 OR s.company_id IS NULL)
        ORDER BY s.created_at DESC`,
@@ -454,7 +666,7 @@ router.post('/email-sequences', requirePermission('crm', 'add'), async (req, res
         [name, trigger_stage || null, trigger_stage || null, Boolean(is_active), companyId]
       );
       created = rows[0];
-      const list = Array.isArray(steps) ? steps : [];
+      const list = await normaliseSteps(client, companyId, steps);
       for (let i = 0; i < list.length; i++) {
         const s = list[i] || {};
         await client.query(
@@ -491,7 +703,8 @@ router.put('/email-sequences/:id', requirePermission('crm', 'edit'), async (req,
         `UPDATE email_sequences
          SET name          = COALESCE($1, name),
              trigger       = COALESCE($2, trigger),
-             trigger_stage = COALESCE($3, trigger_stage),
+             -- '' = manual enrolment only (8 Dec 26); absent = unchanged.
+             trigger_stage = CASE WHEN $3::text = '' THEN NULL ELSE COALESCE($3, trigger_stage) END,
              is_active     = COALESCE($4, is_active)
          WHERE id = $5 AND (company_id = $6 OR company_id IS NULL)
          RETURNING *`,
@@ -510,7 +723,7 @@ router.put('/email-sequences/:id', requirePermission('crm', 'edit'), async (req,
 
       if (steps !== undefined) {
         await client.query(`DELETE FROM crm_email_sequence_steps WHERE sequence_id = $1`, [updated.id]);
-        const list = Array.isArray(steps) ? steps : [];
+        const list = await normaliseSteps(client, companyId, steps);
         for (let i = 0; i < list.length; i++) {
           const st = list[i] || {};
           await client.query(
@@ -573,16 +786,26 @@ router.post('/email-sequences/:id/enroll', requirePermission('crm', 'add'), asyn
   try {
     const { lead_id } = req.body;
     if (!lead_id) return res.status(400).json({ success: false, message: 'lead_id is required' });
-    const { rows: seqRows } = await pool.query(`SELECT id FROM email_sequences WHERE id=$1`, [req.params.id]);
+    // Both ends belong to the caller's company (8 Dec 26) — this took any
+    // tenant's sequence id and any tenant's enquiry id.
+    const companyId = companyOf(req);
+    const { rows: seqRows } = await pool.query(
+      `SELECT id FROM email_sequences WHERE id=$1 AND ($2::int IS NULL OR company_id=$2)`, [req.params.id, companyId]);
     if (!seqRows.length) return res.status(404).json({ success: false, message: 'Sequence not found' });
+    const { rows: [lead] } = await pool.query(
+      `SELECT id, email, company_id FROM leads WHERE id=$1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id=$2)`,
+      [lead_id, companyId]);
+    if (!lead) return res.status(404).json({ success: false, message: 'Enquiry not found' });
+    if (!String(lead.email || '').trim()) return res.status(400).json({ success: false, message: 'This enquiry has no e-mail address' });
     const { rows: existing } = await pool.query(
       `SELECT id FROM sequence_enrollments WHERE sequence_id=$1 AND lead_id=$2 AND status='active'`,
       [req.params.id, lead_id]
     );
     if (existing.length) return res.status(409).json({ success: false, message: 'Lead already enrolled in this sequence' });
     const { rows } = await pool.query(
-      `INSERT INTO sequence_enrollments (sequence_id, lead_id, next_send_at) VALUES ($1,$2,NOW()) RETURNING *`,
-      [req.params.id, lead_id]
+      `INSERT INTO sequence_enrollments (sequence_id, lead_id, company_id, email, next_send_at, enrolled_by)
+       VALUES ($1,$2,$3,$4,NOW(),$5) RETURNING *`,
+      [req.params.id, lead_id, lead.company_id, lead.email, req.user?.userId ?? null]
     );
     res.json({ success: true, data: rows[0] });
   } catch (err) {
@@ -596,12 +819,12 @@ router.get('/email-analytics', requirePermission('crm', 'view'), async (req, res
   try {
     const companyId = companyOf(req);
     const [totalRes, openRes, clickRes, replyRes, hoursRes, tplRes] = await Promise.allSettled([
-      pool.query(`SELECT COUNT(*) as total FROM crm_emails WHERE direction='outbound' AND company_id=$1`, [companyId]),
-      pool.query(`SELECT ROUND(100.0 * COUNT(*) FILTER(WHERE opened_at IS NOT NULL) / NULLIF(COUNT(*),0), 1) as rate FROM crm_emails WHERE direction='outbound' AND company_id=$1`, [companyId]),
-      pool.query(`SELECT ROUND(100.0 * COUNT(*) FILTER(WHERE clicked_at IS NOT NULL) / NULLIF(COUNT(*),0), 1) as rate FROM crm_emails WHERE direction='outbound' AND company_id=$1`, [companyId]),
-      pool.query(`SELECT ROUND(100.0 * COUNT(*) FILTER(WHERE status='replied') / NULLIF(COUNT(*),0), 1) as rate FROM crm_emails WHERE direction='outbound' AND company_id=$1`, [companyId]),
-      pool.query(`SELECT EXTRACT(HOUR FROM sent_at)::INT as hour, ROUND(100.0 * COUNT(*) FILTER(WHERE opened_at IS NOT NULL) / NULLIF(COUNT(*),0), 1) as open_rate FROM crm_emails WHERE direction='outbound' AND company_id=$1 GROUP BY 1 ORDER BY 1`, [companyId]),
-      pool.query(`SELECT t.name, COUNT(*) FILTER(WHERE e.opened_at IS NOT NULL) as opens, COUNT(*) FILTER(WHERE e.clicked_at IS NOT NULL) as clicks FROM crm_emails e JOIN email_templates t ON t.subject = e.subject WHERE e.direction='outbound' AND e.company_id=$1 GROUP BY t.name ORDER BY opens DESC LIMIT 5`, [companyId]),
+      pool.query(`SELECT COUNT(*) as total FROM crm_emails WHERE direction='outbound' AND status='sent' AND company_id=$1`, [companyId]),
+      pool.query(`SELECT ROUND(100.0 * COUNT(*) FILTER(WHERE opened_at IS NOT NULL) / NULLIF(COUNT(*),0), 1) as rate FROM crm_emails WHERE direction='outbound' AND status='sent' AND company_id=$1`, [companyId]),
+      pool.query(`SELECT ROUND(100.0 * COUNT(*) FILTER(WHERE clicked_at IS NOT NULL) / NULLIF(COUNT(*),0), 1) as rate FROM crm_emails WHERE direction='outbound' AND status='sent' AND company_id=$1`, [companyId]),
+      pool.query(`SELECT ROUND(100.0 * COUNT(*) FILTER(WHERE status='received') / NULLIF(COUNT(*) FILTER(WHERE status='sent'),0), 1) as rate FROM crm_emails WHERE company_id=$1`, [companyId]),
+      pool.query(`SELECT EXTRACT(HOUR FROM sent_at)::INT as hour, ROUND(100.0 * COUNT(*) FILTER(WHERE opened_at IS NOT NULL) / NULLIF(COUNT(*),0), 1) as open_rate FROM crm_emails WHERE direction='outbound' AND status='sent' AND company_id=$1 GROUP BY 1 ORDER BY 1`, [companyId]),
+      pool.query(`SELECT t.name, COUNT(*) FILTER(WHERE e.opened_at IS NOT NULL) as opens, COUNT(*) FILTER(WHERE e.clicked_at IS NOT NULL) as clicks FROM crm_emails e JOIN email_templates t ON t.subject = e.subject WHERE e.direction='outbound' AND e.status='sent' AND e.company_id=$1 GROUP BY t.name ORDER BY opens DESC LIMIT 5`, [companyId]),
     ]);
 
     res.json({

@@ -4,7 +4,6 @@ import journalRepo from '../repositories/journal.repository.js';
 import invoiceRepo from '../repositories/invoice.repository.js';
 import billRepo from '../repositories/bill.repository.js';
 import partiesRepo from '../repositories/parties.repository.js';
-import { hasChartAccountLink } from '../repositories/bankAccount.repository.js';
 
 class ReportsService {
   /**
@@ -295,7 +294,7 @@ class ReportsService {
     // Wrapped defensively so the core dashboard still returns if any of these fail.
     let accountsReceivable = 0, accountsPayable = 0;
     let arAging = [], apAging = [];
-    let cashBalance = 0, cashInflow = 0, cashOutflow = 0;
+    let cashBalance = 0, cashInflow = 0, cashOutflow = 0, bankRecordBalance = null;
     // Where the cash figure came from, so the card can say "not linked"
     // instead of showing a confident ₹0: 'ledger' | 'bank_record' | 'none'.
     let cashSource = 'none', activeBankAccounts = 0, unlinkedBankAccounts = 0;
@@ -337,47 +336,39 @@ class ReportsService {
         { bucket: '61-90 days', amount: apS.due_61_90   },
         { bucket: '90+ days',   amount: apS.due_90plus  },
       ];
-      // Cash balance: bank_accounts.current_balance is only maintained by
-      // payment-batch disbursement and manual bank transactions, so it is
-      // usually stale (stuck at opening balance). We instead compute cash the
-      // SAME way GET /balance-sheet does — opening_balance + net posted movement
-      // from the `journal_lines` ledger (the single canonical ledger as of the
-      // 2026-07-21 dual-ledger consolidation) — so this figure agrees with the
-      // Balance Sheet. Scoped to the GL accounts linked to bank accounts.
-      // current_balance is only a last resort when no GL mapping exists.
-      if (await hasChartAccountLink()) {
-        // B-03 D4: activated by the uuid link (migration 20261104000004), so it
-        // is company-scoped — the linked accounts are the caller's company's bank
-        // accounts, and the movement is that company's postings only (a shared
-        // account such as 1002 carries every company's lines).
-        const cashGL = await pool.query(
-          `SELECT COALESCE(SUM(coa.opening_balance), 0)
-                + COALESCE(SUM(mv.debit - mv.credit), 0) AS total,
-                  COUNT(*) AS mapped
-           FROM chart_of_accounts coa
-           LEFT JOIN LATERAL (
-             SELECT COALESCE(SUM(jl.debit), 0) AS debit,
-                    COALESCE(SUM(jl.credit), 0) AS credit
-             FROM journal_lines jl
-             JOIN journal_entries je ON je.id = jl.entry_id
-             WHERE jl.account_id = coa.id
-               AND ($1::int IS NULL OR je.company_id = $1::int)
-               AND je.status = 'posted'
-               AND je.entry_date <= CURRENT_DATE
-           ) mv ON true
-           WHERE coa.id IN (
-             SELECT DISTINCT chart_account_id FROM bank_accounts
-             WHERE chart_account_id IS NOT NULL AND deleted_at IS NULL
-               AND ($1::int IS NULL OR company_id = $1::int)
-           )`, [opts.companyId ?? null]
-        );
-        const mapped = parseInt(cashGL.rows[0].mapped, 10) > 0;
-        cashBalance = mapped ? parseFloat(cashGL.rows[0].total) : parseFloat(cashRow.rows[0].total);
-        cashSource  = mapped ? 'ledger' : 'bank_record';
-      } else {
-        cashBalance = parseFloat(cashRow.rows[0].total);
-        cashSource  = 'bank_record';
-      }
+      // Cash balance = THE BOOKS (Finance review, 2 Dec 26): every cash and bank
+      // ledger account — sub-type cash or bank, 1001 Cash & Bank (where an
+      // unmapped bank's money posts, cashLedger.service.js) and any ledger a
+      // bank account is linked to — opening balance plus posted movement up to
+      // today. The same accounts the Balance Sheet's cash line holds, so the
+      // Overview, the Executive tab and the Balance Sheet show one number.
+      // bank_accounts.current_balance (the bank's own register) is shown beside
+      // it on the Bank & Cash card for reconciliation; it is no longer the
+      // headline, because it misses cash postings and was usually stale.
+      const cashGL = await pool.query(
+        `SELECT COALESCE(SUM(COALESCE(coa.opening_balance, 0)), 0)
+              + COALESCE(SUM(mv.debit - mv.credit), 0) AS total,
+                COUNT(*) FILTER (WHERE mv.n > 0)::int AS with_postings
+         FROM chart_of_accounts coa
+         LEFT JOIN LATERAL (
+           SELECT COUNT(*) AS n, COALESCE(SUM(jl.debit), 0) AS debit, COALESCE(SUM(jl.credit), 0) AS credit
+           FROM journal_lines jl
+           JOIN journal_entries je ON je.id = jl.entry_id
+           WHERE jl.account_id = coa.id AND je.deleted_at IS NULL
+             AND ($1::int IS NULL OR je.company_id = $1::int)
+             AND je.status = 'posted'
+             AND je.entry_date <= CURRENT_DATE
+         ) mv ON true
+         WHERE coa.deleted_at IS NULL AND (coa.company_id IS NULL OR $1::int IS NULL OR coa.company_id = $1::int)
+           AND (LOWER(COALESCE(coa.sub_type, '')) IN ('cash', 'bank') OR coa.code = '1001'
+                OR coa.id IN (SELECT chart_account_id FROM bank_accounts
+                               WHERE chart_account_id IS NOT NULL AND deleted_at IS NULL
+                                 AND ($1::int IS NULL OR company_id = $1::int)))`, [opts.companyId ?? null]
+      );
+      const ledgerHasCash = (cashGL.rows[0].with_postings || 0) > 0;
+      cashBalance = ledgerHasCash ? Math.round(parseFloat(cashGL.rows[0].total) * 100) / 100 : parseFloat(cashRow.rows[0].total);
+      cashSource  = ledgerHasCash ? 'ledger' : 'bank_record';
+      bankRecordBalance = parseFloat(cashRow.rows[0].total);
       activeBankAccounts   = cashRow.rows[0].active || 0;
       unlinkedBankAccounts = cashRow.rows[0].unlinked || 0;
       if (activeBankAccounts === 0 && cashSource === 'bank_record') cashSource = 'none';
@@ -409,6 +400,7 @@ class ReportsService {
       pending_bill_approvals: pendingBills.length,
       pending_journal_posts: pendingJournals,
       cash_source: cashSource,
+      bank_record_balance: bankRecordBalance,
       active_bank_accounts: activeBankAccounts,
       unlinked_bank_accounts: unlinkedBankAccounts,
       alerts: [

@@ -1,8 +1,11 @@
 import express from 'express';
 import multer from 'multer';
+import path from 'node:path';
 import pool from '../db.js';
 import coaRepo from '../repositories/chartOfAccounts.repository.js';
 import partiesRepo from '../repositories/parties.repository.js';
+import partiesService from '../services/parties.service.js';
+import partyCredit from '../services/partyCredit.service.js';
 import { billService, paymentService } from '../services/bill.service.js';
 import receiptService from '../services/receipt.service.js';
 import { postInvoicePaymentJournal } from '../services/invoicePaymentJournal.service.js';
@@ -17,11 +20,14 @@ import { evaluateRules } from '../../../services/RuleEngineService.js';
 import { logAudit } from '../../../services/AuditService.js';
 import { getInvoiceStats, getBillStats } from '../finance.controller.js';
 import { isDriveConfigured, ensureCustomerDocFolder, DOC_TYPES } from '../../../services/googleDrive.service.js';
-import { uploadFile } from '../../../services/StorageService.js';
+import { uploadFile, LOCAL_UPLOAD_DIR } from '../../../services/StorageService.js';
 import { pickUpdatable } from '../../../shared/safeUpdate.js';
 import { respondError } from '../../../shared/pgErrors.js';
 import { captureBefore } from '../../../middlewares/captureBefore.js';
 import { companyOf } from '../../../shared/scope.js';
+import { setDocumentCostCentre } from '../services/costCentres.service.js';
+import { costAnalysis } from '../services/costAnalysis.service.js';
+import { breakEven } from '../services/breakEven.service.js';
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 
@@ -225,49 +231,83 @@ router.delete('/accounts/:id', requirePermission('finance', 'delete'), captureBe
   }
 });
 
-// Parties (Customers & Suppliers)
+// ── Parties (Customers & Suppliers) — rebuilt 2 Dec 26 ──────────────────────
+// Every route is scoped with companyOf(req) (the single-party routes took any
+// id from any company), balances come from parties.service (receivable = the
+// Receivables rule, payable = the Payables rule), and create / edit / import
+// share one validation and one duplicate check.
+const partyErr = (res, error) => {
+  if (error.status && error.status < 500) {
+    return res.status(error.status).json({
+      error: error.message, ...(error.code ? { code: error.code } : {}),
+      ...(error.errors ? { errors: error.errors } : {}), ...(error.existing ? { existing: error.existing } : {}),
+    });
+  }
+  return respondError(res, error);
+};
+const partyOr404 = async (req, res) => {
+  const party = await partiesService.getParty(req.params.id, companyOf(req));
+  if (!party) { res.status(404).json({ error: 'Party not found' }); return null; }
+  return party;
+};
+
 router.post('/parties', requirePermission('finance', 'add'), async (req, res) => {
+  const client = await pool.connect();
   try {
-    const { valid, errors } = await validate('finance', req.body, { partial: false });
-    if (!valid) return res.status(422).json({ error: 'Validation failed', code: 'VALIDATION_ERROR', module: 'finance', errors });
-    const partyCode = await partiesRepo.getNextCode(req.body.party_type);
-    const party = await partiesRepo.create({ ...req.body, party_code: partyCode, company_id: req.scope?.company_id ?? null });
-    logAudit({ userId: req.user?.userId, module: 'finance', recordId: party.id, recordType: 'party', action: 'create', newData: party, req });
-    const ruleResults = await evaluateRules('finance', party).catch(() => []);
+    const companyId = companyOf(req);
+    const clean = partiesService.cleanParty(req.body);
+    await partiesService.assertNotDuplicate(client, {
+      companyId, name: clean.name, gstin: clean.gstin, confirmName: req.body?.confirm_duplicate === true,
+    });
+    await client.query('BEGIN');
+    const partyCode = await partiesRepo.getNextCode(clean.party_type, client);
+    const created = await partiesRepo.create({ ...clean, party_code: partyCode, company_id: companyId }, client);
+    await client.query('COMMIT');
+    logAudit({ userId: req.user?.userId, module: 'finance', recordId: created.id, recordType: 'party', action: 'create', newData: created, req });
+    const ruleResults = await evaluateRules('finance', created).catch(() => []);
     const ruleAlerts = ruleResults.filter(r => r.triggered);
+    const party = await partiesService.getParty(created.id, companyId);
     res.status(201).json({ ...party, ...(ruleAlerts.length ? { rule_alerts: ruleAlerts } : {}) });
     // Fire-and-forget: auto-provision Google Drive folders for new customers
-    _autoProvisionDriveForCustomer(party, req.scope?.company_id ?? null).catch(() => {});
+    _autoProvisionDriveForCustomer(created, companyId).catch(() => {});
   } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
+    await client.query('ROLLBACK').catch(() => {});
+    if (error.code === '23505' && /gstin/i.test(error.detail || error.constraint || '')) {
+      return res.status(409).json({ error: 'Another party in this company already has this GSTIN', code: 'DUPLICATE_GSTIN' });
+    }
+    partyErr(res, error);
+  } finally { client.release(); }
 });
 
 router.get('/parties', requirePermission('finance', 'view'), async (req, res) => {
   try {
-    // `type` is what most callers (Quotations/SalesOrders/Subscriptions) actually
-    // send — findAll()'s filter reads `party_type`, so `type` was silently
-    // ignored and every call returned all parties regardless of type. Map it
-    // here rather than renaming query params app-wide.
-    const { type, ...rest } = req.query;
-    const parties = await partiesRepo.findAll({
-      ...rest,
-      party_type: rest.party_type || type,
-      company_id: req.scope?.company_id ?? null,
+    // `type` is what most callers (Quotations/SalesOrders/Subscriptions) send;
+    // `party_type` is the column name. Both are accepted.
+    const { type, party_type, is_active } = req.query;
+    const parties = await partiesService.listParties({
+      companyId: companyOf(req), partyType: party_type || type, isActive: is_active,
     });
     res.json(parties);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    respondError(res, error);
   }
+});
+
+// Lets the form warn while typing, before Save ("Gamma Corp already exists").
+router.get('/parties/check-duplicate', requirePermission('finance', 'view'), async (req, res) => {
+  try {
+    const gstin = req.query.gstin ? String(req.query.gstin).trim().toUpperCase() : null;
+    const name = req.query.name ? String(req.query.name).trim() : null;
+    const excludeId = /^[0-9a-f-]{36}$/i.test(String(req.query.exclude_id || '')) ? req.query.exclude_id : null;
+    const dup = await partiesService.findDuplicate(pool, { companyId: companyOf(req), name, gstin, excludeId });
+    res.json({ duplicate: dup });
+  } catch (error) { respondError(res, error); }
 });
 
 router.get('/parties/:id', requirePermission('finance', 'view'), async (req, res) => {
   try {
-    const party = await partiesRepo.findById(req.params.id);
-    if (!party) {
-      return res.status(404).json({ error: 'Party not found' });
-    }
-    res.json(party);
+    const party = await partyOr404(req, res);
+    if (party) res.json(party);
   } catch (error) {
     respondError(res, error);
   }
@@ -275,141 +315,254 @@ router.get('/parties/:id', requirePermission('finance', 'view'), async (req, res
 
 router.get('/parties/:id/outstanding', requirePermission('finance', 'view'), async (req, res) => {
   try {
-    const party = await partiesRepo.findById(req.params.id);
-    if (!party) {
-      return res.status(404).json({ error: 'Party not found' });
-    }
-    const balance = await partiesRepo.getOutstandingBalance(party.id, party.party_type);
-    res.json({ outstanding_balance: balance });
+    const party = await partyOr404(req, res);
+    if (!party) return;
+    res.json({ outstanding_balance: party.outstanding_balance, receivable: party.receivable, payable: party.payable });
   } catch (error) {
     respondError(res, error);
   }
 });
 
-router.put('/parties/:id', requirePermission('finance', 'edit'), captureBefore('parties'), async (req, res) => {
+const updateParty = async (req, res) => {
+  const client = await pool.connect();
   try {
-    const { valid, errors } = await validate('finance', req.body, { partial: true });
-    if (!valid) return res.status(422).json({ error: 'Validation failed', code: 'VALIDATION_ERROR', module: 'finance', errors });
-    const party = await partiesRepo.update(req.params.id, req.body);
+    const companyId = companyOf(req);
+    const before = await partiesService.getParty(req.params.id, companyId, client);
+    if (!before) return res.status(404).json({ error: 'Party not found' });
+    const clean = partiesService.cleanParty(req.body, { partial: true, current: before });
+    // Only send what actually changed, so an untouched field is never rewritten.
+    const patch = Object.fromEntries(Object.entries(clean).filter(([k, v]) => {
+      const was = before[k];
+      if (typeof v === 'number' || typeof was === 'number') return Number(v ?? 0) !== Number(was ?? 0);
+      return (v ?? null) !== (was ?? null);
+    }));
+    if ('party_type' in patch) await partiesService.assertTypeChangeAllowed(client, before, patch.party_type);
+    if ('name' in patch || 'gstin' in patch) {
+      await partiesService.assertNotDuplicate(client, {
+        companyId, excludeId: before.id,
+        name: 'name' in patch ? patch.name : null,
+        gstin: 'gstin' in patch ? patch.gstin : null,
+        confirmName: req.body?.confirm_duplicate === true,
+      });
+    }
+    await partiesRepo.update(before.id, patch, client);
+    const party = await partiesService.getParty(before.id, companyId, client);
+    if (Object.keys(patch).length) {
+      logAudit({ userId: req.user?.userId, module: 'finance', recordId: before.id, recordType: 'party', action: 'update',
+        oldData: Object.fromEntries(Object.keys(patch).map(k => [k, before[k]])), newData: patch, req });
+    }
     res.json(party);
   } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
+    if (error.code === '23505' && /gstin/i.test(error.detail || error.constraint || '')) {
+      return res.status(409).json({ error: 'Another party in this company already has this GSTIN', code: 'DUPLICATE_GSTIN' });
+    }
+    partyErr(res, error);
+  } finally { client.release(); }
+};
+router.put('/parties/:id', requirePermission('finance', 'edit'), captureBefore('parties'), updateParty);
+router.patch('/parties/:id', requirePermission('finance', 'edit'), captureBefore('parties'), updateParty);
+
+// A party nothing refers to (a typo, a duplicate entered by mistake) can be
+// deleted; one with any document is history and can only be deactivated.
+router.delete('/parties/:id', requirePermission('finance', 'delete'), async (req, res) => {
+  try {
+    const party = await partyOr404(req, res);
+    if (!party) return;
+    await partiesService.assertDeletable(pool, party.id);
+    await partiesRepo.softDelete(party.id);
+    logAudit({ userId: req.user?.userId, module: 'finance', recordId: party.id, recordType: 'party', action: 'delete', oldData: party, req });
+    res.json({ success: true });
+  } catch (error) { partyErr(res, error); }
 });
 
-router.get('/parties/:id/transactions', requirePermission('finance', 'view'), async (req, res) => {
+// The party's account: every invoice, receipt, credit note, bill, payment and
+// debit note with a running balance, for a date range (default: all to today).
+const ledgerHandler = async (req, res) => {
   try {
-    const companyId = req.scope?.company_id ?? null;
-    const { rows: invoices } = await pool.query(
-      `SELECT
-         i.id, 'invoice' AS record_type,
-         COALESCE(i.invoice_number, i.id::text) AS reference,
-         COALESCE(i.invoice_date, i.created_at::date) AS txn_date,
-         i.total_amount::NUMERIC AS amount,
-         COALESCE(i.paid_amount, 0)::NUMERIC AS paid_amount,
-         (i.total_amount - COALESCE(i.paid_amount, 0))::NUMERIC AS balance,
-         COALESCE(i.status, 'draft') AS status
-       FROM invoices i
-       WHERE i.deleted_at IS NULL
-         AND i.customer_id = $1
-         AND ($2::int IS NULL OR i.company_id = $2)
-       ORDER BY txn_date DESC`,
-      [req.params.id, companyId]
-    );
-    const { rows: bills } = await pool.query(
-      `SELECT
-         b.id, 'bill' AS record_type,
-         COALESCE(b.bill_number, b.id::text) AS reference,
-         COALESCE(b.bill_date, b.created_at::date) AS txn_date,
-         b.net_payable::NUMERIC AS amount,
-         COALESCE(b.paid_amount, 0)::NUMERIC AS paid_amount,
-         (b.net_payable - COALESCE(b.paid_amount, 0))::NUMERIC AS balance,
-         COALESCE(b.status, 'pending') AS status
-       FROM bills b
-       WHERE b.deleted_at IS NULL
-         AND b.supplier_id = $1
-         AND ($2::int IS NULL OR b.company_id = $2)
-       ORDER BY txn_date DESC`,
-      [req.params.id, companyId]
-    );
-    const all = [...invoices, ...bills].sort((a, b) => new Date(b.txn_date) - new Date(a.txn_date));
-    res.json(all);
-  } catch (error) {
-    respondError(res, error);
-  }
-});
+    const party = await partyOr404(req, res);
+    if (!party) return;
+    const isDate = (d) => /^\d{4}-\d{2}-\d{2}$/.test(String(d || ''));
+    const from = isDate(req.query.from) ? req.query.from : null;
+    const to = isDate(req.query.to) ? req.query.to : null;
+    if (from && to && from > to) return res.status(400).json({ error: 'From date is after To date' });
+    res.json(await partiesService.partyLedger(party, companyOf(req), { from, to }));
+  } catch (error) { respondError(res, error); }
+};
+router.get('/parties/:id/ledger', requirePermission('finance', 'view'), ledgerHandler);
+// Old paths kept as aliases of the one ledger (there were two half-ledgers:
+// /transactions listed invoices and bills only, /statement invoices and
+// receipts only, the last 90 days, and nothing on the screen called it).
+router.get('/parties/:id/transactions', requirePermission('finance', 'view'), ledgerHandler);
+router.get('/parties/:id/statement', requirePermission('finance', 'view'), ledgerHandler);
 
 router.get('/parties/:id/ageing', requirePermission('finance', 'view'), async (req, res) => {
   try {
-    const companyId = req.scope?.company_id ?? null;
-    const { rows } = await pool.query(
-      `SELECT
-         CASE
-           WHEN NOW()::date - COALESCE(i.due_date, i.invoice_date) <= 0  THEN 'current'
-           WHEN NOW()::date - COALESCE(i.due_date, i.invoice_date) <= 30 THEN '1_30'
-           WHEN NOW()::date - COALESCE(i.due_date, i.invoice_date) <= 60 THEN '31_60'
-           WHEN NOW()::date - COALESCE(i.due_date, i.invoice_date) <= 90 THEN '61_90'
-           ELSE 'over_90'
-         END AS bucket,
-         COUNT(*) AS count,
-         SUM(i.total_amount - COALESCE(i.paid_amount, 0))::NUMERIC AS amount
-       FROM invoices i
-       WHERE i.deleted_at IS NULL
-         AND i.customer_id = $1
-         AND ($2::int IS NULL OR i.company_id = $2)
-         AND LOWER(COALESCE(i.status,'draft')) NOT IN ('paid','cancelled','void')
-       GROUP BY 1`,
-      [req.params.id, companyId]
-    );
-    const buckets = { current: 0, '1_30': 0, '31_60': 0, '61_90': 0, over_90: 0 };
-    rows.forEach(r => { buckets[r.bucket] = parseFloat(r.amount); });
-    res.json(buckets);
+    const party = await partyOr404(req, res);
+    if (!party) return;
+    res.json(await partiesService.partyAgeing(party.id, companyOf(req)));
   } catch (error) {
     respondError(res, error);
   }
 });
 
+// ── Customer credit — limit, terms, hold (the ONE store, 2 Dec 26) ─────────
+// Sales → Credit Control writes the same fields through partyCredit.service.
+router.get('/parties/:id/credit', requirePermission('finance', 'view'), async (req, res) => {
+  try {
+    const pos = await partyCredit.creditPosition(req.params.id, companyOf(req));
+    if (!pos) return res.status(404).json({ error: 'Party not found' });
+    res.json(pos);
+  } catch (error) { respondError(res, error); }
+});
+router.patch('/parties/:id/credit', requirePermission('finance', 'edit'), async (req, res) => {
+  try {
+    const { before, after } = await partyCredit.setCredit(req.params.id, companyOf(req), req.body || {}, actor(req));
+    logAudit({ userId: req.user?.userId, module: 'finance', recordId: after.party_id, recordType: 'party_credit', action: 'update',
+      oldData: { credit_limit: before.credit_limit, payment_terms: before.payment_terms, credit_hold: before.credit_hold, credit_hold_reason: before.credit_hold_reason },
+      newData: { credit_limit: after.credit_limit, payment_terms: after.payment_terms, credit_hold: after.credit_hold, credit_hold_reason: after.credit_hold_reason }, req });
+    res.json(await partiesService.getParty(after.party_id, companyOf(req)));
+  } catch (error) { partyErr(res, error); }
+});
+
+// ── Party documents (GST certificate, PAN, cancelled cheque, agreement…) ──
+// The Documents tab posted here for years; the route did not exist and the
+// error was swallowed, so nothing was ever kept.
+const PARTY_DOC_TYPES = ['GST Certificate', 'PAN Card', 'Cancelled Cheque', 'MSME Certificate', 'Agreement', 'KYC', 'Other'];
+const PARTY_DOC_MIME = /^(application\/pdf|image\/(png|jpeg|webp)|application\/(msword|vnd\.openxmlformats-officedocument\.(wordprocessingml\.document|spreadsheetml\.sheet))|application\/vnd\.ms-excel|text\/csv)$/;
+
+router.get('/parties/:id/documents', requirePermission('finance', 'view'), async (req, res) => {
+  try {
+    const party = await partyOr404(req, res);
+    if (!party) return;
+    const { rows } = await pool.query(
+      `SELECT d.id, d.doc_type, d.file_name, d.mime_type, d.file_size, d.notes, d.created_at,
+              COALESCE(NULLIF(TRIM(u.name), ''), u.email) AS uploaded_by_name
+         FROM party_documents d
+         LEFT JOIN users u ON u.id = d.uploaded_by
+        WHERE d.party_id = $1 AND d.deleted_at IS NULL
+        ORDER BY d.created_at DESC`, [party.id]);
+    res.json({ documents: rows, doc_types: PARTY_DOC_TYPES });
+  } catch (error) { respondError(res, error); }
+});
+
+router.post('/parties/:id/documents', requirePermission('finance', 'edit'), upload.single('file'), async (req, res) => {
+  try {
+    const party = await partyOr404(req, res);
+    if (!party) return;
+    if (!req.file) return res.status(400).json({ error: 'Choose a file to upload' });
+    if (!PARTY_DOC_MIME.test(req.file.mimetype)) {
+      return res.status(415).json({ error: 'Only PDF, image (PNG/JPG/WebP), Word, Excel or CSV files can be attached' });
+    }
+    const docType = PARTY_DOC_TYPES.includes(req.body.doc_type) ? req.body.doc_type : 'Other';
+    const url = await uploadFile(req.file.buffer, req.file.originalname, req.file.mimetype);
+    const { rows: [doc] } = await pool.query(
+      `INSERT INTO party_documents (company_id, party_id, doc_type, file_name, file_url, mime_type, file_size, notes, uploaded_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+       RETURNING id, doc_type, file_name, mime_type, file_size, notes, created_at`,
+      [companyOf(req), party.id, docType, req.file.originalname.slice(0, 255), url, req.file.mimetype,
+       req.file.size, (req.body.notes || '').trim() || null, actor(req)]);
+    logAudit({ userId: req.user?.userId, module: 'finance', recordId: party.id, recordType: 'party_document', action: 'create', newData: doc, req });
+    res.status(201).json(doc);
+  } catch (error) { respondError(res, error); }
+});
+
+router.get('/parties/:id/documents/:docId/download', requirePermission('finance', 'view'), async (req, res) => {
+  try {
+    const party = await partyOr404(req, res);
+    if (!party) return;
+    const { rows: [doc] } = await pool.query(
+      `SELECT * FROM party_documents WHERE id = $1 AND party_id = $2 AND deleted_at IS NULL`,
+      [parseInt(req.params.docId, 10) || 0, party.id]);
+    if (!doc) return res.status(404).json({ error: 'Document not found' });
+    if (doc.file_url.startsWith('/uploads/')) {
+      const filePath = path.join(LOCAL_UPLOAD_DIR, path.basename(doc.file_url));
+      res.setHeader('Content-Disposition', `inline; filename="${doc.file_name.replace(/"/g, '')}"`);
+      if (doc.mime_type) res.type(doc.mime_type);
+      return res.sendFile(filePath, (err) => { if (err && !res.headersSent) res.status(404).json({ error: 'File is missing from storage' }); });
+    }
+    res.redirect(doc.file_url);
+  } catch (error) { respondError(res, error); }
+});
+
+router.delete('/parties/:id/documents/:docId', requirePermission('finance', 'edit'), async (req, res) => {
+  try {
+    const party = await partyOr404(req, res);
+    if (!party) return;
+    const { rows: [doc] } = await pool.query(
+      `UPDATE party_documents SET deleted_at = NOW() WHERE id = $1 AND party_id = $2 AND deleted_at IS NULL RETURNING id, file_name`,
+      [parseInt(req.params.docId, 10) || 0, party.id]);
+    if (!doc) return res.status(404).json({ error: 'Document not found' });
+    logAudit({ userId: req.user?.userId, module: 'finance', recordId: party.id, recordType: 'party_document', action: 'delete', oldData: doc, req });
+    res.json({ success: true });
+  } catch (error) { respondError(res, error); }
+});
+
+// Bulk import from the CSV template. Each row gets the same validation and
+// duplicate check as Add Party (against the database AND the rows above it in
+// the same file); a bad row is reported, the others still import.
 router.post('/parties/import', requirePermission('finance', 'add'), async (req, res) => {
   try {
-    const companyId = req.scope?.company_id ?? null;
+    const companyId = companyOf(req);
     const rows = req.body.rows;
     if (!Array.isArray(rows) || rows.length === 0) {
       return res.status(422).json({ error: 'No rows provided' });
     }
+    if (rows.length > 2000) return res.status(422).json({ error: 'At most 2000 rows per import' });
     const results = { imported: 0, errors: [] };
+    const seenNames = new Set();
+    const seenGstins = new Set();
+    const norm = (s) => String(s || '').toLowerCase().replace(/\b(private|pvt|limited|ltd|llp|inc|incorporated|corporation|corp|company|co)\b/g, '').replace(/[^a-z0-9]/g, '');
     for (const [i, row] of rows.entries()) {
+      const client = await pool.connect();
       try {
-        if (!row.name?.trim()) throw new Error('name is required');
-        const partyType = row.type || row.party_type || 'Customer';
-        const partyCode = row.party_code?.trim() || await partiesRepo.getNextCode(partyType);
-        await partiesRepo.create({
-          party_code: partyCode,
-          party_type: partyType,
-          name: row.name.trim(),
-          email: row.email || null,
-          phone: row.phone || null,
-          gstin: row.gstin || null,
-          pan: row.pan || null,
-          address: row.billing_address || row.address || null,
-          city: row.city || null,
-          state: row.state || null,
-          pincode: row.pincode || null,
-          payment_terms: parseInt(row.payment_terms) || 30,
-          credit_limit: parseFloat(row.credit_limit) || 0,
-          bank_name: row.bank_name || null,
-          bank_account: row.account_number || null,
-          ifsc: row.ifsc_code || null,
-          currency: 'INR',
-          company_id: companyId,
+        const clean = partiesService.cleanParty({
+          party_type: row.type || row.party_type || 'Customer',
+          name: row.name,
+          contact_person: row.contact_person,
+          designation: row.designation,
+          email: row.email,
+          phone: row.phone,
+          mobile: row.mobile,
+          website: row.website,
+          gstin: row.gstin,
+          pan: row.pan,
+          msme_number: row.msme_number,
+          industry: row.industry,
+          address: row.billing_address || row.address,
+          city: row.city,
+          state: row.state,
+          pincode: row.pincode,
+          country: row.country || 'India',
+          payment_terms: row.payment_terms === undefined || row.payment_terms === '' ? 30 : row.payment_terms,
+          credit_limit: row.credit_limit === undefined || row.credit_limit === '' ? null : row.credit_limit,
+          currency: row.currency || 'INR',
+          bank_name: row.bank_name,
+          bank_account: row.account_number || row.bank_account,
+          ifsc: row.ifsc_code || row.ifsc,
+          notes: row.notes,
         });
+        const key = norm(clean.name);
+        if (seenNames.has(key)) throw Object.assign(new Error('appears twice in this file'), { status: 409 });
+        if (clean.gstin && seenGstins.has(clean.gstin)) throw Object.assign(new Error(`GSTIN ${clean.gstin} appears twice in this file`), { status: 409 });
+        await partiesService.assertNotDuplicate(client, { companyId, name: clean.name, gstin: clean.gstin });
+        await client.query('BEGIN');
+        const partyCode = await partiesRepo.getNextCode(clean.party_type, client);
+        await partiesRepo.create({ ...clean, party_code: partyCode, company_id: companyId }, client);
+        await client.query('COMMIT');
+        seenNames.add(key);
+        if (clean.gstin) seenGstins.add(clean.gstin);
         results.imported++;
       } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
         results.errors.push({ row: i + 1, name: row.name || '—', error: err.message });
-      }
+      } finally { client.release(); }
+    }
+    if (results.imported) {
+      logAudit({ userId: req.user?.userId, module: 'finance', recordId: null, recordType: 'party', action: 'import', newData: { imported: results.imported, failed: results.errors.length }, req });
     }
     res.json(results);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    respondError(res, error);
   }
 });
 
@@ -418,112 +571,32 @@ router.post('/invoices', requirePermission('finance', 'add'), async (req, res, n
   const { valid, errors } = await validate('finance', req.body, { partial: false }).catch(() => ({ valid: true, errors: [] }));
   if (!valid) return res.status(422).json({ error: 'Validation failed', code: 'VALIDATION_ERROR', module: 'finance', errors });
   next();
-}, async (req, res, next) => {
-  // Credit limit enforcement — block invoice if customer would exceed their credit limit.
-  // Invoices.jsx (and invoiceRepo.create) only ever populate `customer_id` (uuid) — `party_id`
-  // (int) is a dead legacy column on `invoices` that real invoice creation never sets, so this
-  // check must key off customer_id or it silently no-ops on every real invoice.
-  const party_id = req.body.customer_id || req.body.party_id;
-  const { total_amount } = req.body;
-  if (!party_id || !total_amount) return next();
-  try {
-    const companyId = req.scope?.company_id ?? null;
-    const { rows: [party] } = await pool.query(
-      'SELECT credit_limit, name, msme_number FROM parties WHERE id = $1 AND company_id = $2',
-      [party_id, companyId]
-    );
-    if (!party || !party.credit_limit || parseFloat(party.credit_limit) <= 0) return next();
-
-    // Outstanding AR for this customer
-    const { rows: [arRow] } = await pool.query(`
-      SELECT COALESCE(SUM(total_amount - COALESCE(paid_amount, 0)), 0) AS outstanding
-      FROM invoices
-      WHERE (customer_id = $1 OR party_id::text = $1::text) AND company_id = $2
-        AND LOWER(status) NOT IN ('paid','cancelled','draft')
-    `, [party_id, companyId]);
-
-    const outstanding  = parseFloat(arRow?.outstanding ?? 0);
-    const thisInvoice  = parseFloat(total_amount);
-    const creditLimit  = parseFloat(party.credit_limit);
-    const projectedTotal = outstanding + thisInvoice;
-
-    if (projectedTotal > creditLimit) {
-      return res.status(422).json({
-        error: `Credit limit exceeded for ${party.name}. Limit: ₹${creditLimit.toLocaleString('en-IN')}, Outstanding: ₹${outstanding.toLocaleString('en-IN')}, This Invoice: ₹${thisInvoice.toLocaleString('en-IN')}.`,
-        code: 'CREDIT_LIMIT_EXCEEDED',
-        credit_limit: creditLimit,
-        outstanding,
-        this_invoice: thisInvoice,
-        projected_total: projectedTotal,
-      });
-    }
-  } catch { /* don't block if credit check fails — log only */ }
-  next();
-}, invoiceController.create.bind(invoiceController));
+},
+// The credit check runs inside invoiceService.createInvoice (partyCredit.service,
+// 2 Dec 26). A second copy here read the limit with its own outstanding rule and
+// skipped itself on any error.
+invoiceController.create.bind(invoiceController));
 router.get('/invoices', requirePermission('finance', 'view'), invoiceController.getAll.bind(invoiceController));
 
-// ── GET /finance/parties/:id/statement — Customer Account Statement ───────────
-router.get('/parties/:id/statement', requirePermission('finance', 'view'), async (req, res) => {
-  try {
-    const companyId = req.scope?.company_id ?? null;
-    const partyId   = req.params.id;
-    const { from_date, to_date } = req.query;
-    const fromDate = from_date || new Date(Date.now() - 90 * 86400000).toISOString().split('T')[0];
-    const toDate   = to_date   || new Date().toISOString().split('T')[0];
-
-    const { rows: [party] } = await pool.query(
-      'SELECT id, name, gstin, phone, email, credit_limit, msme_number FROM parties WHERE id = $1 AND company_id = $2',
-      [partyId, companyId]
-    );
-    if (!party) return res.status(404).json({ error: 'Party not found' });
-
-    // invoices/receipts have no party_id column at all (only customer_id uuid)
-    // — this always 500'd with "column party_id does not exist", not just a
-    // silent zero-result miss.
-    const [invoiceRows, receiptRows] = await Promise.all([
-      pool.query(`
-        SELECT 'invoice' AS type, invoice_number AS ref, invoice_date AS date,
-               total_amount AS debit, 0 AS credit, status
-        FROM invoices WHERE customer_id = $1 AND company_id = $2
-          AND DATE(invoice_date) BETWEEN $3 AND $4
-        ORDER BY invoice_date
-      `, [partyId, companyId, fromDate, toDate]),
-      pool.query(`
-        SELECT 'receipt' AS type, receipt_number AS ref, receipt_date AS date,
-               0 AS debit, amount AS credit, 'received' AS status
-        FROM receipts WHERE customer_id = $1 AND company_id = $2
-          AND DATE(receipt_date) BETWEEN $3 AND $4
-        ORDER BY receipt_date
-      `, [partyId, companyId, fromDate, toDate]),
-    ]);
-
-    // Merge and sort chronologically
-    const txns = [...invoiceRows.rows, ...receiptRows.rows]
-      .sort((a, b) => new Date(a.date) - new Date(b.date));
-
-    // Running balance
-    let balance = 0;
-    const ledger = txns.map(t => {
-      balance += parseFloat(t.debit) - parseFloat(t.credit);
-      return { ...t, balance };
-    });
-
-    const totalDebit  = txns.reduce((s, t) => s + parseFloat(t.debit), 0);
-    const totalCredit = txns.reduce((s, t) => s + parseFloat(t.credit), 0);
-
-    res.json({
-      party,
-      period: { from: fromDate, to: toDate },
-      summary: { totalDebit, totalCredit, closingBalance: totalDebit - totalCredit },
-      ledger,
-    });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
 router.get('/invoices/overdue', requirePermission('finance', 'view'), invoiceController.getOverdue.bind(invoiceController));
 router.get('/invoices/due-soon', requirePermission('finance', 'view'), invoiceController.getDueSoon.bind(invoiceController));
 router.get('/invoices/stats', requirePermission('finance', 'view'), getInvoiceStats);
+// Sales orders an invoice can name (Finance review, 2 Dec 26). The invoice form
+// read /sales/orders, which needs Sales rights — the finance manager and the
+// accounts executive got 403, so no invoice they raised could be tied to its
+// order and the order trail lost its billing. Same company, not cancelled.
+router.get('/invoices/sales-orders', requirePermission('finance', 'view'), async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT so.id, so.order_number, so.order_date, so.total_amount, so.customer_id, so.customer_name, so.order_status
+         FROM sales_orders so
+        WHERE so.deleted_at IS NULL AND ($1::int IS NULL OR so.company_id = $1)
+          AND LOWER(COALESCE(so.order_status, '')) NOT IN ('cancelled', 'draft')
+        ORDER BY so.order_date DESC NULLS LAST, so.id DESC LIMIT 300`, [companyOf(req)]);
+    res.json(rows);
+  } catch (error) { respondError(res, error); }
+});
+
 router.get('/invoices/:id', requirePermission('finance', 'view'), invoiceController.getById.bind(invoiceController));
 
 // Edit an invoice. Invoices.jsx has always had an edit drawer, but the PUT it
@@ -586,6 +659,18 @@ router.put('/invoices/:id', requirePermission('finance', 'edit'), async (req, re
       vals
     );
     if (!updated) return res.status(404).json({ error: 'Invoice not found' });
+
+    // Department changed: the invoice and its posted revenue lines move with it
+    // (classification only — amounts and accounts do not change). 2 Dec 26.
+    if (req.body?.department !== undefined || req.body?.cost_center_id !== undefined) {
+      const cc = await setDocumentCostCentre(pool, 'invoices', updated.id, updated.company_id, req.body);
+      updated.cost_center_id = cc;
+      await pool.query(
+        `UPDATE journal_lines jl SET cost_center_id = $2
+           FROM journal_entries je, chart_of_accounts c
+          WHERE jl.entry_id = je.id AND je.reference_type = 'invoice' AND je.reference_id = $1::text
+            AND c.id = jl.account_id AND LOWER(c.account_type) IN ('revenue', 'expense')`, [String(updated.id), cc]);
+    }
 
     logAudit({
       userId: req.user?.userId ?? req.user?.id, module: 'finance',
@@ -712,8 +797,11 @@ router.get('/bills', requirePermission('finance', 'view'), async (req, res) => {
 router.get('/bills/purchase-orders', requirePermission('finance', 'view'), async (req, res) => {
   try {
     const { rows } = await pool.query(
-      `SELECT po.id, po.po_number, po.order_date AS po_date, po.total_amount, po.status
+      `SELECT po.id, po.po_number, po.order_date AS po_date, po.total_amount, po.status,
+              COALESCE(NULLIF(cc.department, ''), NULLIF(pr.department, '')) AS department
          FROM purchase_orders po JOIN vendors v ON v.id = po.supplier_id
+         LEFT JOIN cost_centers cc ON cc.id = po.cost_center_id
+         LEFT JOIN purchase_requests pr ON pr.id = po.pr_id
         WHERE po.deleted_at IS NULL AND ($1::int IS NULL OR po.company_id = $1)
           AND v.party_id = $2
           AND LOWER(COALESCE(po.status, '')) NOT IN ('draft', 'cancelled', 'rejected', 'pending', 'pending_approval')
@@ -1247,10 +1335,16 @@ router.get('/dashboard/insights', requirePermission('finance', 'view'), async (r
               AND LOWER(COALESCE(approval_status, '')) = 'approved'
               AND LOWER(COALESCE(status, '')) NOT IN ('cancelled', 'draft')
               AND ($1::int IS NULL OR company_id = $1::int)`, [cid]),
-      one(`SELECT COUNT(*)::int AS n FROM invoices
-            WHERE deleted_at IS NULL AND journal_entry_id IS NULL
-              AND LOWER(COALESCE(status, '')) NOT IN ('cancelled', 'draft')
-              AND ($1::int IS NULL OR company_id = $1::int)`, [cid]),
+      // An invoice dated in a CLOSED (locked) period cannot be posted and does
+      // not block closing this month — e.g. INV-001, a paid January 2026 invoice
+      // from before the books began (FY 2025-26 is closed). Finance review 2 Dec 26.
+      one(`SELECT COUNT(*)::int AS n FROM invoices i
+            WHERE i.deleted_at IS NULL AND i.journal_entry_id IS NULL
+              AND LOWER(COALESCE(i.status, '')) NOT IN ('cancelled', 'draft')
+              AND ($1::int IS NULL OR i.company_id = $1::int)
+              AND NOT EXISTS (SELECT 1 FROM accounting_periods ap
+                               WHERE ap.status = 'closed' AND i.invoice_date BETWEEN ap.start_date AND ap.end_date
+                                 AND ($1::int IS NULL OR ap.company_id = $1::int))`, [cid]),
     ]);
 
     res.json({
@@ -1278,6 +1372,27 @@ router.get('/dashboard/insights', requirePermission('finance', 'view'), async (r
 
 // Every unpaid invoice (side=ar) or bill (side=ap), with its age bucket — the
 // Receivables/Payables tabs filter by customer/supplier and open a bucket from it.
+// Cost analysis (3 Dec 26): the year's spending against last year — by cost
+// group, fixed / variable, department (with headcount and cost per head),
+// month, project, and travel against sales. Finance Dashboard → Cost Analysis.
+router.get('/analysis/costs', requirePermission('finance', 'view'), async (req, res) => {
+  try {
+    const fy = String(req.query.fy || req.query.financial_year || '');
+    const now = new Date(); const y = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
+    res.json(await costAnalysis({ companyId: companyOf(req), financialYear: fy || `${y}-${y + 1}` }));
+  } catch (err) { respondError(res, err); }
+});
+
+// Break-even (10 Dec 26): sales and units needed each month to cover fixed
+// cost, against actual, targets and per department. Finance Dashboard → Break-even.
+router.get('/analysis/break-even', requirePermission('finance', 'view'), async (req, res) => {
+  try {
+    const fy = String(req.query.fy || req.query.financial_year || '');
+    const now = new Date(); const y = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
+    res.json(await breakEven({ companyId: companyOf(req), financialYear: fy || `${y}-${y + 1}` }));
+  } catch (err) { respondError(res, err); }
+});
+
 router.get('/dashboard/open-items', requirePermission('finance', 'view'), async (req, res) => {
   try {
     const cid  = companyOf(req);

@@ -62,111 +62,139 @@ router.get('/scenarios/:id', requirePermission('production', 'view'), async (req
 
 /* POST /scm/scenarios/run  { name, adjustments, compare_to_run_id? } */
 router.post('/scenarios/run', requirePermission('production', 'edit'), async (req, res) => {
-  const { name, description, adjustments = {}, compare_to_run_id } = req.body || {};
+  // 12 Dec 26 rework. What was wrong:
+  //   • the screen sends demand_pct / capacity_pct / lead_time_days; this read
+  //     demand_multiplier / capacity_multiplier / lead_time_delta_days, so every
+  //     scenario run from the UI changed nothing and reported the baseline;
+  //   • the undo was arithmetic (÷ multiplier, − delta), which does not restore a
+  //     lead time clipped at 0, and item overrides "restored" safety stock to a
+  //     calculated value instead of what it was;
+  //   • the engines' runs became the company's latest REAL runs, so MRP
+  //     Workbench, Shortages, S&OP and CRP showed the what-if as the plan;
+  //   • two scenarios at once would compound each other's adjustments.
+  // Now: one scenario per company at a time (advisory lock); exact original
+  // values are snapshotted (also saved on the scenario for manual recovery) and
+  // written back by row; a fresh baseline and the scenario are run with the same
+  // settings and both tagged scenario_id, which every "latest run" reader skips.
+  const { name, description, adjustments: rawAdj = {} } = req.body || {};
   if (!name) return res.status(400).json({ error: 'name is required' });
   const companyId = cid(req);
+  if (companyId == null) return res.status(400).json({ error: 'Pick a company first' });
+
+  // Accept the screen's fields (percent / days) and the older multiplier names.
+  const pctToMult = (v) => (v === undefined || v === null || v === '' ? null : 1 + num(v) / 100);
+  const adj = {
+    demand_multiplier:   num(rawAdj.demand_multiplier) || pctToMult(rawAdj.demand_pct) || 1,
+    capacity_multiplier: num(rawAdj.capacity_multiplier) || pctToMult(rawAdj.capacity_pct) || 1,
+    lead_time_delta_days: parseInt(rawAdj.lead_time_delta_days ?? rawAdj.lead_time_days ?? 0, 10) || 0,
+    horizon_days: Math.min(Math.max(parseInt(req.body?.horizon_days ?? rawAdj.horizon_days ?? 120, 10) || 120, 7), 730),
+    item_overrides: Array.isArray(rawAdj.item_overrides) ? rawAdj.item_overrides : [],
+  };
+  if (adj.demand_multiplier <= 0 || adj.capacity_multiplier <= 0) {
+    return res.status(400).json({ error: 'Demand and capacity changes must leave something above zero (more than −100%)' });
+  }
 
   const client = await pool.connect();
   let scenarioId = null;
+  let locked = false;
+  let snapshot = null;
+  const restore = async () => {
+    if (!snapshot) return;
+    await client.query('BEGIN');
+    await client.query(`
+      UPDATE demand_forecasts d SET quantity = s.quantity
+        FROM jsonb_to_recordset($1::jsonb) AS s(id int, quantity numeric) WHERE d.id = s.id`,
+      [JSON.stringify(snapshot.forecasts)]);
+    await client.query(`
+      UPDATE inventory_items i SET lead_time_days = s.lead_time_days, safety_stock = s.safety_stock
+        FROM jsonb_to_recordset($1::jsonb) AS s(id int, lead_time_days int, safety_stock numeric) WHERE i.id = s.id`,
+      [JSON.stringify(snapshot.items)]);
+    await client.query(`
+      UPDATE work_centres w SET capacity_hours_per_day = s.capacity_hours_per_day, num_operators = s.num_operators
+        FROM jsonb_to_recordset($1::jsonb) AS s(id int, capacity_hours_per_day numeric, num_operators int) WHERE w.id = s.id`,
+      [JSON.stringify(snapshot.centres)]);
+    await client.query('COMMIT');
+    snapshot = null;
+  };
+
   try {
+    const { rows: [{ ok }] } = await client.query(
+      `SELECT pg_try_advisory_lock(hashtext('planning-scenario'), $1::int) AS ok`, [companyId]);
+    if (!ok) return res.status(409).json({ error: 'Another scenario is running for this company — try again in a minute' });
+    locked = true;
+
     const { rows: [sc] } = await pool.query(`
       INSERT INTO planning_scenarios
-        (company_id, name, description, adjustments, baseline_mrp_run_id, status, created_by, created_by_name)
-      VALUES ($1,$2,$3,$4,$5,'running',$6,$7) RETURNING *`,
-      [companyId, name, description ?? null, JSON.stringify(adjustments),
-       compare_to_run_id ?? null, req.user?.id ?? null, who(req)]);
+        (company_id, name, description, adjustments, status, created_by, created_by_name)
+      VALUES ($1,$2,$3,$4,'running',$5,$6) RETURNING *`,
+      [companyId, name, description ?? null, JSON.stringify(adj), req.user?.id ?? null, who(req)]);
     scenarioId = sc.id;
+    const actorFor = (label) => ({ id: req.user?.id ?? null, name: `Scenario ${label}: ${name}` });
+    const tag = async (mrpRun, crpRun) => {
+      if (mrpRun?.id) await pool.query(`UPDATE mrp_runs SET scenario_id = $2 WHERE id = $1`, [mrpRun.id, scenarioId]);
+      if (crpRun?.id) await pool.query(`UPDATE crp_runs SET scenario_id = $2 WHERE id = $1`, [crpRun.id, scenarioId]);
+    };
 
-    // The baseline is the last real MRP run unless one is named.
-    const { rows: [baseline] } = await pool.query(`
-      SELECT * FROM mrp_runs WHERE ($1::int IS NULL OR company_id = $1)
-        AND ($2::int IS NULL OR id = $2)
-      ORDER BY created_at DESC LIMIT 1`, [companyId, compare_to_run_id ?? null]);
+    // Baseline: same engines, same horizon, today's real inputs.
+    const baseMrp = await runMRP({ companyId, horizonDays: adj.horizon_days, bucketDays: 7, actor: actorFor('baseline') });
+    const baseCrp = await runCRP({ companyId, horizonDays: 84, bucketDays: 7, includePlanned: true, actor: actorFor('baseline') });
+    await tag(baseMrp.run, baseCrp.run);
 
-    // ── The adjusted world, built and then thrown away ─────────────────────
+    // Snapshot exactly what will be changed, then change it.
+    const overrideIds = adj.item_overrides.map(o => parseInt(o.item_id, 10)).filter(Number.isInteger);
+    const { rows: forecasts } = await client.query(
+      `SELECT id, quantity FROM demand_forecasts
+        WHERE company_id = $1 AND (run_id IS NULL OR COALESCE(status,'draft') = 'approved')`, [companyId]);
+    const { rows: items } = await client.query(
+      `SELECT id, lead_time_days, safety_stock FROM inventory_items
+        WHERE company_id = $1 AND ($2::boolean OR id = ANY($3::int[]))`,
+      [companyId, adj.lead_time_delta_days !== 0, overrideIds]);
+    const { rows: centres } = await client.query(
+      `SELECT id, capacity_hours_per_day, num_operators FROM work_centres WHERE company_id = $1`, [companyId]);
+    snapshot = {
+      forecasts: adj.demand_multiplier !== 1 ? forecasts : [],
+      items,
+      centres: adj.capacity_multiplier !== 1 ? centres : [],
+    };
+    await pool.query(`UPDATE planning_scenarios SET restore_snapshot = $2 WHERE id = $1`, [scenarioId, JSON.stringify(snapshot)]);
+
+    // The engines open their own connections, so the adjusted rows must be
+    // committed for them to see; the snapshot puts them back in `finally`.
     await client.query('BEGIN');
-
-    if (num(adjustments.demand_multiplier) > 0 && num(adjustments.demand_multiplier) !== 1) {
+    if (adj.demand_multiplier !== 1) {
       await client.query(
         `UPDATE demand_forecasts SET quantity = quantity * $2
-          WHERE ($1::int IS NULL OR company_id = $1)
-            AND (run_id IS NULL OR COALESCE(status,'draft') = 'approved')`,
-        [companyId, num(adjustments.demand_multiplier)]);
+          WHERE company_id = $1 AND (run_id IS NULL OR COALESCE(status,'draft') = 'approved')`,
+        [companyId, adj.demand_multiplier]);
     }
-    if (adjustments.lead_time_delta_days !== undefined && num(adjustments.lead_time_delta_days) !== 0) {
+    if (adj.lead_time_delta_days !== 0) {
       await client.query(
-        `UPDATE inventory_items
-            SET lead_time_days = GREATEST(COALESCE(lead_time_days,0) + $2, 0)
-          WHERE ($1::int IS NULL OR company_id = $1)`,
-        [companyId, parseInt(adjustments.lead_time_delta_days, 10)]);
+        `UPDATE inventory_items SET lead_time_days = GREATEST(COALESCE(lead_time_days,0) + $2, 0) WHERE company_id = $1`,
+        [companyId, adj.lead_time_delta_days]);
     }
-    if (num(adjustments.capacity_multiplier) > 0 && num(adjustments.capacity_multiplier) !== 1) {
+    if (adj.capacity_multiplier !== 1) {
       await client.query(
         `UPDATE work_centres
             SET capacity_hours_per_day = capacity_hours_per_day * $2,
                 num_operators = GREATEST(ROUND(COALESCE(num_operators,0) * $2), 0)
-          WHERE ($1::int IS NULL OR company_id = $1)`,
-        [companyId, num(adjustments.capacity_multiplier)]);
+          WHERE company_id = $1`, [companyId, adj.capacity_multiplier]);
     }
-    for (const o of adjustments.item_overrides || []) {
+    for (const o of adj.item_overrides) {
       if (!o.item_id) continue;
       await client.query(`
         UPDATE inventory_items
-           SET lead_time_days = COALESCE($2, lead_time_days),
-               safety_stock   = COALESCE($3, safety_stock)
-         WHERE id = $1`, [o.item_id, o.lead_time_days ?? null, o.safety_stock ?? null]);
+           SET lead_time_days = COALESCE($2, lead_time_days), safety_stock = COALESCE($3, safety_stock)
+         WHERE id = $1 AND company_id = $4`, [o.item_id, o.lead_time_days ?? null, o.safety_stock ?? null, companyId]);
     }
-
-    // The engines open their own connections, so they see this transaction's
-    // writes only once committed — which must never happen. The adjusted rows are
-    // therefore committed, the engines run, and a compensating rollback is
-    // applied in the finally block. Belt and braces: the scenario records the
-    // adjustments so an interrupted run can be reversed by hand.
     await client.query('COMMIT');
 
     let mrp = null, crp = null, engineError = null;
     try {
-      mrp = await runMRP({
-        companyId, horizonDays: adjustments.horizon_days || 120, bucketDays: 7,
-        actor: { id: req.user?.id ?? null, name: `Scenario: ${name}` },
-      });
-      crp = await runCRP({
-        companyId, horizonDays: 84, bucketDays: 7, includePlanned: true,
-        actor: { id: req.user?.id ?? null, name: `Scenario: ${name}` },
-      });
+      mrp = await runMRP({ companyId, horizonDays: adj.horizon_days, bucketDays: 7, actor: actorFor('what-if') });
+      crp = await runCRP({ companyId, horizonDays: 84, bucketDays: 7, includePlanned: true, actor: actorFor('what-if') });
     } catch (e) { engineError = e.message; }
-
-    // ── Undo ────────────────────────────────────────────────────────────────
-    await client.query('BEGIN');
-    if (num(adjustments.demand_multiplier) > 0 && num(adjustments.demand_multiplier) !== 1) {
-      await client.query(
-        `UPDATE demand_forecasts SET quantity = quantity / $2
-          WHERE ($1::int IS NULL OR company_id = $1)
-            AND (run_id IS NULL OR COALESCE(status,'draft') = 'approved')`,
-        [companyId, num(adjustments.demand_multiplier)]);
-    }
-    if (adjustments.lead_time_delta_days !== undefined && num(adjustments.lead_time_delta_days) !== 0) {
-      await client.query(
-        `UPDATE inventory_items
-            SET lead_time_days = GREATEST(COALESCE(lead_time_days,0) - $2, 0)
-          WHERE ($1::int IS NULL OR company_id = $1)`,
-        [companyId, parseInt(adjustments.lead_time_delta_days, 10)]);
-    }
-    if (num(adjustments.capacity_multiplier) > 0 && num(adjustments.capacity_multiplier) !== 1) {
-      await client.query(
-        `UPDATE work_centres
-            SET capacity_hours_per_day = capacity_hours_per_day / $2,
-                num_operators = GREATEST(ROUND(COALESCE(num_operators,0) / $2), 0)
-          WHERE ($1::int IS NULL OR company_id = $1)`,
-        [companyId, num(adjustments.capacity_multiplier)]);
-    }
-    for (const o of adjustments.item_overrides || []) {
-      if (!o.item_id) continue;
-      await client.query(
-        `UPDATE inventory_items SET safety_stock = COALESCE(safety_stock_calculated, safety_stock)
-          WHERE id = $1 AND $2::numeric IS NOT NULL`, [o.item_id, o.safety_stock ?? null]);
-    }
-    await client.query('COMMIT');
+    finally { await restore(); }
+    await tag(mrp?.run, crp?.run);
 
     if (engineError) {
       await pool.query(
@@ -175,41 +203,34 @@ router.post('/scenarios/run', requirePermission('production', 'edit'), async (re
       return res.status(500).json({ error: `Scenario engines failed: ${engineError}` });
     }
 
-    const results = {
-      scenario: {
-        planned_orders: mrp.plannedOrders.length,
-        make: mrp.run.planned_make_count, buy: mrp.run.planned_buy_count,
-        purchase_value: num(mrp.run.total_purchase_value),
-        exceptions: mrp.exceptions.length,
-        capacity_infeasible: mrp.run.capacity_infeasible_count ?? null,
-        peak_load_pct: num(crp?.run?.peak_load_pct),
-        overloaded_buckets: crp?.run?.overloaded_count ?? null,
-      },
-      baseline: baseline ? {
-        run_no: baseline.run_no,
-        planned_orders: baseline.planned_order_count,
-        make: baseline.planned_make_count, buy: baseline.planned_buy_count,
-        purchase_value: num(baseline.total_purchase_value),
-        exceptions: baseline.exception_count,
-      } : null,
+    const summarise = (m, c) => ({
+      run_no: m.run.run_no,
+      planned_orders: m.plannedOrders.length,
+      make: m.run.planned_make_count, buy: m.run.planned_buy_count,
+      purchase_value: num(m.run.total_purchase_value),
+      exceptions: m.exceptions.length,
+      capacity_infeasible: m.run.capacity_infeasible_count ?? null,
+      peak_load_pct: num(c?.run?.peak_load_pct),
+      overloaded_buckets: c?.run?.overloaded_count ?? null,
+    });
+    const results = { scenario: summarise(mrp, crp), baseline: summarise(baseMrp, baseCrp) };
+    results.delta = {
+      planned_orders: results.scenario.planned_orders - results.baseline.planned_orders,
+      purchase_value: Math.round((results.scenario.purchase_value - results.baseline.purchase_value) * 100) / 100,
+      exceptions: results.scenario.exceptions - results.baseline.exceptions,
+      peak_load_pct: Math.round((results.scenario.peak_load_pct - results.baseline.peak_load_pct) * 100) / 100,
     };
-    if (results.baseline) {
-      results.delta = {
-        planned_orders: results.scenario.planned_orders - results.baseline.planned_orders,
-        purchase_value: Math.round((results.scenario.purchase_value - results.baseline.purchase_value) * 100) / 100,
-        exceptions: results.scenario.exceptions - results.baseline.exceptions,
-      };
-    }
 
     const { rows: [done] } = await pool.query(`
       UPDATE planning_scenarios
-         SET status = 'completed', mrp_run_id = $2, crp_run_id = $3, results = $4, completed_at = NOW()
+         SET status = 'completed', baseline_mrp_run_id = $2, mrp_run_id = $3, crp_run_id = $4,
+             results = $5, completed_at = NOW(), restore_snapshot = NULL
        WHERE id = $1 RETURNING *`,
-      [scenarioId, mrp.run.id, crp?.run?.id ?? null, JSON.stringify(results)]);
-
+      [scenarioId, baseMrp.run.id, mrp.run.id, crp?.run?.id ?? null, JSON.stringify(results)]);
     res.json(done);
   } catch (e) {
-    try { await client.query('ROLLBACK'); } catch { /* already closed */ }
+    try { await client.query('ROLLBACK'); } catch { /* none open */ }
+    try { await restore(); } catch (re) { console.error('[scm/scenarios] RESTORE FAILED — snapshot kept on scenario', scenarioId, re.message); }
     if (scenarioId) {
       await pool.query(
         `UPDATE planning_scenarios SET status = 'failed', completed_at = NOW() WHERE id = $1`,
@@ -217,7 +238,10 @@ router.post('/scenarios/run', requirePermission('production', 'edit'), async (re
     }
     console.error('[scm/scenarios]', e);
     res.status(500).json({ error: e.message });
-  } finally { client.release(); }
+  } finally {
+    if (locked) await client.query(`SELECT pg_advisory_unlock(hashtext('planning-scenario'), $1::int)`, [companyId]).catch(() => {});
+    client.release();
+  }
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -262,7 +286,7 @@ router.get('/supplier-capacity/check', requirePermission('procurement', 'view'),
   try {
     const companyId = cid(req);
     const { rows: [run] } = await pool.query(
-      `SELECT id FROM mrp_runs WHERE ($1::int IS NULL OR company_id = $1)
+      `SELECT id FROM mrp_runs WHERE ($1::int IS NULL OR company_id = $1) AND scenario_id IS NULL
         ORDER BY created_at DESC LIMIT 1`, [companyId]);
     if (!run) return res.json({ mrp_run: null, lines: [], message: 'No MRP run to check against.' });
 
@@ -314,8 +338,51 @@ router.get('/downtime', requirePermission('production', 'view'), async (req, res
         LEFT JOIN work_centres wc ON wc.id = d.work_centre_id
        WHERE ($1::int IS NULL OR d.company_id = $1)
          AND d.end_at >= CURRENT_DATE
-       ORDER BY d.start_at`, [cid(req)]);
+         AND ($2::boolean OR COALESCE(d.status,'booked') <> 'cancelled')
+       ORDER BY d.start_at`, [cid(req), req.query.include_cancelled === 'true']);
     res.json(rows);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+/* Edit a booking (12 Dec 26 — bookings could only be added). Productive hours
+   are re-derived from the new window unless hours_lost is given. */
+router.put('/downtime/:id', requirePermission('production', 'edit'), async (req, res) => {
+  try {
+    const { rows: [cur] } = await pool.query(
+      `SELECT d.*, COALESCE(w.capacity_hours_per_day, 8) AS hrs_per_day, COALESCE(w.num_machines, 1) AS machines
+         FROM work_centre_downtime d LEFT JOIN work_centres w ON w.id = d.work_centre_id
+        WHERE d.id = $1 AND ($2::int IS NULL OR d.company_id = $2)`, [req.params.id, cid(req)]);
+    if (!cur) return res.status(404).json({ error: 'Downtime booking not found' });
+    if (cur.status === 'cancelled') return res.status(400).json({ error: 'This booking was cancelled' });
+    const b = req.body || {};
+    const start = b.start_at ?? cur.start_at, end = b.end_at ?? cur.end_at;
+    const wall = (new Date(end) - new Date(start)) / 3600000;
+    if (!(wall > 0)) return res.status(400).json({ error: 'The end must be after the start' });
+    const productive = Math.min(wall, (wall / 24) * num(cur.hrs_per_day) * (parseInt(cur.machines, 10) || 1));
+    const hours = b.hours_lost !== undefined && b.hours_lost !== '' ? num(b.hours_lost)
+      : (b.start_at || b.end_at) ? productive : num(cur.hours_lost);
+    const prob = b.probability_pct !== undefined && b.probability_pct !== '' ? num(b.probability_pct) : cur.probability_pct;
+    if (prob !== null && (prob < 0 || prob > 100)) return res.status(400).json({ error: 'Probability must be 0–100%' });
+    const { rows: [row] } = await pool.query(`
+      UPDATE work_centre_downtime
+         SET start_at = $2, end_at = $3, hours_lost = $4, probability_pct = $5,
+             reason = $6, downtime_type = COALESCE($7, downtime_type)
+       WHERE id = $1 RETURNING *`,
+      [cur.id, start, end, Math.round(hours * 100) / 100, prob, b.reason !== undefined ? (b.reason || null) : cur.reason, b.downtime_type || null]);
+    res.json(row);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+/* Cancel a booking — kept for the record, no longer taken off capacity. */
+router.post('/downtime/:id/cancel', requirePermission('production', 'edit'), async (req, res) => {
+  try {
+    const { rows: [row] } = await pool.query(`
+      UPDATE work_centre_downtime
+         SET status = 'cancelled', cancelled_at = NOW(), cancelled_by = $3, cancel_reason = $4
+       WHERE id = $1 AND ($2::int IS NULL OR company_id = $2) AND COALESCE(status,'booked') <> 'cancelled'
+       RETURNING *`, [req.params.id, cid(req), req.user?.id ?? null, req.body?.reason || null]);
+    if (!row) return res.status(404).json({ error: 'Downtime booking not found or already cancelled' });
+    res.json(row);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -337,7 +404,9 @@ router.post('/downtime', requirePermission('production', 'edit'), async (req, re
     // ever had, which is how a maintenance window silently zeroes a work centre.
     const { rows: [wc] } = await pool.query(
       `SELECT COALESCE(capacity_hours_per_day, 8) AS hrs_per_day, COALESCE(num_machines, 1) AS machines
-         FROM work_centres WHERE id = $1`, [work_centre_id]);
+         FROM work_centres WHERE id = $1 AND ($2::int IS NULL OR company_id = $2 OR company_id IS NULL)`,
+      [work_centre_id, cid(req)]);
+    if (!wc) return res.status(404).json({ error: 'Work centre not found' });
     const days = wallClockHours / 24;
     const productive = wc
       ? Math.min(wallClockHours, days * num(wc.hrs_per_day) * (parseInt(wc.machines, 10) || 1))
@@ -620,7 +689,17 @@ router.patch('/routes/:routeId/stops/:stopId', requirePermission('logistics', 'e
       await client.query(`UPDATE delivery_routes SET status = 'completed' WHERE id = $1`, [req.params.routeId]);
     }
     await client.query('COMMIT');
-    res.json(stop);
+    // Sales Settings → "Invoice automatically on delivery": the same step the
+    // order's Mark Delivered runs. After the commit, so a refusal never undoes
+    // the delivery; it comes back as a warning.
+    let auto = null;
+    if (String(status).toLowerCase() === 'delivered' && stop.sales_order_id) {
+      const { autoInvoiceOnDelivery } = await import('../sales/routes/sales.routes.js');
+      const { rows: [so] } = await pool.query(`SELECT company_id FROM sales_orders WHERE id = $1`, [stop.sales_order_id]);
+      if (so) auto = await autoInvoiceOnDelivery({ orderId: stop.sales_order_id, companyId: so.company_id,
+        userId: req.user?.userId ?? req.user?.id, employeeId: req.user?.employee_id ?? null, req });
+    }
+    res.json(auto ? { ...stop, auto_invoice: auto } : stop);
   } catch (e) {
     await client.query('ROLLBACK'); res.status(500).json({ error: e.message });
   } finally { client.release(); }

@@ -190,20 +190,27 @@ const advancedInventoryRepository = {
       item_id, warehouse_id, batch_number, received_date, expiry_date, supplier_id,
       grn_id, quantity_received, rate, company_id = null, bin_id = null,
       supplier_batch_no = null, manufacturer = null, manufacturer_part_no = null,
-      manufacturing_date = null,
+      manufacturing_date = null, supplier_warranty_months = null,
     } = data;
+    // Supplier warranty (months) on this lot. NULL lets trg_batch_supplier_warranty
+    // inherit it from the PO line / vendor price list; the end date is always
+    // computed by the trigger from received_date.
+    const swm = supplier_warranty_months === '' || supplier_warranty_months == null
+      || !Number.isFinite(Number(supplier_warranty_months))
+      ? null : Math.max(0, Math.round(Number(supplier_warranty_months)));
     const result = await db.query(
       `INSERT INTO inventory_batches
          (item_id, warehouse_id, batch_number, received_date, expiry_date, supplier_id, grn_id,
           quantity_received, quantity_available, rate, company_id, bin_id,
-          supplier_batch_no, manufacturer, manufacturer_part_no, manufacturing_date)
+          supplier_batch_no, manufacturer, manufacturer_part_no, manufacturing_date,
+          supplier_warranty_months)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9,
                COALESCE($10::int, (SELECT company_id FROM inventory_items WHERE id = $1)),
-               $11, $12, $13, $14, $15)
+               $11, $12, $13, $14, $15, $16)
        RETURNING *`,
       [item_id, warehouse_id, batch_number, received_date, expiry_date, supplier_id, grn_id,
        quantity_received, rate, company_id, bin_id,
-       supplier_batch_no, manufacturer, manufacturer_part_no, manufacturing_date]
+       supplier_batch_no, manufacturer, manufacturer_part_no, manufacturing_date, swm]
     );
     return result.rows[0];
   },

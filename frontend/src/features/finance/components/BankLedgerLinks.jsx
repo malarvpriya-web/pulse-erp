@@ -1,4 +1,5 @@
-// Bank Accounts → Ledger links (§275).
+// Finance → Settings → Posting accounts → Bank ledger links (§275; moved
+// from the Bank Accounts tab 2 Dec 26 so every Finance setting is in one place).
 //
 // Each company bank account must point at a ledger account before anything can
 // be paid from it (F&F settlements, supplier payment batches) and before its
@@ -76,7 +77,7 @@ export default function BankLedgerLinks({ onChanged }) {
       <div style={box}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
           <div>
-            <h3 style={{ margin: 0, fontSize: 16 }}>Ledger links</h3>
+            <h3 style={{ margin: 0, fontSize: 16 }}>Bank ledger links</h3>
             <p style={{ margin: '4px 0 0', fontSize: 13, color: '#6b7280' }}>
               Pick the ledger account each bank account posts to. Payments (F&amp;F settlements, supplier payments) are refused from an account with no approved link.
             </p>
@@ -93,7 +94,7 @@ export default function BankLedgerLinks({ onChanged }) {
 
       <div style={box}>
         {opts.bank_accounts.length === 0 ? (
-          <p style={{ margin: 0, fontSize: 13, color: '#6b7280' }}>No active bank account. Add the company's bank account on the Accounts tab first.</p>
+          <p style={{ margin: 0, fontSize: 13, color: '#6b7280' }}>No active bank account. Add the company's bank account in Payments → Bank Accounts first.</p>
         ) : (
           <table style={{ width: '100%', borderCollapse: 'collapse' }}>
             <thead><tr><th style={th}>Bank account</th><th style={th}>Ledger account</th><th style={th} /></tr></thead>

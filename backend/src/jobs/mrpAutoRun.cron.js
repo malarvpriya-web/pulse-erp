@@ -16,8 +16,18 @@ import pool from '../config/db.js';
 import { runMRP } from '../modules/production/mrpEngine.service.js';
 import notificationsRepository from '../modules/notifications/repositories/notifications.repository.js';
 
+// Only companies with something to plan: an active BOM, an MPS line or a
+// forecast. Every active company used to get a nightly MRP + CRP run — 130
+// leftover test-fixture tenants included — which filled mrp_runs / crp_runs
+// with thousands of empty runs (cleaned up 12 Dec 26).
 async function getActiveCompanies() {
-  const { rows } = await pool.query(`SELECT id, name FROM companies WHERE is_active = true ORDER BY id`);
+  const { rows } = await pool.query(`
+    SELECT c.id, c.name FROM companies c
+     WHERE c.is_active = true
+       AND (EXISTS (SELECT 1 FROM bom_headers h WHERE h.company_id = c.id AND h.status = 'active')
+         OR EXISTS (SELECT 1 FROM master_production_schedule m WHERE m.company_id = c.id)
+         OR EXISTS (SELECT 1 FROM demand_forecasts f WHERE f.company_id = c.id))
+     ORDER BY c.id`);
   return rows;
 }
 

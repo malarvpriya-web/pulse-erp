@@ -20,6 +20,7 @@ import { PageHero, PageShell } from '@/components/pulse-ui';
 import Dialog from '@/features/recruitment/shared/components/Dialog';
 import { fmtDate, formatDateTime } from '@/utils/dateFormatter';
 import { fmtHrs, addDays, mondayOf, weekLabel, HowItWorks } from '../tsShared';
+import { bookedKey, bookedGroupName } from '../bookedTo';
 
 const DAY_NAMES = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
@@ -35,8 +36,9 @@ function groupWeeks(entries) {
     const h = Number(e.hours_worked) || 0;
     w.ids.push(e.id);
     w.total += h;
-    w.projects.set(e.project_id, { name: e.project_name || '—', hours: (w.projects.get(e.project_id)?.hours || 0) + h });
-    const ck = `${e.project_id}|${String(e.work_date).slice(0, 10)}`;
+    const bk = bookedKey(e);
+    w.projects.set(bk, { name: bookedGroupName(e), hours: (w.projects.get(bk)?.hours || 0) + h });
+    const ck = `${bk}|${String(e.work_date).slice(0, 10)}`;
     w.cells[ck] = (w.cells[ck] || 0) + h;
     if (e.submitted_at && (!w.submitted_at || e.submitted_at < w.submitted_at)) w.submitted_at = e.submitted_at;
     weeks.set(key, w);
@@ -112,15 +114,15 @@ export default function TimesheetApprovals() {
         </>} />
     }>
       <HowItWorks>
-        Your team&apos;s submitted weeks. Hours were filled in from attendance and split by project allocation;
-        open a week to see each day. <strong>Approve</strong> books the hours to the project cost.
+        Your team&apos;s submitted weeks, and campaign hours on campaigns you own. Project hours were filled in from attendance and split by allocation;
+        open a week to see each day. <strong>Approve</strong> books project hours to the project cost and campaign hours to the campaign.
         <strong> Send back</strong> returns the week to the employee with your reason so they can correct it.
         The same weeks also appear in the Approval Center.
       </HowItWorks>
 
       <div className="ts-filters">
         <label style={{ flex: 1 }}>Search
-          <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Employee, ID, department or project" />
+          <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Employee, ID, department, project or campaign" />
         </label>
         {shown.length > 1 && (
           <button className="ts-btn ts-btn--ghost" onClick={() => setPicked(p => (

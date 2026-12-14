@@ -1,7 +1,11 @@
 import express from 'express';
 import pool from '../../../config/db.js';
-import { verifyToken, requirePermission } from '../../../middlewares/auth.middleware.js';
+import { verifyToken, requirePermission, permissionFor, rolesOf } from '../../../middlewares/auth.middleware.js';
+import { incentiveReport } from '../services/salesIncentive.service.js';
 import { companyOf } from '../../../shared/scope.js';
+import { softFail } from '../../../shared/softFail.js';
+import salesTargetsRepository from '../repositories/salesTargets.repository.js';
+import { sqlSalesOrderCounted, sqlOpportunityOpen, sqlOpportunityWon, sqlOpportunityLost } from '../../../shared/statusSets.js';
 
 const router = express.Router();
 router.use(verifyToken);
@@ -41,117 +45,97 @@ function fyWindow(req) {
 }
 
 // ── CEO Summary KPIs ──────────────────────────────────────────────────────────
+
 router.get('/summary', requirePermission('sales', 'view'), async (req, res) => {
   try {
     const company = cid(req);
-    const { fy_year } = req.query;
-    const now = new Date();
-    const fyStart = parseInt(fy_year) || (now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1);
-    const fyFrom  = `${fyStart}-04-01`;
-    const fyTo    = `${fyStart + 1}-03-31`;
+    const { fyStart, fyFrom, fyTo } = fyWindow(req);
 
-    const [targetR, ordersR, forecastR, pipelineR, funnelR, winlostR] = await Promise.all([
-      // Annual target total
+    // One rule for target vs achieved (9 Dec 26). Command Center, Sales Targets
+    // and Forecasts each used to measure differently (GST in or out, order date
+    // or record date, calendar or financial year) and showed three answers. The
+    // target and achievement now come from the Targets page's own calculation
+    // (salesTargets.repository getStats: the company target if one is set, else
+    // the personal targets added up); revenue is every order that counts as a
+    // sale (SALES_ORDER_COUNTED), before GST, by order date, in the FY.
+    // Every count on this card is for the chosen year too — they were all-time.
+    // No .catch(): these are the headline numbers; a failure is an error, not ₹0.
+    const [targetStats, ordersR, forecastR, funnelR, winlostR] = await Promise.all([
+      salesTargetsRepository.getStats({ period_type: 'annual', period_year: fyStart }, company),
       pool.query(
-        `SELECT COALESCE(SUM(target_amount),0) AS total_target,
-                COALESCE(SUM(target_orders),0) AS total_target_orders
-         FROM sales_targets
-         WHERE period_type='annual' AND period_year=$1
-           AND ($2::int IS NULL OR company_id=$2)`,
-        [fyStart, company]
-      ).catch(() => ({ rows: [{ total_target: 0, total_target_orders: 0 }] })),
-
-      // Achieved revenue (sales orders)
-      pool.query(
-        `SELECT COALESCE(SUM(total_amount),0) AS achieved_revenue,
+        `SELECT COALESCE(SUM(COALESCE(subtotal, total_amount, 0)),0) AS achieved_revenue,
                 COUNT(*)::int AS achieved_orders,
                 SUM((SELECT o2.margin_amount FROM quotations q2 JOIN opportunities o2 ON o2.id = q2.opportunity_id WHERE q2.id = sales_orders.quotation_id)) AS achieved_margin,
                 COUNT((SELECT o2.margin_amount FROM quotations q2 JOIN opportunities o2 ON o2.id = q2.opportunity_id WHERE q2.id = sales_orders.quotation_id))::int AS margin_traceable_orders
          FROM sales_orders
          WHERE deleted_at IS NULL
-           AND order_status NOT IN ('cancelled','draft')
+           AND ${sqlSalesOrderCounted('order_status')}
            AND order_date BETWEEN $1 AND $2
            AND ($3::int IS NULL OR company_id=$3)`,
-        [fyFrom, fyTo, company]
-      ).catch(() => ({ rows: [{ achieved_revenue: 0, achieved_orders: 0, achieved_margin: null, margin_traceable_orders: 0 }] })),
-
-      // Pipeline forecast (open opportunities weighted)
+        [fyFrom, fyTo, company]),
+      // Open pipeline is "now", not a year: weighted and gross.
       pool.query(
         `SELECT COALESCE(SUM(expected_value * probability_percentage / 100.0),0) AS forecast_value,
+                COALESCE(SUM(expected_value),0) AS pipeline_value,
                 COUNT(*) AS open_count
          FROM opportunities
-         WHERE deleted_at IS NULL
-           AND LOWER(stage) NOT IN ('won','lost')
+         WHERE deleted_at IS NULL AND ${sqlOpportunityOpen('stage')}
            AND ($1::int IS NULL OR company_id=$1)`,
-        [company]
-      ).catch(() => ({ rows: [{ forecast_value: 0, open_count: 0 }] })),
-
-      // Total pipeline gross value
-      pool.query(
-        `SELECT COALESCE(SUM(expected_value),0) AS pipeline_value
-         FROM opportunities
-         WHERE deleted_at IS NULL AND LOWER(stage) NOT IN ('won','lost')
-           AND ($1::int IS NULL OR company_id=$1)`,
-        [company]
-      ).catch(() => ({ rows: [{ pipeline_value: 0 }] })),
-
-      // Funnel counts
+        [company]),
       pool.query(
         `SELECT
-           (SELECT COUNT(*) FROM leads WHERE ($1::int IS NULL OR company_id=$1)) AS leads,
-           (SELECT COUNT(*) FROM opportunities WHERE deleted_at IS NULL AND ($1::int IS NULL OR company_id=$1)) AS opportunities,
-           (SELECT COUNT(*) FROM quotations WHERE deleted_at IS NULL AND ($1::int IS NULL OR company_id=$1)) AS quotations,
-           (SELECT COUNT(*) FROM sales_orders WHERE deleted_at IS NULL AND ($1::int IS NULL OR company_id=$1)) AS orders`,
-        [company]
-      ).catch(() => ({ rows: [{ leads: 0, opportunities: 0, quotations: 0, orders: 0 }] })),
-
-      // Win/loss
+           (SELECT COUNT(*) FROM leads WHERE ($1::int IS NULL OR company_id=$1) AND created_at::date BETWEEN $2 AND $3) AS leads,
+           (SELECT COUNT(*) FROM opportunities WHERE deleted_at IS NULL AND ($1::int IS NULL OR company_id=$1) AND created_at::date BETWEEN $2 AND $3) AS opportunities,
+           (SELECT COUNT(*) FROM quotations WHERE deleted_at IS NULL AND ($1::int IS NULL OR company_id=$1) AND COALESCE(quotation_date, created_at::date) BETWEEN $2 AND $3) AS quotations,
+           (SELECT COUNT(*) FROM sales_orders WHERE deleted_at IS NULL AND ($1::int IS NULL OR company_id=$1) AND order_date BETWEEN $2 AND $3) AS orders`,
+        [company, fyFrom, fyTo]),
+      // Deals closed in the year (closed date, else won date, else last change).
       pool.query(
-        `SELECT
-           COUNT(CASE WHEN LOWER(stage)='won' THEN 1 END) AS won,
-           COUNT(CASE WHEN LOWER(stage)='lost' THEN 1 END) AS lost
+        `SELECT COUNT(*) FILTER (WHERE ${sqlOpportunityWon('stage')})  AS won,
+                COUNT(*) FILTER (WHERE ${sqlOpportunityLost('stage')}) AS lost
          FROM opportunities
-         WHERE deleted_at IS NULL AND ($1::int IS NULL OR company_id=$1)`,
-        [company]
-      ).catch(() => ({ rows: [{ won: 0, lost: 0 }] })),
+         WHERE deleted_at IS NULL AND ($1::int IS NULL OR company_id=$1)
+           AND COALESCE(closed_date, order_won_date, updated_at::date) BETWEEN $2 AND $3`,
+        [company, fyFrom, fyTo]),
     ]);
 
-    const t  = targetR.rows[0];
     const o  = ordersR.rows[0];
     const f  = forecastR.rows[0];
-    const p  = pipelineR.rows[0];
     const fn = funnelR.rows[0];
     const wl = winlostR.rows[0];
 
-    const totalTarget    = fmtNum(t.total_target);
+    const totalTarget    = fmtNum(targetStats.total_target);
+    const targetAchieved = fmtNum(targetStats.total_achieved);
     const achievedRev    = fmtNum(o.achieved_revenue);
-    const achievedOrders = parseInt(o.achieved_orders || 0);
-    const achievedMargin = orNull(o.achieved_margin);
-    const forecastVal    = fmtNum(f.forecast_value);
-    const pipelineVal    = fmtNum(p.pipeline_value);
     const won            = parseInt(wl.won || 0);
     const lost           = parseInt(wl.lost || 0);
 
     res.json({
       fy_year: fyStart,
       total_target:         totalTarget,
+      // Against the target: the Targets page's figure (equal to revenue when a
+      // company target is set; the personal targets' own orders otherwise).
+      target_achieved:      targetAchieved,
       achieved_revenue:     achievedRev,
-      achieved_orders:      achievedOrders,
-      achieved_margin:      achievedMargin,
+      achieved_orders:      parseInt(o.achieved_orders || 0),
+      achieved_margin:      orNull(o.achieved_margin),
       // How many of the booked orders could be traced to an opportunity at all.
       // Without it, a null margin is indistinguishable from a missing feature.
       margin_traceable_orders: parseInt(o.margin_traceable_orders || 0),
-      achievement_pct:      pct(achievedRev, totalTarget),
-      gap_value:            Math.max(0, totalTarget - achievedRev),
-      gap_pct:              totalTarget > 0 ? parseFloat((100 - pct(achievedRev, totalTarget)).toFixed(1)) : 0,
-      forecast_value:       forecastVal,
-      pipeline_value:       pipelineVal,
+      achievement_pct:      pct(targetAchieved, totalTarget),
+      gap_value:            Math.max(0, totalTarget - targetAchieved),
+      gap_pct:              totalTarget > 0 ? Math.max(0, parseFloat((100 - pct(targetAchieved, totalTarget)).toFixed(1))) : 0,
+      forecast_value:       fmtNum(f.forecast_value),
+      pipeline_value:       fmtNum(f.pipeline_value),
       open_opportunities:   parseInt(f.open_count || 0),
-      win_rate:             pct(won, won + lost),
+      win_rate:             won + lost > 0 ? pct(won, won + lost) : null,
+      won_deals:            won,
+      lost_deals:           lost,
       total_leads:          parseInt(fn.leads || 0),
       total_opportunities:  parseInt(fn.opportunities || 0),
       total_quotations:     parseInt(fn.quotations || 0),
       total_orders:         parseInt(fn.orders || 0),
+      basis: 'Orders confirmed onwards, value before GST, by order date, FY April–March',
     });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -181,7 +165,7 @@ router.get('/product-analytics', requirePermission('sales', 'view'), async (req,
                     AND COALESCE(closed_date, updated_at) < ($3::date + INTERVAL '1 day')))
          GROUP BY 1 ORDER BY won_value DESC`,
         [company, fyFrom, fyTo]
-      ).catch(() => ({ rows: [] })),
+      ).catch(softFail('sales.cc')),
 
       pool.query(
         // sales_orders carries neither product_line nor margin_amount — both live
@@ -192,22 +176,22 @@ router.get('/product-analytics', requirePermission('sales', 'view'), async (req,
         `SELECT
            COALESCE(NULLIF(TRIM(o.product_line),''), 'Unclassified') AS product_line,
            COUNT(*)::int AS orders,
-           COALESCE(SUM(so.total_amount),0) AS revenue,
+           COALESCE(SUM(COALESCE(so.subtotal, so.total_amount)),0) AS revenue,
            SUM(o.margin_amount) AS margin,
            COUNT(o.margin_amount)::int AS margin_traceable_orders,
-           CASE WHEN COALESCE(SUM(so.total_amount),0) > 0 AND COUNT(o.margin_amount) > 0
-             THEN ROUND(SUM(o.margin_amount)/SUM(so.total_amount)*100,1)
+           CASE WHEN COALESCE(SUM(COALESCE(so.subtotal, so.total_amount)),0) > 0 AND COUNT(o.margin_amount) > 0
+             THEN ROUND(SUM(o.margin_amount)/SUM(COALESCE(so.subtotal, so.total_amount))*100,1)
              END AS margin_pct
          FROM sales_orders so
          LEFT JOIN quotations    q ON q.id = so.quotation_id
          LEFT JOIN opportunities o ON o.id = q.opportunity_id
-         WHERE so.deleted_at IS NULL AND so.order_status NOT IN ('cancelled','draft')
+         WHERE so.deleted_at IS NULL AND ${sqlSalesOrderCounted('so.order_status')}
            AND ($1::int IS NULL OR so.company_id=$1)
            AND so.order_date >= $2::date
            AND so.order_date <  ($3::date + INTERVAL '1 day')
          GROUP BY 1 ORDER BY revenue DESC`,
         [company, fyFrom, fyTo]
-      ).catch(() => ({ rows: [] })),
+      ).catch(softFail('sales.cc')),
 
       pool.query(
         // Same story: quotations has no product_line of its own.
@@ -222,7 +206,7 @@ router.get('/product-analytics', requirePermission('sales', 'view'), async (req,
            AND q.quotation_date <  ($3::date + INTERVAL '1 day')
          GROUP BY 1`,
         [company, fyFrom, fyTo]
-      ).catch(() => ({ rows: [] })),
+      ).catch(softFail('sales.cc')),
     ]);
 
     // Merge by product line
@@ -275,7 +259,7 @@ router.get('/customer-analytics', requirePermission('sales', 'view'), async (req
         `WITH ord AS (
            SELECT so.customer_id,
                   COUNT(*)::int AS total_orders,
-                  COALESCE(SUM(so.total_amount),0) AS total_revenue,
+                  COALESCE(SUM(COALESCE(so.subtotal, so.total_amount)),0) AS total_revenue,
                   SUM((SELECT o2.margin_amount
                          FROM quotations q2
                          JOIN opportunities o2 ON o2.id = q2.opportunity_id
@@ -288,7 +272,7 @@ router.get('/customer-analytics', requirePermission('sales', 'view'), async (req
                   MAX(so.customer_name) AS fallback_name
            FROM sales_orders so
            WHERE so.deleted_at IS NULL
-             AND so.order_status NOT IN ('cancelled','draft')
+             AND ${sqlSalesOrderCounted('so.order_status')}
              AND ($1::int IS NULL OR so.company_id=$1)
              AND so.customer_id IS NOT NULL
              AND so.order_date >= $2::date
@@ -329,7 +313,7 @@ router.get('/customer-analytics', requirePermission('sales', 'view'), async (req
          ORDER BY ord.total_revenue DESC
          LIMIT $4`,
         [company, fyFrom, fyTo, limit]
-      ).catch(() => ({ rows: [] })),
+      ).catch(softFail('sales.cc')),
 
       // Customer categories
       pool.query(
@@ -345,7 +329,7 @@ router.get('/customer-analytics', requirePermission('sales', 'view'), async (req
            AND COALESCE(closed_date, created_at) <  ($3::date + INTERVAL '1 day')
          GROUP BY 1 ORDER BY won_value DESC`,
         [company, fyFrom, fyTo]
-      ).catch(() => ({ rows: [] })),
+      ).catch(softFail('sales.cc')),
 
       // Repeat business ratio
       pool.query(
@@ -359,14 +343,14 @@ router.get('/customer-analytics', requirePermission('sales', 'view'), async (req
              -- Same exclusion the Top Customers list uses. Without it a
              -- cancelled order made a one-order customer look like a repeat one,
              -- and the repeat rate disagreed with the table beside it.
-             AND order_status NOT IN ('cancelled','draft')
+             AND ${sqlSalesOrderCounted('order_status')}
              AND customer_id IS NOT NULL
              AND order_date >= $2::date
              AND order_date <  ($3::date + INTERVAL '1 day')
            GROUP BY customer_id
          ) sub`,
         [company, fyFrom, fyTo]
-      ).catch(() => ({ rows: [{ total_customers: 0, repeat_customers: 0 }] })),
+      ).catch(e => { softFail('scc.repeat')(e); return { rows: [{ total_customers: 0, repeat_customers: 0 }] }; }),
     ]);
 
     const r = repeat.rows[0] || {};
@@ -426,11 +410,11 @@ router.get('/salesperson-scorecard', requirePermission('sales', 'view'), async (
        achieved_orders AS (
          SELECT (SELECT u.employee_id FROM users u WHERE u.id = created_by) AS emp_id,
                 COUNT(*)::int AS orders_won,
-                COALESCE(SUM(total_amount),0) AS achieved_rev,
+                COALESCE(SUM(COALESCE(subtotal, total_amount)),0) AS achieved_rev,
                 SUM((SELECT o2.margin_amount FROM quotations q2 JOIN opportunities o2 ON o2.id = q2.opportunity_id WHERE q2.id = sales_orders.quotation_id)) AS achieved_margin,
-                MIN(EXTRACT(EPOCH FROM (created_at::date - order_date))/86400) AS min_cycle
+                MIN(created_at::date - order_date) AS min_cycle   -- date − date = days (int)
          FROM sales_orders
-         WHERE deleted_at IS NULL AND order_status NOT IN ('cancelled','draft')
+         WHERE deleted_at IS NULL AND ${sqlSalesOrderCounted('order_status')}
            AND order_date BETWEEN $4 AND $5
            AND ($1::int IS NULL OR company_id=$1)
          GROUP BY 1
@@ -460,7 +444,7 @@ router.get('/salesperson-scorecard', requirePermission('sales', 'view'), async (
          e.id,
          COALESCE(e.name, e.first_name || ' ' || e.last_name, 'Unknown') AS name,
          e.designation,
-         e.email,
+         e.company_email AS email,          -- employees has company_email, not email
          COALESCE(t.target_rev, 0)             AS target_revenue,
          COALESCE(t.target_ord, 0)             AS target_orders,
          COALESCE(t.avg_comm_rate, 0)           AS commission_rate,
@@ -501,10 +485,23 @@ router.get('/salesperson-scorecard', requirePermission('sales', 'view'), async (
        WHERE e.company_id=$2 OR $2 IS NULL
        ORDER BY achieved_revenue DESC`,
       [company, company, fyStart, fyFrom, fyTo]
-    ).catch(() => ({ rows: [] }));
+    ).catch(softFail('sales.cc'));
+
+    // Commission = the yearly incentive on target achieved (owner, 9 Dec 26) —
+    // the slab amount from salesIncentive.service.js, not achieved × a
+    // per-target "commission %". Shown to sales managers / admins only: it can
+    // be a % of salary.
+    const perm = await permissionFor(req, 'sales').catch(() => null);
+    const seesPay = perm?.can_approve === true || rolesOf(req).some(r => ['admin', 'super_admin', 'superadmin'].includes(String(r).toLowerCase()));
+    let payBy = new Map();
+    if (seesPay) {
+      const rep = await incentiveReport({ companyId: company, fy: fyStart }).catch(softFail('sales.cc.commission'));
+      payBy = new Map((rep?.rows || []).map(x => [String(x.employee_id), x.amount]));
+    }
 
     res.json(rows.map(r => ({
       ...r,
+      commission_rate:      undefined,
       target_revenue:       fmtNum(r.target_revenue),
       achieved_revenue:     fmtNum(r.achieved_revenue),
       achieved_margin:      orNull(r.achieved_margin),
@@ -514,7 +511,7 @@ router.get('/salesperson-scorecard', requirePermission('sales', 'view'), async (
       win_rate:             fmtNum(r.win_rate),
       quote_conversion_rate:fmtNum(r.quote_conversion_rate),
       avg_deal_size:        fmtNum(r.avg_deal_size),
-      commission_earned:    fmtNum(r.commission_earned),
+      commission_earned:    seesPay ? fmtNum(payBy.get(String(r.id)) ?? 0) : null,
       avg_sales_cycle_days: fmtNum(r.avg_sales_cycle_days),
     })));
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -533,7 +530,7 @@ router.get('/traceability', requirePermission('sales', 'view'), async (req, res)
          l.company_name                            AS lead_name,
          l.lead_source                             AS lead_source,
          l.created_at                             AS lead_created,
-         COALESCE(e_lead.name, l.assigned_to)     AS lead_owner,
+         COALESCE(e_lead.name, l.assigned_to::text) AS lead_owner,
          opp.id                                   AS opportunity_id,
          opp.opportunity_name                     AS opportunity_name,
          opp.stage                                AS opportunity_stage,
@@ -574,7 +571,7 @@ router.get('/traceability', requirePermission('sales', 'view'), async (req, res)
        ORDER BY l.created_at DESC
        LIMIT $4`,
       [company, customer_id || null, salesperson_id || null, limit]
-    ).catch(() => ({ rows: [] }));
+    ).catch(softFail('sales.cc'));
 
     res.json(rows);
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -601,7 +598,7 @@ router.get('/lost-deal-analysis', requirePermission('sales', 'view'), async (req
            AND COALESCE(closed_date, updated_at) <  ($3::date + INTERVAL '1 day')
          GROUP BY 1 ORDER BY count DESC LIMIT 15`,
         [company, fyFrom, fyTo]
-      ).catch(() => ({ rows: [] })),
+      ).catch(softFail('sales.cc')),
 
       // Competitors live in two places on `opportunities`: the scalar
       // `competitor` (set at close time) and the `competitors[]` array (the
@@ -638,7 +635,7 @@ router.get('/lost-deal-analysis', requirePermission('sales', 'view'), async (req
          GROUP BY t.competitor
          ORDER BY deals_lost DESC, value_lost DESC LIMIT 10`,
         [company, fyFrom, fyTo]
-      ).catch(() => ({ rows: [] })),
+      ).catch(softFail('sales.cc')),
 
       pool.query(
         `SELECT COALESCE(e.name, o.assigned_to::text) AS salesperson,
@@ -652,7 +649,7 @@ router.get('/lost-deal-analysis', requirePermission('sales', 'view'), async (req
            AND COALESCE(o.closed_date, o.updated_at) <  ($3::date + INTERVAL '1 day')
          GROUP BY 1 ORDER BY lost DESC LIMIT 10`,
         [company, fyFrom, fyTo]
-      ).catch(() => ({ rows: [] })),
+      ).catch(softFail('sales.cc')),
 
       pool.query(
         // `name` here was unqualified: `opportunities` has no such column, so
@@ -674,7 +671,7 @@ router.get('/lost-deal-analysis', requirePermission('sales', 'view'), async (req
            AND COALESCE(o.closed_date, o.updated_at) <  ($3::date + INTERVAL '1 day')
          ORDER BY expected_value DESC LIMIT 20`,
         [company, fyFrom, fyTo]
-      ).catch(() => ({ rows: [] })),
+      ).catch(softFail('sales.cc')),
     ]);
 
     const totalLost = byReason.rows.reduce((s, r) => s + r.count, 0);
@@ -708,7 +705,9 @@ router.get('/upcoming-closures', requirePermission('sales', 'view'), async (req,
          o.expected_closing_date, o.stage, o.product_line,
          COALESCE(e.name, o.assigned_to::text) AS salesperson,
          COALESCE(p.name, a.name, l.company_name) AS customer,
-         EXTRACT(DAY FROM (o.expected_closing_date - CURRENT_DATE))::int AS days_to_close,
+         -- date − date is already an integer count of days; EXTRACT(DAY FROM int)
+         -- does not exist, and the swallowed error kept this list empty (7 Dec 26).
+         (o.expected_closing_date - CURRENT_DATE)::int AS days_to_close,
          o.expected_value * o.probability_percentage / 100.0            AS weighted_value
        FROM opportunities o
        LEFT JOIN employees e ON e.id = o.assigned_to
@@ -722,7 +721,7 @@ router.get('/upcoming-closures', requirePermission('sales', 'view'), async (req,
        ORDER BY o.expected_closing_date ASC, o.expected_value DESC
        LIMIT 50`,
       [company, parseInt(days)]
-    ).catch(() => ({ rows: [] }));
+    );
 
     res.json(rows.map(r => ({
       ...r,
@@ -747,26 +746,27 @@ router.get('/alerts', requirePermission('sales', 'view'), async (req, res) => {
       pool.query(
         `SELECT
            COALESCE(e.name, 'Rep') AS name,
-           ROUND(COALESCE(SUM(so.total_amount),0)/NULLIF(SUM(st.target_amount),0)*100,1) AS achievement_pct,
+           ROUND(COALESCE(SUM(COALESCE(so.subtotal, so.total_amount)),0)/NULLIF(SUM(st.target_amount),0)*100,1) AS achievement_pct,
            SUM(st.target_amount) AS target,
-           COALESCE(SUM(so.total_amount),0) AS achieved
+           COALESCE(SUM(COALESCE(so.subtotal, so.total_amount)),0) AS achieved
          FROM sales_targets st
          LEFT JOIN employees e ON e.id = st.owner_id
          LEFT JOIN sales_orders so
                 ON (SELECT u.employee_id FROM users u WHERE u.id = so.created_by) = st.owner_id
-           AND so.deleted_at IS NULL AND so.order_status NOT IN ('cancelled','draft')
+           AND so.deleted_at IS NULL AND ${sqlSalesOrderCounted('so.order_status')}
            AND so.order_date BETWEEN $2 AND $3
          WHERE st.period_type='annual' AND st.period_year=$4
            AND ($1::int IS NULL OR st.company_id=$1) AND st.target_type='individual'
          GROUP BY e.name, st.owner_id
-         HAVING ROUND(COALESCE(SUM(so.total_amount),0)/NULLIF(SUM(st.target_amount),0)*100,1) < 50`,
+         HAVING ROUND(COALESCE(SUM(COALESCE(so.subtotal, so.total_amount)),0)/NULLIF(SUM(st.target_amount),0)*100,1) < 50`,
         [company, fyFrom, fyTo, fyStart]
-      ).catch(() => ({ rows: [] })),
+      ).catch(softFail('sales.cc')),
 
       // Opportunities stalled > 7 days
       pool.query(
-        `SELECT id, name, COALESCE(e.name, assigned_to::text) AS salesperson, expected_value, stage,
-                EXTRACT(DAY FROM (NOW() - updated_at))::int AS days_stalled
+        `SELECT o.id, o.opportunity_name AS name, COALESCE(e.name, o.assigned_to::text) AS salesperson,
+                o.expected_value, o.stage,
+                EXTRACT(DAY FROM (NOW() - o.updated_at))::int AS days_stalled
          FROM opportunities o
          LEFT JOIN employees e ON e.id = o.assigned_to
          WHERE o.deleted_at IS NULL AND LOWER(o.stage) NOT IN ('won','lost')
@@ -774,19 +774,19 @@ router.get('/alerts', requirePermission('sales', 'view'), async (req, res) => {
            AND ($1::int IS NULL OR o.company_id=$1)
          ORDER BY days_stalled DESC LIMIT 10`,
         [company]
-      ).catch(() => ({ rows: [] })),
+      ).catch(softFail('sales.cc')),
 
       // Quotations expiring in 7 days
       pool.query(
         `SELECT id, quotation_number, customer_name, total_amount,
-                EXTRACT(DAY FROM (valid_until - NOW()))::int AS days_left
+                (validity_date - CURRENT_DATE)::int AS days_left   -- the column is validity_date
          FROM quotations
          WHERE deleted_at IS NULL AND status IN ('sent','draft')
-           AND valid_until BETWEEN NOW() AND NOW() + INTERVAL '7 days'
+           AND validity_date BETWEEN CURRENT_DATE AND CURRENT_DATE + 7
            AND ($1::int IS NULL OR company_id=$1)
-         ORDER BY valid_until ASC LIMIT 10`,
+         ORDER BY validity_date ASC LIMIT 10`,
         [company]
-      ).catch(() => ({ rows: [] })),
+      ).catch(softFail('sales.cc')),
 
       // Pipeline value drop (simplified: just return open pipeline)
       pool.query(
@@ -794,13 +794,13 @@ router.get('/alerts', requirePermission('sales', 'view'), async (req, res) => {
          FROM opportunities WHERE deleted_at IS NULL AND LOWER(stage) NOT IN ('won','lost')
            AND ($1::int IS NULL OR company_id=$1)`,
         [company]
-      ).catch(() => ({ rows: [{ pipeline: 0, deal_count: 0 }] })),
+      ).catch(e => { softFail('scc.alerts.pipeline')(e); return { rows: [{ pipeline: 0, deal_count: 0 }] }; }),
 
       pool.query(
         `SELECT COUNT(*) AS cnt FROM sales_targets
          WHERE period_type='annual' AND period_year=$2 AND ($1::int IS NULL OR company_id=$1)`,
         [company, fyStart]
-      ).catch(() => ({ rows: [{ cnt: 0 }] })),
+      ).catch(e => { softFail('scc.alerts.count')(e); return { rows: [{ cnt: 0 }] }; }),
     ]);
 
     lowAchievers.rows.forEach(r => {
@@ -844,57 +844,42 @@ router.get('/alerts', requirePermission('sales', 'view'), async (req, res) => {
 router.get('/team-targets', requirePermission('sales', 'view'), async (req, res) => {
   try {
     const company = cid(req);
-    const { fy_year } = req.query;
-    const now = new Date();
-    const fyStart = parseInt(fy_year) || (now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1);
-    const fyFrom  = `${fyStart}-04-01`;
-    const fyTo    = `${fyStart + 1}-03-31`;
-
-    // sales_orders carries no salesperson/region/business_unit of its own —
-    // those live on the opportunity that produced the order, reached via
-    // quotation_id → quotations.opportunity_id → opportunities. There is no
-    // employee/team-name mapping in the schema, so 'team' targets can't be
-    // attributed to orders and always show 0 achieved.
-    const { rows } = await pool.query(
-      `WITH order_attrib AS (
-         SELECT so.id, so.total_amount, o.region, o.business_unit
-         FROM sales_orders so
-         JOIN quotations   q ON q.id = so.quotation_id
-         JOIN opportunities o ON o.id = q.opportunity_id
-         WHERE so.order_status NOT IN ('cancelled','draft')
-           AND so.deleted_at IS NULL
-           AND so.order_date BETWEEN $2 AND $3
-       )
-       SELECT
-         st.target_type,
-         COALESCE(st.team_name, st.region, st.business_unit, 'Default') AS group_name,
-         st.region,
-         st.business_unit,
-         SUM(st.target_amount)::numeric AS target_revenue,
-         SUM(st.target_orders)::int AS target_orders,
-         COALESCE(SUM(oa.total_amount),0) AS achieved_revenue,
-         COALESCE(COUNT(oa.id),0)::int AS achieved_orders,
-         CASE WHEN SUM(st.target_amount) > 0
-           THEN ROUND(COALESCE(SUM(oa.total_amount),0)/SUM(st.target_amount)*100,1) ELSE 0 END AS achievement_pct
-       FROM sales_targets st
-       LEFT JOIN order_attrib oa ON
-         (st.target_type='regional' AND oa.region = st.region)
-         OR (st.target_type='bu' AND oa.business_unit = st.business_unit)
-       WHERE st.period_type='annual' AND st.period_year=$4
-         AND st.target_type IN ('team','regional','bu')
-         AND ($1::int IS NULL OR st.company_id=$1)
-       GROUP BY st.target_type, st.team_name, st.region, st.business_unit
-       ORDER BY target_revenue DESC`,
-      [company, fyFrom, fyTo, fyStart]
-    );
-
-    res.json(rows.map(r => ({
-      ...r,
-      target_revenue:   fmtNum(r.target_revenue),
-      achieved_revenue: fmtNum(r.achieved_revenue),
-      achievement_pct:  fmtNum(r.achievement_pct),
-      gap_value:        Math.max(0, fmtNum(r.target_revenue) - fmtNum(r.achieved_revenue)),
-    })));
+    const { fyStart } = fyWindow(req);
+    // The Targets page's own figures (9 Dec 26). This used to credit a BU or
+    // region target only with orders whose opportunity named that BU/region
+    // (most orders have no opportunity, so ₹0), and its join repeated the
+    // target once per matched order. A team / region / BU / company target has
+    // no single owner and counts every order in its period, as Sales Targets does.
+    // Every period of the FY (10 Dec 26): a manager's team target can be monthly
+    // or quarterly; the FY's monthly / quarterly rows carry the FY start year.
+    const PERIOD_ORDER = { annual: 0, quarterly: 1, monthly: 2 };
+    const fyMonthIdx = (v) => (Number(v) + 8) % 12;   // Apr → 0 … Mar → 11
+    const rows = (await salesTargetsRepository.findAll({ period_year: fyStart }, company))
+      .filter(r => r.owner_id == null)
+      .sort((a, b) => String(a.owner_name).localeCompare(String(b.owner_name))
+        || (PERIOD_ORDER[a.period_type] ?? 9) - (PERIOD_ORDER[b.period_type] ?? 9)
+        || (a.period_type === 'monthly' ? fyMonthIdx(a.period_value) - fyMonthIdx(b.period_value) : a.period_value - b.period_value));
+    res.json(rows.map(r => {
+      const target = fmtNum(r.target_amount);
+      const achieved = fmtNum(r.achieved_amount);
+      return {
+        id: r.id,
+        target_type: r.target_type,
+        group_name: r.owner_name,
+        manager_id: r.manager_id ?? null,
+        manager_name: r.manager_name ?? null,
+        team_size: r.team_size ?? 0,
+        period_type: r.period_type,
+        period_year: r.period_year,
+        period_value: r.period_value,
+        target_revenue: target,
+        target_orders: Number(r.target_orders || 0),
+        achieved_orders: Number(r.achieved_orders || 0),
+        achieved_revenue: achieved,
+        achievement_pct: pct(achieved, target),
+        gap_value: Math.max(0, target - achieved),
+      };
+    }));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -903,21 +888,48 @@ router.post('/team-targets', requirePermission('sales', 'add'), async (req, res)
   try {
     const company = cid(req);
     const {
-      target_type, team_name, region, business_unit,
-      target_amount, target_orders, period_year,
+      target_type, team_name, region, business_unit, manager_id,
+      target_amount, target_orders, period_year, period_type, period_value,
     } = req.body;
-    if (!target_type || !target_amount) {
-      return res.status(400).json({ error: 'target_type and target_amount are required' });
+    if (!target_type || !(Number(target_amount) > 0)) {
+      return res.status(400).json({ error: 'Choose a target type and a target above ₹0.' });
+    }
+    if (!['team', 'regional', 'bu'].includes(target_type)) return res.status(400).json({ error: 'Target type must be team, regional or bu.' });
+    // 10 Dec 26: a team target belongs to a manager (their team = everyone
+    // reporting to them, at any depth) and can be for a month, a quarter or the
+    // year. A region target belongs to its regional manager the same way — the
+    // area managers under them and their salespeople all count.
+    const byManager = target_type === 'team' || target_type === 'regional';
+    const mgr = byManager && manager_id ? parseInt(manager_id, 10) : null;
+    if (target_type === 'team' && !mgr && !team_name) return res.status(400).json({ error: 'Choose the team manager.' });
+    if (target_type === 'regional' && !mgr) return res.status(400).json({ error: 'Choose the regional manager.' });
+    if (mgr) {
+      const ok = await pool.query(`SELECT 1 FROM employees WHERE id = $1 AND ($2::int IS NULL OR company_id = $2) AND deleted_at IS NULL`, [mgr, company]);
+      if (!ok.rows.length) return res.status(400).json({ error: 'That manager is not in this company.' });
     }
     const fyYear = parseInt(period_year) || (new Date().getMonth() >= 3 ? new Date().getFullYear() : new Date().getFullYear() - 1);
+    const pType = ['monthly', 'quarterly', 'annual'].includes(period_type) ? period_type : 'annual';
+    const pValue = pType === 'annual' ? fyYear : parseInt(period_value, 10);
+    if (pType === 'monthly' && !(pValue >= 1 && pValue <= 12)) return res.status(400).json({ error: 'Choose the month.' });
+    if (pType === 'quarterly' && !(pValue >= 1 && pValue <= 4)) return res.status(400).json({ error: 'Choose the quarter.' });
+    if (mgr) {
+      const dup = await pool.query(`SELECT id FROM sales_targets WHERE company_id = $1 AND manager_id = $2 AND period_type = $3 AND period_year = $4 AND period_value = $5`,
+        [company, mgr, pType, fyYear, pValue]);
+      if (dup.rows.length) {
+        const { rows } = await pool.query(`UPDATE sales_targets SET target_amount = $2, target_orders = $3, team_name = COALESCE($4, team_name),
+                                                  region = COALESCE($5, region), target_type = $6, updated_at = NOW() WHERE id = $1 RETURNING *`,
+          [dup.rows[0].id, parseFloat(target_amount), parseInt(target_orders || 0), team_name || null, region || null, target_type]);
+        return res.json(rows[0]);
+      }
+    }
     const { rows } = await pool.query(
       `INSERT INTO sales_targets
-         (company_id, target_type, team_name, region, business_unit,
+         (company_id, target_type, team_name, region, business_unit, manager_id,
           period_type, period_year, period_value, target_amount, target_orders, created_by)
-       VALUES ($1,$2,$3,$4,$5,'annual',$6,$6,$7,$8,$9)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
        RETURNING *`,
-      [company, target_type, team_name||null, region||null, business_unit||null,
-       fyYear, parseFloat(target_amount), parseInt(target_orders||0), req.user?.employee_id||null]
+      [company, target_type, team_name||null, region||null, business_unit||null, mgr,
+       pType, fyYear, pValue, parseFloat(target_amount), parseInt(target_orders||0), req.user?.employee_id||null]
     );
     res.status(201).json(rows[0]);
   } catch (e) { res.status(500).json({ error: e.message }); }

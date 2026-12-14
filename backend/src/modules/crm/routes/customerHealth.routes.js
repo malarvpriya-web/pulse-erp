@@ -173,7 +173,9 @@ router.post('/recalculate/:customerId', requirePermission('crm', 'edit'), async 
 });
 
 // ── RECALCULATE ALL (admin / nightly) ────────────────────────────────────────
-router.post('/recalculate-all', requirePermission('crm', 'admin'), async (req, res) => {
+// 'admin' is not a permission action — every call answered 400 "Unknown permission
+// action", so this button never ran (8 Dec 26). Edit on CRM is the right gate.
+router.post('/recalculate-all', requirePermission('crm', 'edit'), async (req, res) => {
   try {
     const companyId = companyOf(req);
 
@@ -181,7 +183,7 @@ router.post('/recalculate-all', requirePermission('crm', 'admin'), async (req, r
     res.status(202).json({ message: 'Recalculation started', company_id: companyId });
     svc.recalculateAll(companyId).then(r =>
       console.log(`[customerHealth] Recalculation complete: ${r.processed}/${r.total}`)
-    );
+    ).catch(err => console.error('[customerHealth] recalculate-all failed:', err.message));
   } catch (e) {
     res.status(500).json({ error: e.message });
   }

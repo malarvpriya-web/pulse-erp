@@ -19,6 +19,8 @@ import {
   generatePdfData,
   streamPayslipPdf,
   emailPayslip,
+  whatsappPayslip,
+  getPayslipEmailLog,
   bulkGenerateSlips,
   getMyPayslips,
   saveSlip,
@@ -122,6 +124,9 @@ async function ownPayslipOrForbidden(req, res, next) {
   if (requestedId != null && String(requestedId) !== String(ownId)) {
     return res.status(403).json({ success: false, message: 'You may only view your own payslip' });
   }
+  // Express 5 re-parses req.query on every read, so writing into it is lost
+  // (a self-service call without employee_id got 400). Controllers read this.
+  req.ownEmployeeId = ownId;
   if (req.query && !req.query.employee_id) req.query.employee_id = String(ownId);
   if (req.body && requestedId == null) req.body.employee_id = ownId;
   next();
@@ -255,6 +260,9 @@ router.post('/compute-slip',            verifyToken, perm('view'), computeSlip);
 router.post('/save-slip',               verifyToken, perm('add'), saveSlip);
 router.post('/generate-pdf-data/:id',   verifyToken, perm('view'), generatePdfData);
 router.post('/email-payslip',           verifyToken, ownPayslipOrForbidden, emailPayslip);
+// HR only: a self-service employee notifying themselves is pointless.
+router.post('/whatsapp-payslip',        verifyToken, perm('view'), whatsappPayslip);
+router.get('/payslip-email-log',        verifyToken, perm('view'), getPayslipEmailLog);
 router.post('/bulk-generate',           verifyToken, perm('view'), bulkGenerateSlips);
 // D2 (temporary until PC-02): explicitly authorised Finance payer, never the preparer.
 router.post('/:id/mark-paid',           verifyToken, requirePermission('payroll_payment', 'approve'), validateMarkPaid, paymentSeparation, markPaid);

@@ -926,7 +926,7 @@ router.get('/projects', requirePermission('projects', 'view'), async (req, res) 
 
       pool.query(`
         SELECT cost_type, COALESCE(SUM(amount),0) AS total
-        FROM project_cost_lines WHERE 1=1 ${cc(companyId)}
+        FROM project_cost_transactions WHERE 1=1 ${cc(companyId)}
         GROUP BY cost_type ORDER BY total DESC
       `).catch(() => ({ rows: [] })),
     ]);

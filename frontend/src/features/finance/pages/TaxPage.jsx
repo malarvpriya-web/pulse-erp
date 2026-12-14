@@ -1,5 +1,5 @@
 import { lazy } from 'react';
-import { FileCheck2, FileText, Percent, IndianRupee, CalendarClock, SlidersHorizontal } from 'lucide-react';
+import { FileCheck2, FileText, Percent, IndianRupee, CalendarClock } from 'lucide-react';
 import { TabHub } from '@/components/pulse-ui';
 
 /**
@@ -13,12 +13,12 @@ import { TabHub } from '@/components/pulse-ui';
  * content (`.tax-root`), no shell of their own.
  *
  * Old standalone paths (/GSTModule, /TDSManagement, /TCSManagement,
- * /ComplianceSettings) redirect here with ?tab= (App.jsx).
+ * redirect here with ?tab= (App.jsx). Tax settings moved to Finance → Settings
+ * → Tax & Compliance (2 Dec 26) — /ComplianceSettings redirects there.
  */
 const GSTModule = lazy(() => import('./GSTModule'));
 const TDSManagement = lazy(() => import('./TDSManagement'));
 const TCSManagement = lazy(() => import('./TCSManagement'));
-const ComplianceSettings = lazy(() => import('./ComplianceSettings'));
 const TaxCalendar = lazy(() => import('../components/tax/TaxCalendar'));
 
 export const TABS = [
@@ -26,7 +26,6 @@ export const TABS = [
   { id: 'tds',      label: 'TDS',      icon: Percent,           page: 'TDSManagement',      Component: TDSManagement },
   { id: 'tcs',      label: 'TCS',      icon: IndianRupee,       page: 'TCSManagement',      Component: TCSManagement },
   { id: 'calendar', label: 'Calendar', icon: CalendarClock,     page: 'TaxManagement',      Component: TaxCalendar },
-  { id: 'settings', label: 'Settings', icon: SlidersHorizontal, page: 'ComplianceSettings', Component: ComplianceSettings },
 ];
 
 export default function TaxPage({ setPage }) {
@@ -35,7 +34,7 @@ export default function TaxPage({ setPage }) {
       icon={FileCheck2}
       eyebrow="Finance"
       title="Tax & Compliance"
-      subtitle="GST returns, TDS and TCS registers, statutory due dates and tax settings"
+      subtitle="GST returns, TDS and TCS registers and statutory due dates"
       tabs={TABS}
       setPage={setPage}
     />

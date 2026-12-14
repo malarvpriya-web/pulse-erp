@@ -1,7 +1,7 @@
 /**
  * invoicePaymentJournal.service.js
  *
- * Posts Dr bank / Cr 1002 Accounts Receivable for an invoice payment recorded
+ * Posts Dr bank / Cr 1010 Accounts Receivable for an invoice payment recorded
  * outside the Receipts screen: Invoices "Mark Paid", the gateway checkout
  * (/payments/verify) and the Razorpay webhook. Idempotent on the
  * payment_transactions row, so a retried webhook or verify posts nothing more.

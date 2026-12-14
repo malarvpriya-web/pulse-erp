@@ -2,36 +2,35 @@
 // Customer 360° Command Center — 17 sections, CEO traceability test
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { LayoutDashboard } from 'lucide-react';
+import {
+  LayoutDashboard, Users, TrendingUp, Gavel, FileText, Package, Building2, Settings2,
+  Factory, ShieldCheck, Rocket, LifeBuoy, RefreshCw, IndianRupee, Plane, FolderOpen,
+  History, Target, Lightbulb, FilePlus, Ticket, Wallet, Briefcase, HeartPulse,
+  ChevronRight, AlertTriangle, CheckCircle2, Search,
+} from 'lucide-react';
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell,
   PieChart, Pie, Legend,
 } from 'recharts';
 import api from '@/services/api/client';
 import { useToast } from '@/context/ToastContext';
-import { PageHero, PageShell, Stat } from '@/components/pulse-ui';
+import { PageHero, PageShell, Stat, StatBand } from '@/components/pulse-ui';
+import './Customer360.css';
+import AccountTeamPanel from '../components/AccountTeamPanel';
 
 // ── Action Button Component ────────────────────────────────────────────────────
-function ActionBtn({ icon, label, color = '#6B3FDB', onClick, disabled }) {
+// One look for every quick action. They used to be six different outline
+// colours, which read as six different kinds of thing.
+function ActionBtn({ icon: Icon, label, onClick, disabled, title }) {
   return (
-    <button
-      onClick={onClick}
-      disabled={disabled}
-      style={{
-        display: 'flex', alignItems: 'center', gap: 6,
-        padding: '8px 14px', borderRadius: 8, fontSize: 12, fontWeight: 600,
-        border: `1.5px solid ${color}`, background: '#fff', color,
-        cursor: disabled ? 'not-allowed' : 'pointer',
-        opacity: disabled ? 0.5 : 1,
-        transition: 'all .15s', whiteSpace: 'nowrap',
-      }}
-      onMouseEnter={e => { if (!disabled) { e.currentTarget.style.background = color; e.currentTarget.style.color = '#fff'; }}}
-      onMouseLeave={e => { e.currentTarget.style.background = '#fff'; e.currentTarget.style.color = color; }}
-    >
-      <span>{icon}</span>{label}
+    <button type="button" className="c360-action" onClick={onClick} disabled={disabled} title={title}>
+      {Icon && <Icon size={14} aria-hidden="true" />}{label}
     </button>
   );
 }
+
+const navigateTo = page =>
+  window.dispatchEvent(new CustomEvent('pulse:navigate', { detail: { page } }));
 
 // ── Formatters ─────────────────────────────────────────────────────────────────
 const fmtINR = n => {
@@ -320,11 +319,12 @@ function CustomerCombobox({ selected, onSelect, onClear }) {
                 color: '#9ca3af', cursor: 'pointer', fontSize: 18, fontWeight: 700,
               }}
               title="Clear"
+              aria-label="Clear selected customer"
             >×</button>
           </>
         ) : (
           <>
-            <span style={{ padding: '0 10px', color: '#9ca3af', fontSize: 16 }}>🔍</span>
+            <Search size={15} aria-hidden="true" style={{ margin: '0 8px 0 12px', color: '#9ca3af', flexShrink: 0 }} />
             <input
               ref={inputRef}
               value={query}
@@ -333,6 +333,7 @@ function CustomerCombobox({ selected, onSelect, onClear }) {
               onClick={e => e.stopPropagation()}
               onFocus={() => setOpen(true)}
               placeholder={selected ? selected.name : 'Select a customer — or type to search'}
+              aria-label="Customer"
               role="combobox"
               aria-expanded={open}
               aria-controls="customer360-options"
@@ -485,48 +486,100 @@ function MilestoneBar({ milestones }) {
 }
 
 // ── Tab navigation ─────────────────────────────────────────────────────────────
-const TABS = [
-  { id: 'overview',       label: 'Overview',        icon: '🏠' },
-  { id: 'contacts',       label: 'Contacts',         icon: '👥' },
-  { id: 'pipeline',       label: 'Sales Pipeline',   icon: '📊' },
-  { id: 'tenders',        label: 'Tenders',          icon: '📑' },
-  { id: 'commercial',     label: 'Commercial',        icon: '📄' },
-  { id: 'products',       label: 'Products Bought',  icon: '📦' },
-  { id: 'projects',       label: 'Projects',         icon: '🏗' },
-  { id: 'engineering',    label: 'Engineering',      icon: '⚙' },
-  { id: 'procurement',    label: 'Procurement & Mfg',icon: '🔧' },
-  { id: 'quality',        label: 'Quality',          icon: '✅' },
-  { id: 'commissioning',  label: 'Commissioning',    icon: '🚀' },
-  { id: 'service',        label: 'Service',          icon: '🎫' },
-  { id: 'amc',            label: 'AMC',              icon: '🔄' },
-  { id: 'finance',        label: 'Finance',          icon: '💰' },
-  { id: 'travel',         label: 'Travel Cost',      icon: '✈' },
-  { id: 'documents',      label: 'Documents',        icon: '📁' },
-  { id: 'timeline',       label: 'Timeline',         icon: '📅' },
-  { id: 'ceo',            label: 'CEO Test',         icon: '🎯' },
+// Eighteen sections in one horizontal strip meant scrolling sideways to find
+// "AMC". They are grouped by where the customer is in the lifecycle — the same
+// order the business works in: who they are → selling → delivering → after-sales
+// → money and records.
+const NAV_GROUPS = [
+  { title: 'Customer', items: [
+    { id: 'overview',      label: 'Overview',          icon: LayoutDashboard },
+    { id: 'contacts',      label: 'Contacts',          icon: Users },
+    { id: 'timeline',      label: 'Timeline',          icon: History },
+    { id: 'team',          label: 'Account team',      icon: Users },   // + parent / child group (from Account Detail, 8 Dec 26)
+  ]},
+  { title: 'Sales', items: [
+    { id: 'pipeline',      label: 'Sales Pipeline',    icon: TrendingUp },
+    { id: 'tenders',       label: 'Tenders',           icon: Gavel },
+    { id: 'commercial',    label: 'Quotes & POs',      icon: FileText },
+    { id: 'products',      label: 'Products Bought',   icon: Package },
+  ]},
+  { title: 'Delivery', items: [
+    { id: 'projects',      label: 'Projects',          icon: Building2 },
+    { id: 'engineering',   label: 'Engineering',       icon: Settings2 },
+    { id: 'procurement',   label: 'Procurement & Mfg', icon: Factory },
+    { id: 'quality',       label: 'Quality',           icon: ShieldCheck },
+    { id: 'commissioning', label: 'Commissioning',     icon: Rocket },
+  ]},
+  { title: 'After-sales', items: [
+    { id: 'service',       label: 'Service',           icon: LifeBuoy },
+    { id: 'amc',           label: 'AMC',               icon: RefreshCw },
+  ]},
+  { title: 'Money & records', items: [
+    { id: 'finance',       label: 'Finance',           icon: IndianRupee },
+    { id: 'travel',        label: 'Travel Cost',       icon: Plane },
+    { id: 'documents',     label: 'Documents',         icon: FolderOpen },
+    { id: 'ceo',           label: 'Order trace',       icon: Target },
+  ]},
 ];
+const TABS = NAV_GROUPS.flatMap(g => g.items.map(i => ({ ...i, group: g.title })));
+const TAB_IDS = new Set(TABS.map(t => t.id));
 
-function TabBar({ active, onChange }) {
+function SectionNav({ active, onChange, counts }) {
+  const navRef = useRef(null);
+  // Narrow screens turn the nav into a sideways strip; a deep link to ?tab=amc
+  // would leave the selected item scrolled out of sight. Scroll only the strip
+  // (never scrollIntoView — that would also move the page).
+  useEffect(() => {
+    const nav = navRef.current;
+    if (!nav || nav.scrollWidth <= nav.clientWidth) return;
+    const el = nav.querySelector(`[data-tab="${active}"]`);
+    if (el) nav.scrollLeft = el.offsetLeft - nav.clientWidth / 2 + el.offsetWidth / 2;
+  }, [active]);
+  // Arrow keys move between sections, like any tab list.
+  function onKeyDown(e) {
+    if (!['ArrowDown', 'ArrowUp', 'ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(e.key)) return;
+    e.preventDefault();
+    // From the focused item, not `active`: two quick presses land before the
+    // URL update re-renders, and `active` would still be the old section.
+    const cur = e.target.closest?.('[data-tab]')?.dataset.tab || active;
+    const i = TABS.findIndex(t => t.id === cur);
+    let n = i;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowRight') n = (i + 1) % TABS.length;
+    if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') n = (i - 1 + TABS.length) % TABS.length;
+    if (e.key === 'Home') n = 0;
+    if (e.key === 'End') n = TABS.length - 1;
+    onChange(TABS[n].id);
+    e.currentTarget.querySelector(`[data-tab="${TABS[n].id}"]`)?.focus();
+  }
   return (
-    <div style={{
-      display: 'flex', overflowX: 'auto', gap: 2,
-      borderBottom: `2px solid ${C.border}`, marginBottom: 20,
-      paddingBottom: 2,
-    }}>
-      {TABS.map(t => (
-        <button key={t.id} onClick={() => onChange(t.id)} style={{
-          padding: '9px 14px', border: 'none', cursor: 'pointer',
-          fontSize: 12, fontWeight: 600, whiteSpace: 'nowrap',
-          borderBottom: active === t.id ? `2px solid ${C.primary}` : '2px solid transparent',
-          color: active === t.id ? C.primary : '#6b7280',
-          background: active === t.id ? C.light : 'transparent',
-          borderRadius: '8px 8px 0 0', transition: 'all .15s',
-          display: 'flex', alignItems: 'center', gap: 5,
-        }}>
-          <span>{t.icon}</span>{t.label}
-        </button>
-      ))}
-    </div>
+    <nav className="c360-nav" aria-label="Customer sections" ref={navRef}>
+      <div role="tablist" aria-orientation="vertical" onKeyDown={onKeyDown}>
+        {NAV_GROUPS.map(g => (
+          <div key={g.title} className="c360-nav-group" role="presentation">
+            <div className="c360-nav-title" aria-hidden="true">{g.title}</div>
+            {g.items.map(({ id, label, icon: Icon }) => {
+              const sel = active === id;
+              const n = counts[id];
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  role="tab"
+                  data-tab={id}
+                  aria-selected={sel}
+                  tabIndex={sel ? 0 : -1}
+                  className="c360-nav-item"
+                  onClick={() => onChange(id)}
+                >
+                  <Icon size={15} aria-hidden="true" />{label}
+                  {n > 0 && <span className="c360-nav-count">{n}</span>}
+                </button>
+              );
+            })}
+          </div>
+        ))}
+      </div>
+    </nav>
   );
 }
 
@@ -855,14 +908,16 @@ function DocumentsTab({ partyId, driveFolders, driveFiles, legacyDrive, drivePro
     : <EmptyState icon="📁" msg="Loading document structure…" />;
 }
 
-// ── CEO Traceability Test ──────────────────────────────────────────────────────
-function CEOTraceTest({ core, pipeline, projects, manufacturing, service, amc, finance }) {
+// ── Order trace (was "CEO Trace Test", renamed 8 Dec 26) ──────────────────────────────────────────────────────
+function OrderTrace({ core, pipeline, projects, manufacturing, service, amc, finance, onOpenJourney }) {
   const checks = [
     {
       q: 'Who sold this customer?',
-      ans: core?.account?.account_manager_name || pipeline?.opportunities?.[0]
-        ? `${pipeline?.opportunities?.[0]?.assigned_to_name || '—'} (Opportunity)`
-        : null,
+      // Account manager first; else the deal owner. The old `a || b ? x : null`
+      // showed the deal owner even when an account manager was set (8 Dec 26).
+      ans: core?.account?.account_manager_name
+        ? `${core.account.account_manager_name} (account manager)`
+        : (pipeline?.opportunities?.[0]?.assigned_to_name ? `${pipeline.opportunities[0].assigned_to_name} (deal owner)` : null),
       pass: !!(core?.account?.account_manager_name || pipeline?.opportunities?.[0]?.assigned_to_name),
     },
     {
@@ -910,7 +965,7 @@ function CEOTraceTest({ core, pipeline, projects, manufacturing, service, amc, f
       ans: manufacturing?.commissioning?.sat_reports?.length > 0
         ? `${manufacturing?.commissioning?.sat_reports?.length} SAT report(s)`
         : null,
-      pass: false, // check commissioning data
+      pass: !!(manufacturing?.commissioning?.sat_reports?.length > 0),
     },
     {
       q: 'Which service tickets exist?',
@@ -963,11 +1018,12 @@ function CEOTraceTest({ core, pipeline, projects, manufacturing, service, amc, f
       }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
           <div>
-            <div style={{ fontSize: 16, fontWeight: 800, color: '#111827' }}>CEO Traceability Score</div>
+            <div style={{ fontSize: 16, fontWeight: 800, color: '#111827' }}>Order trace — can every question be answered here?</div>
             <div style={{ fontSize: 13, color: '#6b7280', marginTop: 4 }}>
               {allPass
-                ? '✅ All questions answerable from this screen — Customer 360 PASS'
-                : `⚠ ${total - passed} question(s) require opening additional modules — review below`}
+                ? 'Every question is answered from this customer’s records.'
+                : `${total - passed} question(s) have no data yet — review below.`}
+              {onOpenJourney && <> <button type="button" className="mk-link" onClick={onOpenJourney}>Follow one order end to end in Order Journey →</button></>}
             </div>
           </div>
           <div style={{ textAlign: 'center' }}>
@@ -1006,12 +1062,22 @@ function CEOTraceTest({ core, pipeline, projects, manufacturing, service, amc, f
 }
 
 // ── Main Component ─────────────────────────────────────────────────────────────
-export default function Customer360() {
+export default function Customer360({ setPage } = {}) {
   const toast = useToast();
   const [urlParams, setUrlParams]     = useSearchParams();
   const [partyId, setPartyId]         = useState('');
   const [selected, setSelected]       = useState(null);
-  const [activeTab, setActiveTab]     = useState('overview');
+  // The open section lives in the URL (?tab=), so a link can land on a
+  // customer's AMC or Finance section directly and Back/refresh keep it.
+  const urlTab    = urlParams.get('tab');
+  const activeTab = TAB_IDS.has(urlTab) ? urlTab : 'overview';
+  const setActiveTab = useCallback(id => {
+    setUrlParams(prev => {
+      const next = new URLSearchParams(prev);
+      if (id === 'overview') next.delete('tab'); else next.set('tab', id);
+      return next;
+    }, { replace: true });
+  }, [setUrlParams]);
 
   // Section data
   const [core, setCore]               = useState(null);
@@ -1093,8 +1159,8 @@ export default function Customer360() {
   function handleSelect(p) {
     setPartyId(String(p.id));
     setSelected(p);
-    setActiveTab('overview');
     loadAll(String(p.id));
+    // Replacing the whole query also drops ?tab=, so a new customer opens on Overview.
     setUrlParams({ party_id: String(p.id) }, { replace: true });
   }
 
@@ -1115,7 +1181,6 @@ export default function Customer360() {
   useEffect(() => {
     if (!urlPartyId || urlPartyId === partyId) return;
     setPartyId(urlPartyId);
-    setActiveTab('overview');
     loadAll(urlPartyId);
   }, [urlPartyId, partyId, loadAll]);
 
@@ -1164,104 +1229,159 @@ export default function Customer360() {
     switch (activeTab) {
 
       // ── OVERVIEW ──────────────────────────────────────────────────────────────
-      case 'overview': return (
-        <div style={{ display: 'flex', gap: 20, alignItems: 'flex-start', flexWrap: 'wrap' }}>
-          {/* Left sidebar */}
-          <div style={{ width: 260, flexShrink: 0 }}>
-            {/* Health score */}
-            <Card style={{ marginBottom: 14, padding: '8px 0 4px' }}>
-              <div style={{ textAlign: 'center', padding: '4px 0 8px', fontSize: 12, fontWeight: 700, color: '#6b7280', textTransform: 'uppercase', letterSpacing: 0.5 }}>
-                Health Score
-              </div>
-              {health
-                ? <HealthGauge score={health.score} label={health.label} grade={health.grade} />
-                : <EmptyState icon="⏳" msg="Loading…" />}
-            </Card>
+      case 'overview': {
+        const activeProjects = (projects?.projects || []).filter(p => p.status === 'active').length;
+        // What needs someone today — each row opens the section that owns it.
+        const attention = [
+          outstanding_balance > 0 && { tone: C.red, tab: 'finance',
+            text: <><strong>{fmtINR(outstanding_balance)}</strong> outstanding to collect</> },
+          service?.summary?.open_tickets > 0 && { tone: '#d97706', tab: 'service',
+            text: <><strong>{service.summary.open_tickets}</strong> open service ticket{service.summary.open_tickets > 1 ? 's' : ''}</> },
+          amc?.summary?.expiring_soon > 0 && { tone: '#d97706', tab: 'amc',
+            text: <><strong>{amc.summary.expiring_soon}</strong> AMC contract{amc.summary.expiring_soon > 1 ? 's' : ''} expiring in 90 days</> },
+          activeProjects > 0 && { tone: C.blue, tab: 'projects',
+            text: <><strong>{activeProjects}</strong> project{activeProjects > 1 ? 's' : ''} in execution</> },
+          pipeline?.summary?.opportunity_count > 0 && { tone: C.primary, tab: 'pipeline',
+            text: <><strong>{pipeline.summary.opportunity_count}</strong> opportunit{pipeline.summary.opportunity_count > 1 ? 'ies' : 'y'} · {fmtINR(pipeline.summary.total_pipeline_value)} in pipeline</> },
+        ].filter(Boolean);
+        const sectionsLoading = loadingSections && !pipeline && !service;
+        const barColor = (s, max) => s >= max * 0.8 ? C.green : s >= max * 0.5 ? '#d97706' : C.red;
+        const init = n => (n || '?').split(' ').map(w => w[0]).slice(0, 2).join('').toUpperCase();
 
-            {/* Profile */}
-            <Card style={{ marginBottom: 14, padding: 0 }}>
-              <SectionHeader title="Customer Profile" />
-              <div style={{ padding: '10px 16px' }}>
-                {[
-                  ['Type',         party.type],
-                  ['GSTIN',        party.gstin],
-                  ['PAN',          party.pan],
-                  ['Industry',     account?.industry],
-                  ['City / State', [party.city, party.state].filter(Boolean).join(', ')],
-                  ['Email',        party.email],
-                  ['Phone',        party.phone],
-                  ['Credit Limit', account?.credit_limit ? fmtINR(account.credit_limit) : null],
-                  ['Account Mgr',  account?.account_manager_name],
-                  ['Status',       account?.status || party.status],
-                ].map(([label, value]) => (
-                  <div key={label} style={{
-                    display: 'flex', justifyContent: 'space-between',
-                    padding: '5px 0', borderBottom: '1px solid #f8f8fc',
-                  }}>
-                    <span style={{ fontSize: 11, color: '#9ca3af' }}>{label}</span>
-                    <span style={{ fontSize: 12, fontWeight: 600, color: '#111827', maxWidth: 150, textAlign: 'right' }}>
-                      {value || '—'}
-                    </span>
+        return (
+          <div className="c360-ov">
+            <div className="c360-ov-main">
+              <div className="c360-ov-row">
+                {/* Health */}
+                <section className="c360-card" aria-labelledby="c360-h-health">
+                  <div className="c360-card-head" id="c360-h-health"><HeartPulse size={15} aria-hidden="true" />Health Score</div>
+                  {health ? (
+                    <div className="c360-health">
+                      <HealthGauge score={health.score} label={health.label} grade={health.grade} />
+                      <div className="c360-health-bars">
+                        {[
+                          ['Payment',    health.breakdown?.payment_score,         25],
+                          ['Engagement', health.breakdown?.engagement_score,      25],
+                          ['Orders',     health.breakdown?.order_frequency_score, 25],
+                          ['Support',    health.breakdown?.support_score,         25],
+                        ].map(([label, s = 0, max]) => (
+                          <div key={label} className="c360-bar-row">
+                            <span>{label}</span>
+                            <span className="c360-bar" role="meter" aria-label={label} aria-valuemin={0} aria-valuemax={max} aria-valuenow={s}>
+                              <i style={{ width: `${Math.min(100, (s / max) * 100)}%`, background: barColor(s, max) }} />
+                            </span>
+                            <span>{s}/{max}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : <EmptyState icon="⏳" msg={loadingSections ? 'Calculating…' : 'Health score unavailable'} />}
+                </section>
+
+                {/* Funnel */}
+                <section className="c360-card" aria-labelledby="c360-h-funnel">
+                  <div className="c360-card-head" id="c360-h-funnel">
+                    <TrendingUp size={15} aria-hidden="true" />Sales Funnel
+                    <button type="button" className="c360-link" onClick={() => setActiveTab('pipeline')}>Pipeline <ChevronRight size={13} /></button>
                   </div>
-                ))}
+                  {pipeline ? <SalesFunnel summary={pipeline.summary} />
+                    : <EmptyState icon="⏳" msg={loadingSections ? 'Loading…' : 'Pipeline unavailable'} />}
+                </section>
               </div>
-            </Card>
 
-            {/* Customer type badge */}
-            {account?.account_type && (
-              <Card style={{ marginBottom: 14, padding: '12px 16px', textAlign: 'center' }}>
-                <div style={{ fontSize: 11, color: '#9ca3af', marginBottom: 6 }}>CUSTOMER TYPE</div>
-                <Badge status={account.account_type} />
-              </Card>
-            )}
-          </div>
+              {/* Needs attention */}
+              <section className="c360-card" aria-labelledby="c360-h-attn">
+                <div className="c360-card-head" id="c360-h-attn"><AlertTriangle size={15} aria-hidden="true" />Needs Attention</div>
+                {sectionsLoading ? <EmptyState icon="⏳" msg="Checking…" />
+                  : attention.length ? (
+                    <ul className="c360-attn-list">
+                      {attention.map((a, i) => (
+                        <li key={i}>
+                          <button type="button" className="c360-attn-row" onClick={() => setActiveTab(a.tab)}>
+                            <span className="c360-attn-dot" style={{ background: a.tone }} aria-hidden="true" />
+                            <span>{a.text}</span>
+                            <ChevronRight size={15} aria-hidden="true" />
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <div className="c360-allclear"><CheckCircle2 size={16} aria-hidden="true" />Nothing pending for this customer.</div>
+                  )}
+              </section>
 
-          {/* Right main */}
-          <div style={{ flex: 1, minWidth: 0 }}>
-            {/* KPI row */}
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))', gap: 12, marginBottom: 20 }}>
-              <KpiCard label="Total Revenue" value={fmtINR(total_revenue)} color={C.green} />
-              <KpiCard label="Outstanding" value={fmtINR(outstanding_balance)} color={outstanding_balance > 0 ? C.red : C.green} />
-              <KpiCard label="Lifetime Value" value={fmtINR(lifetime_value)} color={C.primary} />
-              <KpiCard label="Pipeline Value" value={fmtINR(pipeline?.summary?.total_pipeline_value)} color={C.blue} />
-              <KpiCard label="Active Projects" value={String(projects?.summary?.active_projects || 0)} color={C.blue} />
-              <KpiCard label="Open Tickets" value={String(service?.summary?.open_tickets || 0)} color={service?.summary?.open_tickets > 0 ? C.amber : C.green} />
-              <KpiCard label="Win Rate" value={pipeline?.summary?.win_rate != null ? `${pipeline.summary.win_rate}%` : '—'} color={C.primary} />
-              <KpiCard label="AMC Contracts" value={String(amc?.summary?.active_contracts || 0)} sub={amc?.summary?.expiring_soon ? `${amc.summary.expiring_soon} expiring soon` : undefined} color={C.green} />
+              {/* Recent activity */}
+              <section className="c360-card" aria-labelledby="c360-h-recent">
+                <div className="c360-card-head" id="c360-h-recent">
+                  <History size={15} aria-hidden="true" />Recent Activity
+                  {timeline?.length > 0 && (
+                    <button type="button" className="c360-link" onClick={() => setActiveTab('timeline')}>Full timeline <ChevronRight size={13} /></button>
+                  )}
+                </div>
+                {!timeline ? <EmptyState icon="⏳" msg={loadingSections ? 'Loading…' : 'Timeline unavailable'} />
+                  : !timeline.length ? <EmptyState icon="📅" msg="No activity recorded yet" />
+                  : (
+                    <ul className="c360-recent">
+                      {timeline.slice(0, 6).map((ev, i) => (
+                        <li key={i}>
+                          <span className="c360-attn-dot" style={{ background: EVENT_COLOR[ev.type] || '#9ca3af' }} aria-hidden="true" />
+                          <span className="c360-recent-title" title={ev.title}>{ev.title}</span>
+                          {ev.amount > 0 && <strong style={{ color: C.primary }}>{fmtINR(ev.amount)}</strong>}
+                          {ev.status && <Badge status={ev.status} />}
+                          <time>{fmtDate(ev.date)}</time>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+              </section>
             </div>
 
-            {/* Health score breakdown */}
-            {health && (
-              <Card style={{ marginBottom: 16, padding: 0 }}>
-                <SectionHeader title="Health Score Breakdown" />
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 1 }}>
+            <aside className="c360-ov-side" aria-label="Customer details">
+              <section className="c360-card" aria-labelledby="c360-h-profile">
+                <div className="c360-card-head" id="c360-h-profile"><Briefcase size={15} aria-hidden="true" />Customer Profile</div>
+                <dl className="c360-profile">
                   {[
-                    ['Payment',        health.breakdown.payment_score,        25],
-                    ['Engagement',     health.breakdown.engagement_score,     25],
-                    ['Order Frequency',health.breakdown.order_frequency_score,25],
-                    ['Support',        health.breakdown.support_score,        25],
-                  ].map(([label, score, max]) => (
-                    <div key={label} style={{ padding: '14px 16px', textAlign: 'center', borderRight: '1px solid #f0f0f4' }}>
-                      <div style={{ fontSize: 16, fontWeight: 800, color: score >= max * 0.8 ? C.green : score >= max * 0.5 ? C.amber : C.red }}>
-                        {score}/{max}
-                      </div>
-                      <div style={{ fontSize: 11, color: '#6b7280', marginTop: 4 }}>{label}</div>
-                    </div>
+                    ['Customer type', account?.account_type ? <Badge status={account.account_type} /> : null],
+                    ['Party type',    party.type],
+                    ['Industry',      account?.industry],
+                    ['GSTIN',         party.gstin],
+                    ['PAN',           party.pan],
+                    ['City / State',  [party.city, party.state].filter(Boolean).join(', ')],
+                    ['Email',         party.email],
+                    ['Phone',         party.phone],
+                    ['Credit limit',  account?.credit_limit ? fmtINR(account.credit_limit) : null],
+                    ['Account mgr',   account?.account_manager_name],
+                    ['Customer since', party.created_at ? fmtDate(party.created_at) : null],
+                    ['First order',    firstOrderText],
+                  ].map(([label, value]) => (
+                    <div key={label}><dt>{label}</dt><dd>{value || '—'}</dd></div>
                   ))}
-                </div>
-              </Card>
-            )}
+                </dl>
+              </section>
 
-            {/* Sales funnel */}
-            {pipeline && (
-              <Card style={{ marginBottom: 16, padding: 0 }}>
-                <SectionHeader title="Sales Funnel" />
-                <SalesFunnel summary={pipeline.summary} />
-              </Card>
-            )}
+              <section className="c360-card" aria-labelledby="c360-h-contacts">
+                <div className="c360-card-head" id="c360-h-contacts">
+                  <Users size={15} aria-hidden="true" />Key Contacts
+                  {contacts?.length > 3 && (
+                    <button type="button" className="c360-link" onClick={() => setActiveTab('contacts')}>All {contacts.length} <ChevronRight size={13} /></button>
+                  )}
+                </div>
+                {contacts?.length ? contacts.slice(0, 3).map(c => (
+                  <div key={c.id} className="c360-contact">
+                    <span className="c360-avatar" aria-hidden="true">{init(c.full_name)}</span>
+                    <div style={{ minWidth: 0 }}>
+                      <div className="c360-contact-name">{c.full_name}</div>
+                      <div className="c360-contact-sub">
+                        {[c.title || c.department, c.phone || c.email].filter(Boolean).join(' · ') || '—'}
+                      </div>
+                    </div>
+                  </div>
+                )) : <EmptyState icon="👥" msg="No contacts linked yet" />}
+              </section>
+            </aside>
           </div>
-        </div>
-      );
+        );
+      }
 
       // ── CONTACTS ──────────────────────────────────────────────────────────────
       case 'contacts': {
@@ -2142,8 +2262,11 @@ export default function Customer360() {
       );
 
       // ── CEO TRACEABILITY TEST ─────────────────────────────────────────────────
+      case 'team': return <AccountTeamPanel accountId={core?.account?.id} />;
+
       case 'ceo': return (
-        <CEOTraceTest
+        <OrderTrace
+          onOpenJourney={setPage ? () => setPage('OrderJourney') : undefined}
           core={core}
           pipeline={pipeline}
           projects={projects}
@@ -2158,187 +2281,182 @@ export default function Customer360() {
     }
   }
 
-  const hasData = !!core;
+  // First order = the earliest non-cancelled sales order (the pipeline call
+  // returns all of them, uncapped). A customer billed directly with no sales
+  // order falls back to their earliest invoice, labelled as such so the two are
+  // never confused. "Customer since" is only when the record was created.
+  const firstOrder = useMemo(() => {
+    const ts = d => { const t = new Date(d).getTime(); return isNaN(t) ? null : t; };
+    const earliest = rows => rows
+      .map(r => ({ ...r, t: ts(r.date), c: ts(r.created) ?? 0 }))
+      .filter(r => r.t != null)
+      // Several orders often share one order date; the one entered first wins.
+      .sort((a, b) => (a.t - b.t) || (a.c - b.c))[0] || null;
+    const so = earliest((pipeline?.sales_orders || [])
+      .filter(o => !/cancel/i.test(o.status || ''))
+      .map(o => ({ date: o.order_date || o.created_at, created: o.created_at, ref: o.order_number, kind: 'order' })));
+    if (so) return so;
+    return earliest((core?.invoices || [])
+      .filter(i => !/cancel|void/i.test(i.status || ''))
+      .map(i => ({ date: i.created_at, ref: i.invoice_number, kind: 'invoice' })));
+  }, [pipeline, core]);
+  const firstOrderText = firstOrder
+    ? `${fmtDate(firstOrder.date)}${firstOrder.ref ? ` · ${firstOrder.ref}` : ''}${firstOrder.kind === 'invoice' ? ' (invoice)' : ''}`
+    : (loadingSections && !pipeline ? '…' : 'No orders yet');
+
+  const hasData = !!core && !loadingCore && !error;
+  const party   = core?.party;
+  const account = core?.account;
+  const currentTab = TABS.find(t => t.id === activeTab) || TABS[0];
+
+  // Counts beside the section names, so you can see where the records are
+  // before clicking. Only for sections whose data is already loaded.
+  const navCounts = {
+    contacts:   core?.contacts?.length,
+    pipeline:   pipeline?.opportunities?.length,
+    tenders:    tenders?.tenders?.length,
+    commercial: (pipeline?.quotations?.length || 0) + (pipeline?.sales_orders?.length || 0),
+    projects:   projects?.projects?.length,
+    service:    service?.summary?.open_tickets,
+    amc:        amc?.summary?.active_contracts,
+  };
+
+  const heroSubtitle = hasData
+    ? [account?.industry, [party.city, party.state].filter(Boolean).join(', '),
+       party.gstin ? `GSTIN ${party.gstin}` : null,
+       account?.account_manager_name ? `Account manager: ${account.account_manager_name}` : null,
+      ].filter(Boolean).join('  ·  ') || 'Customer'
+    : 'Every customer, from first lead to AMC renewal, on one screen';
+
+  const heroMeta = hasData ? [
+    health && { value: `${health.score}/100`, label: `health · ${health.label}`,
+      tone: health.score >= 75 ? 'good' : health.score >= 60 ? 'warn' : 'bad' },
+    (account?.status || party.status) && { value: String(account?.status || party.status).replace(/_/g, ' '), label: 'status' },
+    // Meta renders "<value> <label>", so the whole phrase goes in value.
+    party.created_at && { value: `Customer since ${new Date(party.created_at).toLocaleDateString('en-IN', { month: 'short', year: 'numeric' })}`, label: '' },
+    firstOrder && { value: `First ${firstOrder.kind} ${fmtDate(firstOrder.date)}`, label: '' },
+  ].filter(Boolean) : undefined;
+
+  function openDrive() {
+    const rootFolder = driveFolders?.folders?.find(f => f.folder_url);
+    if (rootFolder?.folder_url) {
+      const parts = rootFolder.folder_url.split('/');
+      window.open(`https://drive.google.com/drive/folders/${parts[parts.length - 1]}`, '_blank', 'noopener,noreferrer');
+    } else {
+      openDriveFolder(driveFolders?.folders?.[0]?.folder_url);
+    }
+  }
 
   return (
-    <PageShell dock={
+    <PageShell className="c360" dock={<>
       <PageHero
         icon={LayoutDashboard}
-        eyebrow="CRM"
-        title="Customer 360° Command Center"
-        subtitle="Complete customer intelligence — Lead creation to AMC renewal in one screen"
+        eyebrow={hasData ? 'CRM · Customer 360°' : 'CRM'}
+        title={hasData ? (party.name || 'Unknown Customer') : 'Customer 360° Command Center'}
+        subtitle={heroSubtitle}
+        meta={heroMeta}
       />
-    }>
 
-      {/* Page header */}
-
-
-      {/* Search bar */}
-      <Card style={{ padding: '14px 20px', marginBottom: 20 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
-          <span style={{ fontSize: 13, fontWeight: 700, color: '#374151', whiteSpace: 'nowrap' }}>Select Customer</span>
+      {/* Picker + quick actions stay frozen with the hero, so switching
+          customer or raising a ticket never needs a scroll back up. */}
+      <div className="c360-toolbar">
+        <span className="c360-toolbar-label" id="c360-picker-label">Customer</span>
+        <div className="c360-picker" aria-labelledby="c360-picker-label">
           <CustomerCombobox selected={selected} onSelect={handleSelect} onClear={handleClear} />
-          {loadingSections && (
-            <span style={{ fontSize: 12, color: '#9ca3af', display: 'flex', alignItems: 'center', gap: 6 }}>
-              <span style={{
-                width: 14, height: 14, border: `2px solid ${C.border}`, borderTopColor: C.primary,
-                borderRadius: '50%', display: 'inline-block',
-                animation: 'spin360 0.7s linear infinite',
-              }} />
-              Loading sections…
-              <style>{`@keyframes spin360{to{transform:rotate(360deg)}}`}</style>
-            </span>
-          )}
         </div>
-      </Card>
+        {loadingSections && (
+          <span className="c360-loading" role="status"><span className="c360-spin" aria-hidden="true" />Loading sections…</span>
+        )}
+        {hasData && (
+          <div className="c360-actions" role="group" aria-label="Quick actions">
+            <ActionBtn icon={Lightbulb} label="Opportunity" title="New opportunity" onClick={() => navigateTo('OpportunitiesKanban')} />
+            <ActionBtn icon={FilePlus}  label="Quotation"   title="New quotation"   onClick={() => navigateTo('Quotations')} />
+            <ActionBtn icon={Building2} label="Project"     title="New project"     onClick={() => navigateTo('Projects')} />
+            <ActionBtn icon={Ticket}    label="Ticket"      title="Raise a service ticket" onClick={() => navigateTo('AllTickets')} />
+            <ActionBtn icon={RefreshCw} label="AMC"         title="Create AMC contract"    onClick={() => navigateTo('AMCManagement')} />
+            {driveFolders?.provisioned
+              ? <ActionBtn icon={FolderOpen} label="Drive" title="Open the customer's Google Drive folder" onClick={openDrive} />
+              : <ActionBtn icon={FolderOpen} label={driveProvisioning ? 'Setting up…' : 'Set up Drive'}
+                  title="Create the customer's Google Drive folder" disabled={driveProvisioning} onClick={handleProvisionDrive} />}
+          </div>
+        )}
+      </div>
+    </>}>
 
-      {/* Empty state */}
+      {/* Nothing picked yet */}
       {!partyId && (
-        <Card style={{ padding: 60, textAlign: 'center' }}>
-          <div style={{ fontSize: 56, marginBottom: 16 }}>🎯</div>
-          <div style={{ fontSize: 20, fontWeight: 800, color: '#374151', marginBottom: 8 }}>
-            Select a Customer
-          </div>
-          <div style={{ fontSize: 14, color: '#9ca3af', maxWidth: 400, margin: '0 auto' }}>
-            Pick a customer from the dropdown above to load their complete 360° profile — from first lead to active AMC contracts.
-          </div>
-          <div style={{ marginTop: 24, display: 'flex', gap: 10, justifyContent: 'center', flexWrap: 'wrap' }}>
-            {['Sales Pipeline', 'Projects', 'FAT / SAT', 'AMC', 'Finance', 'CEO Test'].map(tag => (
-              <span key={tag} style={{
-                padding: '4px 14px', borderRadius: 20, fontSize: 12, fontWeight: 600,
-                background: C.light, color: C.primary, border: `1px solid ${C.border}`,
-              }}>{tag}</span>
-            ))}
-          </div>
-        </Card>
-      )}
-
-      {/* Error state */}
-      {partyId && error && (
-        <Card style={{ padding: 40, textAlign: 'center', border: '1px solid #fecaca' }}>
-          <div style={{ fontSize: 36, marginBottom: 12 }}>⚠️</div>
-          <div style={{ fontSize: 15, fontWeight: 700, color: '#dc2626', marginBottom: 8 }}>Failed to Load Customer</div>
-          <div style={{ fontSize: 13, color: '#6b7280', marginBottom: 20 }}>{error}</div>
-          <button onClick={() => loadAll(partyId)} style={{
-            padding: '8px 20px', background: C.primary, color: '#fff',
-            border: 'none', borderRadius: 8, fontWeight: 600, cursor: 'pointer', fontSize: 13,
-          }}>Retry</button>
-        </Card>
-      )}
-
-      {/* Loading state */}
-      {partyId && loadingCore && !error && (
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: 300 }}>
-          <div style={{ textAlign: 'center' }}>
-            <div style={{
-              width: 44, height: 44, border: `3px solid ${C.border}`, borderTopColor: C.primary,
-              borderRadius: '50%', animation: 'spin360 0.8s linear infinite', margin: '0 auto 14px',
-            }} />
-            <div style={{ color: '#6b7280', fontSize: 14 }}>Loading customer profile…</div>
+        <div className="c360-empty">
+          <div className="c360-empty-icon"><Target size={28} aria-hidden="true" /></div>
+          <h2>Pick a customer to begin</h2>
+          <p>Choose a customer in the box above to see everything about them, from the first lead to the active AMC contracts.</p>
+          <div className="c360-chips">
+            {NAV_GROUPS.map(g => <span key={g.title}>{g.title}</span>)}
           </div>
         </div>
       )}
 
-      {/* Loaded content */}
-      {hasData && !loadingCore && !error && (() => {
-        const { party } = core;
-        const name = party.name || 'Unknown Customer';
+      {/* Failed */}
+      {partyId && error && (
+        <div className="c360-empty" style={{ borderColor: '#fecaca' }}>
+          <div className="c360-empty-icon" style={{ background: '#fee2e2', color: C.red }}><AlertTriangle size={26} aria-hidden="true" /></div>
+          <h2>Couldn't load this customer</h2>
+          <p>{error}</p>
+          <div className="c360-chips">
+            <button type="button" className="pulse-btn-primary" onClick={() => loadAll(partyId)}>Retry</button>
+          </div>
+        </div>
+      )}
 
-        return (
-          <>
-            {/* Customer header banner */}
-            <Card style={{ padding: '18px 24px', marginBottom: 20 }}>
-              <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
-                <div>
-                  <h2 style={{ margin: 0, fontSize: 24, fontWeight: 800, color: '#111827' }}>{name}</h2>
-                  <div style={{ fontSize: 13, color: '#6b7280', marginTop: 4 }}>
-                    {[core.account?.industry, party.city, party.state, party.gstin ? `GSTIN: ${party.gstin}` : null, core.account?.account_manager_name ? `AM: ${core.account.account_manager_name}` : null].filter(Boolean).join(' · ')}
-                  </div>
-                  {party.created_at && (
-                    <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 2 }}>
-                      Customer Since {new Date(party.created_at).toLocaleDateString('en-IN', { month: 'short', year: 'numeric' })}
-                    </div>
-                  )}
-                </div>
-                <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
-                  {health && (
-                    <div style={{
-                      padding: '6px 14px', borderRadius: 20, fontSize: 12, fontWeight: 700,
-                      background: health.score >= 90 ? '#dcfce7' : health.score >= 75 ? '#ede9fe' : '#fee2e2',
-                      color: health.score >= 90 ? C.green : health.score >= 75 ? C.amber : C.red,
-                      border: `1px solid ${health.score >= 90 ? '#bbf7d0' : health.score >= 75 ? '#ddd6fe' : '#fecaca'}`,
-                    }}>
-                      {health.label} · {health.score}/100
-                    </div>
-                  )}
-                  {core.account?.status && <Badge status={core.account.status} />}
-                </div>
+      {/* First load */}
+      {partyId && loadingCore && !error && (
+        <div className="c360-empty" role="status">
+          <span className="c360-spin c360-spin--lg" aria-hidden="true" style={{ marginBottom: 14 }} />
+          <p>Loading customer profile…</p>
+        </div>
+      )}
+
+      {hasData && (
+        <>
+          <StatBand>
+            <Stat index={0} icon={IndianRupee} label="Total Revenue" value={fmtINR(core.total_revenue)} tone="success"
+              onClick={() => setActiveTab('finance')} />
+            <Stat index={1} icon={Wallet} label="Outstanding" value={fmtINR(core.outstanding_balance)}
+              tone={core.outstanding_balance > 0 ? 'danger' : 'success'} warn={core.outstanding_balance > 0}
+              onClick={() => setActiveTab('finance')} />
+            <Stat index={2} icon={Briefcase} label="Lifetime Value" value={fmtINR(core.lifetime_value)} tone="primary"
+              onClick={() => setActiveTab('finance')} />
+            <Stat index={3} icon={TrendingUp} label="Pipeline" value={fmtINR(pipeline?.summary?.total_pipeline_value)} tone="info"
+              loading={!pipeline && loadingSections}
+              sub={pipeline?.summary?.win_rate != null ? `Win rate ${pipeline.summary.win_rate}%` : undefined}
+              onClick={() => setActiveTab('pipeline')} />
+            <Stat index={4} icon={Building2} label="Active Projects" value={projects?.summary?.active_projects || 0} tone="info"
+              loading={!projects && loadingSections} onClick={() => setActiveTab('projects')} />
+            <Stat index={5} icon={LifeBuoy} label="Open Tickets" value={service?.summary?.open_tickets || 0}
+              tone={service?.summary?.open_tickets > 0 ? 'warning' : 'success'}
+              loading={!service && loadingSections} onClick={() => setActiveTab('service')} />
+            <Stat index={6} icon={RefreshCw} label="Active AMC" value={amc?.summary?.active_contracts || 0} tone="success"
+              loading={!amc && loadingSections}
+              sub={amc?.summary?.expiring_soon ? `${amc.summary.expiring_soon} expiring soon` : undefined}
+              onClick={() => setActiveTab('amc')} />
+            <Stat index={7} icon={HeartPulse} label="Health" value={health ? `${health.score}/100` : '—'}
+              tone={!health ? 'neutral' : health.score >= 75 ? 'success' : health.score >= 60 ? 'warning' : 'danger'}
+              loading={!health && loadingSections} sub={health ? `${health.label} · Grade ${health.grade}` : undefined}
+              onClick={() => setActiveTab('overview')} />
+          </StatBand>
+
+          <div className="c360-layout">
+            <SectionNav active={activeTab} onChange={setActiveTab} counts={navCounts} />
+            <div className="c360-content" role="tabpanel" aria-label={currentTab.label}>
+              <div className="c360-content-head">
+                <span className="c360-crumb">{currentTab.group}</span>
+                <ChevronRight size={14} color="#c4b5fd" aria-hidden="true" />
+                <h2>{currentTab.label}</h2>
               </div>
-
-              {/* Action Buttons */}
-              <div style={{ display: 'flex', gap: 8, marginTop: 16, flexWrap: 'wrap' }}>
-                <ActionBtn icon="💡" label="New Opportunity"
-                  color="#2563eb"
-                  onClick={() => window.dispatchEvent(new CustomEvent('pulse:navigate', { detail: { page: 'OpportunitiesKanban' } }))} />
-                <ActionBtn icon="📋" label="New Quotation"
-                  color="#6d28d9"
-                  onClick={() => window.dispatchEvent(new CustomEvent('pulse:navigate', { detail: { page: 'Quotations' } }))} />
-                <ActionBtn icon="🏗" label="New Project"
-                  color="#0891b2"
-                  onClick={() => window.dispatchEvent(new CustomEvent('pulse:navigate', { detail: { page: 'Projects' } }))} />
-                <ActionBtn icon="🎫" label="Raise Ticket"
-                  color="#dc2626"
-                  onClick={() => window.dispatchEvent(new CustomEvent('pulse:navigate', { detail: { page: 'AllTickets' } }))} />
-                <ActionBtn icon="🔄" label="Create AMC"
-                  color="#16a34a"
-                  onClick={() => window.dispatchEvent(new CustomEvent('pulse:navigate', { detail: { page: 'AMCManagement' } }))} />
-                {driveFolders?.provisioned ? (
-                  <ActionBtn icon="📁" label="Open Google Drive"
-                    color="#6B3FDB"
-                    onClick={() => {
-                      const rootFolder = driveFolders?.folders?.find(f => f.folder_url);
-                      if (rootFolder?.folder_url) {
-                        const parts = rootFolder.folder_url.split('/');
-                        const folderId = parts[parts.length - 1];
-                        window.open(`https://drive.google.com/drive/folders/${folderId}`, '_blank', 'noopener,noreferrer');
-                      } else {
-                        openDriveFolder(driveFolders?.folders?.[0]?.folder_url);
-                      }
-                    }} />
-                ) : (
-                  <ActionBtn icon="📁" label={driveProvisioning ? 'Setting up…' : 'Setup Drive Folder'}
-                    color="#6B3FDB"
-                    disabled={driveProvisioning}
-                    onClick={handleProvisionDrive} />
-                )}
-              </div>
-
-              {/* Quick KPIs strip */}
-              <div style={{ display: 'flex', gap: 10, marginTop: 16, flexWrap: 'wrap' }}>
-                {[
-                  { label: 'Revenue',           value: fmtINR(core.total_revenue),          color: C.green },
-                  { label: 'Outstanding',        value: fmtINR(core.outstanding_balance),    color: core.outstanding_balance > 0 ? C.red : '#6b7280' },
-                  { label: 'Pipeline',           value: fmtINR(pipeline?.summary?.total_pipeline_value), color: C.blue },
-                  { label: 'Active Projects',    value: String(projects?.summary?.active_projects || 0), color: C.blue },
-                  { label: 'Open Tickets',       value: String(service?.summary?.open_tickets || 0), color: C.amber },
-                  { label: 'AMC Active',         value: String(amc?.summary?.active_contracts || 0), color: C.green },
-                ].map(chip => (
-                  <div key={chip.label} style={{
-                    padding: '8px 16px', background: C.light, borderRadius: 10, border: `1px solid ${C.border}`,
-                    display: 'flex', flexDirection: 'column', alignItems: 'center', minWidth: 110,
-                  }}>
-                    <span style={{ fontSize: 16, fontWeight: 800, color: chip.color }}>{chip.value ?? '—'}</span>
-                    <span style={{ fontSize: 10, color: '#6b7280', fontWeight: 600, marginTop: 2 }}>{chip.label}</span>
-                  </div>
-                ))}
-              </div>
-            </Card>
-
-            <TabBar active={activeTab} onChange={setActiveTab} />
-            {renderTab()}
-          </>
-        );
-      })()}
+              {renderTab()}
+            </div>
+          </div>
+        </>
+      )}
     </PageShell>
   );
 }

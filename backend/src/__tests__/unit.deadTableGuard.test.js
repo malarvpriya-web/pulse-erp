@@ -66,6 +66,13 @@ const DEAD_TABLES = {
   payroll_slips:          { reason: 'superseded by payslips',     allowed: [] },
   putaway_tasks:          { reason: 'superseded by put_away_tasks', allowed: [] },
   talent_pool_candidates: { reason: 'superseded by talent_pool_members', allowed: [] },
+  // 10 Dec 26 inventory check: store-to-store moves live in warehouse_transfers
+  // (Stock Control -> Store Transfers). These two never had a writer.
+  stock_transfers:        { reason: 'twin of warehouse_transfers, zero writers', allowed: [] },
+  stock_transfer_items:   { reason: 'lines of the dead stock_transfers twin', allowed: [] },
+  // 12 Dec 26 production check: BOM components live in bom_lines (BOM Builder,
+  // CSV import, MRP, backflush). This twin has no reader or writer.
+  bom_components:         { reason: 'twin of bom_lines, zero readers or writers', allowed: [] },
 };
 
 function* walk(dir) {

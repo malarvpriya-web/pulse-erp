@@ -17,7 +17,7 @@ const InventoryReport = lazy(() => import('./InventoryReport'));
 
 export const TABS = [
   { id: 'service', label: 'Service Level', icon: IcGauge, page: 'ServiceLevelDashboard', Component: ServiceLevelDashboard },
-  { id: 'intel', label: 'Inventory Intel', icon: IcSparkles, page: 'InventoryIntelligence', Component: InventoryIntelligence },
+  { id: 'intel', label: 'Landed Costs', icon: IcSparkles, page: 'InventoryIntelligence', Component: InventoryIntelligence },
   { id: 'report', label: 'Inventory Report', icon: IcFileText, page: 'InventoryReport', Component: InventoryReport },
 ];
 
@@ -27,7 +27,7 @@ export default function InventoryInsights({ setPage }) {
       icon={IcBarChart3}
       eyebrow="Inventory"
       title="Inventory Insights"
-      subtitle="Service level against the promise, intelligence and the month-wise report"
+      subtitle="Service level against the promise, landed costs and the month-wise report"
       tabs={TABS}
       setPage={setPage}
     />

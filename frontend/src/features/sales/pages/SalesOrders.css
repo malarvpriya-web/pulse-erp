@@ -166,3 +166,9 @@
 }
 .so-cust-kpi-val { font-size: 22px; font-weight: 800; color: #111827; line-height: 1; }
 .so-cust-kpi-lbl { font-size: 11px; color: #6b7280; font-weight: 600; margin-top: 4px; }
+
+/* Date / customer / campaign filters (9 Dec 26) */
+.so-filter { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: #6b7280; background: #fff;
+  border: 1px solid #e5e7eb; border-radius: 8px; padding: 6px 10px; font-family: inherit; }
+.so-filter input { border: none; outline: none; font-size: 12px; color: #374151; font-family: inherit; background: transparent; }
+select.so-filter { color: #374151; cursor: pointer; }

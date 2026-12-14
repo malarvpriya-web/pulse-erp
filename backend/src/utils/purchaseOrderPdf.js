@@ -33,9 +33,10 @@ const RIGHT = 545;
 
 /** Columns: name gets the slack, the three money columns are right-aligned. */
 const COLS = {
-  name: { x: LEFT, w: 225 },
-  qty: { x: 280, w: 75 },
-  rate: { x: 360, w: 85 },
+  name: { x: LEFT, w: 200 },
+  qty: { x: 255, w: 70 },
+  gst: { x: 328, w: 34 },
+  rate: { x: 365, w: 82 },
   amount: { x: 450, w: 95 },
 };
 
@@ -51,7 +52,7 @@ const safe = (v, fallback = '') => {
   return cleaned || fallback;
 };
 
-function header(doc, { poNumber, poDate, companyName, companyAddress }) {
+function header(doc, { poNumber, poDate, companyName, companyAddress, revisionNo, status }) {
   doc.fontSize(18).fillColor(ACCENT).font('Helvetica-Bold')
     .text(safe(companyName, 'Purchase Order'), LEFT, 50, { align: 'center', width: RIGHT - LEFT });
   if (companyAddress) {
@@ -71,7 +72,19 @@ function header(doc, { poNumber, poDate, companyName, companyAddress }) {
     doc.font('Helvetica').fillColor('#555')
       .text(`Date: ${safe(poDate)}`, LEFT, doc.y + 2);
   }
-  doc.y = Math.max(doc.y, top) + 10;
+  // Right-hand column: revision and a DRAFT marker, so a preview of an
+  // unapproved order can never be mistaken for the issued document.
+  const right = [];
+  if (Number(revisionNo) > 0) right.push(`Revision ${Number(revisionNo)}`);
+  if (status && !['approved', 'sent', 'partial', 'received', 'invoiced', 'completed', 'closed'].includes(status)) {
+    right.push(`${safe(String(status).toUpperCase())} - NOT ISSUED`);
+  }
+  const leftBottom = doc.y;
+  if (right.length) {
+    doc.font('Helvetica-Bold').fillColor(right.at(-1).includes('NOT ISSUED') ? '#dc2626' : '#111')
+      .text(right.join('\n'), RIGHT - 200, top, { width: 200, align: 'right' });
+  }
+  doc.y = Math.max(doc.y, leftBottom, top) + 10;
 }
 
 /** Column headings, drawn once per page so a continuation page is readable. */
@@ -81,6 +94,7 @@ function tableHead(doc) {
   doc.fillColor('#111').fontSize(9).font('Helvetica-Bold');
   doc.text('Item', COLS.name.x + 4, y + 3, { width: COLS.name.w });
   doc.text('Qty', COLS.qty.x, y + 3, { width: COLS.qty.w, align: 'right' });
+  doc.text('GST', COLS.gst.x, y + 3, { width: COLS.gst.w, align: 'right' });
   doc.text('Rate', COLS.rate.x, y + 3, { width: COLS.rate.w, align: 'right' });
   doc.text('Amount', COLS.amount.x - 4, y + 3, { width: COLS.amount.w, align: 'right' });
   doc.y = y + 20;
@@ -107,6 +121,7 @@ function lineItems(doc, items) {
     doc.text(name, COLS.name.x + 4, y, { width: COLS.name.w, ellipsis: true, height: 22 });
     const nameBottom = doc.y;
     doc.text(`${Number(it?.quantity || 0)}${uom ? ` ${uom}` : ''}`, COLS.qty.x, y, { width: COLS.qty.w, align: 'right' });
+    doc.text(it?.tax_rate != null && it?.tax_rate !== '' ? `${Number(it.tax_rate)}%` : '-', COLS.gst.x, y, { width: COLS.gst.w, align: 'right' });
     doc.text(money(it?.rate), COLS.rate.x, y, { width: COLS.rate.w, align: 'right' });
     doc.text(money(it?.total_amount), COLS.amount.x - 4, y, { width: COLS.amount.w, align: 'right' });
 
@@ -115,8 +130,19 @@ function lineItems(doc, items) {
   }
 }
 
-function totals(doc, totalAmount) {
+function totals(doc, totalAmount, subtotal, taxAmount) {
   doc.moveDown(0.5);
+  // Subtotal + GST only when the caller passed them — the approval e-mail's
+  // older call sites pass just the total and keep their one-line block.
+  if (subtotal != null && taxAmount != null) {
+    for (const [label, val] of [['Subtotal', subtotal], ['GST', taxAmount]]) {
+      const ly = doc.y;
+      doc.font('Helvetica').fontSize(10).fillColor('#333');
+      doc.text(label, COLS.rate.x, ly, { width: COLS.rate.w, align: 'right' });
+      doc.text(money(val), COLS.amount.x - 4, ly, { width: COLS.amount.w, align: 'right' });
+      doc.y = ly + 15;
+    }
+  }
   const y = doc.y;
   doc.font('Helvetica-Bold').fontSize(11).fillColor('#111');
   doc.text('Total', COLS.rate.x, y, { width: COLS.rate.w, align: 'right' });
@@ -130,6 +156,10 @@ function totals(doc, totalAmount) {
 export function buildPurchaseOrderPdf({
   poNumber, vendorName, items, totalAmount, expectedDeliveryDate, termsConditions,
   poDate, companyName, companyAddress,
+  // 10 Dec 26 (print / preview / amend): all optional, older callers unchanged.
+  subtotal = null, taxAmount = null, revisionNo = 0, status = null,
+  vendorAddress = null, vendorGstin = null, vendorContact = null,
+  notes = null, amendmentNote = null,
 } = {}) {
   return new Promise((resolve, reject) => {
     try {
@@ -140,17 +170,30 @@ export function buildPurchaseOrderPdf({
       doc.on('error', reject);
 
       header(doc, {
-        poNumber, poDate,
+        poNumber, poDate, revisionNo, status,
         companyName: companyName || process.env.COMPANY_NAME || 'Manifest Technologies Pvt. Ltd.',
         companyAddress: companyAddress || process.env.COMPANY_ADDRESS || 'Chennai, Tamil Nadu',
       });
 
       doc.fontSize(10).font('Helvetica-Bold').fillColor('#111').text('Supplier', LEFT, doc.y);
       doc.font('Helvetica').fillColor('#333').text(safe(vendorName, 'Vendor'), LEFT, doc.y + 2);
+      if (vendorAddress) doc.fontSize(9).text(safe(vendorAddress), LEFT, doc.y + 1, { width: 300 });
+      if (vendorGstin) doc.fontSize(9).text(`GSTIN: ${safe(vendorGstin)}`, LEFT, doc.y + 1);
+      if (vendorContact) doc.fontSize(9).text(safe(vendorContact), LEFT, doc.y + 1);
       doc.moveDown(1);
 
+      if (amendmentNote) {
+        doc.font('Helvetica-Oblique').fontSize(9).fillColor('#b45309')
+          .text(safe(amendmentNote), LEFT, doc.y, { width: RIGHT - LEFT });
+        doc.moveDown(0.6);
+      }
+
       lineItems(doc, Array.isArray(items) ? items : []);
-      totals(doc, totalAmount);
+      totals(doc, totalAmount, subtotal, taxAmount);
+      if (notes) {
+        doc.font('Helvetica').fontSize(9).fillColor('#333')
+          .text(`Notes: ${safe(notes)}`, LEFT, doc.y + 4, { width: RIGHT - LEFT });
+      }
 
       if (expectedDeliveryDate) {
         doc.font('Helvetica').fontSize(10).fillColor('#111')

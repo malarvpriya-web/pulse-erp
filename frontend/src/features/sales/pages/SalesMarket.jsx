@@ -34,7 +34,7 @@ export default function SalesMarket() {
         actions={TABS.map(({ id, label, icon: Icon }) => {
             const on = active === id;
             return (
-              <button className="plh-cta" key={id} onClick={() => go(id)}>
+              <button className={`plh-cta${on ? "" : " plh-cta--ghost"}`} key={id} aria-selected={on} onClick={() => go(id)}>
                 <Icon size={14} />{label}
               </button>
             );

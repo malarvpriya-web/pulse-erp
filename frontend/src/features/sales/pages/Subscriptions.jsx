@@ -2,9 +2,11 @@ import { useState, useEffect, useCallback } from 'react';
 import api from '@/services/api/client';
 import { useToast } from '@/context/ToastContext';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import { usePageAccess } from '@/hooks/usePageAccess';
+import ReadOnlyBanner from '@/components/ReadOnlyBanner';
 import {
   RefreshCw, Plus, X, TrendingUp, Users, IndianRupee, AlertCircle,
-  ShoppingCart, Search,
+  ShoppingCart, Search, Download,
 } from 'lucide-react';
 
 const STATUS_TABS = ['all','active','paused','cancelled','expired'];
@@ -42,6 +44,8 @@ function KPICard({ icon: Icon, label, value, color }) {
 
 export default function Subscriptions() {
   const toast = useToast();
+  const { readOnly } = usePageAccess();
+  const [editingId, setEditingId] = useState(null);   // edit (9 Dec 26)
   const [subs,      setSubs]      = useState([]);
   const [stats,     setStats]     = useState({ total:0, active:0, paused:0, cancelled:0, expired:0, mrr:0, arr:0, churn_count:0 });
   const [customers, setCustomers] = useState([]);
@@ -80,23 +84,49 @@ export default function Subscriptions() {
 
   async function handleSave(e) {
     e.preventDefault();
-    if (!form.customer_id || !form.plan_name || !form.amount || !form.start_date) return;
+    if (!form.customer_id || !form.plan_name || form.amount === '' || !form.start_date) return;
     setSaving(true);
     try {
-      await api.post('/sales/subscriptions', { ...form, amount: Number(form.amount) });
-      toast.success('Subscription created');
+      if (editingId) {
+        await api.put(`/sales/subscriptions/${editingId}`, { ...form, amount: Number(form.amount), end_date: form.end_date || null });
+        toast.success('Subscription saved');
+      } else {
+        await api.post('/sales/subscriptions', { ...form, amount: Number(form.amount) });
+        toast.success('Subscription created');
+      }
       setShowForm(false);
+      setEditingId(null);
       setForm(EMPTY);
       load();
     } catch (err) {
-      toast.error(err.response?.data?.error || 'Failed to create subscription');
+      toast.error(err.response?.data?.error || 'Failed to save subscription');
     } finally { setSaving(false); }
+  }
+
+  function openEdit(s) {
+    const day = v => (v ? String(v).slice(0, 10) : '');
+    setForm({ customer_id: s.customer_id || '', plan_name: s.plan_name || '', amount: s.amount ?? '', currency: s.currency || 'INR',
+      billing_cycle: s.billing_cycle || 'monthly', start_date: day(s.start_date), next_billing_date: day(s.next_billing_date),
+      end_date: day(s.end_date), auto_renew: s.auto_renew !== false });
+    setEditingId(s.id);
+    setShowForm(true);
+  }
+
+  function exportCsv() {
+    const cell = v => { const t = v == null ? '' : String(v); return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
+    const head = ['Customer', 'Plan', 'Amount', 'Cycle', 'Status', 'Start', 'Next billing', 'End', 'Auto-renew'];
+    const rows = visibleSubs.map(s => [s.customer_name, s.plan_name, s.amount, s.billing_cycle, s.status,
+      String(s.start_date || '').slice(0, 10), String(s.next_billing_date || '').slice(0, 10), String(s.end_date || '').slice(0, 10), s.auto_renew ? 'Yes' : 'No']);
+    const blob = new Blob([[head, ...rows].map(r => r.map(cell).join(',')).join('\n')], { type: 'text/csv' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `subscriptions-${new Date().toISOString().slice(0, 10)}.csv`; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   }
 
   async function handleAction(id, action) {
     try {
       await api.patch(`/sales/subscriptions/${id}/${action}`);
-      toast.success(`Subscription ${action}d`);
+      const done = { pause: 'paused', resume: 'resumed', renew: 'renewed — invoice raised', cancel: 'cancelled' }[action] || `${action}d`;
+      toast.success(`Subscription ${done}`);
       load();
     } catch (err) {
       toast.error(err.response?.data?.error || `Failed to ${action}`);
@@ -116,11 +146,19 @@ export default function Subscriptions() {
         icon={ShoppingCart}
         eyebrow="Sales"
         title="Subscriptions"
-        actions={<button className="plh-cta" onClick={() => setShowForm(true)}>
-          <Plus size={15}/> New Subscription
-        </button>}
+        actions={<>
+          <button className="plh-cta plh-cta--ghost" onClick={exportCsv} title="Download the subscriptions shown as CSV"><Download size={14}/> CSV</button>
+          {!readOnly && <button className="plh-cta" onClick={() => { setEditingId(null); setForm(EMPTY); setShowForm(true); }}>
+            <Plus size={15}/> New Subscription
+          </button>}
+        </>}
       />
     }>
+      {readOnly && <ReadOnlyBanner />}
+      <p style={{ fontSize:12, color:'#6b7280', margin:'0 0 12px' }}>
+        Auto-renew raises the next invoice (with GST) by itself on the due date, when the amount is within the renewal approval limit.
+        Larger amounts, and anything overdue by more than a week, wait for someone to press Renew.
+      </p>
 
 
       {/* KPI cards */}
@@ -197,16 +235,24 @@ export default function Subscriptions() {
                     </td>
                     <td style={{ padding:'10px 16px', color:'#374151' }}>{(s.next_billing_date || s.end_date || '—').toString().slice(0, 10)}</td>
                     <td style={{ padding:'10px 16px' }}>
-                      <div style={{ display:'flex', gap:6 }}>
-                        {s.status === 'active' && (
+                      <div style={{ display:'flex', gap:6, flexWrap:'wrap' }}>
+                        {!readOnly && s.status !== 'cancelled' && (
+                          <button onClick={() => openEdit(s)}
+                            style={{ padding:'4px 10px', fontSize:11, fontWeight:600, background:'#f3f4f6', color:'#374151', border:'none', borderRadius:6, cursor:'pointer' }}>Edit</button>
+                        )}
+                        {!readOnly && s.status === 'active' && (
+                          <button onClick={() => handleAction(s.id, 'renew')} title="Raise the invoice for the next cycle and move the billing date on"
+                            style={{ padding:'4px 10px', fontSize:11, fontWeight:600, background:'#d1fae5', color:'#065f46', border:'none', borderRadius:6, cursor:'pointer' }}>Renew</button>
+                        )}
+                        {!readOnly && s.status === 'active' && (
                           <button onClick={() => handleAction(s.id, 'pause')}
                             style={{ padding:'4px 10px', fontSize:11, fontWeight:600, background:'#ede9fe', color:'#5b21b6', border:'none', borderRadius:6, cursor:'pointer' }}>Pause</button>
                         )}
-                        {s.status === 'paused' && (
-                          <button onClick={() => handleAction(s.id, 'renew')}
-                            style={{ padding:'4px 10px', fontSize:11, fontWeight:600, background:'#d1fae5', color:'#065f46', border:'none', borderRadius:6, cursor:'pointer' }}>Renew</button>
+                        {!readOnly && s.status === 'paused' && (
+                          <button onClick={() => handleAction(s.id, 'resume')} title="Carry on without a new invoice"
+                            style={{ padding:'4px 10px', fontSize:11, fontWeight:600, background:'#d1fae5', color:'#065f46', border:'none', borderRadius:6, cursor:'pointer' }}>Resume</button>
                         )}
-                        {['active','paused'].includes(s.status) && (
+                        {!readOnly && ['active','paused'].includes(s.status) && (
                           <button onClick={() => handleAction(s.id, 'cancel')}
                             style={{ padding:'4px 10px', fontSize:11, fontWeight:600, background:'#fee2e2', color:'#991b1b', border:'none', borderRadius:6, cursor:'pointer' }}>Cancel</button>
                         )}
@@ -225,8 +271,8 @@ export default function Subscriptions() {
         <div style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.45)', zIndex:1000, display:'flex', alignItems:'center', justifyContent:'center' }}>
           <div style={{ background:'#fff', borderRadius:16, padding:28, width:460, maxHeight:'90vh', overflowY:'auto', boxShadow:'0 8px 32px rgba(0,0,0,.18)' }}>
             <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:20 }}>
-              <h3 style={{ margin:0, fontSize:16, fontWeight:700, color:'#1f2937' }}>New Subscription</h3>
-              <button onClick={() => setShowForm(false)} style={{ background:'none', border:'none', cursor:'pointer', color:'#6b7280' }}><X size={18}/></button>
+              <h3 style={{ margin:0, fontSize:16, fontWeight:700, color:'#1f2937' }}>{editingId ? 'Edit Subscription' : 'New Subscription'}</h3>
+              <button onClick={() => { setShowForm(false); setEditingId(null); }} style={{ background:'none', border:'none', cursor:'pointer', color:'#6b7280' }}><X size={18}/></button>
             </div>
             <form onSubmit={handleSave} style={{ display:'flex', flexDirection:'column', gap:14 }}>
               <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:12 }}>
@@ -267,17 +313,24 @@ export default function Subscriptions() {
                   <input type="date" value={form.next_billing_date} onChange={e => setForm(f => ({...f, next_billing_date: e.target.value}))}
                     style={{ width:'100%', padding:'8px 12px', border:'1px solid #e5e7eb', borderRadius:8, fontSize:13, outline:'none', boxSizing:'border-box' }}/>
                 </div>
+                {editingId && (
+                  <div>
+                    <label style={{ fontSize:12, fontWeight:600, color:'#374151', display:'block', marginBottom:4 }}>End Date</label>
+                    <input type="date" value={form.end_date || ''} onChange={e => setForm(f => ({...f, end_date: e.target.value}))}
+                      style={{ width:'100%', padding:'8px 12px', border:'1px solid #e5e7eb', borderRadius:8, fontSize:13, outline:'none', boxSizing:'border-box' }}/>
+                  </div>
+                )}
                 <div style={{ gridColumn:'1/-1', display:'flex', alignItems:'center', gap:8 }}>
                   <input type="checkbox" id="auto_renew" checked={form.auto_renew} onChange={e => setForm(f => ({...f, auto_renew: e.target.checked}))}/>
                   <label htmlFor="auto_renew" style={{ fontSize:13, color:'#374151', cursor:'pointer' }}>Auto-renew</label>
                 </div>
               </div>
               <div style={{ display:'flex', gap:10, justifyContent:'flex-end', marginTop:4 }}>
-                <button type="button" onClick={() => setShowForm(false)}
+                <button type="button" onClick={() => { setShowForm(false); setEditingId(null); }}
                   style={{ padding:'8px 18px', background:'#f5f5f5', border:'1px solid #e0e0e0', borderRadius:8, cursor:'pointer', fontSize:13 }}>Cancel</button>
                 <button type="submit" disabled={saving}
                   style={{ padding:'8px 20px', background:'#6B3FDB', color:'#fff', border:'none', borderRadius:8, cursor: saving ? 'not-allowed' : 'pointer', fontWeight:600, fontSize:13, opacity: saving ? 0.7 : 1 }}>
-                  {saving ? 'Saving...' : 'Create'}
+                  {saving ? 'Saving...' : editingId ? 'Save' : 'Create'}
                 </button>
               </div>
             </form>

@@ -1,292 +1,201 @@
 // frontend/src/features/quality/pages/EquipmentCalibration.jsx
-import { useState, useEffect, useCallback } from 'react';
-import {
-  Ruler, Plus, CheckCircle2, CalendarClock, AlertTriangle, HelpCircle,
-} from 'lucide-react';
+//
+// Equipment Calibration (rebuilt 12 Dec 26). Status follows the calendar on
+// the server (calibrated → due inside the alert window → overdue past the due
+// date; expired after a failed calibration). The counts used to read the
+// equipment `status` column (active / scrapped), so every tile showed 0.
+import { useCallback, useEffect, useState } from 'react';
+import { Gauge, Plus, Download, CheckCircle2, CalendarClock, AlertTriangle, XCircle } from 'lucide-react';
 import api from '@/services/api/client';
 import { useToast } from '@/context/ToastContext';
-import { PageHero, PageShell, StatBand, Stat, MeterCard, MeterGrid } from '@/components/pulse-ui';
+import { usePageAccess } from '@/hooks/usePageAccess';
+import { PageHero, PageShell, StatBand, Stat, RecordDialog, rowOpen, SectionTitle } from '@/components/pulse-ui';
+import ListFilters, { useListFilters } from '@/features/procurement/components/ListFilters';
+import { S, Chip, Field, EmptyRow, PickList, STATUS_TONE, RESULT_TONE, fmtD, dateOnly, today, errText, downloadCsv, useQualityLookups, invalidateLookups, empLabel } from '../components/qualityKit';
 
-const STATUS_COLORS = { calibrated: ['#d1fae5','#16a34a'], due: ['#ede9fe','#6d28d9'], overdue: ['#fee2e2','#dc2626'], 'not-calibrated': ['#f3f4f6','#6b7280'] };
+const blank = () => ({ equipment_id: '', name: '', category: '', make: '', model: '', serial_number: '', location: '', department: '', range_min: '', range_max: '', unit: '',
+  accuracy_class: '', calibration_frequency_days: 365, next_calibration_date: '', owner_id: '', status: 'active', notes: '' });
 
-function Badge({ label }) {
-  const [bg, color] = STATUS_COLORS[label] || ['#f3f4f6','#6b7280'];
-  return <span style={{ background: bg, color, padding: '2px 9px', borderRadius: 10, fontSize: 11, fontWeight: 700 }}>{label}</span>;
-}
-
-function EquipmentForm({ item, onClose, onSaved }) {
+export default function EquipmentCalibration({ embedded = false }) {
   const toast = useToast();
-  const [form, setForm] = useState(item || { name: '', equipment_id: '', category: '', location: '', make: '', model: '', serial_number: '', calibration_frequency_days: 365, next_calibration_date: '', notes: '' });
-  const f = (k, v) => setForm(p => ({ ...p, [k]: v }));
-  const inp = { width: '100%', padding: '8px 10px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 13, boxSizing: 'border-box' };
-  const lbl = { fontSize: 12, fontWeight: 600, color: '#374151', marginBottom: 4, display: 'block' };
-
-  const submit = async (e) => {
-    e.preventDefault();
-    try {
-      if (item?.id) await api.put(`/quality/calibration/equipment/${item.id}`, form);
-      else await api.post('/quality/calibration/equipment', form);
-      toast.success(item?.id ? 'Updated' : 'Equipment added');
-      onSaved();
-    } catch (e2) { toast.error(e2?.response?.data?.error || 'Save failed'); }
-  };
-
-  return (
-    <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.4)', zIndex: 999, display: 'flex', alignItems: 'center', justifyContent: 'center', overflowY: 'auto' }}>
-      <form onSubmit={submit} style={{ background: '#fff', borderRadius: 12, padding: 28, width: 540, maxWidth: '95vw', margin: '20px auto' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 18 }}>
-          <h3 style={{ margin: 0 }}>{item?.id ? 'Edit Equipment' : 'Add Equipment'}</h3>
-          <button type="button" onClick={onClose} style={{ background: 'none', border: 'none', fontSize: 22, cursor: 'pointer' }}>×</button>
-        </div>
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-          <div><label style={lbl}>Name *</label><input style={inp} required value={form.name} onChange={e => f('name', e.target.value)} /></div>
-          <div><label style={lbl}>Equipment ID *</label><input style={inp} required value={form.equipment_id} onChange={e => f('equipment_id', e.target.value)} /></div>
-          <div><label style={lbl}>Category</label>
-            <select style={inp} value={form.category} onChange={e => f('category', e.target.value)}>
-              {['','Electrical','Mechanical','Thermal','Pressure','Dimensional','Optical','RF','Other'].map(c => <option key={c} value={c}>{c || 'Select…'}</option>)}
-            </select>
-          </div>
-          <div><label style={lbl}>Location</label><input style={inp} value={form.location} onChange={e => f('location', e.target.value)} /></div>
-          <div><label style={lbl}>Make / Manufacturer</label><input style={inp} value={form.make} onChange={e => f('make', e.target.value)} /></div>
-          <div><label style={lbl}>Model</label><input style={inp} value={form.model} onChange={e => f('model', e.target.value)} /></div>
-          <div><label style={lbl}>Serial Number</label><input style={inp} value={form.serial_number} onChange={e => f('serial_number', e.target.value)} /></div>
-          <div><label style={lbl}>Calibration Frequency (days)</label><input type="number" style={inp} value={form.calibration_frequency_days} onChange={e => f('calibration_frequency_days', e.target.value)} /></div>
-          <div><label style={lbl}>Next Calibration Date</label><input type="date" style={inp} value={form.next_calibration_date?.slice(0,10) || ''} onChange={e => f('next_calibration_date', e.target.value)} /></div>
-          <div style={{ gridColumn: 'span 2' }}><label style={lbl}>Notes / Acceptance Criteria</label><textarea rows={2} style={inp} value={form.notes} onChange={e => f('notes', e.target.value)} /></div>
-        </div>
-        <div style={{ display: 'flex', gap: 10, marginTop: 20 }}>
-          <button type="button" onClick={onClose} style={{ flex: 1, background: '#f3f4f6', border: 'none', borderRadius: 8, padding: '9px 0', cursor: 'pointer' }}>Cancel</button>
-          <button type="submit" style={{ flex: 2, background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8, padding: '9px 0', cursor: 'pointer', fontWeight: 600 }}>Save</button>
-        </div>
-      </form>
-    </div>
-  );
-}
-
-function RecordForm({ equipmentId, onClose, onSaved }) {
-  const toast = useToast();
-  const [form, setForm] = useState({ calibration_date: new Date().toISOString().slice(0,10), next_due_date: '', performed_by: '', certificate_number: '', result: 'pass', calibrating_lab: '', remarks: '' });
-  const f = (k, v) => setForm(p => ({ ...p, [k]: v }));
-  const inp = { width: '100%', padding: '8px 10px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 13, boxSizing: 'border-box' };
-  const lbl = { fontSize: 12, fontWeight: 600, color: '#374151', marginBottom: 4, display: 'block' };
-
-  const submit = async (e) => {
-    e.preventDefault();
-    try {
-      await api.post('/quality/calibration/records', { ...form, equipment_id: equipmentId });
-      toast.success('Calibration record added');
-      onSaved();
-    } catch (e2) { toast.error(e2?.response?.data?.error || 'Save failed'); }
-  };
-
-  return (
-    <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.4)', zIndex: 1001, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-      <form onSubmit={submit} style={{ background: '#fff', borderRadius: 12, padding: 28, width: 480, maxWidth: '95vw' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 18 }}>
-          <h3 style={{ margin: 0 }}>Add Calibration Record</h3>
-          <button type="button" onClick={onClose} style={{ background: 'none', border: 'none', fontSize: 22, cursor: 'pointer' }}>×</button>
-        </div>
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-          <div><label style={lbl}>Calibration Date *</label><input type="date" style={inp} required value={form.calibration_date} onChange={e => f('calibration_date', e.target.value)} /></div>
-          <div><label style={lbl}>Next Due Date *</label><input type="date" style={inp} required value={form.next_due_date} onChange={e => f('next_due_date', e.target.value)} /></div>
-          <div><label style={lbl}>Performed By</label><input style={inp} value={form.performed_by} onChange={e => f('performed_by', e.target.value)} /></div>
-          <div><label style={lbl}>Calibrating Lab / Agency</label><input style={inp} value={form.calibrating_lab} onChange={e => f('calibrating_lab', e.target.value)} /></div>
-          <div><label style={lbl}>Certificate No.</label><input style={inp} value={form.certificate_number} onChange={e => f('certificate_number', e.target.value)} /></div>
-          <div><label style={lbl}>Result</label>
-            <select style={inp} value={form.result} onChange={e => f('result', e.target.value)}>
-              {['pass','fail','conditional'].map(r => <option key={r} value={r}>{r.toUpperCase()}</option>)}
-            </select>
-          </div>
-          <div style={{ gridColumn: 'span 2' }}><label style={lbl}>Remarks</label><textarea rows={2} style={inp} value={form.remarks} onChange={e => f('remarks', e.target.value)} /></div>
-        </div>
-        <div style={{ display: 'flex', gap: 10, marginTop: 20 }}>
-          <button type="button" onClick={onClose} style={{ flex: 1, background: '#f3f4f6', border: 'none', borderRadius: 8, padding: '9px 0', cursor: 'pointer' }}>Cancel</button>
-          <button type="submit" style={{ flex: 2, background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8, padding: '9px 0', cursor: 'pointer', fontWeight: 600 }}>Save Record</button>
-        </div>
-      </form>
-    </div>
-  );
-}
-
-export default function EquipmentCalibration() {
-  const toast = useToast();
-  const [equipment, setEquipment] = useState([]);
-  const [alerts, setAlerts] = useState([]);
+  const { readOnly } = usePageAccess();
+  const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [showForm, setShowForm] = useState(false);
-  const [editItem, setEditItem] = useState(null);
-  const [recordFor, setRecordFor] = useState(null);
-  const [tab, setTab] = useState('register');
+  const [openRow, setOpenRow] = useState(null);
+  const [edit, setEdit] = useState(null);
+  const [lookups] = useQualityLookups();
 
   const load = useCallback(async () => {
     setLoading(true);
-    try {
-      const [eqRes, alRes] = await Promise.allSettled([
-        api.get('/quality/calibration/equipment'),
-        api.get('/quality/calibration/due-alerts?days=60'),
-      ]);
-      if (eqRes.status === 'fulfilled') setEquipment(eqRes.value.data?.data || eqRes.value.data || []);
-      if (alRes.status === 'fulfilled') setAlerts(alRes.value.data?.data || alRes.value.data || []);
-    } catch { toast.error('Failed to load calibration data'); }
+    try { const r = await api.get('/quality/calibration/equipment'); setRows(r.data?.data || []); }
+    catch (e) { toast.error(errText(e, 'Could not load the register')); }
     finally { setLoading(false); }
   }, [toast]);
-
   useEffect(() => { load(); }, [load]);
 
-  const deleteEq = async (id) => {
-    if (!confirm('Delete this equipment?')) return;
-    try { await api.delete(`/quality/calibration/equipment/${id}`); toast.success('Deleted'); load(); }
-    catch { toast.error('Delete failed'); }
+  const f = useListFilters(rows, {
+    search: r => [r.equipment_id, r.name, r.make, r.model, r.serial_number, r.location, r.certificate_number],
+    selects: [
+      { key: 'cal', label: 'Calibration', plural: 'states', get: r => r.calibration_status },
+      { key: 'category', label: 'Category', plural: 'categories', get: r => r.category },
+      { key: 'department', label: 'Department', plural: 'departments', get: r => r.department },
+      { key: 'status', label: 'In use', plural: 'states', get: r => r.status },
+    ],
+    date: r => r.next_calibration_date,
+  });
+  const n = s => rows.filter(r => r.status === 'active' && r.calibration_status === s).length;
+
+  const save = async () => {
+    if (!String(edit.equipment_id).trim() || !String(edit.name).trim()) return toast.error('Equipment ID and name are required');
+    try {
+      const body = Object.fromEntries(Object.entries(blank()).map(([k]) => [k, edit[k] === '' ? null : edit[k]]));
+      if (edit.id) await api.put(`/quality/calibration/equipment/${edit.id}`, body); else await api.post('/quality/calibration/equipment', body);
+      toast.success('Instrument saved'); invalidateLookups(); setEdit(null); load();
+    } catch (e) { toast.error(errText(e, 'Could not save')); }
   };
 
-  const calibrated = equipment.filter(e => e.status === 'calibrated').length;
-  const due        = equipment.filter(e => e.status === 'due').length;
-  const overdue    = equipment.filter(e => e.status === 'overdue').length;
-  const uncal      = equipment.filter(e => e.status === 'not-calibrated').length;
-  const compliance = equipment.length ? Math.round((calibrated / equipment.length) * 100) : 0;
-
   return (
-    <PageShell dock={
-        <PageHero
-          icon={Ruler}
-          eyebrow="Quality"
-          title="Equipment Calibration"
-          subtitle="Measuring instrument calibration register, due dates and compliance status"
-          meta={[
-            { value: equipment.length, label: 'instruments' },
-            { value: `${compliance}%`, label: 'compliant', tone: compliance >= 95 ? 'good' : compliance >= 80 ? 'warn' : 'bad' },
-            { value: overdue, label: 'overdue', tone: overdue ? 'bad' : 'good' },
-          ]}
-          actions={
-            <button className="plh-cta" onClick={() => { setEditItem(null); setShowForm(true); }}>
-              <Plus size={14} /> Add Equipment
-            </button>
-          }
-        />
-    }>
-
-      <StatBand cols={5}>
-        <Stat index={0} icon={Ruler}         tone="primary" label="Instruments"     value={equipment.length} sub="in register" />
-        <Stat index={1} icon={CheckCircle2}  tone="success" label="Calibrated"      value={calibrated}       sub={`${compliance}% compliant`} />
-        <Stat index={2} icon={CalendarClock} tone="warning" label="Due"             value={due}              sub="calibration approaching" />
-        <Stat index={3} icon={AlertTriangle} tone={overdue ? 'danger' : 'success'} label="Overdue" value={overdue} sub="past due date" />
-        <Stat index={4} icon={HelpCircle}    tone="neutral" label="Not Calibrated"  value={uncal}            sub="never calibrated" />
+    <PageShell embedded={embedded} dock={embedded ? null : (
+      <PageHero icon={Gauge} eyebrow="Quality" title="Equipment Calibration" subtitle="Measuring instruments — calibration due dates, certificates and history"
+        actions={(
+          <>
+            <button className="plh-cta plh-cta--ghost" onClick={() => downloadCsv('/quality/calibration/equipment', 'calibration_register.csv').catch(e => toast.error(errText(e, 'Export failed')))}><Download size={14} /> Export CSV</button>
+            {!readOnly && <button className="plh-cta" onClick={() => setEdit(blank())}><Plus size={14} /> Add instrument</button>}
+          </>
+        )} />
+    )}>
+      <StatBand cols={4}>
+        <Stat index={0} icon={CheckCircle2} tone="success" label="Calibrated" value={n('calibrated')} />
+        <Stat index={1} icon={CalendarClock} tone="warning" label="Due soon" value={n('due')} sub="inside the alert window (Settings)" />
+        <Stat index={2} icon={AlertTriangle} tone="danger" label="Overdue" value={n('overdue')} sub="past the due date" />
+        <Stat index={3} icon={XCircle} tone="danger" label="Expired" value={n('expired')} sub="last calibration failed" />
       </StatBand>
-
-      <MeterGrid>
-        <MeterCard
-          title="Calibration Compliance"
-          value={compliance}
-          legend={[
-            { value: calibrated, label: 'calibrated', color: '#16a34a' },
-            { value: due,        label: 'due',        color: '#6d28d9' },
-            { value: overdue,    label: 'overdue',    color: '#dc2626' },
-          ]}
-        />
-        <MeterCard
-          title="Upcoming Workload"
-          caption={`${alerts.length} in next 60 days`}
-          tone="warning"
-          value={equipment.length ? (alerts.length / equipment.length) * 100 : 0}
-          legend={[
-            { value: alerts.length, label: 'due for calibration', color: '#6d28d9' },
-            { value: equipment.length, label: 'total instruments', color: '#475569' },
-          ]}
-        />
-      </MeterGrid>
-
-      {alerts.length > 0 && (
-        <div style={{ background: '#f5f3ff', border: '1px solid #c4b5fd', borderRadius: 12, padding: 14, marginBottom: 20 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 700, fontSize: 13, color: '#5b21b6', marginBottom: 8 }}>
-            <CalendarClock size={14} /> {alerts.length} instruments due for calibration (next 60 days)
-          </div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-            {alerts.slice(0,6).map((a, i) => (
-              <span key={i} style={{ background: '#fff', border: '1px solid #c4b5fd', borderRadius: 6, padding: '3px 10px', fontSize: 11 }}>
-                <strong>{a.name}</strong> ({a.equipment_id}) — Due {a.next_calibration_date ? new Date(a.next_calibration_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : 'N/A'}
-              </span>
+      <ListFilters f={f} placeholder="Search ID, name, serial, location, certificate…" />
+      <div style={S.card}>
+        <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+          <thead><tr>{['ID', 'Instrument', 'Make / model', 'Range', 'Location', 'Last calibrated', 'Next due', 'Days left', 'Calibration', 'In use'].map(h => <th key={h} style={S.th}>{h}</th>)}</tr></thead>
+          <tbody>
+            {(loading || !f.rows.length) && <EmptyRow cols={10} loading={loading} any={rows.length > 0} none="No instruments registered." />}
+            {!loading && f.rows.map(r => (
+              <tr key={r.id} {...rowOpen(() => setOpenRow(r))}>
+                <td style={{ ...S.td, fontWeight: 600, color: '#6B3FDB', whiteSpace: 'nowrap' }}>{r.equipment_id}</td>
+                <td style={S.td}>{r.name}{r.category ? <div style={S.muted}>{r.category}</div> : null}</td>
+                <td style={S.td}>{[r.make, r.model].filter(Boolean).join(' ') || '—'}{r.serial_number ? <div style={S.muted}>S/N {r.serial_number}</div> : null}</td>
+                <td style={S.td}>{r.range_min != null || r.range_max != null ? `${Number(r.range_min ?? 0)}–${Number(r.range_max ?? 0)} ${r.unit || ''}` : '—'}{r.accuracy_class ? <div style={S.muted}>{r.accuracy_class}</div> : null}</td>
+                <td style={S.td}>{[r.location, r.department].filter(Boolean).join(' · ') || '—'}</td>
+                <td style={{ ...S.td, whiteSpace: 'nowrap' }}>{fmtD(r.last_calibration_date)}</td>
+                <td style={{ ...S.td, whiteSpace: 'nowrap' }}>{fmtD(r.next_calibration_date)}</td>
+                <td style={{ ...S.td, color: r.days_left < 0 ? '#b91c1c' : r.days_left <= 30 ? '#92400e' : undefined }}>{r.days_left ?? '—'}</td>
+                <td style={S.td}><Chip value={r.calibration_status} map={STATUS_TONE} /></td>
+                <td style={S.td}>{r.status === 'active' ? 'In use' : r.status.replace('_', ' ')}</td>
+              </tr>
             ))}
-            {alerts.length > 6 && <span style={{ fontSize: 11, color: '#6d28d9', alignSelf: 'center' }}>+{alerts.length - 6} more</span>}
-          </div>
-        </div>
-      )}
-
-      <div style={{ display: 'flex', gap: 0, marginBottom: 20, borderBottom: '2px solid #e5e7eb' }}>
-        {['register','due-alerts'].map(t => (
-          <button key={t} onClick={() => setTab(t)} style={{ padding: '10px 24px', border: 'none', background: 'none', cursor: 'pointer', fontWeight: 600, fontSize: 13, color: tab === t ? '#6B3FDB' : '#6b7280', borderBottom: tab === t ? '2px solid #6B3FDB' : '2px solid transparent', marginBottom: -2, textTransform: 'capitalize' }}>{t.replace('-',' ')}</button>
-        ))}
+          </tbody>
+        </table>
       </div>
 
-      {loading ? <div style={{ color: '#6b7280', padding: 20 }}>Loading…</div> : tab === 'register' ? (
-        <div style={{ background: '#fff', border: '1px solid #e5e7eb', borderRadius: 12, overflow: 'hidden' }}>
-          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
-            <thead>
-              <tr style={{ background: '#f9fafb' }}>
-                {['Equip ID','Name','Category','Location','Frequency','Last Cal','Next Cal','Status','Actions'].map(h => (
-                  <th key={h} style={{ padding: '10px 14px', textAlign: 'left', fontSize: 12, fontWeight: 600, color: '#6b7280' }}>{h}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {equipment.length === 0
-                ? <tr><td colSpan={9} style={{ padding: 32, textAlign: 'center', color: '#9ca3af' }}>No equipment registered yet</td></tr>
-                : equipment.map(e => (
-                  <tr key={e.id} style={{ borderTop: '1px solid #f3f4f6' }}>
-                    <td style={{ padding: '10px 14px', fontWeight: 600 }}>{e.equipment_id}</td>
-                    <td style={{ padding: '10px 14px' }}>{e.name}</td>
-                    <td style={{ padding: '10px 14px', color: '#6b7280' }}>{e.category || '—'}</td>
-                    <td style={{ padding: '10px 14px', color: '#6b7280' }}>{e.location || '—'}</td>
-                    <td style={{ padding: '10px 14px' }}>{e.calibration_frequency_days}d</td>
-                    <td style={{ padding: '10px 14px', fontSize: 12 }}>{e.last_calibration_date ? new Date(e.last_calibration_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—'}</td>
-                    <td style={{ padding: '10px 14px', fontSize: 12 }}>{e.next_calibration_date ? new Date(e.next_calibration_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—'}</td>
-                    <td style={{ padding: '10px 14px' }}><Badge label={e.calibration_status || 'not-calibrated'} /></td>
-                    <td style={{ padding: '10px 14px' }}>
-                      <div style={{ display: 'flex', gap: 6 }}>
-                        <button onClick={() => setRecordFor(e.id)} style={{ background: '#d1fae5', color: '#16a34a', border: 'none', borderRadius: 6, padding: '3px 8px', cursor: 'pointer', fontSize: 11 }}>+ Record</button>
-                        <button onClick={() => { setEditItem(e); setShowForm(true); }} style={{ background: '#dbeafe', color: '#2563eb', border: 'none', borderRadius: 6, padding: '3px 8px', cursor: 'pointer', fontSize: 11 }}>Edit</button>
-                        <button onClick={() => deleteEq(e.id)} style={{ background: '#fee2e2', color: '#dc2626', border: 'none', borderRadius: 6, padding: '3px 8px', cursor: 'pointer', fontSize: 11 }}>Del</button>
-                      </div>
-                    </td>
-                  </tr>
-                ))
-              }
-            </tbody>
-          </table>
-        </div>
-      ) : (
-        <div style={{ background: '#fff', border: '1px solid #e5e7eb', borderRadius: 12, overflow: 'hidden' }}>
-          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
-            <thead>
-              <tr style={{ background: '#f9fafb' }}>
-                {['Equipment ID','Name','Location','Next Calibration','Days Remaining','Status'].map(h => (
-                  <th key={h} style={{ padding: '10px 14px', textAlign: 'left', fontSize: 12, fontWeight: 600, color: '#6b7280' }}>{h}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {alerts.length === 0
-                ? <tr><td colSpan={6} style={{ padding: 32, textAlign: 'center', color: '#9ca3af' }}>No calibrations due in next 60 days</td></tr>
-                : alerts.map(a => {
-                  const days = a.next_calibration_date ? Math.ceil((new Date(a.next_calibration_date) - new Date()) / 86400000) : 999;
-                  return (
-                    <tr key={a.id} style={{ borderTop: '1px solid #f3f4f6', background: days < 0 ? '#fff5f5' : days < 14 ? '#f5f3ff' : 'transparent' }}>
-                      <td style={{ padding: '10px 14px', fontWeight: 600 }}>{a.equipment_id}</td>
-                      <td style={{ padding: '10px 14px' }}>{a.name}</td>
-                      <td style={{ padding: '10px 14px', color: '#6b7280' }}>{a.location || '—'}</td>
-                      <td style={{ padding: '10px 14px' }}>{a.next_calibration_date ? new Date(a.next_calibration_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—'}</td>
-                      <td style={{ padding: '10px 14px', fontWeight: 700, color: days < 0 ? '#dc2626' : days < 14 ? '#6d28d9' : '#16a34a' }}>{days < 0 ? `${Math.abs(days)}d overdue` : `${days}d`}</td>
-                      <td style={{ padding: '10px 14px' }}><Badge label={a.calibration_status || 'not-calibrated'} /></td>
-                    </tr>
-                  );
-                })
-              }
-            </tbody>
-          </table>
+      {openRow && <InstrumentDialog row={openRow} readOnly={readOnly} lookups={lookups} onClose={() => setOpenRow(null)} onChanged={load}
+        onEdit={r => { setOpenRow(null); setEdit({ ...blank(), ...Object.fromEntries(Object.entries(r).map(([k, v]) => [k, v ?? ''])), next_calibration_date: dateOnly(r.next_calibration_date), range_min: r.range_min != null ? Number(r.range_min) : '', range_max: r.range_max != null ? Number(r.range_max) : '' }); }} />}
+      {edit && (
+        <RecordDialog width={780} title={edit.id ? `Edit ${edit.equipment_id}` : 'Add instrument'} onClose={() => setEdit(null)} fields={[]}
+          actions={<><button className="pulse-btn-secondary" onClick={() => setEdit(null)}>Cancel</button><button className="pulse-btn-primary" onClick={save}>Save</button></>}>
+          {(() => {
+            const set = (k, v) => setEdit(p => ({ ...p, [k]: v }));
+            const t = (k, label, extra = {}) => <Field label={label} {...extra}><input style={S.inp} value={edit[k] ?? ''} onChange={e => set(k, e.target.value)} type={extra.type || 'text'} /></Field>;
+            return (
+              <div style={S.grid3}>
+                {t('equipment_id', 'Equipment ID *')}{t('name', 'Name *', { span: 2 })}
+                {t('category', 'Category')}{t('make', 'Make')}{t('model', 'Model')}
+                {t('serial_number', 'Serial number')}{t('location', 'Location')}{t('department', 'Department')}
+                <Field label="Range min"><input type="number" step="any" style={S.inp} value={edit.range_min} onChange={e => set('range_min', e.target.value)} /></Field>
+                <Field label="Range max"><input type="number" step="any" style={S.inp} value={edit.range_max} onChange={e => set('range_max', e.target.value)} /></Field>
+                {t('unit', 'Unit')}
+                {t('accuracy_class', 'Accuracy / class')}
+                <Field label="Calibrate every (days)"><input type="number" min="1" style={S.inp} value={edit.calibration_frequency_days} onChange={e => set('calibration_frequency_days', e.target.value)} /></Field>
+                <Field label="Next due" hint="Set automatically when a calibration is recorded"><input type="date" style={S.inp} value={edit.next_calibration_date} onChange={e => set('next_calibration_date', e.target.value)} /></Field>
+                <Field label="Owner"><PickList options={lookups.employees} value={edit.owner_id} onChange={id => set('owner_id', id ?? '')} getLabel={empLabel} getSub={e => e.department} /></Field>
+                <Field label="In use"><select style={S.inp} value={edit.status} onChange={e => set('status', e.target.value)}><option value="active">In use</option><option value="out_of_service">Out of service</option><option value="scrapped">Scrapped</option></select></Field>
+                <Field label="Notes" span={3}><input style={S.inp} value={edit.notes ?? ''} onChange={e => set('notes', e.target.value)} /></Field>
+              </div>
+            );
+          })()}
+        </RecordDialog>
+      )}
+    </PageShell>
+  );
+}
+
+function InstrumentDialog({ row, readOnly, lookups, onClose, onChanged, onEdit }) {
+  const toast = useToast();
+  const [records, setRecords] = useState([]);
+  const [rec, setRec] = useState(null);
+  const load = useCallback(async () => {
+    try { const r = await api.get('/quality/calibration/records', { params: { equipment_id: row.id } }); setRecords(r.data?.data || []); } catch { setRecords([]); }
+  }, [row.id]);
+  useEffect(() => { load(); }, [load]);
+  const saveRec = async () => {
+    if (!rec.calibration_date) return toast.error('Calibration date is required');
+    try {
+      await api.post('/quality/calibration/records', { equipment_id: row.id, ...Object.fromEntries(Object.entries(rec).map(([k, v]) => [k, v === '' ? null : v])) });
+      toast.success('Calibration recorded'); setRec(null); invalidateLookups(); load(); onChanged(); onClose();
+    } catch (e) { toast.error(errText(e, 'Could not record')); }
+  };
+  const remove = async () => {
+    if (!window.confirm(`Remove ${row.equipment_id} from the register? Its history is kept.`)) return;
+    try { await api.delete(`/quality/calibration/equipment/${row.id}`); toast.success('Removed'); invalidateLookups(); onChanged(); onClose(); }
+    catch (e) { toast.error(errText(e, 'Could not remove')); }
+  };
+  return (
+    <RecordDialog width={860} title={`${row.equipment_id} — ${row.name}`} subtitle={[row.make, row.model, row.serial_number && `S/N ${row.serial_number}`].filter(Boolean).join(' · ')}
+      badge={row.calibration_status} onClose={onClose}
+      fields={[['Location', [row.location, row.department].filter(Boolean).join(' · ') || '—'], ['Owner', row.owner_name_resolved || '—'], ['Frequency', `${row.calibration_frequency_days} days`],
+        ['Last calibrated', fmtD(row.last_calibration_date)], ['Next due', fmtD(row.next_calibration_date)], ['Certificate', row.certificate_number || '—'], ['Notes', row.notes || '—']]}
+      actions={readOnly ? null : (
+        <>
+          <button className="pulse-btn-secondary" onClick={remove}>Remove</button>
+          <button className="pulse-btn-secondary" onClick={() => onEdit(row)}>Edit</button>
+          {!rec && <button className="pulse-btn-primary" onClick={() => setRec({ calibration_date: today(), next_due_date: '', result: 'pass', performed_by: '', performed_by_id: '', calibrating_lab: '', certificate_number: '', standard_used: '', traceability: '', as_found_condition: '', as_left_condition: '', remarks: '' })}>Record calibration</button>}
+        </>
+      )}>
+      {rec && (
+        <div style={{ border: '1px solid #ececf3', borderRadius: 10, padding: 12, marginBottom: 12 }}>
+          <div style={S.grid3}>
+            <Field label="Calibration date *"><input type="date" max={today()} style={S.inp} value={rec.calibration_date} onChange={e => setRec(p => ({ ...p, calibration_date: e.target.value }))} /></Field>
+            <Field label="Next due" hint={`Blank = date + ${row.calibration_frequency_days} days`}><input type="date" style={S.inp} value={rec.next_due_date} onChange={e => setRec(p => ({ ...p, next_due_date: e.target.value }))} /></Field>
+            <Field label="Result"><select style={S.inp} value={rec.result} onChange={e => setRec(p => ({ ...p, result: e.target.value }))}><option value="pass">Pass</option><option value="conditional">Conditional</option><option value="fail">Fail (instrument expires)</option></select></Field>
+            <Field label="Done by (in-house)"><PickList options={lookups.employees} value={rec.performed_by_id} onChange={(id, e) => setRec(p => ({ ...p, performed_by_id: id ?? '', performed_by: e?.name || p.performed_by }))} getLabel={empLabel} /></Field>
+            <Field label="Calibration lab"><input style={S.inp} value={rec.calibrating_lab} onChange={e => setRec(p => ({ ...p, calibrating_lab: e.target.value }))} /></Field>
+            <Field label="Certificate no."><input style={S.inp} value={rec.certificate_number} onChange={e => setRec(p => ({ ...p, certificate_number: e.target.value }))} /></Field>
+            <Field label="Reference standard"><input style={S.inp} value={rec.standard_used} onChange={e => setRec(p => ({ ...p, standard_used: e.target.value }))} /></Field>
+            <Field label="Traceable to"><input style={S.inp} value={rec.traceability} onChange={e => setRec(p => ({ ...p, traceability: e.target.value }))} placeholder="e.g. NPL India" /></Field>
+            <Field label="As found"><input style={S.inp} value={rec.as_found_condition} onChange={e => setRec(p => ({ ...p, as_found_condition: e.target.value }))} /></Field>
+            <Field label="As left"><input style={S.inp} value={rec.as_left_condition} onChange={e => setRec(p => ({ ...p, as_left_condition: e.target.value }))} /></Field>
+            <Field label="Remarks" span={2}><input style={S.inp} value={rec.remarks} onChange={e => setRec(p => ({ ...p, remarks: e.target.value }))} /></Field>
+          </div>
+          <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 10 }}>
+            <button className="pulse-btn-secondary" onClick={() => setRec(null)}>Cancel</button>
+            <button className="pulse-btn-primary" onClick={saveRec}>Save calibration</button>
+          </div>
         </div>
       )}
-
-      {showForm && <EquipmentForm item={editItem} onClose={() => { setShowForm(false); setEditItem(null); }} onSaved={() => { setShowForm(false); setEditItem(null); load(); }} />}
-      {recordFor && <RecordForm equipmentId={recordFor} onClose={() => setRecordFor(null)} onSaved={() => { setRecordFor(null); load(); }} />}
-    </PageShell>
+      <SectionTitle>Calibration history</SectionTitle>
+      <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+        <thead><tr>{['Date', 'Next due', 'Result', 'By / lab', 'Certificate', 'Standard', 'Remarks'].map(h => <th key={h} style={S.th}>{h}</th>)}</tr></thead>
+        <tbody>
+          {!records.length && <EmptyRow cols={7} none="No calibration recorded yet." />}
+          {records.map(r => (
+            <tr key={r.id}>
+              <td style={{ ...S.td, whiteSpace: 'nowrap' }}>{fmtD(r.calibration_date)}</td>
+              <td style={{ ...S.td, whiteSpace: 'nowrap' }}>{fmtD(r.next_due_date)}</td>
+              <td style={S.td}><Chip value={r.result} map={RESULT_TONE} /></td>
+              <td style={S.td}>{[r.performed_by, r.calibrating_lab].filter(Boolean).join(' · ') || '—'}</td>
+              <td style={S.td}>{r.certificate_number || '—'}</td>
+              <td style={S.td}>{[r.standard_used, r.traceability].filter(Boolean).join(' · ') || '—'}</td>
+              <td style={S.td}>{r.remarks || '—'}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </RecordDialog>
   );
 }

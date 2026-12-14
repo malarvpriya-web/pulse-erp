@@ -344,8 +344,10 @@ router.get('/:id', async (req, res) => {
       // Customer Health's contact/account bridge) already carries project_id directly; no
       // column called `subject` either, it's `title`.
       pool.query(`SELECT id, ticket_number, created_at, status, priority, title AS subject FROM support_tickets WHERE project_id=$1 AND deleted_at IS NULL${cc} ORDER BY created_at DESC LIMIT 10`, [pid]),
-      // project_warranties has no start_date column — real is warranty_start_date.
-      pool.query(`SELECT * FROM project_warranties WHERE project_id=$1 ORDER BY warranty_start_date DESC LIMIT 5`, [pid]),
+      // The warranty register (project_warranties retired 14 Dec 26); keys kept for the widget.
+      pool.query(`SELECT wr.*, wr.warranty_start AS warranty_start_date, wr.warranty_end AS warranty_end_date
+                    FROM warranty_registrations wr WHERE wr.project_id=$1${cc}
+                   ORDER BY wr.warranty_start DESC LIMIT 5`, [pid]),
       // amc_contracts has no annual_value column — real is contract_value (output key kept as annual_value).
       pool.query(`SELECT id, contract_number, start_date, end_date, contract_value AS annual_value, status FROM amc_contracts WHERE project_id=$1${cc} ORDER BY start_date DESC LIMIT 5`, [pid]),
       // invoices has no project_id — only sales_order_id (and no `amount` column, real is

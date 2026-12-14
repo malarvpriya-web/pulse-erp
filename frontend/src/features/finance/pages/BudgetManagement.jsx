@@ -29,7 +29,10 @@ import { usePageAccess } from '@/hooks/usePageAccess';
 import ReadOnlyBanner from '@/components/ReadOnlyBanner';
 import { PageHero, PageShell, StatBand, Stat, RecordDialog, rowOpen } from '@/components/pulse-ui';
 
-const TABS = ['Budgets', 'Budget vs Actual', 'Forecast'];
+// Department Budget (2 Dec 26, owner): each department's budget beside the head
+// who owns it — the Finance view of what each head sees on their own Department
+// Budget page. The heads themselves are kept in HR → Department Heads.
+const TABS = ['Budgets', 'Budget vs Actual', 'Forecast', 'Department Budget'];
 const STATUS = {
   draft:      { bg: '#f3f4f6', color: '#4b5563', label: 'Draft' },
   submitted:  { bg: '#f5f3ff', color: '#6B3FDB', label: 'Waiting approval' },
@@ -248,6 +251,7 @@ function BudgetDetail({ id, readOnly, onClose, onChanged, onEdit, openLedger, op
   const [busy, setBusy] = useState(false);
   const [prompt, setPrompt] = useState(null);   // 'reject' | 'revise'
   const [confirmDel, setConfirmDel] = useState(false);
+  const [yearEnd, setYearEnd] = useState(false);
 
   const load = useCallback(() => {
     api.get(`/budgets/${id}`).then(r => setB(r.data)).catch(e => setErr(errText(e, 'Could not load the budget.')));
@@ -282,6 +286,7 @@ function BudgetDetail({ id, readOnly, onClose, onChanged, onEdit, openLedger, op
       {a.reject && <button className="pulse-btn-secondary" style={{ color: '#b91c1c' }} onClick={() => setPrompt('reject')}>Reject</button>}
       {a.approve && <button className="pulse-btn-primary" disabled={busy} onClick={() => act('approve', null, 'Budget approved — it now counts against the department’s spend.')}>Approve</button>}
       {a.revise && <button className="pulse-btn-secondary" onClick={() => setPrompt('revise')}>Revise</button>}
+      {['approved', 'closed'].includes(b.status) && <button className="pulse-btn-secondary" onClick={() => setYearEnd(true)}>Year end &amp; carry forward</button>}
       {a.close && <button className="pulse-btn-secondary" disabled={busy} onClick={() => act('close', null, 'Budget closed.')}>Close year</button>}
       {a.clone && <button className="pulse-btn-secondary" disabled={busy} onClick={() => act('clone', null, 'Copied into next year as a draft.')}>Copy to next FY</button>}
       <button className="pulse-btn-secondary" onClick={onClose}>Close</button>
@@ -384,6 +389,8 @@ function BudgetDetail({ id, readOnly, onClose, onChanged, onEdit, openLedger, op
         onClose={() => setPrompt(null)} onConfirm={(reason) => act('revise', { revision_reason: reason }, 'Revision created as a draft.')} />}
       <ConfirmDialog open={confirmDel} title="Delete budget" message="Delete this budget? This cannot be undone." confirmLabel="Delete" variant="danger"
         onConfirm={del} onCancel={() => setConfirmDel(false)} />
+      {/* After the budget's own dialog, so it opens on top of it. */}
+      {yearEnd && <YearEndDialog id={b.id} onClose={() => setYearEnd(false)} onChanged={(m) => { onChanged(m); load(); }} />}
     </>
   );
 }
@@ -443,7 +450,7 @@ export default function BudgetManagement() {
   const totals = data?.totals || {};
   const range = fyOfLabel(fy);
 
-  const openLedger = (accountId, from = range.from, to = range.to) => navigate(`/FinanceAccounting?tab=engine&gl=${encodeURIComponent(accountId)}&from=${from}&to=${to}`);
+  const openLedger = (accountId, from = range.from, to = range.to) => navigate(`/FinanceAccounting?tab=ledger&gl=${encodeURIComponent(accountId)}&from=${from}&to=${to}`);
   const openPo = (q) => navigate(`/PurchaseOrders${q ? `?q=${encodeURIComponent(q)}` : ''}`);
   const changed = (msg) => { setNotice(msg); load(); };
   const toggle = (id) => setExpanded(s => { const n = new Set(s); n.has(id) ? n.delete(id) : n.add(id); return n; });
@@ -492,6 +499,7 @@ export default function BudgetManagement() {
       {notice && <Notice tone="success">{notice}</Notice>}
       {loadErr && <Notice tone="error">{loadErr}</Notice>}
 
+      {tab !== 3 && <>
       <StatBand cols={5}>
         <Stat icon={Wallet} label="Approved budget" value={inr(totals.budget)} sub={`${counted.length} department${counted.length === 1 ? '' : 's'} · ${inr(totals.budget_to_date)} due by now`} loading={loading && !data} />
         <Stat icon={Receipt} label="Spent (ledger)" value={inr(totals.actual)} tone="info" loading={loading && !data} />
@@ -509,8 +517,10 @@ export default function BudgetManagement() {
       {data?.unbudgeted?.length > 0 && (
         <Notice tone="warn">Spending with no approved budget: {data.unbudgeted.map(u => `${u.department} ${inr(u.actual)}`).join(' · ')}.</Notice>
       )}
+      </>}
 
       {/* ── Budgets ─────────────────────────────────────────────────────── */}
+      {tab === 0 && <ProfitPoolCard fy={fy} onChanged={changed} />}
       {tab === 0 && (
         <div style={card}>
           <div style={{ overflowX: 'auto' }}>
@@ -533,7 +543,7 @@ export default function BudgetManagement() {
                         {b.revision_no > 0 && <div style={{ fontSize: 11, color: '#6d28d9' }}>Revision {b.revision_no}</div>}
                       </td>
                       <td style={tdS}><Badge status={b.status} />{b.allowed?.approve && !readOnly && <div style={{ fontSize: 11, color: '#6B3FDB', marginTop: 3 }}>Needs your approval</div>}</td>
-                      <td style={{ ...tdR, fontWeight: 600 }}>{inr(b.total_amount)}</td>
+                      <td style={{ ...tdR, fontWeight: 600 }}>{inr(b.total_amount)}{b.carried_in > 0 && <div style={{ fontSize: 11, color: '#6d28d9', fontWeight: 500 }}>+ {inr(b.carried_in)} carried forward</div>}</td>
                       <td style={tdR}>{b.counted ? inr(b.actual) : '—'}</td>
                       <td style={tdR}>{b.counted ? inr(b.committed) : '—'}</td>
                       <td style={{ ...tdR, color: b.counted && b.available < 0 ? '#b91c1c' : undefined }}>{b.counted ? inr(b.available) : '—'}</td>
@@ -667,6 +677,8 @@ export default function BudgetManagement() {
           onClose={() => setForm(null)}
           onSaved={(saved, msg) => { setForm(null); changed(msg); if (saved?.id) setOpenId(saved.id); }} />
       )}
+      {/* ── Department Budget — each department's budget and its head ───── */}
+      {tab === 3 && <DepartmentBudgetByHead counted={counted} fy={fy} />}
     </PageShell>
   );
 }
@@ -706,6 +718,342 @@ function MonthlyForecast({ budgets, elapsed }) {
 
 const inp = { width: '100%', boxSizing: 'border-box', border: '1px solid #e9e4ff', background: '#fff', borderRadius: 8, padding: '8px 10px', fontSize: 13, color: '#111827', outline: 'none' };
 const lbl = { fontSize: 12, color: '#6b7280', fontWeight: 600, marginBottom: 4, display: 'block' };
+// ── Spending plan (owner decision 3 Dec 26: budget everything from planned sales) ──
+// Planned sales − target profit = what all departments may spend; each
+// department gets a % of planned sales, and its budgets can't be approved above
+// it (the server checks). Separately, a share of last year's profit is set
+// aside as the growth fund (new machines, expansion, training). Everyone in
+// Finance sees the card; only the super admin edits it.
+function ProfitPoolCard({ fy, onChanged }) {
+  const [p, setP] = useState(null);
+  const [err, setErr] = useState('');
+  const [edit, setEdit] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const load = useCallback(() => {
+    api.get('/budgets/pool', { params: { financial_year: fy } }).then(r => { setP(r.data); setErr(''); })
+      .catch(e => setErr(errText(e, 'The spending plan could not be loaded.')));
+  }, [fy]);
+  useEffect(() => { load(); }, [load]);
+  const startEdit = () => setEdit({
+    planned_revenue: p.planned_revenue_source === 'entered' ? p.planned_revenue : '',
+    target_profit_pct: p.target_profit_pct, pct: p.pct, profit_override: p.profit_override ?? '',
+    departments: Object.fromEntries(p.departments.map(d => [d.department, d.pct || ''])),
+  });
+  const save = async () => {
+    setBusy(true); setErr('');
+    try {
+      const r = await api.put('/budgets/pool', { financial_year: fy, ...edit });
+      setP(r.data); setEdit(null); onChanged?.('Spending plan saved.');
+    } catch (e) { setErr(errText(e, 'Could not save.')); }
+    setBusy(false);
+  };
+  if (err && !p) return <Notice tone="error">{err}</Notice>;
+  if (!p) return null;
+  const planned = edit ? (edit.planned_revenue !== '' ? Number(edit.planned_revenue) || 0 : p.last_year_revenue) : p.planned_revenue;
+  const tpct = edit ? Number(edit.target_profit_pct) || 0 : p.target_profit_pct;
+  const maxPct = 100 - tpct;
+  const editSum = edit ? Object.values(edit.departments).reduce((t, v) => t + (Number(v) || 0), 0) : 0;
+  const limit = Math.max(0, planned) * maxPct / 100;
+  const used = limit > 0 ? Math.min(100, Math.round(p.approved / limit * 100)) : 0;
+  const tile = (label, value, sub, tone) => (
+    <div style={{ minWidth: 0 }}>
+      <div style={{ fontSize: 12, color: '#6b7280' }}>{label}</div>
+      <div style={{ fontSize: 18, fontWeight: 700, color: tone || '#111827', fontVariantNumeric: 'tabular-nums' }}>{value}</div>
+      {sub && <div style={{ fontSize: 11.5, color: '#6b7280' }}>{sub}</div>}
+    </div>
+  );
+  const shown = edit ? p.departments : p.departments.filter(d => d.pct > 0 || d.approved > 0 || d.proposed > 0);
+  return (
+    <div style={{ ...card, padding: 16, marginBottom: 14, overflow: 'visible' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' }}>
+        <div>
+          <div style={{ fontWeight: 700, color: '#1e1b4b' }}>Spending plan for FY {fyShort(p.financial_year)}</div>
+          <div style={muted}>Planned sales minus the profit you want to keep is what all departments may spend — salaries, materials, rent, travel, everything. Each department gets a share of planned sales and its budgets can't be approved above it. Unused budget lapses at year end; an overspend is taken off that department next year.</div>
+        </div>
+        {p.can_edit && !edit && <button className="pulse-btn-secondary" onClick={startEdit}>Edit the plan</button>}
+      </div>
+      {err && <Notice tone="error">{err}</Notice>}
+
+      {edit ? (
+        <div style={{ display: 'flex', gap: 12, alignItems: 'flex-end', flexWrap: 'wrap', marginTop: 12 }}>
+          <div style={{ width: 230 }}><label style={lbl} htmlFor="plan-sales">Planned sales for the year (empty = last year's)</label>
+            <input id="plan-sales" type="number" step="100000" value={edit.planned_revenue} placeholder={String(p.last_year_revenue)} onChange={e => setEdit(v => ({ ...v, planned_revenue: e.target.value }))} style={inp} /></div>
+          <div style={{ width: 150 }}><label style={lbl} htmlFor="plan-profit">Target profit (%)</label>
+            <input id="plan-profit" type="number" min="0" max="90" step="0.5" value={edit.target_profit_pct} onChange={e => setEdit(v => ({ ...v, target_profit_pct: e.target.value }))} style={inp} /></div>
+          <div style={{ fontSize: 13, color: editSum > maxPct ? '#b91c1c' : '#374151' }}>
+            Departments: <strong>{Math.round(editSum * 100) / 100}%</strong> of at most {maxPct}% · spending limit <strong>{inr(limit)}</strong>
+          </div>
+        </div>
+      ) : (
+        <>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 14, marginTop: 12 }}>
+            {tile('Planned sales', inr(p.planned_revenue), p.planned_revenue_source === 'entered' ? 'Set by the super admin' : `Last year's sales (FY ${fyShort(p.profit_year)})`)}
+            {tile('Target profit', `${p.target_profit_pct}%`, inr(p.target_profit))}
+            {tile('Spending limit', inr(p.spending_limit), 'All departments together')}
+            {tile('Approved budgets', inr(p.approved), p.proposed ? `+ ${inr(p.proposed)} waiting for approval` : null)}
+            {tile('Left to plan', inr(p.left), null, p.left < 0 ? '#b91c1c' : '#15803d')}
+          </div>
+          <div style={{ height: 8, borderRadius: 999, background: '#f3f4f6', overflow: 'hidden', marginTop: 12 }} aria-label={`${used}% of the spending limit approved`}>
+            <div style={{ width: `${used}%`, height: '100%', background: p.over_limit ? '#b91c1c' : '#6B3FDB' }} />
+          </div>
+          {p.over_limit && <Notice tone="warn">Approved budgets are more than the spending limit by {inr(-p.left)} — the target profit is at risk.</Notice>}
+          {!p.split_set && <Notice tone="info">No department shares are set for this year, so budgets are not limited per department yet. The super admin sets them with "Edit the plan".</Notice>}
+        </>
+      )}
+
+      {shown.length > 0 && (
+        <div style={{ overflowX: 'auto', marginTop: 12 }}>
+          <table style={tbl}>
+            <thead><tr style={{ background: '#f5f3ff' }}>
+              {['Department', 'Share of planned sales', 'Allocation', 'Overspend taken off', 'May spend', 'Approved', 'Waiting', 'Left'].map(h =>
+                <th key={h} style={h === 'Department' ? thS : { ...thS, textAlign: 'right' }}>{h}</th>)}
+            </tr></thead>
+            <tbody>
+              {shown.map(d => {
+                const ep = edit ? Number(edit.departments[d.department]) || 0 : d.pct;
+                const alloc = edit ? Math.round(Math.max(0, planned) * ep) / 100 : d.allocation;
+                const allowed = Math.max(0, alloc - d.overspend_deduction);
+                return (
+                  <tr key={d.department} style={trS}>
+                    <td style={{ ...tdS, fontWeight: 600 }}>{d.department}</td>
+                    <td style={tdR}>{edit
+                      ? <input type="number" min="0" max="100" step="0.5" value={edit.departments[d.department]} aria-label={`${d.department} share %`}
+                          onChange={e => setEdit(v => ({ ...v, departments: { ...v.departments, [d.department]: e.target.value } }))}
+                          style={{ ...inp, width: 90, textAlign: 'right' }} />
+                      : `${d.pct}%`}</td>
+                    <td style={tdR}>{inr(alloc)}</td>
+                    <td style={{ ...tdR, color: d.overspend_deduction ? '#b91c1c' : undefined }}>{d.overspend_deduction ? `− ${inr(d.overspend_deduction)}` : '—'}</td>
+                    <td style={{ ...tdR, fontWeight: 600 }}>{inr(allowed)}</td>
+                    <td style={tdR}>{inr(d.approved)}</td>
+                    <td style={tdR}>{d.proposed ? inr(d.proposed) : '—'}</td>
+                    <td style={{ ...tdR, color: allowed - d.approved < 0 ? '#b91c1c' : '#15803d' }}>{inr(allowed - d.approved)}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* Growth fund — from last year's profit; does not limit department budgets. */}
+      <div style={{ marginTop: 16, paddingTop: 12, borderTop: '1px solid #f0f0f4' }}>
+        <div style={{ fontWeight: 700, color: '#1e1b4b' }}>Growth fund</div>
+        <div style={muted}>A share of last year's profit set aside for new machines, expansion and training — on top of the departments' running budgets.</div>
+        {edit ? (
+          <div style={{ display: 'flex', gap: 12, alignItems: 'flex-end', flexWrap: 'wrap', marginTop: 10 }}>
+            <div style={{ width: 170 }}><label style={lbl} htmlFor="gf-pct">Share of last year's profit (%)</label>
+              <input id="gf-pct" type="number" min="0" max="100" step="0.5" value={edit.pct} onChange={e => setEdit(v => ({ ...v, pct: e.target.value }))} style={inp} /></div>
+            <div style={{ width: 250 }}><label style={lbl} htmlFor="gf-profit">Last year's profit (empty = use the books)</label>
+              <input id="gf-profit" type="number" step="1000" value={edit.profit_override} placeholder={String(p.ledger_profit)} onChange={e => setEdit(v => ({ ...v, profit_override: e.target.value }))} style={inp} /></div>
+          </div>
+        ) : (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 14, marginTop: 10 }}>
+            {tile(`Profit FY ${fyShort(p.profit_year)}`, inr(p.profit_used), p.profit_source === 'entered' ? 'Entered by the super admin' : `From the books (${p.ledger_months_with_figures} of 12 months)`, p.profit_used < 0 ? '#b91c1c' : undefined)}
+            {tile('Share for growth', `${p.pct}%`, p.pct_is_default ? 'Default — the super admin can change it' : 'Set by the super admin')}
+            {tile('Growth fund', inr(p.growth_fund), null, '#15803d')}
+          </div>
+        )}
+      </div>
+
+      {edit && (
+        <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 12 }}>
+          <button className="pulse-btn-secondary" onClick={() => setEdit(null)}>Cancel</button>
+          <button className="pulse-btn-primary" disabled={busy || editSum > maxPct} onClick={save}>Save the plan</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── Year end & carry forward (3 Dec 26) ──────────────────────────────────────
+// Unused budget lapses. The super admin may move two things to next year:
+// unbilled purchase orders (up to their open value) and ongoing projects (up to
+// the unused amount). Each approved item shows in next year's budget as
+// "Carried forward".
+function YearEndDialog({ id, onClose, onChanged }) {
+  const [y, setY] = useState(null);
+  const [err, setErr] = useState('');
+  const [pick, setPick] = useState({});          // po_id → amount
+  const [projects, setProjects] = useState([]);  // [{ description, amount }]
+  const [deduct, setDeduct] = useState(null);     // overspend to take off next year's share
+  const [busy, setBusy] = useState(false);
+  const load = useCallback(() => {
+    api.get(`/budgets/${id}/year-end`).then(r => { setY(r.data); setDeduct(r.data.can_deduct > 0 ? r.data.can_deduct : null); })
+      .catch(e => setErr(errText(e, 'Could not load the year end.')));
+  }, [id]);
+  useEffect(() => { load(); }, [load]);
+  const submit = async () => {
+    const items = [
+      ...Object.entries(pick).filter(([, a]) => Number(a) > 0).map(([po_id, amount]) => ({ kind: 'order', po_id: Number(po_id), amount: Number(amount) })),
+      ...projects.filter(p => p.description.trim() && Number(p.amount) > 0).map(p => ({ kind: 'project', description: p.description.trim(), amount: Number(p.amount) })),
+      ...(deduct != null && Number(deduct) > 0 ? [{ kind: 'overspend', amount: Number(deduct) }] : []),
+    ];
+    if (!items.length) { setErr('Tick an open order, add a project, or tick the overspend first.'); return; }
+    setBusy(true); setErr('');
+    try {
+      const r = await api.post(`/budgets/${id}/carry-forward`, { items });
+      setY(r.data); setPick({}); setProjects([]); setDeduct(null); onChanged?.(`Carried into FY ${fyShort(r.data.next_financial_year)}.`);
+    } catch (e) { setErr(errText(e, 'Could not carry forward.')); }
+    setBusy(false);
+  };
+  const cancel = async (cfId) => {
+    setBusy(true); setErr('');
+    try { await api.delete(`/budgets/carry-forward/${cfId}`); load(); onChanged?.('Carry-forward cancelled.'); }
+    catch (e) { setErr(errText(e, 'Could not cancel.')); }
+    setBusy(false);
+  };
+  const can = !!y?.can_approve;
+  return (
+    <RecordDialog width={860} onClose={onClose}
+      title={y ? `Year end — ${y.department}, FY ${fyShort(y.financial_year)}` : 'Year end'}
+      subtitle="Unused budget lapses back to the company. Only what the super admin approves below moves to next year."
+      fields={[]}
+      actions={<>
+        {can && <button className="pulse-btn-primary" disabled={busy} onClick={submit}>Approve carry forward</button>}
+        <button className="pulse-btn-secondary" onClick={onClose}>Close</button>
+      </>}>
+      {err && <Notice tone="error">{err}</Notice>}
+      {!y ? <div style={muted}>Loading…</div> : (
+        <>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 12, marginBottom: 14 }}>
+            {[['Budget (incl. carried in)', y.budget], ['Spent', y.spent], ['Ordered, not billed', y.ordered], ['Unused', y.unused], ['Lapses if nothing more is carried', y.lapses]].map(([l, v]) => (
+              <div key={l}><div style={muted}>{l}</div><div style={{ fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>{inr(v)}</div></div>
+            ))}
+          </div>
+          {!can && <Notice tone="info">Only the super admin approves what moves to next year. This is the current position.</Notice>}
+
+          {y.overspent > 0 && (
+            <div style={{ border: '1px solid #fecaca', background: '#fef2f2', borderRadius: 10, padding: 12, marginBottom: 12 }}>
+              <div style={{ fontWeight: 600, color: '#991b1b' }}>Overspent by {inr(y.overspent)}</div>
+              <div style={{ fontSize: 12.5, color: '#7f1d1d', margin: '4px 0 8px' }}>The department spent more than its budget. The overspend is taken off its share of next year's spending plan (FY {fyShort(y.next_financial_year)}).{y.overspend_deducted ? ` ${inr(y.overspend_deducted)} is already taken off.` : ''}</div>
+              {y.can_deduct > 0 && (
+                <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13 }}>
+                  <input type="checkbox" disabled={!can} checked={deduct != null} onChange={e => setDeduct(e.target.checked ? y.can_deduct : null)} />
+                  Take off next year
+                  {deduct != null && <input type="number" min="0" max={y.can_deduct} value={deduct} onChange={e => setDeduct(e.target.value)} style={{ ...inp, width: 130, textAlign: 'right' }} aria-label="Overspend to take off" />}
+                </label>
+              )}
+            </div>
+          )}
+
+          <div style={{ fontWeight: 600, margin: '8px 0 6px' }}>Open orders (placed this year, not yet billed)</div>
+          {y.open_orders.length === 0 ? <div style={muted}>None.</div> : (
+            <table style={tbl}><thead><tr style={{ background: '#f5f3ff' }}>
+              {['', 'Order', 'Unbilled', 'Already carried', 'Carry now'].map(h => <th key={h} style={thS}>{h}</th>)}
+            </tr></thead><tbody>
+              {y.open_orders.map(o => (
+                <tr key={o.id} style={trS}>
+                  <td style={tdS}><input type="checkbox" disabled={!can || o.can_carry <= 0} checked={pick[o.id] != null}
+                    aria-label={`Carry ${o.po_number}`}
+                    onChange={e => setPick(p => { const n = { ...p }; if (e.target.checked) n[o.id] = o.can_carry; else delete n[o.id]; return n; })} /></td>
+                  <td style={tdS}>{o.po_number}</td>
+                  <td style={tdR}>{inr(o.open_amount)}</td>
+                  <td style={tdR}>{inr(o.already_carried)}</td>
+                  <td style={tdR}>{pick[o.id] != null
+                    ? <input type="number" min="0" max={o.can_carry} value={pick[o.id]} onChange={e => setPick(p => ({ ...p, [o.id]: e.target.value }))} style={{ ...inp, width: 120, textAlign: 'right' }} aria-label={`Amount for ${o.po_number}`} />
+                    : inr(o.can_carry)}</td>
+                </tr>
+              ))}
+            </tbody></table>
+          )}
+
+          <div style={{ fontWeight: 600, margin: '14px 0 6px' }}>Ongoing projects (up to {inr(y.project_room)} of the unused budget)</div>
+          {projects.map((p, i) => (
+            <div key={i} style={{ display: 'flex', gap: 8, marginBottom: 6 }}>
+              <input value={p.description} placeholder="What the money is for, e.g. CNC machine installation" aria-label="Project description"
+                onChange={e => setProjects(ps => ps.map((x, j) => (j === i ? { ...x, description: e.target.value } : x)))} style={inp} />
+              <input type="number" min="0" value={p.amount} placeholder="Amount" aria-label="Project amount"
+                onChange={e => setProjects(ps => ps.map((x, j) => (j === i ? { ...x, amount: e.target.value } : x)))} style={{ ...inp, width: 140 }} />
+              <button className="pulse-btn-secondary" onClick={() => setProjects(ps => ps.filter((_, j) => j !== i))} aria-label="Remove project">✕</button>
+            </div>
+          ))}
+          {can && y.project_room > 0 && <button className="pulse-btn-secondary" onClick={() => setProjects(ps => [...ps, { description: '', amount: '' }])}>+ Add a project</button>}
+
+          {y.carried.length > 0 && (
+            <>
+              <div style={{ fontWeight: 600, margin: '14px 0 6px' }}>Already carried into FY {fyShort(y.next_financial_year)}</div>
+              <table style={tbl}><tbody>
+                {y.carried.map(c => (
+                  <tr key={c.id} style={trS}>
+                    <td style={tdS}>{c.kind === 'order' ? `Order ${c.po_number || c.po_id}` : c.kind === 'overspend' ? 'Overspend taken off next year’s share' : c.description}</td>
+                    <td style={{ ...tdR, color: c.kind === 'overspend' ? '#b91c1c' : undefined }}>{c.kind === 'overspend' ? '− ' : ''}{inr(c.amount)}</td>
+                    <td style={{ ...tdS, textAlign: 'right' }}>{can && <button className="pulse-btn-secondary" disabled={busy} onClick={() => cancel(c.id)}>Cancel</button>}</td>
+                  </tr>
+                ))}
+              </tbody></table>
+            </>
+          )}
+        </>
+      )}
+    </RecordDialog>
+  );
+}
+
+/**
+ * Department Budget (Finance view): every department, its head (HR →
+ * Department Heads) and its approved budget for the year — spent, ordered and
+ * left. The same figures the head sees on their own Department Budget page.
+ */
+function DepartmentBudgetByHead({ counted, fy }) {
+  const [heads, setHeads] = useState(null);
+  const [err, setErr] = useState('');
+  useEffect(() => {
+    let live = true;
+    api.get('/department-heads')
+      .then(r => { if (live) setHeads(r.data?.departments || []); })
+      .catch(e => { if (live) { setHeads([]); setErr(e.response?.data?.error || 'Department heads could not be loaded.'); } });
+    return () => { live = false; };
+  }, []);
+  const key = (d) => String(d || '').trim().toLowerCase();
+  const byDept = new Map();
+  for (const b of counted) byDept.set(key(b.department), b);
+  const rows = [];
+  for (const h of heads || []) {
+    if (h.department_active === false && !byDept.has(key(h.department))) continue;
+    rows.push({ department: h.department, head: h.head?.name || null, headOk: h.head ? h.head.is_current !== false : true, budget: byDept.get(key(h.department)) || null });
+    byDept.delete(key(h.department));
+  }
+  for (const b of byDept.values()) rows.push({ department: b.department, head: null, headOk: true, budget: b });
+  rows.sort((a, b) => (!!b.budget - !!a.budget) || a.department.localeCompare(b.department));
+  const HEALTH = { ok: ['Within budget', '#15803d', '#dcfce7'], warning: ['Near the limit', '#a16207', '#fef9c3'], over: ['Over budget', '#b91c1c', '#fee2e2'] };
+  return (
+    <div style={card}>
+      <div style={{ padding: '12px 14px', fontSize: 13, color: '#6b7280' }}>
+        Approved budgets for FY {fyShort(fy)} and the head who owns each one. Each head sees their own row on their Department Budget page.
+        Heads are assigned in HR → Department Heads.
+      </div>
+      {err && <div style={{ padding: '0 14px 12px' }}><Notice tone="error">{err}</Notice></div>}
+      <div style={{ overflowX: 'auto' }}>
+        <table style={tbl}>
+          <thead><tr style={{ background: '#f5f3ff' }}>
+            {['Department', 'Head', 'Budget', 'Spent', 'Ordered (open POs)', 'Left', 'Used', 'Status'].map(h => <th key={h} style={['Budget', 'Spent', 'Ordered (open POs)', 'Left', 'Used'].includes(h) ? { ...thS, textAlign: 'right' } : thS}>{h}</th>)}
+          </tr></thead>
+          <tbody>
+            {heads == null ? <tr><td colSpan={8} style={{ ...tdS, color: '#9ca3af', textAlign: 'center' }}>Loading…</td></tr>
+              : rows.length === 0 ? <tr><td colSpan={8} style={{ ...tdS, color: '#9ca3af', textAlign: 'center' }}>No departments yet.</td></tr>
+              : rows.map(r => {
+                const b = r.budget; const h = b ? HEALTH[b.health] : null;
+                return (
+                  <tr key={r.department} style={{ borderTop: '1px solid #f3f4f6' }}>
+                    <td style={{ ...tdS, fontWeight: 600 }}>{r.department}</td>
+                    <td style={tdS}>{r.head ? <>{r.head}{!r.headOk && <span style={{ color: '#b45309', fontSize: 12 }}> (no longer current)</span>}</> : <span style={{ color: '#9ca3af' }}>Not assigned</span>}</td>
+                    <td style={tdR}>{b ? inr(b.total_amount) : '—'}</td>
+                    <td style={tdR}>{b ? inr(b.actual) : '—'}</td>
+                    <td style={tdR}>{b ? inr(b.committed) : '—'}</td>
+                    <td style={{ ...tdR, color: b && b.available < 0 ? '#b91c1c' : undefined }}>{b ? inr(b.available) : '—'}</td>
+                    <td style={tdR}>{b ? pctTxt(b.used_pct) : '—'}</td>
+                    <td style={tdS}>{b ? (h ? <span style={{ fontSize: 12, fontWeight: 600, padding: '2px 8px', borderRadius: 999, color: h[1], background: h[2] }}>{h[0]}</span> : '—')
+                      : <span style={{ color: '#9ca3af', fontSize: 12 }}>No approved budget</span>}</td>
+                  </tr>
+                );
+              })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
 const card = { background: '#fff', border: '1px solid #f0f0f4', borderRadius: 12, overflow: 'hidden' };
 const tbl = { width: '100%', borderCollapse: 'collapse' };
 const thS = { padding: '9px 12px', fontSize: 12, textAlign: 'left', color: '#374151', fontWeight: 700, whiteSpace: 'nowrap' };

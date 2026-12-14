@@ -135,6 +135,15 @@ export default function ProductionModuleRequests() {
     catch (e) { toast.error(e?.response?.data?.error || 'Submit failed'); }
   };
 
+  const doCancel = async () => {
+    if (!selected) return;
+    if (['completed', 'cancelled'].includes(selected.status)) return toast.error('This request is already closed');
+    const reason = window.prompt(`Cancel ${selected.imr_no}? Reason (optional):`, '');
+    if (reason === null) return;
+    try { await api.post(`/imr/${selected.id}/cancel`, { reason: reason.trim() || undefined }); toast.success(`${selected.imr_no} cancelled`); load(); }
+    catch (e) { toast.error(e?.response?.data?.error || 'Cancel failed'); }
+  };
+
   const doComplete = async () => {
     if (!selected) return;
     if (!['submitted', 'partially_assigned'].includes(selected.status))
@@ -217,7 +226,8 @@ export default function ProductionModuleRequests() {
       <PageHero
         icon={Factory}
         eyebrow="Production"
-        title="Module Production Batch Requests"
+        title="Module Batch Requests"
+        subtitle="Requests for module batches — submit, assign to a production batch, complete"
         actions={<button className="plh-cta" onClick={load}>↻ Refresh</button>}
       />
     }>
@@ -230,13 +240,13 @@ export default function ProductionModuleRequests() {
             style={{ padding: '7px 14px', background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8, cursor: 'pointer', fontSize: 13, fontWeight: 600 }}>+ New</button>
         )}
         {!readOnly && tbBtn('Edit', openEdit, !!selected && isDraft)}
-        {!readOnly && tbBtn('Edit Request', openEdit, !!selected && isDraft)}
         {!readOnly && tbBtn('Submit', doSubmit, !!selected && isDraft)}
         {!readOnly && tbBtn('Assign Quantity', openAssign, !!canAssign)}
         {tbBtn('View Assigned Modules', openView, !!selected)}
         {!readOnly && tbBtn('Completed', doComplete, !!canAssign)}
+        {!readOnly && tbBtn('Cancel Request', doCancel, !!selected && !['completed', 'cancelled'].includes(selected.status))}
         <input
-          placeholder="Search IMR no / project…"
+          placeholder="Search request no / project…"
           value={search}
           onChange={e => setSearch(e.target.value)}
           style={{ flex: 1, minWidth: 200, padding: '8px 12px', border: '1px solid #e5e7eb', borderRadius: 8, fontSize: 13, boxSizing: 'border-box' }}
@@ -263,7 +273,7 @@ export default function ProductionModuleRequests() {
         <div style={{ textAlign: 'center', padding: 40, color: '#9ca3af' }}>Loading…</div>
       ) : slice.length === 0 ? (
         <div style={{ textAlign: 'center', padding: 40, color: '#9ca3af' }}>
-          {statusFilter || search ? 'No requests match the filter.' : 'No module production requests yet. Create one to get started.'}
+          {statusFilter || search ? 'No requests match the filter.' : 'No module batch requests yet. Create one to get started.'}
         </div>
       ) : (
         <div style={{ border: '1px solid #e5e7eb', borderRadius: 10, overflow: 'hidden', background: '#fff' }}>
@@ -272,7 +282,7 @@ export default function ProductionModuleRequests() {
               <thead>
                 <tr>
                   <th style={{ ...th, width: 36 }}></th>
-                  <th style={th}>IMR No</th>
+                  <th style={th}>Request No</th>
                   <th style={th}>Company</th>
                   <th style={th}>Reference No</th>
                   <th style={th}>Requested Modules</th>
@@ -313,7 +323,7 @@ export default function ProductionModuleRequests() {
 
       {/* Create / Edit drawer */}
       {(drawer === 'create' || drawer === 'edit') && (
-        <Drawer title={drawer === 'create' ? 'New Module Production Request' : `Edit ${detail?.imr_no || ''}`} onClose={() => setDrawer(null)}>
+        <Drawer title={drawer === 'create' ? 'New Module Batch Request' : `Edit ${detail?.imr_no || ''}`} onClose={() => setDrawer(null)}>
           <Field label="Reference (Project / IPP)">
             <select value={form.project_id} onChange={e => setForm(f => ({ ...f, project_id: e.target.value }))} style={inp}>
               <option value="">— None —</option>

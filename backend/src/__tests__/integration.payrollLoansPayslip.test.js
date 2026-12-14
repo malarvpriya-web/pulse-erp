@@ -25,7 +25,7 @@ if (!process.env.DATABASE_URL) {
 const { default: pool }          = await import('../config/db.js');
 const { verifyToken }            = await import('../middlewares/auth.middleware.js');
 const { buildApp }               = await import('./helpers/testApp.js');
-const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser } = await import('./helpers/isolatedCompany.js');
+const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser, grantFinanceSettings } = await import('./helpers/isolatedCompany.js');
 const { default: payrollRoutes } = await import('../modules/payroll/payroll.routes.js');
 const { default: salaryRoutes }  = await import('../modules/payroll/salaryStructure.routes.js');
 const { default: settingsRoutes } = await import('../modules/admin/settings-status.routes.js');
@@ -114,6 +114,7 @@ beforeAll(async () => {
   // Loan batches need Finance-approved accounts (Part 14). These codes are a
   // FIXTURE for this throwaway company only — not a mapping for any real tenant.
   const finance = await addUser(pool, co, { label: 'finance', roleCode: 'finance' });
+  await grantFinanceSettings(pool, finance);   // the loan mapping is a Finance setting (2 Dec 26)
   const m = await call(finance, 'put', '/api/finance/accounting/loan-gl-mapping')
     .send({ receivable_account_code: '1013', interest_income_account_code: '4006' });
   if (m.status !== 200) throw new Error(`loan mapping: ${m.status} ${JSON.stringify(m.body)}`);

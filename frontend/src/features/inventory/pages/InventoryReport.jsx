@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { BarChart3, Calendar, CheckCircle2 } from 'lucide-react';
+import { BarChart3, Calendar } from 'lucide-react';
 import api from '@/services/api/client';
 import { useToast } from '@/context/ToastContext';
 import { fmtL, fmtNum } from '@/utils/format';
@@ -15,7 +15,7 @@ import { PageLayout, PageHeader, TableContainer, EmptyState, PageHero, PageShell
  *   Purchased (₹)   — monthwise category pivot of purchase value
  *   Used (₹)        — monthwise category pivot of consumption value
  *   Balance (₹)     — monthwise category pivot of running stock value
- *   Place Order     — items at/below reorder level → create purchase requisitions
+ *   (Reorder → purchase request lives in Stock Control → Alerts; not repeated here.)
  */
 
 const TABS = [
@@ -23,7 +23,6 @@ const TABS = [
   { key: 'purchased',   label: 'Purchased (₹)' },
   { key: 'used',        label: 'Used (₹)' },
   { key: 'balance',     label: 'Balance (₹)' },
-  { key: 'place_order', label: 'Place Order' },
 ];
 
 // Which category-pivot array each tab renders in the 12 monthly columns.
@@ -71,8 +70,6 @@ export default function InventoryReport() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const [selected, setSelected] = useState(() => new Set());
-  const [placing, setPlacing] = useState(false);
 
   // Load store list once.
   useEffect(() => {
@@ -87,7 +84,7 @@ export default function InventoryReport() {
     setLoading(true);
     setError('');
     api.get('/inventory/inventory-report/monthwise', { params: { warehouse_id: storeId, fy: fyYear } })
-      .then(res => { if (alive) { setData(res.data); setSelected(new Set()); } })
+      .then(res => { if (alive) setData(res.data); })
       .catch(e => { if (alive) setError(e?.response?.data?.error || e.message || 'Failed to load report'); })
       .finally(() => { if (alive) setLoading(false); });
     return () => { alive = false; };
@@ -96,7 +93,6 @@ export default function InventoryReport() {
   const monthLabels = data?.month_labels ?? DEFAULT_MONTHS;
   const categories = data?.categories ?? EMPTY_ARR;
   const days = data?.days ?? EMPTY_ARR;
-  const placeOrder = data?.place_order ?? EMPTY_ARR;
 
   const storeName = storeId === 'all'
     ? 'All Stores'
@@ -123,10 +119,6 @@ export default function InventoryReport() {
     if (tab === 'day') {
       toCSV(`day-report-${stamp}.csv`, ['Date', 'Purchased (₹)', 'Used (₹)', 'Net (₹)', 'Transactions'],
         days.map(d => [d.day, d.purchased, d.used, d.net, d.txns]));
-    } else if (tab === 'place_order') {
-      toCSV(`place-order-${stamp}.csv`,
-        ['Item Code', 'Item Name', 'Category', 'UOM', 'Current Stock', 'Reorder Level', 'Shortfall', 'Suggested Qty', 'Preferred Vendor'],
-        placeOrder.map(r => [r.item_code, r.item_name, r.category, r.unit_of_measure, r.current_stock, r.reorder_level, r.shortfall, r.suggested_qty, r.preferred_vendor || '']));
     } else {
       const header = ['Category', 'Opening Stock (₹)', ...monthLabels.map(m => `${m} (₹)`), 'Total (₹)', 'Closing Balance (₹)'];
       const rows = categories.map(c => [
@@ -135,35 +127,6 @@ export default function InventoryReport() {
       toCSV(`${tab}-report-${stamp}.csv`, header, rows);
     }
     toast.success(`${TABS.find(t => t.key === tab)?.label} exported (${storeName}, ${fyLbl})`);
-  };
-
-  // ── Place Order action → purchase requisitions ──
-  const toggle = (id) => setSelected(prev => {
-    const n = new Set(prev);
-    n.has(id) ? n.delete(id) : n.add(id);
-    return n;
-  });
-  const toggleAll = () => setSelected(prev =>
-    prev.size === placeOrder.length ? new Set() : new Set(placeOrder.map(r => r.id)));
-
-  const placeOrders = async () => {
-    if (selected.size === 0) { toast.error('Select at least one item to order'); return; }
-    setPlacing(true);
-    try {
-      const res = await api.post('/inventory/reorder-alerts/generate-pos', { item_ids: [...selected] });
-      const created = res.data?.count ?? 0;
-      const failed = res.data?.failed_count ?? 0;
-      if (failed) toast.success(`${created} purchase request(s) created; ${failed} failed`);
-      else toast.success(`${created} purchase request(s) created`);
-      setSelected(new Set());
-      // Refresh so ordered items reflect any change.
-      const r = await api.get('/inventory/inventory-report/monthwise', { params: { warehouse_id: storeId, fy: fyYear } });
-      setData(r.data);
-    } catch (e) {
-      toast.error(e?.response?.data?.error || 'Failed to create purchase requests');
-    } finally {
-      setPlacing(false);
-    }
   };
 
   const th = { padding: '9px 12px', textAlign: 'right', fontWeight: 600, color: '#374151', borderBottom: '1px solid #e5e7eb', whiteSpace: 'nowrap', fontSize: 12 };
@@ -201,9 +164,6 @@ export default function InventoryReport() {
                   onClick={() => setTab(t.key)}
                 >
                   {t.label}
-                  {t.key === 'place_order' && placeOrder.length > 0 && (
-                    <span style={{ marginLeft: 6, background: '#fee2e2', color: '#dc2626', borderRadius: 10, padding: '1px 7px', fontSize: 11, fontWeight: 700 }}>{placeOrder.length}</span>
-                  )}
                 </button>
               ))}
             </div>
@@ -302,61 +262,6 @@ export default function InventoryReport() {
             </TableContainer>
           )}
 
-          {/* ── Place Order ── */}
-          {tab === 'place_order' && (
-            <>
-              {!loading && placeOrder.length > 0 && (
-                <div className="pl-card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 16px' }}>
-                  <span style={{ fontSize: 13, color: '#6b7280' }}>{selected.size} of {placeOrder.length} selected</span>
-                  <button onClick={placeOrders} disabled={placing || selected.size === 0}
-                    style={{ background: selected.size ? '#6B3FDB' : '#c4b5fd', color: '#fff', border: 'none', borderRadius: 8, padding: '8px 18px', cursor: placing || !selected.size ? 'not-allowed' : 'pointer', fontWeight: 700, fontSize: 13 }}>
-                    {placing ? 'Placing…' : `Create Purchase Request${selected.size !== 1 ? 's' : ''}`}
-                  </button>
-                </div>
-              )}
-              <TableContainer
-                loading={loading}
-                isEmpty={placeOrder.length === 0}
-                emptyState={<EmptyState icon={CheckCircle2} title="Nothing to reorder" subtitle="No items are at or below their reorder level." />}
-              >
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
-                  <thead>
-                    <tr style={{ background: '#f9fafb' }}>
-                      <th style={{ ...thL, width: 36 }}>
-                        <input type="checkbox" checked={selected.size === placeOrder.length && placeOrder.length > 0} onChange={toggleAll} />
-                      </th>
-                      <th style={thL}>Item Code</th>
-                      <th style={thL}>Item Name</th>
-                      <th style={thL}>Category</th>
-                      <th style={th}>Current Stock</th>
-                      <th style={th}>Reorder Level</th>
-                      <th style={th}>Shortfall</th>
-                      <th style={th}>Suggested Qty</th>
-                      <th style={thL}>Preferred Vendor</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {placeOrder.map((r, i) => (
-                      <tr key={r.id} style={{ borderBottom: '1px solid #f3f4f6', background: i % 2 ? '#fafafa' : '#fff' }}>
-                        <td style={{ ...tdL }}><input type="checkbox" checked={selected.has(r.id)} onChange={() => toggle(r.id)} /></td>
-                        <td style={tdL}>{r.item_code}</td>
-                        <td style={tdL}>{r.item_name}</td>
-                        <td style={tdL}>{r.category}</td>
-                        <td style={{ ...td, color: '#dc2626', fontWeight: 600 }}>{fmtNum(r.current_stock)}</td>
-                        <td style={td}>{fmtNum(r.reorder_level)}</td>
-                        <td style={{ ...td, color: '#6d28d9' }}>{fmtNum(r.shortfall)}</td>
-                        <td style={{ ...td, fontWeight: 600 }}>{fmtNum(r.suggested_qty)}</td>
-                        <td style={{ ...tdL, color: r.preferred_vendor ? '#374151' : '#9ca3af' }}>{r.preferred_vendor || '—'}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-                <div style={{ padding: '8px 14px', fontSize: 11, color: '#9ca3af', borderTop: '1px solid #f3f4f6' }}>
-                  Creating a purchase request routes into the procurement workflow (suggested qty = 2× reorder level − current stock).
-                </div>
-              </TableContainer>
-            </>
-          )}
         </>
       )}
     </PageShell>

@@ -14,6 +14,7 @@ import { useToast } from '@/context/ToastContext';
 import { fmtDate } from '@/utils/dateFormatter';
 import api from '@/services/api/client';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import ListFilters, { useListFilters } from '@/features/procurement/components/ListFilters';
 import {
   KPI, Panel, Pill, Tabs, DataTable, useFetch,
   card, btnP, btnS, input, INK, MUT, ACC, fmt, pct,
@@ -43,6 +44,15 @@ export default function DemandPlanning() {
   const rows = Array.isArray(forecasts.data) ? forecasts.data
              : (forecasts.data?.forecasts || []);
   const lastRun = Array.isArray(runs.data) ? runs.data[0] : null;
+  const ff = useListFilters(rows, {
+    search: r => [r.item_code, r.item_name, r.product_name],
+    selects: [
+      { key: 'status', label: 'Status', plural: 'statuses', get: r => r.status || 'draft' },
+      { key: 'method', label: 'Method', plural: 'methods', get: r => r.is_manual_override ? 'manual' : r.method,
+        labelOf: v => v === 'manual' ? 'Judgemental' : (METHOD_LABEL[v] || v) },
+    ],
+    date: r => r.period_start,
+  });
 
   const refreshAll = () => { forecasts.refetch(); runs.refetch(); accuracy.refetch(); };
 
@@ -147,11 +157,12 @@ export default function DemandPlanning() {
         { key: 'drivers',  label: 'Demand drivers' },
       ]} />
 
+      {tab === 'forecast' && <ListFilters f={ff} placeholder="Search item" />}
       {tab === 'forecast' && (
         <Panel loading={forecasts.loading} error={forecasts.error} empty={!rows.length}
                emptyHint="Run the forecast above. Items with fewer than two periods of demand history are skipped rather than given a zero.">
           <DataTable
-            rows={rows}
+            rows={ff.rows}
             columns={[
               { key: 'item_code', label: 'Item', render: r => (
                 <div><div style={{ fontWeight: 700 }}>{r.item_code || '—'}</div>

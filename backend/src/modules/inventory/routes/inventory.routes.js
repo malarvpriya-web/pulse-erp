@@ -20,6 +20,7 @@ import scmOpsRouter from './scmOperations.routes.js';
 import { postStock } from '../../production/subcontracting.routes.js';
 import { captureBefore } from '../../../middlewares/captureBefore.js';
 import { authorizeIssue } from '../services/stockAvailability.service.js';
+import { storeScope, storeFilter, seesAllStores, assertStoreAccess, resolveStoreForWrite, ALL_STORE_ROLES } from '../services/storeAccess.service.js';
 import { suggestedOrderQuantity, getAbcClassification, recomputePlanningParameters } from '../services/inventoryPlanning.service.js';
 import { demandQtySql, demandValueSql, demandRowSql, issueRowSql } from '../services/ledgerSemantics.js';
 
@@ -111,49 +112,98 @@ router.delete('/items/:id', requirePermission('inventory', 'delete'), async (req
 // =====================================================
 // WAREHOUSES
 // =====================================================
+// Stores (warehouses). Each department can have its own store; new ones are
+// added from Warehouse & Stores → Stores. Who may work which store is decided
+// in services/storeAccess.service.js.
+//
+// GET /warehouses            → the stores this user may work (every picker uses it)
+// GET /warehouses?scope=all  → every store of the company, each with can_operate
+//                              (transfer destinations, the Stores master)
+const STORE_SELECT = `
+  SELECT w.*, md.name AS department_name,
+         (SELECT COUNT(*)::int FROM warehouse_members wm WHERE wm.warehouse_id = w.id) AS member_count
+    FROM warehouses w
+    LEFT JOIN master_departments md ON md.id = w.department_id`;
+
 router.get('/warehouses', requirePermission('inventory', 'view'), async (req, res) => {
   try {
-    const companyId = req.scope?.company_id ?? null;
-    const result = companyId != null
-      ? await pool.query(
-          'SELECT * FROM warehouses WHERE company_id = $1 AND deleted_at IS NULL ORDER BY warehouse_name',
-          [companyId]
-        )
-      : await pool.query(
-          'SELECT * FROM warehouses WHERE deleted_at IS NULL ORDER BY warehouse_name'
-        );
-    res.json(result.rows);
+    const companyId = companyOf(req);
+    const { rows } = await pool.query(
+      `${STORE_SELECT}
+        WHERE ($1::int IS NULL OR w.company_id = $1) AND w.deleted_at IS NULL
+        ORDER BY w.warehouse_name`,
+      [companyId]
+    );
+    const scope = await storeScope(req);
+    const marked = rows.map(w => ({ ...w, can_operate: scope.all || scope.ids.includes(Number(w.id)) }));
+    res.json(req.query.scope === 'all' ? marked : marked.filter(w => w.can_operate));
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
+/** Resolve department_id from the body: a number, '' / null (= common store), or absent. */
+async function departmentFromBody(body) {
+  if (!('department_id' in body)) return { given: false };
+  const raw = body.department_id;
+  if (raw === '' || raw == null) return { given: true, id: null, name: null };
+  const id = parseInt(raw, 10);
+  if (!Number.isFinite(id)) throw Object.assign(new Error('department_id must be a department'), { status: 422 });
+  const { rows: [d] } = await pool.query('SELECT id, name FROM master_departments WHERE id = $1', [id]);
+  if (!d) throw Object.assign(new Error('That department does not exist'), { status: 422 });
+  return { given: true, id: d.id, name: d.name };
+}
+
+/** The free-text tag the Stores Cost Analysis groups by, derived from the department name. */
+// The short store tag other code keys on (production postings look for
+// 'production', service for 'service', the cost report labels admin/rnd/scm).
+// A department with no short code keeps its lower-cased name.
+const DEPT_TAGS = [
+  [/^admin/, 'admin'], [/^service/, 'service'], [/^r\s*&?\s*d$|^research/, 'rnd'],
+  [/^production|^manufactur/, 'production'], [/^procure|^purchas|^scm|^supply/, 'scm'],
+];
+const departmentTag = (name) => {
+  if (!name) return 'general';
+  const n = String(name).trim().toLowerCase();
+  const hit = DEPT_TAGS.find(([re]) => re.test(n));
+  return hit ? hit[1] : n;
+};
+
 router.post('/warehouses', requirePermission('inventory', 'add'), async (req, res) => {
   const { warehouse_name, warehouse_code, warehouse_type, location, capacity } = req.body;
   if (!warehouse_name?.trim()) {
-    return res.status(422).json({ error: 'warehouse_name is required' });
+    return res.status(422).json({ error: 'Store name is required' });
+  }
+  if (!seesAllStores(req)) {
+    return res.status(403).json({ error: 'Only an inventory admin can add a store.' });
   }
   try {
-    const companyId = req.scope?.company_id ?? null;
+    const companyId = companyOf(req);
+    if (companyId == null) return res.status(422).json({ error: 'Pick a company before adding a store.' });
+    const dept = await departmentFromBody(req.body);
     const result = await pool.query(
-      `INSERT INTO warehouses (name, warehouse_name, warehouse_code, warehouse_type, location, capacity, company_id, status)
-       VALUES ($1, $1, $2, $3, $4, $5, $6, 'active')
+      `INSERT INTO warehouses (name, warehouse_name, warehouse_code, warehouse_type, location, capacity,
+                               company_id, status, department_id, department)
+       VALUES ($1, $1, $2, $3, $4, $5, $6, 'active', $7, $8)
        RETURNING *`,
       [
         warehouse_name.trim(),
-        warehouse_code?.trim() || null,
+        warehouse_code?.trim().toUpperCase() || null,
         warehouse_type?.trim() || null,
         location?.trim() || null,
         (() => { const n = parseInt(capacity, 10); return isNaN(n) ? null : n; })(),
         companyId,
+        dept.given ? dept.id : null,
+        dept.given ? departmentTag(dept.name) : (req.body.department?.trim() || 'general'),
       ]
     );
+    logAudit({ userId: req.user?.userId, module: 'inventory', recordId: result.rows[0].id, recordType: 'warehouse', action: 'create', newData: result.rows[0], req });
     res.status(201).json(result.rows[0]);
   } catch (error) {
     if (error.code === '23505') {
-      return res.status(409).json({ error: 'Warehouse code already exists' });
+      return res.status(409).json({ error: 'A store with that code already exists' });
     }
-    res.status(500).json({ error: error.message });
+    res.status(error.status || 500).json({ error: error.message });
   }
 });
 
@@ -164,10 +214,14 @@ router.post('/warehouses', requirePermission('inventory', 'add'), async (req, re
 router.put('/warehouses/:id', requirePermission('inventory', 'edit'), async (req, res) => {
   const { warehouse_name, warehouse_code, warehouse_type, location, capacity, status, department } = req.body;
   if (warehouse_name !== undefined && !warehouse_name?.trim()) {
-    return res.status(422).json({ error: 'warehouse_name cannot be blank' });
+    return res.status(422).json({ error: 'Store name cannot be blank' });
+  }
+  if (!seesAllStores(req)) {
+    return res.status(403).json({ error: 'Only an inventory admin can change a store.' });
   }
   try {
-    const companyId = req.scope?.company_id ?? null;
+    const companyId = companyOf(req);
+    const dept = await departmentFromBody(req.body);
     const sets = [];
     const vals = [];
     const push = (frag, val) => { vals.push(val); sets.push(`${frag} = $${vals.length}`); };
@@ -176,11 +230,20 @@ router.put('/warehouses/:id', requirePermission('inventory', 'edit'), async (req
       push('warehouse_name', warehouse_name.trim());
       push('name',           warehouse_name.trim());
     }
-    if (warehouse_code !== undefined) push('warehouse_code', warehouse_code?.trim() || null);
+    if (warehouse_code !== undefined) push('warehouse_code', warehouse_code?.trim().toUpperCase() || null);
     if (warehouse_type !== undefined) push('warehouse_type', warehouse_type?.trim() || null);
     if (location       !== undefined) push('location',       location?.trim() || null);
-    if (department     !== undefined) push('department',     department?.trim() || null);
-    if (status         !== undefined) push('status',         status?.trim() || 'active');
+    if (dept.given) {
+      push('department_id', dept.id);
+      push('department',    departmentTag(dept.name));
+    } else if (department !== undefined) {
+      push('department', department?.trim() || null);
+    }
+    if (status !== undefined) {
+      const st = String(status || 'active').trim().toLowerCase();
+      if (!['active', 'inactive'].includes(st)) return res.status(422).json({ error: 'status must be active or inactive' });
+      push('status', st);
+    }
     if (capacity       !== undefined) {
       const n = parseInt(capacity, 10);
       push('capacity', isNaN(n) ? null : n);
@@ -196,35 +259,47 @@ router.put('/warehouses/:id', requirePermission('inventory', 'edit'), async (req
       `UPDATE warehouses SET ${sets.join(', ')} WHERE ${where} RETURNING *`,
       vals
     );
-    if (result.rowCount === 0) return res.status(404).json({ error: 'Warehouse not found' });
+    if (result.rowCount === 0) return res.status(404).json({ error: 'Store not found' });
+    logAudit({ userId: req.user?.userId, module: 'inventory', recordId: req.params.id, recordType: 'warehouse', action: 'update', newData: result.rows[0], req });
     res.json(result.rows[0]);
   } catch (error) {
     if (error.code === '23505') {
-      return res.status(409).json({ error: 'Warehouse code already exists' });
+      return res.status(409).json({ error: 'A store with that code already exists' });
     }
-    res.status(500).json({ error: error.message });
+    res.status(error.status || 500).json({ error: error.message });
   }
 });
 
 // Soft delete. 17 tables carry a warehouse_id FK, so a hard delete would either
 // fail on the constraint or orphan stock history. A store that still holds
 // stock is refused outright — retiring it would hide that stock from every
-// summary while the ledger rows kept pointing at it.
+// summary while the ledger rows kept pointing at it. Stock is read from BOTH the
+// ledger (every item) and the lots, because a store can hold stock that was
+// never received as a lot.
 router.delete('/warehouses/:id', requirePermission('inventory', 'delete'), async (req, res) => {
   try {
-    const companyId = req.scope?.company_id ?? null;
-    const { rows: stock } = await pool.query(
-      `SELECT COALESCE(SUM(quantity_available), 0) AS qty
-         FROM inventory_batches
-        WHERE warehouse_id = $1
-          AND deleted_at IS NULL
-          AND COALESCE(quantity_available, 0) > 0`,
+    if (!seesAllStores(req)) {
+      return res.status(403).json({ error: 'Only an inventory admin can retire a store.' });
+    }
+    const companyId = companyOf(req);
+    const { rows: [stock] } = await pool.query(
+      `SELECT
+         (SELECT COUNT(*) FROM (
+            SELECT item_id FROM stock_ledger WHERE warehouse_id = $1
+             GROUP BY item_id HAVING ABS(SUM(COALESCE(quantity_in,0) - COALESCE(quantity_out,0))) > 0.0001) x)::int AS ledger_items,
+         (SELECT COALESCE(SUM(quantity_available), 0) FROM inventory_batches
+           WHERE warehouse_id = $1 AND deleted_at IS NULL AND COALESCE(quantity_available, 0) > 0) AS lot_qty,
+         (SELECT COUNT(*) FROM warehouse_transfers
+           WHERE (from_warehouse_id = $1 OR to_warehouse_id = $1) AND status = 'in-transit' AND deleted_at IS NULL)::int AS in_transit`,
       [req.params.id]
     );
-    if (Number(stock[0]?.qty || 0) > 0) {
+    if (stock.ledger_items > 0 || Number(stock.lot_qty || 0) > 0) {
       return res.status(409).json({
-        error: 'This store still holds stock. Transfer or write off the remaining quantity before retiring it.',
+        error: `This store still holds stock (${stock.ledger_items} item${stock.ledger_items === 1 ? '' : 's'}). Transfer or write off the remaining quantity before retiring it.`,
       });
+    }
+    if (stock.in_transit > 0) {
+      return res.status(409).json({ error: 'A transfer to or from this store is still in transit. Receive it first.' });
     }
 
     const vals = [req.params.id];
@@ -235,8 +310,122 @@ router.delete('/warehouses/:id', requirePermission('inventory', 'delete'), async
       `UPDATE warehouses SET deleted_at = NOW(), status = 'inactive' WHERE ${where} RETURNING id, warehouse_name`,
       vals
     );
-    if (result.rowCount === 0) return res.status(404).json({ error: 'Warehouse not found' });
+    if (result.rowCount === 0) return res.status(404).json({ error: 'Store not found' });
+    logAudit({ userId: req.user?.userId, module: 'inventory', recordId: req.params.id, recordType: 'warehouse', action: 'delete', req });
     res.json({ success: true, deleted: result.rows[0] });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ── Store members: people given a store outside their own department ────────
+async function storeInScope(req, id) {
+  const companyId = companyOf(req);
+  const { rows: [w] } = await pool.query(
+    `SELECT id, company_id FROM warehouses
+      WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2)`,
+    [id, companyId]
+  );
+  return w || null;
+}
+
+// Everyone who can work the store and why: its department's staff, its listed
+// members, or — for a common store — everyone with inventory access.
+router.get('/warehouses/:id/members', requirePermission('inventory', 'view'), async (req, res) => {
+  try {
+    const store = await storeInScope(req, req.params.id);
+    if (!store) return res.status(404).json({ error: 'Store not found' });
+    const { rows: members } = await pool.query(
+      `SELECT wm.id, wm.user_id, wm.created_at, u.email,
+              COALESCE(NULLIF(TRIM(CONCAT_WS(' ', e.first_name, e.last_name)), ''), u.email) AS name,
+              e.department
+         FROM warehouse_members wm
+         JOIN users u ON u.id = wm.user_id
+         LEFT JOIN employees e ON e.id = u.employee_id
+        WHERE wm.warehouse_id = $1
+        ORDER BY name`,
+      [store.id]
+    );
+    res.json({ members, all_store_roles: ALL_STORE_ROLES });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Replace the member list in one go: { user_ids: [...] }.
+router.put('/warehouses/:id/members', requirePermission('inventory', 'edit'), async (req, res) => {
+  if (!seesAllStores(req)) {
+    return res.status(403).json({ error: 'Only an inventory admin can change who works a store.' });
+  }
+  const ids = Array.isArray(req.body?.user_ids)
+    ? [...new Set(req.body.user_ids.map(v => parseInt(v, 10)).filter(Number.isFinite))]
+    : null;
+  if (!ids) return res.status(422).json({ error: 'user_ids must be a list' });
+  const client = await pool.connect();
+  try {
+    const store = await storeInScope(req, req.params.id);
+    if (!store) return res.status(404).json({ error: 'Store not found' });
+    await client.query('BEGIN');
+    // Only users of the store's own company may be added.
+    if (ids.length) {
+      const { rows } = await client.query(
+        `SELECT u.id FROM users u
+          WHERE u.id = ANY($1::int[]) AND u.is_active
+            AND (u.company_id = $2 OR EXISTS (SELECT 1 FROM user_scope us WHERE us.user_id = u.id AND us.company_id = $2))`,
+        [ids, store.company_id]
+      );
+      if (rows.length !== ids.length) {
+        await client.query('ROLLBACK');
+        return res.status(422).json({ error: 'Some of those people are not active users of this company.' });
+      }
+    }
+    await client.query('DELETE FROM warehouse_members WHERE warehouse_id = $1 AND NOT (user_id = ANY($2::int[]))', [store.id, ids]);
+    for (const uid of ids) {
+      await client.query(
+        `INSERT INTO warehouse_members (company_id, warehouse_id, user_id, created_by)
+         VALUES ($1, $2, $3, $4) ON CONFLICT (warehouse_id, user_id) DO NOTHING`,
+        [store.company_id, store.id, uid, req.user?.userId ?? null]
+      );
+    }
+    await client.query('COMMIT');
+    logAudit({ userId: req.user?.userId, module: 'inventory', recordId: store.id, recordType: 'warehouse_members', action: 'update', newData: { user_ids: ids }, req });
+    res.json({ success: true, count: ids.length });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    res.status(500).json({ error: error.message });
+  } finally {
+    client.release();
+  }
+});
+
+// What the signed-in user may do with stores: manage all of them, or work the listed ones.
+router.get('/store-access/me', requirePermission('inventory', 'view'), async (req, res) => {
+  try {
+    const scope = await storeScope(req);
+    res.json({ manage_all: scope.all, store_ids: scope.all ? null : scope.ids, all_store_roles: ALL_STORE_ROLES });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// People who can be added to a store: active users of the company.
+router.get('/store-member-options', requirePermission('inventory', 'view'), async (req, res) => {
+  try {
+    const companyId = companyOf(req);
+    const { rows } = await pool.query(
+      `SELECT u.id, u.email,
+              COALESCE(NULLIF(TRIM(CONCAT_WS(' ', e.first_name, e.last_name)), ''), u.email) AS name,
+              e.department
+         FROM users u
+         LEFT JOIN employees e ON e.id = u.employee_id
+        WHERE u.is_active
+          AND ($1::int IS NULL OR u.company_id = $1
+               OR EXISTS (SELECT 1 FROM user_scope us WHERE us.user_id = u.id AND us.company_id = $1))
+        ORDER BY name
+        LIMIT 2000`,
+      [companyId]
+    );
+    res.json(rows);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -247,7 +436,10 @@ router.delete('/warehouses/:id', requirePermission('inventory', 'delete'), async
 // =====================================================
 router.get('/stock/summary', requirePermission('inventory', 'view'), async (req, res) => {
   try {
-    const summary = await stockLedgerRepo.getStockSummary({ ...req.query, company_id: req.scope?.company_id ?? null });
+    const stores = await storeFilter(req);
+    const summary = await stockLedgerRepo.getStockSummary({
+      ...req.query, company_id: companyOf(req), warehouse_ids: stores ?? undefined,
+    });
     res.json(summary);
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -302,6 +494,7 @@ router.post('/stock/movement', requirePermission('inventory', 'add'), companySco
       companyId = await stockLedgerRepo.resolveStockOwnership(client, {
         warehouseId: warehouse_id, itemIds: [item_id], companyId: req.scopeCompanyId,
       });
+      await assertStoreAccess(req, warehouse_id, client);
     } catch (err) {
       await client.query('ROLLBACK');
       return res.status(err.status || 500).json({ error: err.message });
@@ -346,16 +539,21 @@ router.post('/stock/movement', requirePermission('inventory', 'add'), companySco
 
 router.get('/stock/movement', requirePermission('inventory', 'view'), async (req, res) => {
   try {
-    const { item_id, warehouse_id, start_date, end_date, search, limit } = req.query;
+    const { item_id, warehouse_id, start_date, end_date, search, limit, movement_type } = req.query;
+    const stores = await storeFilter(req, warehouse_id);
 
     // When all four legacy params are present, use the precise filtered query.
     // Otherwise use the flexible query that works with any combination of params.
     if (item_id && warehouse_id && start_date && end_date) {
-      const movement = await stockLedgerRepo.getStockMovement(item_id, warehouse_id, start_date, end_date);
+      if (stores && !stores.length) return res.json([]);
+      const movement = await stockLedgerRepo.getStockMovement(item_id, warehouse_id, start_date, end_date, companyOf(req));
       return res.json(movement);
     }
 
-    const movements = await stockLedgerRepo.getRecentMovements({ item_id, warehouse_id, start_date, end_date, search, limit });
+    const movements = await stockLedgerRepo.getRecentMovements({
+      item_id, warehouse_id, start_date, end_date, search, limit, movement_type,
+      company_id: companyOf(req), warehouse_ids: stores ?? undefined,
+    });
     res.json(movements);
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -389,6 +587,7 @@ router.post('/rm-issues', requirePermission('inventory', 'add'), companyScope, a
   try {
     const { valid, errors } = await validate('inventory', req.body, { partial: false });
     if (!valid) return res.status(422).json({ error: 'Validation failed', code: 'VALIDATION_ERROR', module: 'inventory', errors });
+    await assertStoreAccess(req, req.body.warehouse_id);
     const issue = await rmIssueService.createIssue(req.body, req.user?.employee_id ?? null, req.scopeCompanyId);
     logAudit({ userId: req.user?.userId, module: 'inventory', recordId: issue.id, recordType: 'rm_issue', action: 'create', newData: issue, req });
     const ruleResults = await evaluateRules('inventory', issue).catch(() => []);
@@ -402,7 +601,8 @@ router.post('/rm-issues', requirePermission('inventory', 'add'), companyScope, a
 router.get('/rm-issues', requirePermission('inventory', 'view'), companyScope, async (req, res) => {
   try {
     const issues = await rmIssueService.getIssues(req.query, req.scopeCompanyId);
-    res.json(issues);
+    const stores = await storeFilter(req);
+    res.json(stores && Array.isArray(issues) ? issues.filter(r => stores.includes(Number(r.warehouse_id))) : issues);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -460,15 +660,26 @@ router.post('/stock-adjustments', requirePermission('inventory', 'add'), async (
   // Fallback date to today if not supplied
   const adjDate = body.adjustment_date || new Date().toISOString().split('T')[0];
 
-  // warehouse_id: use supplied, or fall back to the first active warehouse
-  let warehouseId = body.warehouse_id;
-  if (!warehouseId) {
-    const wRes = await pool.query(`SELECT id FROM warehouses WHERE deleted_at IS NULL ORDER BY id LIMIT 1`);
-    warehouseId = wRes.rows[0]?.id || null;
+  // The store is required. It used to fall back to "the first warehouse in the
+  // system" — of ANY company — so an adjustment raised without a store landed
+  // in whichever tenant's store had the lowest id.
+  if (!body.warehouse_id) {
+    return res.status(422).json({ error: 'Pick the store this adjustment is for' });
   }
-  if (!warehouseId) {
-    return res.status(422).json({ error: 'warehouse_id is required and no warehouse exists in the system' });
+  let store;
+  try {
+    store = await resolveStoreForWrite(req, body.warehouse_id);
+    const itemIds = rawItems.map(i => parseInt(i.item_id, 10));
+    const { rows: own } = await pool.query(
+      `SELECT id FROM inventory_items WHERE id = ANY($1::int[]) AND company_id = $2 AND deleted_at IS NULL`,
+      [itemIds, store.company_id]);
+    if (own.length !== new Set(itemIds).size) {
+      return res.status(404).json({ error: 'Item not found in this company' });
+    }
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message });
   }
+  const warehouseId = store.id;
 
   const client = await pool.connect();
   try {
@@ -480,7 +691,7 @@ router.post('/stock-adjustments', requirePermission('inventory', 'add'), async (
          (adjustment_number, warehouse_id, adjustment_date, adjustment_type, reason, notes, status, created_by, company_id)
        VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8) RETURNING *`,
       [adjustmentNumber, warehouseId, adjDate, adjType, body.reason, body.notes,
-       req.user?.employee_id ?? null, req.scope?.company_id ?? null]
+       req.user?.employee_id ?? null, store.company_id]
     );
     const adjustment = result.rows[0];
 
@@ -527,16 +738,19 @@ router.get('/stock-adjustments', requirePermission('inventory', 'view'), async (
     const { status } = req.query;
     const params = [];
     let where = 'WHERE 1=1';
-    if (req.scope?.company_id != null) { params.push(req.scope.company_id); where += ` AND (sa.company_id = $${params.length} OR sa.company_id IS NULL)`; }
+    if (companyOf(req) != null) { params.push(companyOf(req)); where += ` AND sa.company_id = $${params.length}`; }
     if (status) { params.push(status); where += ` AND sa.status = $${params.length}`; }
+    const stores = await storeFilter(req, req.query.warehouse_id);
+    if (stores) { params.push(stores); where += ` AND sa.warehouse_id = ANY($${params.length}::int[])`; }
     const { rows } = await pool.query(
-      `SELECT sa.*,
+      `SELECT sa.*, COALESCE(w.warehouse_name, w.name) AS warehouse_name,
               COALESCE(json_agg(json_build_object('item_id', sai.item_id, 'quantity', sai.quantity, 'remarks', sai.remarks))
                 FILTER (WHERE sai.id IS NOT NULL), '[]') AS items
          FROM stock_adjustments sa
          LEFT JOIN stock_adjustment_items sai ON sai.adjustment_id = sa.id
+         LEFT JOIN warehouses w ON w.id = sa.warehouse_id
          ${where} AND sa.deleted_at IS NULL
-         GROUP BY sa.id
+         GROUP BY sa.id, w.warehouse_name, w.name
          ORDER BY sa.created_at DESC`,
       params
     );
@@ -551,10 +765,13 @@ router.post('/stock-adjustments/:id/approve', requirePermission('inventory', 'ap
   try {
     await client.query('BEGIN');
     const { rows: [adj] } = await client.query(
-      `SELECT * FROM stock_adjustments WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
-      [req.params.id]
+      `SELECT * FROM stock_adjustments WHERE id = $1 AND deleted_at IS NULL
+          AND ($2::int IS NULL OR company_id = $2) FOR UPDATE`,
+      [req.params.id, companyOf(req)]
     );
     if (!adj) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Adjustment not found' }); }
+    try { await assertStoreAccess(req, adj.warehouse_id, client); }
+    catch (err) { await client.query('ROLLBACK'); return res.status(err.status).json({ error: err.message }); }
     if (adj.status !== 'pending') {
       await client.query('ROLLBACK');
       return res.status(409).json({ error: `Adjustment is already ${adj.status}` });
@@ -618,8 +835,9 @@ router.post('/stock-adjustments/:id/reject', requirePermission('inventory', 'app
   try {
     await client.query('BEGIN');
     const { rows: [adj] } = await client.query(
-      `SELECT status FROM stock_adjustments WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
-      [req.params.id]
+      `SELECT status FROM stock_adjustments WHERE id = $1 AND deleted_at IS NULL
+          AND ($2::int IS NULL OR company_id = $2) FOR UPDATE`,
+      [req.params.id, companyOf(req)]
     );
     if (!adj) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Adjustment not found' }); }
     if (adj.status !== 'pending') {
@@ -1091,97 +1309,176 @@ router.get('/slow-movers', requirePermission('inventory', 'view'), async (req, r
 // =====================================================
 // WAREHOUSE TRANSFERS (staged workflow — InventoryIntelligence tab 1)
 // =====================================================
+// ── Store-to-store transfers ─────────────────────────────────────────────────
+// draft → (dispatch: stock leaves the source) → in-transit → (receive: stock
+// arrives at the destination) → received. A draft can be cancelled; an
+// in-transit transfer can be cancelled too, which returns the stock to the
+// source. Both ledger legs carry the source store's cost, so value moves with
+// the goods instead of vanishing (it used to post at ₹0).
+//
+// Scope: company of the caller (the list used to show every company's
+// transfers), and the store rule — the source store's people create, dispatch
+// and cancel; the destination store's people receive.
+const TRANSFER_SELECT = `
+  SELECT wt.*,
+         COALESCE(wf.warehouse_name, wf.name)  AS from_warehouse,
+         COALESCE(wto.warehouse_name, wto.name) AS to_warehouse,
+         (SELECT COALESCE(json_agg(json_build_object(
+                    'item_id', (li->>'item_id')::int,
+                    'qty', COALESCE((li->>'qty')::numeric, (li->>'quantity')::numeric),
+                    'unit_cost', (li->>'unit_cost')::numeric,
+                    'item_code', ii.item_code, 'item_name', ii.item_name,
+                    'uom', ii.unit_of_measure)), '[]'::json)
+            FROM jsonb_array_elements(COALESCE(wt.items::jsonb, '[]'::jsonb)) li
+            LEFT JOIN inventory_items ii ON ii.id = (li->>'item_id')::int) AS lines
+    FROM warehouse_transfers wt
+    LEFT JOIN warehouses wf  ON wt.from_warehouse_id = wf.id
+    LEFT JOIN warehouses wto ON wt.to_warehouse_id   = wto.id`;
+
 router.get('/warehouse-transfers', requirePermission('inventory', 'view'), async (req, res) => {
   try {
-    const result = await pool.query(`
-      SELECT
-        wt.*,
-        wf.warehouse_name AS from_warehouse,
-        wt2.warehouse_name AS to_warehouse
-      FROM warehouse_transfers wt
-      LEFT JOIN warehouses wf  ON wt.from_warehouse_id = wf.id
-      LEFT JOIN warehouses wt2 ON wt.to_warehouse_id   = wt2.id
-      WHERE wt.deleted_at IS NULL
-      ORDER BY wt.created_at DESC
-    `);
-    res.json(result.rows);
+    const params = [companyOf(req)];
+    let where = `wt.deleted_at IS NULL AND ($1::int IS NULL OR wt.company_id = $1)`;
+    const stores = await storeFilter(req);
+    if (stores) {
+      params.push(stores);
+      where += ` AND (wt.from_warehouse_id = ANY($${params.length}::int[]) OR wt.to_warehouse_id = ANY($${params.length}::int[]))`;
+    }
+    if (req.query.status) { params.push(String(req.query.status)); where += ` AND wt.status = $${params.length}`; }
+    if (req.query.warehouse_id) {
+      params.push(parseInt(req.query.warehouse_id, 10));
+      where += ` AND (wt.from_warehouse_id = $${params.length} OR wt.to_warehouse_id = $${params.length})`;
+    }
+    const { rows } = await pool.query(`${TRANSFER_SELECT} WHERE ${where} ORDER BY wt.created_at DESC`, params);
+    res.json(rows);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
+/** Normalise transfer lines → [{ item_id, qty }] (positive, de-duplicated by item). */
+function transferLines(items) {
+  const byItem = new Map();
+  for (const raw of Array.isArray(items) ? items : []) {
+    const itemId = parseInt(raw?.item_id, 10);
+    const qty = parseFloat(raw?.qty ?? raw?.quantity);
+    if (!Number.isFinite(itemId)) continue;
+    if (!Number.isFinite(qty) || qty <= 0) {
+      throw Object.assign(new Error('Every line needs a quantity greater than zero'), { status: 422 });
+    }
+    byItem.set(itemId, (byItem.get(itemId) || 0) + qty);
+  }
+  return [...byItem].map(([item_id, qty]) => ({ item_id, qty }));
+}
+
 router.post('/warehouse-transfers', requirePermission('inventory', 'add'), async (req, res) => {
   try {
-    const { from_warehouse_id, to_warehouse_id, items = [], notes, transfer_date } = req.body;
+    const { from_warehouse_id, to_warehouse_id, notes, transfer_date } = req.body;
     if (!from_warehouse_id || !to_warehouse_id) {
-      return res.status(422).json({ error: 'from_warehouse_id and to_warehouse_id are required' });
+      return res.status(422).json({ error: 'Pick the store to send from and the store to send to' });
     }
     if (String(from_warehouse_id) === String(to_warehouse_id)) {
-      return res.status(422).json({ error: 'Source and destination warehouses must differ' });
+      return res.status(422).json({ error: 'Source and destination stores must differ' });
     }
+    const lines = transferLines(req.body.items);
+    if (!lines.length) return res.status(422).json({ error: 'Add at least one item to transfer' });
+
+    // Source: the caller must work it. Destination: any active store of the SAME company.
+    const from = await resolveStoreForWrite(req, from_warehouse_id);
+    const { rows: [to] } = await pool.query(
+      `SELECT id, company_id FROM warehouses WHERE id = $1 AND deleted_at IS NULL`, [to_warehouse_id]);
+    if (!to || Number(to.company_id) !== Number(from.company_id)) {
+      return res.status(404).json({ error: 'Destination store not found' });
+    }
+    const { rows: own } = await pool.query(
+      `SELECT id FROM inventory_items WHERE id = ANY($1::int[]) AND company_id = $2 AND deleted_at IS NULL`,
+      [lines.map(l => l.item_id), from.company_id]);
+    if (own.length !== lines.length) return res.status(404).json({ error: 'Item not found in this company' });
+
     const transferNumber = `WT${Date.now()}`;
-    const result = await pool.query(
+    const { rows: [created] } = await pool.query(
       `INSERT INTO warehouse_transfers
-         (transfer_number, from_warehouse_id, to_warehouse_id, items, status, transfer_date, notes, created_by)
-       VALUES ($1, $2, $3, $4, 'draft', $5, $6, $7) RETURNING *`,
-      [transferNumber, from_warehouse_id, to_warehouse_id, JSON.stringify(items),
+         (transfer_number, from_warehouse_id, to_warehouse_id, items, status, transfer_date, notes, created_by, company_id)
+       VALUES ($1, $2, $3, $4, 'draft', $5, $6, $7, $8) RETURNING id`,
+      [transferNumber, from.id, to.id, JSON.stringify(lines),
        transfer_date || new Date().toISOString().split('T')[0],
-       notes, req.user.userId ?? req.user.id]
+       notes || null, req.user?.userId ?? req.user?.id ?? null, from.company_id]
     );
-    res.status(201).json(result.rows[0]);
+    const { rows: [row] } = await pool.query(`${TRANSFER_SELECT} WHERE wt.id = $1`, [created.id]);
+    logAudit({ userId: req.user?.userId, module: 'inventory', recordId: created.id, recordType: 'warehouse_transfer', action: 'create', newData: row, req });
+    res.status(201).json(row);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    res.status(error.status || 500).json({ error: error.message });
   }
 });
+
+/** Lock a transfer of the caller's company, or throw 404. */
+async function lockTransfer(client, req) {
+  const { rows: [tx] } = await client.query(
+    `SELECT * FROM warehouse_transfers
+      WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2)
+      FOR UPDATE`,
+    [req.params.id, companyOf(req)]
+  );
+  if (!tx) throw Object.assign(new Error('Transfer not found'), { status: 404 });
+  return tx;
+}
+
+/** Unit cost of an item at a store: open FIFO layers → ledger average → standard cost. */
+async function unitCostAt(client, itemId, warehouseId) {
+  const { rows: [c] } = await client.query(
+    `SELECT
+       (SELECT SUM(qty_remaining * unit_cost) / NULLIF(SUM(qty_remaining), 0)
+          FROM inventory_fifo_layers
+         WHERE item_id = $1 AND warehouse_id = $2 AND qty_remaining > 0) AS layer_cost,
+       (SELECT SUM(quantity_in * rate) / NULLIF(SUM(quantity_in), 0)
+          FROM stock_ledger WHERE item_id = $1 AND warehouse_id = $2 AND quantity_in > 0 AND rate > 0) AS ledger_cost,
+       (SELECT standard_cost FROM inventory_items WHERE id = $1) AS std_cost`,
+    [itemId, warehouseId]);
+  const v = Number(c.layer_cost ?? c.ledger_cost ?? c.std_cost ?? 0);
+  return Number.isFinite(v) ? Math.round(v * 10000) / 10000 : 0;
+}
 
 router.put('/warehouse-transfers/:id/dispatch', requirePermission('inventory', 'edit'), captureBefore('warehouse_transfers'), async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    const tx = await lockTransfer(client, req);
+    if (tx.status !== 'draft') throw Object.assign(new Error(`Transfer is already ${tx.status}`), { status: 422 });
+    await assertStoreAccess(req, tx.from_warehouse_id, client);
 
-    const txRes = await client.query(
-      `SELECT * FROM warehouse_transfers WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
-      [req.params.id]
-    );
-    if (!txRes.rows[0]) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Transfer not found' }); }
-    const tx = txRes.rows[0];
-    if (tx.status !== 'draft') { await client.query('ROLLBACK'); return res.status(422).json({ error: `Transfer is already ${tx.status}` }); }
-
-    const items = Array.isArray(tx.items) ? tx.items : [];
-    for (const item of items) {
-      const qty = parseFloat(item.qty || item.quantity || 0);
-      if (!item.item_id || !qty) continue;
-      // Guard: sufficient UNRESERVED stock in the source warehouse. A transfer
-      // moves stock out of the location the reservation was made against, so
-      // there is no reservation to draw on here — release the claim first if
-      // the stock really is to be moved.
+    const lines = transferLines(tx.items);
+    if (!lines.length) throw Object.assign(new Error('This transfer has no items'), { status: 422 });
+    const costed = [];
+    for (const line of lines) {
+      // Guard: sufficient UNRESERVED stock in the source store. A transfer moves
+      // stock out of the location a reservation was made against, so there is no
+      // reservation to draw on here — release the claim first if the stock really
+      // is to be moved.
       await authorizeIssue(client, {
-        itemId: item.item_id, warehouseId: tx.from_warehouse_id, qty, reservationId: null,
+        itemId: line.item_id, warehouseId: tx.from_warehouse_id, qty: line.qty, reservationId: null,
       });
-      // Deduct from source warehouse on dispatch
-      await stockLedgerRepo.createEntry(client, {
-        item_id: item.item_id,
-        warehouse_id: tx.from_warehouse_id,
-        transaction_type: 'transfer',
-        quantity_in: 0,
-        quantity_out: qty,
-        rate: 0,
-        reference_type: 'warehouse_transfer',
-        reference_id: tx.id,
-        transaction_date: tx.transfer_date || new Date().toISOString().split('T')[0],
-        remarks: `Warehouse Transfer ${tx.transfer_number} - Dispatched`,
-        created_by: req.user?.employee_id ?? null,
+      const unitCost = await unitCostAt(client, line.item_id, tx.from_warehouse_id);
+      await postStock(client, {
+        itemId: line.item_id, warehouseId: tx.from_warehouse_id,
+        inQty: 0, outQty: line.qty, rate: unitCost,
+        txnType: 'transfer', refType: 'warehouse_transfer', refId: tx.id,
+        remarks: `Store transfer ${tx.transfer_number} - dispatched`,
+        createdBy: req.user?.employee_id ?? null, companyId: tx.company_id,
+        fromWarehouseId: tx.from_warehouse_id, toWarehouseId: tx.to_warehouse_id,
       });
+      costed.push({ ...line, unit_cost: unitCost });
     }
 
-    const updated = await client.query(
-      `UPDATE warehouse_transfers SET status = 'in-transit' WHERE id = $1 RETURNING *`,
-      [req.params.id]
-    );
+    await client.query(
+      `UPDATE warehouse_transfers SET status = 'in-transit', items = $2 WHERE id = $1`,
+      [tx.id, JSON.stringify(costed)]);
     await client.query('COMMIT');
-    res.json(updated.rows[0]);
+    const { rows: [row] } = await pool.query(`${TRANSFER_SELECT} WHERE wt.id = $1`, [tx.id]);
+    logAudit({ userId: req.user?.userId, module: 'inventory', recordId: tx.id, recordType: 'warehouse_transfer', action: 'dispatch', req });
+    res.json(row);
   } catch (error) {
-    await client.query('ROLLBACK');
+    await client.query('ROLLBACK').catch(() => {});
     res.status(error.status || 500).json({ error: error.message });
   } finally {
     client.release();
@@ -1192,44 +1489,80 @@ router.put('/warehouse-transfers/:id/receive', requirePermission('inventory', 'e
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    const tx = await lockTransfer(client, req);
+    if (tx.status !== 'in-transit') {
+      throw Object.assign(new Error(`Transfer must be in transit to receive (current: ${tx.status})`), { status: 422 });
+    }
+    await assertStoreAccess(req, tx.to_warehouse_id, client);
 
-    const txRes = await client.query(
-      `SELECT * FROM warehouse_transfers WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
-      [req.params.id]
-    );
-    if (!txRes.rows[0]) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Transfer not found' }); }
-    const tx = txRes.rows[0];
-    if (tx.status !== 'in-transit') { await client.query('ROLLBACK'); return res.status(422).json({ error: `Transfer must be in-transit to receive (current: ${tx.status})` }); }
-
-    const items = Array.isArray(tx.items) ? tx.items : [];
     const receivedDate = new Date().toISOString().split('T')[0];
-    for (const item of items) {
-      const qty = parseFloat(item.qty || item.quantity || 0);
-      if (!item.item_id || !qty) continue;
-      // Add to destination warehouse on receive
-      await stockLedgerRepo.createEntry(client, {
-        item_id: item.item_id,
-        warehouse_id: tx.to_warehouse_id,
-        transaction_type: 'transfer',
-        quantity_in: qty,
-        quantity_out: 0,
-        rate: 0,
-        reference_type: 'warehouse_transfer',
-        reference_id: tx.id,
-        transaction_date: receivedDate,
-        remarks: `Warehouse Transfer ${tx.transfer_number} - Received`,
-        created_by: req.user?.employee_id ?? null,
+    for (const raw of Array.isArray(tx.items) ? tx.items : []) {
+      const qty = parseFloat(raw.qty ?? raw.quantity ?? 0);
+      if (!raw.item_id || !qty) continue;
+      // Older transfers dispatched before costing carry no unit_cost: fall back
+      // to the source store's cost now rather than receiving at ₹0.
+      const unitCost = raw.unit_cost != null ? Number(raw.unit_cost)
+        : await unitCostAt(client, raw.item_id, tx.from_warehouse_id);
+      await postStock(client, {
+        itemId: raw.item_id, warehouseId: tx.to_warehouse_id,
+        inQty: qty, outQty: 0, rate: unitCost,
+        txnType: 'transfer', refType: 'warehouse_transfer', refId: tx.id,
+        remarks: `Store transfer ${tx.transfer_number} - received`,
+        createdBy: req.user?.employee_id ?? null, companyId: tx.company_id,
+        transactionDate: receivedDate,
+        fromWarehouseId: tx.from_warehouse_id, toWarehouseId: tx.to_warehouse_id,
       });
     }
 
-    const updated = await client.query(
-      `UPDATE warehouse_transfers SET status = 'received', received_date = $1 WHERE id = $2 RETURNING *`,
-      [receivedDate, req.params.id]
-    );
+    await client.query(
+      `UPDATE warehouse_transfers SET status = 'received', received_date = $1 WHERE id = $2`,
+      [receivedDate, tx.id]);
     await client.query('COMMIT');
-    res.json(updated.rows[0]);
+    const { rows: [row] } = await pool.query(`${TRANSFER_SELECT} WHERE wt.id = $1`, [tx.id]);
+    logAudit({ userId: req.user?.userId, module: 'inventory', recordId: tx.id, recordType: 'warehouse_transfer', action: 'receive', req });
+    res.json(row);
   } catch (error) {
-    await client.query('ROLLBACK');
+    await client.query('ROLLBACK').catch(() => {});
+    res.status(error.status || 500).json({ error: error.message });
+  } finally {
+    client.release();
+  }
+});
+
+// Cancel: a draft simply closes; an in-transit transfer returns its stock to the
+// source store at the cost it left with.
+router.put('/warehouse-transfers/:id/cancel', requirePermission('inventory', 'edit'), captureBefore('warehouse_transfers'), async (req, res) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const tx = await lockTransfer(client, req);
+    if (!['draft', 'in-transit'].includes(tx.status)) {
+      throw Object.assign(new Error(`A ${tx.status} transfer cannot be cancelled`), { status: 422 });
+    }
+    await assertStoreAccess(req, tx.from_warehouse_id, client);
+    if (tx.status === 'in-transit') {
+      for (const raw of Array.isArray(tx.items) ? tx.items : []) {
+        const qty = parseFloat(raw.qty ?? raw.quantity ?? 0);
+        if (!raw.item_id || !qty) continue;
+        await postStock(client, {
+          itemId: raw.item_id, warehouseId: tx.from_warehouse_id,
+          inQty: qty, outQty: 0, rate: Number(raw.unit_cost || 0),
+          txnType: 'transfer', refType: 'warehouse_transfer', refId: tx.id,
+          remarks: `Store transfer ${tx.transfer_number} - cancelled, returned to source`,
+          createdBy: req.user?.employee_id ?? null, companyId: tx.company_id,
+          fromWarehouseId: tx.to_warehouse_id, toWarehouseId: tx.from_warehouse_id,
+        });
+      }
+    }
+    await client.query(
+      `UPDATE warehouse_transfers SET status = 'cancelled',
+              notes = CONCAT_WS(' | ', NULLIF(notes, ''), $2::text) WHERE id = $1`,
+      [tx.id, req.body?.reason ? `Cancelled: ${String(req.body.reason).slice(0, 300)}` : null]);
+    await client.query('COMMIT');
+    logAudit({ userId: req.user?.userId, module: 'inventory', recordId: tx.id, recordType: 'warehouse_transfer', action: 'cancel', req });
+    res.json({ success: true, id: tx.id, status: 'cancelled' });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
     res.status(error.status || 500).json({ error: error.message });
   } finally {
     client.release();
@@ -1853,7 +2186,8 @@ router.get('/consumption', requirePermission('inventory', 'view'), companyScope,
       ORDER BY ia.allocation_date DESC
       LIMIT 500
     `, params);
-    res.json(result.rows);
+    const stores = await storeFilter(req);
+    res.json(stores ? result.rows.filter(r => stores.includes(Number(r.warehouse_id))) : result.rows);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -1923,6 +2257,7 @@ router.post('/consumption', requirePermission('inventory', 'add'), companyScope,
       companyId = await stockLedgerRepo.resolveStockOwnership(client, {
         warehouseId: warehouse_id, itemIds: [item_id], companyId: req.scopeCompanyId,
       });
+      await assertStoreAccess(req, warehouse_id, client);
       if (ref.projectId !== null) {
         const { rows } = await client.query(
           `SELECT 1 FROM projects WHERE id = $1 AND deleted_at IS NULL AND company_id = $2`,
@@ -2438,6 +2773,7 @@ const DEPT_LABELS = {
   service: 'Service Store',
   rnd: 'R&D Store',
   production: 'Production Store',
+  scm: 'SCM / Procurement Store',
   general: 'General / Main',
 };
 
@@ -2640,7 +2976,7 @@ router.get('/dept-cost-analysis', requirePermission('inventory', 'view'), async 
       const items = assignAbc(deptMap[dept] || [], classOf);
       return {
         department: dept,
-        label: DEPT_LABELS[dept] || dept,
+        label: DEPT_LABELS[dept] || `${dept.replace(/(^|\s)\S/g, c => c.toUpperCase())} Store`,
         warehouses: warehousesByDept[dept] || [],
         items,
         totals: summarize(items),

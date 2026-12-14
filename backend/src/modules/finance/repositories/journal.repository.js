@@ -1,4 +1,5 @@
 import pool from '../db.js';
+import { stampEntryCostCentre } from '../services/costCentres.service.js';
 import { nextJournalEntryNumber } from '../../../shared/docNumber.js';
 import {
   assertBalanced,
@@ -206,6 +207,9 @@ class JournalRepository {
     await assertAccountsUsable(client, lines, entry.company_id);
     await assertNotLocked(client, entry.company_id, entry.entry_date);
     await assertPeriodOpen(client, entry.company_id, entry.entry_date);
+    // Every Revenue / Expense line leaves here with a department (cost
+    // centre) — the document's, else "General" (Finance review, 2 Dec 26).
+    await stampEntryCostCentre(client, entryId);
 
     const result = await client.query(
       `UPDATE journal_entries

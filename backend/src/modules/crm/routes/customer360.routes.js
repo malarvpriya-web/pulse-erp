@@ -770,7 +770,8 @@ router.get('/customer360/:partyId/health-score', requirePermission('crm', 'view'
   try {
     const r = await pool.query(
       `SELECT COUNT(*)::int AS cnt FROM crm_emails
-       WHERE account_id IN (SELECT id FROM accounts WHERE party_id = $1 AND deleted_at IS NULL)`,
+       WHERE status IN ('sent','received')
+         AND crm_account_id IN (SELECT id FROM accounts WHERE party_id = $1 AND deleted_at IS NULL)`,
       [partyId]
     );
     emailCount = r.rows[0]?.cnt || 0;
@@ -835,14 +836,40 @@ router.get('/customer360/:partyId/timeline', requirePermission('crm', 'view'), a
 
   try {
     const r = await pool.query(
-      `SELECT ce.id, ce.subject, ce.sent_at, ce.status
+      `SELECT ce.id, ce.subject, COALESCE(ce.sent_at, ce.received_at) AS sent_at, ce.status, ce.direction
        FROM crm_emails ce
-       WHERE ce.account_id IN (SELECT id FROM accounts WHERE party_id = $1 AND deleted_at IS NULL)
-       ORDER BY ce.sent_at DESC LIMIT 30`,
+       -- crm_account_id is the customer; account_id is the MAILBOX (8 Dec 26)
+       WHERE ce.status IN ('sent','received')
+         AND ce.crm_account_id IN (SELECT id FROM accounts WHERE party_id = $1 AND deleted_at IS NULL)
+       ORDER BY COALESCE(ce.sent_at, ce.received_at) DESC LIMIT 30`,
       [partyId]
     );
     r.rows.forEach(e => events.push({
-      type: 'email', title: e.subject || 'Email', date: e.sent_at, status: e.status, icon: '✉',
+      type: 'email', title: `${e.direction === 'inbound' ? 'E-mail received' : 'E-mail sent'}: ${e.subject || ''}`, date: e.sent_at, status: e.status, icon: '✉',
+    }));
+  } catch (_) {}
+
+  // Calls, meetings, notes, demos and follow-ups (8 Dec 26 — the timeline
+  // never showed the activity log). On the customer itself or any of its
+  // enquiries / deals / contacts. E-mails come from the block above.
+  try {
+    const r = await pool.query(
+      `SELECT ca.id, ca.activity_type, ca.subject, COALESCE(ca.activity_date, ca.created_at) AS d, ca.status, e.name AS by_name
+         FROM crm_activities ca
+         JOIN accounts a ON a.party_id = $1 AND a.deleted_at IS NULL
+         LEFT JOIN employees e ON e.id = ca.performed_by
+        WHERE ca.deleted_at IS NULL AND ca.activity_type <> 'email'
+          AND (ca.account_id = a.id
+               OR ca.opportunity_id IN (SELECT id FROM opportunities WHERE account_id = a.id)
+               OR ca.lead_id IN (SELECT id FROM leads WHERE account_id = a.id)
+               OR ca.contact_id IN (SELECT id FROM contacts WHERE account_id = a.id))
+        ORDER BY d DESC LIMIT 40`,
+      [partyId]
+    );
+    r.rows.forEach(a => events.push({
+      type: 'activity',
+      title: `${String(a.activity_type || 'activity').replace(/_/g, ' ')}: ${a.subject || ''}${a.by_name ? ` (${a.by_name})` : ''}`,
+      date: a.d, status: a.status, icon: '☎',
     }));
   } catch (_) {}
 

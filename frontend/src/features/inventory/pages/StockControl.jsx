@@ -1,5 +1,5 @@
 import { lazy } from 'react';
-import { ArrowLeftRight as IcArrowLeftRight, BellRing as IcBellRing, BookmarkCheck as IcBookmarkCheck, Boxes as IcBoxes, Layers as IcLayers, PackageMinus as IcPackageMinus, ScanBarcode as IcScanBarcode } from 'lucide-react';
+import { ArrowLeftRight as IcArrowLeftRight, BellRing as IcBellRing, BookmarkCheck as IcBookmarkCheck, Boxes as IcBoxes, Layers as IcLayers, PackageMinus as IcPackageMinus, ScanBarcode as IcScanBarcode, Truck as IcTruck } from 'lucide-react';
 import { TabHub } from '@/components/pulse-ui';
 
 /**
@@ -13,6 +13,7 @@ import { TabHub } from '@/components/pulse-ui';
  */
 const StockSummary = lazy(() => import('./StockSummary'));
 const StockMovements = lazy(() => import('./StockMovements'));
+const StockTransfers = lazy(() => import('./StockTransfers'));
 const StockReservations = lazy(() => import('./StockReservations'));
 const MaterialConsumption = lazy(() => import('./MaterialConsumption'));
 const BatchTracking = lazy(() => import('./BatchTracking'));
@@ -22,6 +23,7 @@ const StockAlertsAndSuggestions = lazy(() => import('./StockAlertsAndSuggestions
 export const TABS = [
   { id: 'summary', label: 'Stock Summary', icon: IcLayers, page: 'StockSummary', Component: StockSummary },
   { id: 'movements', label: 'Movements', icon: IcArrowLeftRight, page: 'StockMovements', Component: StockMovements },
+  { id: 'transfers', label: 'Store Transfers', icon: IcTruck, page: 'StockTransfers', Component: StockTransfers },
   { id: 'reservations', label: 'Reservations', icon: IcBookmarkCheck, page: 'StockReservations', Component: StockReservations },
   { id: 'consumption', label: 'Consumption', icon: IcPackageMinus, page: 'MaterialConsumption', Component: MaterialConsumption },
   { id: 'batches', label: 'Batch Tracking', icon: IcBoxes, page: 'BatchTracking', Component: BatchTracking },
@@ -35,7 +37,7 @@ export default function StockControl({ setPage }) {
       icon={IcBoxes}
       eyebrow="Inventory"
       title="Stock Control"
-      subtitle="Balances, movements, reservations, consumption, traceability and alerts"
+      subtitle="Balances, movements, store transfers, reservations, consumption, traceability and alerts"
       tabs={TABS}
       setPage={setPage}
     />

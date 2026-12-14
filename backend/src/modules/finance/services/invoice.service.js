@@ -1,7 +1,9 @@
 import pool from '../db.js';
+import { setDocumentCostCentre } from './costCentres.service.js';
 import invoiceRepo from '../repositories/invoice.repository.js';
 import journalRepo from '../repositories/journal.repository.js';
 import cogsService from './cogsJournal.service.js';
+import { assertCredit } from './partyCredit.service.js';
 import { fulfilmentCost } from '../../warehouse/pickListWorkflow.service.js';
 import { detectGSTFromGSTIN, detectGSTFromState, validateGstSplit } from '../../../utils/gst.js';
 
@@ -135,30 +137,16 @@ class InvoiceService {
   // Project milestone invoicing were switched to call this service directly
   // (see the 2026-07-21 dual-ledger fix), which bypassed that middleware
   // entirely — same check, applied here so no caller can skip it.
+  // 2 Dec 26: the one credit rule (partyCredit.service) — the party's limit,
+  // NULL = no limit, 0 = cash only; receivable measured as Receivables does.
   async checkCreditLimit(client, { customerId, partyId, totalAmount, companyId }) {
     const partyRef = customerId || partyId;
     if (!partyRef || !totalAmount) return;
-    const { rows: [party] } = await client.query(
-      'SELECT credit_limit, name FROM parties WHERE id = $1 AND ($2::int IS NULL OR company_id = $2)',
-      [partyRef, companyId ?? null]
-    ).catch(() => ({ rows: [] }));
-    if (!party || !party.credit_limit || parseFloat(party.credit_limit) <= 0) return;
-
-    const { rows: [arRow] } = await client.query(`
-      SELECT COALESCE(SUM(total_amount - COALESCE(paid_amount, 0)), 0) AS outstanding
-      FROM invoices
-      WHERE customer_id = $1 AND ($2::int IS NULL OR company_id = $2)
-        AND LOWER(status) NOT IN ('paid','cancelled','draft')
-    `, [partyRef, companyId ?? null]);
-
-    const outstanding = parseFloat(arRow?.outstanding ?? 0);
-    const thisInvoice  = parseFloat(totalAmount);
-    const creditLimit  = parseFloat(party.credit_limit);
-    const projectedTotal = outstanding + thisInvoice;
-    if (projectedTotal > creditLimit) {
-      throw Object.assign(new Error(
-        `Credit limit exceeded for ${party.name}. Limit: ₹${creditLimit.toLocaleString('en-IN')}, Outstanding: ₹${outstanding.toLocaleString('en-IN')}, This Invoice: ₹${thisInvoice.toLocaleString('en-IN')}.`
-      ), { status: 422, code: 'CREDIT_LIMIT_EXCEEDED', credit_limit: creditLimit, outstanding, this_invoice: thisInvoice, projected_total: projectedTotal });
+    try {
+      await assertCredit({ partyId: partyRef, companyId, amount: totalAmount, kind: 'invoice' }, client);
+    } catch (err) {
+      if (err.code === 'CREDIT_LIMIT_EXCEEDED') err.this_invoice = err.this_amount;
+      throw err;
     }
   }
 
@@ -260,10 +248,25 @@ class InvoiceService {
           ...(prepared || item),
         });
       }
-      if (preparedLinked.length) {
-        // The order the shipped goods belong to, recorded on the invoice inside
-        // the same transaction (invoiceRepo.create has no sales_order_id column).
-        await client.query(`UPDATE invoices SET sales_order_id = $1 WHERE id = $2`, [data.sales_order_id, invoice.id]);
+      // The department the sale belongs to; its revenue line is tagged with it
+      // when the invoice posts below (Finance review, 2 Dec 26).
+      await setDocumentCostCentre(client, 'invoices', invoice.id, data.company_id ?? invoice.company_id ?? null, data);
+      // The order this invoice bills, recorded inside the same transaction
+      // (invoiceRepo.create has no sales_order_id column). It used to be
+      // written ONLY for invoices built from pick-list lines, so a service,
+      // milestone or advance invoice raised against an order was never linked
+      // to it (live: 0 of 4) and the order trace lost finance entirely. Any
+      // invoice that names an order now records it — held to the invoice's
+      // company, so a foreign order id is refused, not silently stored.
+      const soId = data.sales_order_id != null && String(data.sales_order_id).trim() !== ''
+        ? parseInt(data.sales_order_id, 10) : null;
+      if (soId) {
+        const { rows: [so] } = await client.query(
+          `SELECT id FROM sales_orders WHERE id = $1 AND deleted_at IS NULL
+              AND ($2::int IS NULL OR company_id = $2)`, [soId, data.company_id ?? null]);
+        if (!so) throw Object.assign(new Error('Sales order not found in your company'), { status: 400 });
+        await client.query(`UPDATE invoices SET sales_order_id = $1 WHERE id = $2`, [so.id, invoice.id]);
+        invoice.sales_order_id = so.id;
       }
 
       // Create journal entry

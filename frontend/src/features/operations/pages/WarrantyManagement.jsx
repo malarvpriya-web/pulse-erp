@@ -36,14 +36,18 @@ function daysLeft(d) {
   return Math.ceil((new Date(d) - new Date()) / 86400000);
 }
 
-export default function WarrantyManagement() {
+// `projectId` (Projects → Lifecycle) shows this same register filtered to one
+// project and links new records to it; `embedded` when mounted inside a hub
+// (a nested PageShell's sticky dock otherwise swallows the hub's tab clicks).
+export default function WarrantyManagement({ projectId = null, embedded = false } = {}) {
+  const projectEmpty = (base) => (projectId ? { ...base, project_id: projectId } : base);
   const [tab,          setTab]          = useState(0);
   const [registrations, setRegistrations] = useState([]);
   const [claims,        setClaims]       = useState([]);
   const [loading,       setLoading]      = useState(false);
   const [showRegForm,   setShowRegForm]  = useState(false);
   const [showClaimForm, setShowClaimForm] = useState(false);
-  const [regForm,       setRegForm]      = useState(EMPTY_REG);
+  const [regForm,       setRegForm]      = useState(() => projectEmpty(EMPTY_REG));
   const [claimForm,     setClaimForm]    = useState(EMPTY_CLAIM);
   const [saving,        setSaving]       = useState(false);
   const [search,        setSearch]       = useState('');
@@ -63,15 +67,15 @@ export default function WarrantyManagement() {
     setLoading(true);
     try {
       const [regRes, claimRes] = await Promise.allSettled([
-        api.get('/lifecycle/warranty'),
-        api.get('/lifecycle/warranty-claims', { params: claimStatus ? { status: claimStatus } : {} }),
+        api.get('/lifecycle/warranty', { params: projectId ? { project_id: projectId } : {} }),
+        api.get('/lifecycle/warranty-claims', { params: { ...(claimStatus ? { status: claimStatus } : {}), ...(projectId ? { project_id: projectId } : {}) } }),
       ]);
       if (isMounted.current) {
         setRegistrations(regRes.status === 'fulfilled' ? regRes.value.data : []);
         setClaims(claimRes.status === 'fulfilled' ? claimRes.value.data : []);
       }
     } finally { if (isMounted.current) setLoading(false); }
-  }, [claimStatus]);
+  }, [claimStatus, projectId]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -87,7 +91,7 @@ export default function WarrantyManagement() {
         sales_order_id        : regForm.sales_order_id ? Number(regForm.sales_order_id) : null,
       });
       showToast('Warranty registered successfully');
-      setShowRegForm(false); setRegForm(EMPTY_REG); load();
+      setShowRegForm(false); setRegForm(projectEmpty(EMPTY_REG)); load();
     } catch (e) { showToast(e.response?.data?.error || 'Failed to register warranty', 'error'); }
     finally { setSaving(false); }
   };
@@ -144,7 +148,7 @@ export default function WarrantyManagement() {
   const today = new Date().toISOString().slice(0, 10);
 
   return (
-    <PageShell dock={
+    <PageShell embedded={embedded} dock={
       <PageHero
         icon={LifeBuoy}
         eyebrow="Operations"

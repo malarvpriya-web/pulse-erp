@@ -18,7 +18,7 @@ const cr = (n) => {
 const EMPTY_CC = { code: '', name: '', department: '', description: '' };
 const TABS = ['Cost Centres', 'Unallocated Costs', 'Cost by Department'];
 
-export default function CostCentreTracking({ setPage }) {
+export default function CostCentreTracking({ setPage, embedded = false }) {
   const toast = useToast();
   const [tab, setTab]               = useState('Cost Centres');
   const [centers, setCenters]       = useState([]);
@@ -97,7 +97,7 @@ export default function CostCentreTracking({ setPage }) {
   const maxCC    = txByCC[0]?.total || 1;
 
   return (
-    <PageShell dock={
+    <PageShell embedded={embedded} dock={
       <PageHero
         icon={IndianRupee}
         eyebrow="Projects"

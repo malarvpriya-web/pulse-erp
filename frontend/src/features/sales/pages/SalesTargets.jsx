@@ -33,11 +33,12 @@ const indiaFYQuarter = (calMonth) => {
   return 4;
 };
 
+// Opens on the financial year (9 Dec 26): it opened on the current month, and
+// with yearly targets only the page said "No targets set" while ₹6.5 Cr of
+// targets existed. Monthly and quarterly are one click away.
 const defaultPeriod = () => {
-  const now    = new Date();
-  const fyYear = getFYStartYear(now);
-  const month  = now.getMonth() + 1;
-  return { period_type: 'monthly', period_year: fyYear, period_value: month };
+  const fyYear = getFYStartYear(new Date());
+  return { period_type: 'annual', period_year: fyYear, period_value: fyYear };
 };
 
 const pctColor = (pct) => {
@@ -132,7 +133,7 @@ function SetTargetModal({ onClose, onSaved, initialData }) {
         target_amount:  Number(form.target_amount),
         target_orders:  form.target_orders ? Number(form.target_orders) : 0,
         target_margin:  form.target_margin ? Number(form.target_margin) : 0,
-        commission_rate: form.commission_rate ? Number(form.commission_rate) : 0,
+        commission_rate: 0,
         notes:          form.notes || null,
         target_type:    'individual',
       };
@@ -231,12 +232,10 @@ function SetTargetModal({ onClose, onSaved, initialData }) {
             </div>
           </div>
 
-          {/* Commission Rate */}
-          <div>
-            <label style={S.label}>Commission Rate % (optional)</label>
-            <input type="number" min="0" max="100" step="0.1" style={S.input} placeholder="e.g. 2.5"
-              value={form.commission_rate} onChange={e => setForm(f => ({ ...f, commission_rate: e.target.value }))} />
-          </div>
+          {/* Commission comes from the yearly target achieved and the slabs in
+              Payroll → Settings → Sales incentive (one rule, 9 Dec 26) — no
+              per-target rate. */}
+          <p style={{ fontSize: 11, color: '#6b7280', margin: 0 }}>Commission is worked out from the yearly target achieved and the slabs in Payroll Center → Settings → Sales incentive (see the Commission tab).</p>
 
           <div>
             <label style={S.label}>Notes (optional)</label>
@@ -262,17 +261,50 @@ function SetTargetModal({ onClose, onSaved, initialData }) {
 // ── Team / Region / BU Target Modal ──────────────────────────────────────────
 function TeamTargetModal({ onClose, onSaved }) {
   const toast = useToast();
+  // 10 Dec 26: a team target belongs to a manager — the team is the manager
+  // and everyone reporting to them — and can be for a month, quarter or year.
   const [form, setForm] = useState({
-    target_type: 'team', team_name: '', region: '', business_unit: '',
+    target_type: 'team', team_name: '', region: '', business_unit: '', manager_id: '',
     target_amount: '', target_orders: '',
+    period_type: 'monthly', period_value: new Date().getMonth() + 1,
     period_year: getFYStartYear(),
   });
   const [saving, setSaving] = useState(false);
+  const [employees, setEmployees] = useState([]);
   const FY_YEARS = [getFYStartYear() - 1, getFYStartYear(), getFYStartYear() + 1];
+  useEffect(() => {
+    api.get('/employees?status=active&limit=500')
+      .then(r => { const rows = Array.isArray(r.data) ? r.data : (r.data?.data ?? []); setEmployees(rows); })
+      .catch(() => {});
+  }, []);
+  // Managers first: anyone someone reports to.
+  const managerIds = new Set(employees.map(e => String(e.reporting_manager_id ?? '')).filter(Boolean));
+  const people = [...employees].sort((a, b) => (managerIds.has(String(b.id)) - managerIds.has(String(a.id)))
+    || String(a.first_name || a.name || '').localeCompare(String(b.first_name || b.name || '')));
+  const nameOf = (e) => e.name || `${e.first_name || ''} ${e.last_name || ''}`.trim();
+  const periodOpts = form.period_type === 'monthly'
+    ? [4, 5, 6, 7, 8, 9, 10, 11, 12, 1, 2, 3].map(m => ({ value: m, label: `${MONTH_NAMES[m - 1]} ${m >= 4 ? form.period_year : form.period_year + 1}` }))
+    : form.period_type === 'quarterly'
+      ? [1, 2, 3, 4].map(q => ({ value: q, label: `Q${q} (${['Apr–Jun', 'Jul–Sep', 'Oct–Dec', 'Jan–Mar'][q - 1]})` }))
+      : [];
+
+  // Team and Region both belong to a manager; Business Unit stays a whole-company figure.
+  const byManager = form.target_type === 'team' || form.target_type === 'regional';
+  const managerPicker = (label, help) => (
+    <div>
+      <label style={S.label}>{label} *</label>
+      <select style={S.select} value={form.manager_id} onChange={e => setForm(f => ({ ...f, manager_id: e.target.value }))}>
+        <option value="">Select manager…</option>
+        {people.map(e => <option key={e.id} value={e.id}>{nameOf(e)}{e.designation ? ` — ${e.designation}` : ''}{managerIds.has(String(e.id)) ? ' (has a team)' : ''}</option>)}
+      </select>
+      <div style={{ fontSize:11, color:'#6b7280', marginTop:4 }}>{help}</div>
+    </div>
+  );
 
   const handleSave = async () => {
     if (!form.target_amount) { toast.error('Target revenue is required.'); return; }
-    if (form.target_type === 'team' && !form.team_name) { toast.error('Team name is required.'); return; }
+    if (form.target_type === 'team' && !form.manager_id) { toast.error('Choose the team manager.'); return; }
+    if (form.target_type === 'regional' && !form.manager_id) { toast.error('Choose the regional manager.'); return; }
     if (form.target_type === 'regional' && !form.region) { toast.error('Region is required.'); return; }
     if (form.target_type === 'bu' && !form.business_unit) { toast.error('Business unit is required.'); return; }
     setSaving(true);
@@ -282,9 +314,12 @@ function TeamTargetModal({ onClose, onSaved }) {
         team_name:      form.team_name || null,
         region:         form.region || null,
         business_unit:  form.business_unit || null,
+        manager_id:     byManager ? Number(form.manager_id) : null,
         target_amount:  Number(form.target_amount),
         target_orders:  Number(form.target_orders || 0),
         period_year:    Number(form.period_year),
+        period_type:    byManager ? form.period_type : 'annual',
+        period_value:   byManager && form.period_type !== 'annual' ? Number(form.period_value) : Number(form.period_year),
       });
       onSaved();
       onClose();
@@ -318,18 +353,24 @@ function TeamTargetModal({ onClose, onSaved }) {
           </div>
 
           {form.target_type === 'team' && (
-            <div>
-              <label style={S.label}>Team Name *</label>
-              <input style={S.input} placeholder="e.g. North Sales Team" value={form.team_name}
-                onChange={e => setForm(f => ({ ...f, team_name: e.target.value }))} />
-            </div>
+            <>
+              {managerPicker('Team Manager', 'The team is this manager and everyone who reports to them. Their orders count toward the team target.')}
+              <div>
+                <label style={S.label}>Team Name (optional)</label>
+                <input style={S.input} placeholder="e.g. North Sales Team — defaults to the manager's team" value={form.team_name}
+                  onChange={e => setForm(f => ({ ...f, team_name: e.target.value }))} />
+              </div>
+            </>
           )}
           {form.target_type === 'regional' && (
-            <div>
-              <label style={S.label}>Region *</label>
-              <input style={S.input} placeholder="e.g. South India, Maharashtra" value={form.region}
-                onChange={e => setForm(f => ({ ...f, region: e.target.value }))} />
-            </div>
+            <>
+              {managerPicker('Regional Manager', 'Counts the orders of the regional manager and everyone under them — area managers and their salespeople.')}
+              <div>
+                <label style={S.label}>Region *</label>
+                <input style={S.input} placeholder="e.g. South India, Maharashtra" value={form.region}
+                  onChange={e => setForm(f => ({ ...f, region: e.target.value }))} />
+              </div>
+            </>
           )}
           {form.target_type === 'bu' && (
             <div>
@@ -345,6 +386,26 @@ function TeamTargetModal({ onClose, onSaved }) {
               {FY_YEARS.map(y => <option key={y} value={y}>{fyLabel(y)}</option>)}
             </select>
           </div>
+
+          {byManager && (
+            <div>
+              <label style={S.label}>Period *</label>
+              <div style={{ display:'flex', gap:8, marginBottom: periodOpts.length ? 8 : 0 }}>
+                {[['monthly','Month'],['quarterly','Quarter'],['annual','Year']].map(([val, lbl]) => (
+                  <button key={val} type="button" onClick={() => setForm(f => ({ ...f, period_type: val, period_value: val === 'monthly' ? new Date().getMonth() + 1 : val === 'quarterly' ? indiaFYQuarter(new Date().getMonth() + 1) : f.period_year }))}
+                    style={{ flex:1, padding:'8px 0', border:`1px solid ${form.period_type===val ? '#6B3FDB' : '#e5e7eb'}`, borderRadius:8,
+                             background: form.period_type===val ? '#ede9fe' : '#fff', color: form.period_type===val ? '#6B3FDB' : '#374151', cursor:'pointer', fontSize:12, fontWeight:600 }}>
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+              {periodOpts.length > 0 && (
+                <select style={S.select} value={form.period_value} aria-label="Month or quarter" onChange={e => setForm(f => ({ ...f, period_value: Number(e.target.value) }))}>
+                  {periodOpts.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+                </select>
+              )}
+            </div>
+          )}
 
           <div>
             <label style={S.label}>Target Revenue (₹) *</label>
@@ -367,6 +428,76 @@ function TeamTargetModal({ onClose, onSaved }) {
             {saving ? 'Saving…' : 'Set Target'}
           </button>
         </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Month by month (10 Dec 26) ────────────────────────────────────────────────
+// Every target holder against the 12 months of the FY: a quarterly target is a
+// third a month, a yearly one a twelfth; achieved is that month's orders.
+const LEVEL_LABEL = { whole: 'Company / Business unit', region: 'Regional manager', team: "Manager's team", individual: 'Salesperson' };
+const fmtCellL = (v) => (v ? `${(v / 1e5).toFixed(v >= 1e7 ? 0 : 1)}L` : '—');
+function MonthGrid({ fy }) {
+  const [d, setD] = useState(null);
+  const [err, setErr] = useState('');
+  useEffect(() => {
+    let live = true; setD(null); setErr('');
+    api.get('/sales/targets/by-month', { params: { fy_year: fy } })
+      .then(r => { if (live) setD(r.data); })
+      .catch(e => { if (live) setErr(e.response?.data?.error || 'Could not load the month-by-month view.'); });
+    return () => { live = false; };
+  }, [fy]);
+  if (err) return <div style={{ background:'#fff', borderRadius:12, padding:20, color:'#b91c1c' }}>{err}</div>;
+  if (!d) return <div style={{ textAlign:'center', padding:40, color:'#9ca3af' }}>Loading…</div>;
+  if (!d.lines.length) return <div style={{ background:'#fff', borderRadius:12, padding:40, textAlign:'center', color:'#9ca3af', border:'1px solid #f0f0f4' }}>No targets set for {fyLabel(fy)}</div>;
+  const nowKey = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`;
+  const th = { padding:'8px 6px', fontSize:11, color:'#6b7280', fontWeight:600, textAlign:'right', borderBottom:'1px solid #eef0f3', whiteSpace:'nowrap' };
+  const td = { padding:'6px', fontSize:12, textAlign:'right', borderBottom:'1px solid #f3f4f6', whiteSpace:'nowrap', fontVariantNumeric:'tabular-nums' };
+  let lastLevel = null;
+  return (
+    <div style={{ background:'#fff', borderRadius:12, padding:16, border:'1px solid #f0f0f4' }}>
+      <p style={{ fontSize:12, color:'#6b7280', margin:'0 0 10px' }}>
+        Each cell: <b>target</b> on top, <b>achieved</b> below (green when met, red when missed, grey for months still to come). A quarterly target counts a third each month,
+        a yearly one a twelfth. A manager's team counts the orders of the manager and everyone reporting to them. Amounts in lakhs, before GST.
+      </p>
+      <div style={{ overflowX:'auto' }}>
+        <table style={{ width:'100%', borderCollapse:'collapse' }}>
+          <thead><tr>
+            <th style={{ ...th, textAlign:'left' }}>Target holder</th>
+            {d.months.map(m => <th key={m} style={{ ...th, color: m === nowKey ? '#6B3FDB' : th.color }}>{MONTH_NAMES[Number(m.slice(5)) - 1]}</th>)}
+            <th style={th}>Year</th><th style={th}>Done</th>
+          </tr></thead>
+          <tbody>
+            {d.lines.map((l, i) => {
+              const head = l.level !== lastLevel; lastLevel = l.level;
+              const pct = l.target ? Math.round(l.achieved / l.target * 100) : null;
+              return [
+                head && <tr key={`h${l.level}`}><td colSpan={d.months.length + 3} style={{ padding:'10px 6px 4px', fontSize:11, fontWeight:700, color:'#6B3FDB', textTransform:'uppercase', letterSpacing:'.04em' }}>{LEVEL_LABEL[l.level]}</td></tr>,
+                <tr key={i}>
+                  <td style={{ ...td, textAlign:'left', fontWeight:600 }}>
+                    {l.name}
+                    <div style={{ fontSize:11, color:'#9ca3af', fontWeight:400 }}>{[l.designation, `set ${l.periods}`].filter(Boolean).join(' · ')}</div>
+                  </td>
+                  {d.months.map(m => {
+                    const c = l.months[m];
+                    if (!c) return <td key={m} style={{ ...td, color:'#d1d5db' }}>—</td>;
+                    const future = m > nowKey;
+                    const color = future ? '#9ca3af' : c.achieved >= c.target ? '#15803d' : '#b91c1c';
+                    return (
+                      <td key={m} style={td} title={`${MONTH_NAMES[Number(m.slice(5)) - 1]}: target ₹${Math.round(c.target).toLocaleString('en-IN')}, achieved ₹${Math.round(c.achieved).toLocaleString('en-IN')}`}>
+                        <div style={{ color:'#374151' }}>{fmtCellL(c.target)}</div>
+                        <div style={{ color, fontWeight:600 }}>{future ? '' : fmtCellL(c.achieved) === '—' ? '0' : fmtCellL(c.achieved)}</div>
+                      </td>
+                    );
+                  })}
+                  <td style={{ ...td, fontWeight:700 }}><div>{fmtCellL(l.target)}</div><div style={{ color:'#15803d' }}>{fmtCellL(l.achieved)}</div></td>
+                  <td style={{ ...td, fontWeight:700, color: pctColor(pct) }}>{pct == null ? '—' : `${pct}%`}</td>
+                </tr>,
+              ];
+            })}
+          </tbody>
+        </table>
       </div>
     </div>
   );
@@ -397,16 +528,18 @@ export default function SalesTargets() {
       period_year:  filter.period_year,
       period_value: filter.period_type === 'annual' ? filter.period_year : filter.period_value,
     };
+    // A failed load says so instead of showing "No targets" (9 Dec 26).
+    const failed = (what, empty) => (err) => { toast.error(err?.response?.data?.error || `Could not load ${what}`); return { data: empty }; };
     Promise.all([
-      api.get('/sales/targets',       { params }).catch(() => ({ data: [] })),
-      api.get('/sales/targets/stats', { params }).catch(() => ({ data: null })),
-      api.get(`/sales-command-center/team-targets?fy_year=${filter.period_year}`).catch(() => ({ data: [] })),
+      api.get('/sales/targets',       { params }).catch(failed('targets', [])),
+      api.get('/sales/targets/stats', { params }).catch(failed('target totals', null)),
+      api.get(`/sales-command-center/team-targets?fy_year=${filter.period_year}`).catch(failed('team targets', [])),
     ]).then(([tRes, sRes, ttRes]) => {
       setTargets(Array.isArray(tRes.data) ? tRes.data : []);
       setStats(sRes.data || null);
       setTeamTargets(Array.isArray(ttRes.data) ? ttRes.data : []);
     }).finally(() => setLoading(false));
-  }, [filter]);
+  }, [filter, toast]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -493,7 +626,7 @@ export default function SalesTargets() {
         {[
           { label:'Total Target',     value: fmtL(totalTarget), color:'#6366f1' },
           { label:'Total Achieved',   value: fmtL(totalAchiev), color:'#10b981' },
-          { label:'Team Achievement', value: fmtPct(teamPct),   color: pctColor(teamPct) },
+          { label: stats?.headline_is_company_target ? 'Company Achievement' : 'Team Achievement', value: fmtPct(teamPct), color: pctColor(teamPct) },
         ].map(k => (
           <div key={k.label} style={{ background:'#fff', borderRadius:12, padding:20, border:'1px solid #f0f0f4' }}>
             <p style={{ fontSize:12, color:'#9ca3af', margin:'0 0 6px', fontWeight:500, textTransform:'uppercase', letterSpacing:'0.05em' }}>{k.label}</p>
@@ -502,9 +635,16 @@ export default function SalesTargets() {
         ))}
       </div>
 
+      {stats?.headline_is_company_target && (
+        <p style={{ fontSize:12, color:'#6b7280', margin:'-8px 0 16px' }}>
+          The headline is the company / team target for this period — it counts every order. Personal targets are parts of it, so they are not added on top.
+          Achieved = orders confirmed onwards, before GST, by order date (the same figure Command Center and Forecasts show).
+        </p>
+      )}
+
       {/* Sub tabs */}
       <div style={{ display:'flex', gap:4, marginBottom:16 }}>
-        {[['individual','Individual Targets'],['team','Team / Region / BU']].map(([key, label]) => (
+        {[['individual','Individual Targets'],['team','Team / Region / BU'],['months','Month by month']].map(([key, label]) => (
           <button key={key} onClick={() => setActiveTab(key)}
             style={{ padding:'7px 18px', borderRadius:8, border:'none', cursor:'pointer', fontSize:13, fontWeight:600,
               background: activeTab===key ? '#6B3FDB' : '#fff', color: activeTab===key ? '#fff' : '#6b7280',
@@ -533,7 +673,7 @@ export default function SalesTargets() {
               <table style={{ width:'100%', borderCollapse:'collapse' }}>
                 <thead>
                   <tr style={{ background:'#f9fafb', borderBottom:'1px solid #f0f0f4' }}>
-                    {['Sales Rep','Target Rev','Target Orders','Achieved','Achievement %','Target Margin','Commission %','Progress','Actions'].map(h => (
+                    {['Sales Rep','Target Rev','Target Orders','Achieved','Achievement %','Target Margin','Progress','Actions'].map(h => (
                       <th key={h} style={{ padding:'12px 14px', textAlign:'left', fontSize:11, fontWeight:600, color:'#6b7280', textTransform:'uppercase', letterSpacing:'0.05em', whiteSpace:'nowrap' }}>{h}</th>
                     ))}
                   </tr>
@@ -567,7 +707,6 @@ export default function SalesTargets() {
                           </span>
                         </td>
                         <td style={{ padding:'12px 14px', fontSize:13, color:'#6b7280' }}>{t.target_margin > 0 ? fmtL(t.target_margin) : '—'}</td>
-                        <td style={{ padding:'12px 14px', fontSize:13, color:'#374151' }}>{t.commission_rate > 0 ? `${Number(t.commission_rate).toFixed(1)}%` : '—'}</td>
                         <td style={{ padding:'12px 14px', minWidth:100 }}>
                           <div style={{ background:'#f3f4f6', borderRadius:6, height:8 }}>
                             <div style={{ width:`${barW}%`, height:'100%', background:clr, borderRadius:6, transition:'width .3s' }}/>
@@ -622,7 +761,10 @@ export default function SalesTargets() {
                         </div>
                         <div>
                           <div style={{ fontSize:15, fontWeight:700, color:'#1f2937' }}>{t.group_name}</div>
-                          <div style={{ fontSize:11, color:'#9ca3af', textTransform:'uppercase', fontWeight:600 }}>{t.target_type}</div>
+                          <div style={{ fontSize:11, color:'#9ca3af', textTransform:'uppercase', fontWeight:600 }}>
+                            {t.target_type} · {periodLabel(t.period_type, t.period_type === 'monthly' && t.period_value < 4 ? t.period_year + 1 : t.period_year, t.period_value)}
+                            {t.manager_name ? ` · Manager ${t.manager_name} + ${t.team_size} reporting` : ''}
+                          </div>
                         </div>
                       </div>
                       <span style={{ fontSize:16, fontWeight:700, color:clr }}>{fmtPct(pct)}</span>
@@ -650,6 +792,8 @@ export default function SalesTargets() {
           )}
         </div>
       )}
+
+      {activeTab === 'months' && <MonthGrid fy={fyYear} />}
 
       {/* Modals */}
       <ConfirmDialog

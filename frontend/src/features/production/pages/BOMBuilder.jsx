@@ -6,6 +6,9 @@ import { useToast } from '@/context/ToastContext';
 import ConfirmDialog from '@/components/core/ConfirmDialog';
 import { PageHero, PageShell } from '@/components/pulse-ui';
 import LinkedSignatures from '@/features/documents/components/LinkedSignatures';
+import PickList, { useProductionLookups, itemLabel, itemSub } from '../components/PickList';
+import { Dialog } from '../components/OrderExtras';
+import BomOutputsPanel from '../components/BomOutputsPanel';
 
 function formatINR(n) {
   const num = parseFloat(n);
@@ -22,9 +25,6 @@ function formatDate(ts) {
 
 /* ── BOM tree node renderer ── */
 function BOMTreeNode({ node, level = 0, onAddChild, onDelete, onEdit, frozen }) {
-  const [editing, setEditing] = useState(false);
-  const [editQty, setEditQty] = useState(node.qty);
-
   const indent = level * 24;
   const lineCost = parseFloat(node.qty) * parseFloat(node.unit_cost || 0);
 
@@ -35,26 +35,12 @@ function BOMTreeNode({ node, level = 0, onAddChild, onDelete, onEdit, frozen }) 
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             {level > 0 && <span style={{ color: '#c4b5fd', fontSize: 12 }}>└─</span>}
             <span style={{ fontWeight: 600, color: '#1f2937', fontSize: 13 }}>{node.component_name}</span>
+            {node.component_id
+              ? <span title="Linked to an Item Master record — stock and MRP can see it" style={{ fontSize: 10, background: '#d1fae5', color: '#047857', padding: '1px 6px', borderRadius: 8, fontWeight: 700 }}>linked</span>
+              : <span title="Free text — not linked to an item, so stock cannot be checked and no purchase request can be raised. Use Edit to link it." style={{ fontSize: 10, background: '#fef3c7', color: '#92400e', padding: '1px 6px', borderRadius: 8, fontWeight: 700 }}>not linked</span>}
           </div>
         </td>
-        <td style={{ padding: '8px 12px' }}>
-          {!frozen && editing ? (
-            <div style={{ display: 'flex', gap: 4 }}>
-              <input type="number" value={editQty} onChange={e => setEditQty(e.target.value)}
-                style={{ width: 60, padding: '3px 6px', border: '1px solid #e9e4ff', borderRadius: 5, fontSize: 13 }} />
-              <button onClick={() => { onEdit(node.id, editQty); setEditing(false); }}
-                style={{ background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 5, padding: '3px 8px', cursor: 'pointer', fontSize: 11 }}>✓</button>
-            </div>
-          ) : (
-            <span
-              onClick={() => !frozen && setEditing(true)}
-              style={{ cursor: frozen ? 'default' : 'pointer', fontWeight: 600, color: '#374151' }}
-              title={frozen ? 'BOM is frozen' : 'Click to edit'}
-            >
-              {node.qty}
-            </span>
-          )}
-        </td>
+        <td style={{ padding: '8px 12px', fontWeight: 600, color: '#374151' }}>{node.qty}</td>
         <td style={{ padding: '8px 12px', color: '#6b7280', fontSize: 12 }}>{node.unit}</td>
         <td style={{ padding: '8px 12px', color: '#6b7280', fontSize: 12 }}>{formatINR(node.unit_cost)}</td>
         <td style={{ padding: '8px 12px', fontWeight: 600, color: '#6B3FDB', fontSize: 12 }}>{formatINR(lineCost)}</td>
@@ -63,13 +49,17 @@ function BOMTreeNode({ node, level = 0, onAddChild, onDelete, onEdit, frozen }) 
             <span style={{ fontSize: 11, color: '#9ca3af' }}>frozen</span>
           ) : (
             <div style={{ display: 'flex', gap: 4 }}>
+              <button onClick={() => onEdit(node)}
+                style={{ background: '#ede9fe', color: '#6B3FDB', border: 'none', borderRadius: 5, padding: '3px 7px', cursor: 'pointer', fontSize: 11, fontWeight: 600 }}>
+                Edit
+              </button>
               <button onClick={() => onAddChild(node.id, level + 1)}
                 style={{ background: '#d1fae5', color: '#16a34a', border: 'none', borderRadius: 5, padding: '3px 7px', cursor: 'pointer', fontSize: 11, fontWeight: 600 }}>
                 + Sub
               </button>
               <button onClick={() => onDelete(node.id)}
                 style={{ background: '#fee2e2', color: '#dc2626', border: 'none', borderRadius: 5, padding: '3px 7px', cursor: 'pointer', fontSize: 11, fontWeight: 600 }}>
-                ✕
+                Remove
               </button>
             </div>
           )}
@@ -270,23 +260,21 @@ function MRPModal({ bomId, bomName, onClose }) {
     try {
       const res = await api.post('/bom/mrp/run', { bom_id: bomId, quantity: qty, generate_prs: true });
       const prCount = res.data?.created_prs?.length || 0;
-      if (prCount > 0) {
-        toast.success(`${prCount} Purchase Request(s) created. Check Procurement → Purchase Requests.`);
-      } else {
-        toast.info('No shortages found — all materials are in stock.');
-      }
+      setResult(r => ({ ...r, created_prs: res.data?.created_prs || [], skipped: res.data?.skipped || [], generated: true }));
+      if (prCount > 0) toast.success(`${prCount} purchase request(s) raised — see Procurement → Purchase Requests.`);
+      else toast.info ? toast.info('No new purchase requests were needed.') : toast.success('No new purchase requests were needed.');
     } catch (err) {
       toast.error(err?.response?.data?.error || 'Failed to generate PRs. Try again.');
     } finally { setGenPR(false); }
   };
 
-  const shortageItems = result?.requirements?.filter(r => r.shortage > 0) || [];
+  const shortageItems = result?.requirements?.filter(r => r.shortage > 0 && r.linked) || [];
 
   return (
     <div style={overlay}>
       <div style={{ ...modal, maxWidth: 700 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 20 }}>
-          <h3 style={{ margin: 0, color: '#4c1d95' }}>MRP Run — {bomName}</h3>
+          <h3 style={{ margin: 0, color: '#4c1d95' }}>Material Check — {bomName}</h3>
           <button onClick={onClose} style={{ background: 'none', border: 'none', fontSize: 20, cursor: 'pointer', color: '#6b7280' }}>✕</button>
         </div>
 
@@ -306,9 +294,14 @@ function MRPModal({ bomId, bomName, onClose }) {
             </div>
             <button onClick={runMRP} disabled={running}
               style={{ background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8, padding: '9px 24px', cursor: 'pointer', fontWeight: 700, fontSize: 14 }}>
-              {running ? 'Running…' : '▶ Run MRP'}
+              {running ? 'Checking…' : 'Check materials'}
             </button>
           </div>
+        )}
+        {!result && (
+          <p style={{ fontSize: 12, color: '#6b7280', margin: '-8px 0 0' }}>
+            A preview only — nothing is raised until you press Generate. For planning across all orders and forecasts use Planning → MRP Workbench.
+          </p>
         )}
 
         {result && (
@@ -339,11 +332,13 @@ function MRPModal({ bomId, bomName, onClose }) {
                   <tr key={i} style={{ borderBottom: '1px solid #f0ebff', background: r.shortage > 0 ? '#fff5f5' : '#fff' }}>
                     <td style={{ padding: '8px 10px', fontWeight: 600, color: '#1f2937' }}>{r.component}</td>
                     <td style={{ padding: '8px 10px' }}>{r.required} {r.unit}</td>
-                    <td style={{ padding: '8px 10px', color: r.available < r.required ? '#dc2626' : '#16a34a', fontWeight: 600 }}>{r.available}</td>
+                    <td style={{ padding: '8px 10px', color: r.available == null ? '#92400e' : r.available < r.required ? '#dc2626' : '#16a34a', fontWeight: 600 }}>
+                      {r.available == null ? 'not linked' : r.available}
+                    </td>
                     <td style={{ padding: '8px 10px' }}>
                       {r.shortage > 0
-                        ? <span style={{ color: '#dc2626', fontWeight: 700 }}>⚠ {r.shortage} {r.unit}</span>
-                        : <span style={{ color: '#16a34a' }}>✓ OK</span>}
+                        ? <span style={{ color: '#dc2626', fontWeight: 700 }}>{r.shortage} {r.unit}</span>
+                        : <span style={{ color: '#16a34a' }}>OK</span>}
                     </td>
                     <td style={{ padding: '8px 10px', color: '#6B3FDB', fontWeight: 600 }}>
                       {r.suggested_po_qty > 0 ? `${r.suggested_po_qty} ${r.unit}` : '—'}
@@ -353,11 +348,24 @@ function MRPModal({ bomId, bomName, onClose }) {
               </tbody>
             </table>
 
+            {result.unlinked_count > 0 && (
+              <div style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: 8, padding: '8px 12px', fontSize: 12, color: '#92400e', marginBottom: 12 }}>
+                {result.unlinked_count} component(s) are not linked to an item, so their stock is unknown and no purchase request can be raised for them. Link them with Edit on the Components tab.
+              </div>
+            )}
+            {result.generated && (
+              <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: 8, padding: '8px 12px', fontSize: 12, color: '#166534', marginBottom: 12 }}>
+                {(result.created_prs || []).length
+                  ? <>Raised: {result.created_prs.map(p => `${p.request_number || `PR ${p.pr_id}`} (${p.component} × ${p.qty})`).join(', ')}</>
+                  : 'No new purchase requests raised.'}
+                {(result.skipped || []).length > 0 && <div style={{ color: '#92400e', marginTop: 4 }}>Skipped: {result.skipped.map(s => `${s.component} — ${s.reason}`).join('; ')}</div>}
+              </div>
+            )}
             <div style={{ display: 'flex', gap: 10 }}>
-              {shortageItems.length > 0 && (
+              {shortageItems.length > 0 && !result.generated && (
                 <button onClick={genPRs} disabled={genPR}
                   style={{ background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8, padding: '9px 20px', cursor: 'pointer', fontWeight: 700, fontSize: 13 }}>
-                  {genPR ? 'Creating…' : `Generate ${shortageItems.length} Purchase Request(s)`}
+                  {genPR ? 'Raising…' : `Generate purchase requests for ${shortageItems.length} short item(s)`}
                 </button>
               )}
               <button onClick={() => setResult(null)}
@@ -375,16 +383,18 @@ function MRPModal({ bomId, bomName, onClose }) {
 /* ── Add Component Form ── */
 function AddComponentForm({ bomId, parentLineId, level, onSave, onCancel }) {
   const toast = useToast();
-  const [form, setForm] = useState({ component_name: '', qty: '', unit: 'pcs', unit_cost: '' });
+  const lookups = useProductionLookups();
+  const [form, setForm] = useState({ component_id: '', component_name: '', qty: '', unit: 'pcs', unit_cost: '' });
   const set = k => e => setForm(f => ({ ...f, [k]: e.target.value }));
 
   const save = async () => {
-    if (!form.component_name.trim()) { toast.error('Component name is required'); return; }
-    if (!form.qty || Number.isNaN(parseFloat(form.qty))) { toast.error('A valid quantity is required'); return; }
+    if (!form.component_id) { toast.error('Pick the component from the Item Master list'); return; }
+    if (!(parseFloat(form.qty) > 0)) { toast.error('Quantity must be more than zero'); return; }
     try {
       await api.post(`/bom/bom/${bomId}/lines`, {
         ...form,
-        unit_cost: form.unit_cost === '' ? 0 : form.unit_cost,
+        component_id: form.component_id || null,
+        unit_cost: form.unit_cost === '' ? undefined : form.unit_cost,
         level,
         parent_line_id: parentLineId || null,
       });
@@ -397,8 +407,13 @@ function AddComponentForm({ bomId, parentLineId, level, onSave, onCancel }) {
   return (
     <tr style={{ background: '#faf5ff', borderBottom: '1px solid #e9e4ff' }}>
       <td style={{ padding: '8px 12px', paddingLeft: 12 + (level - 1) * 24 }}>
-        <input placeholder="Component name" value={form.component_name} onChange={set('component_name')}
-          style={{ width: '100%', padding: '5px 8px', border: '1px solid #a78bfa', borderRadius: 6, fontSize: 13 }} />
+        <PickList options={lookups.items} value={form.component_id}
+          getLabel={itemLabel} getSub={itemSub} placeholder="Pick an Item Master item…"
+          onChange={(id, row) => setForm(f => ({
+            ...f, component_id: id || '', component_name: row ? row.item_name : '',
+            ...(row ? { unit: row.unit_of_measure || f.unit, unit_cost: row.standard_cost != null && f.unit_cost === '' ? String(row.standard_cost) : f.unit_cost } : {}),
+          }))} />
+        <div style={{ fontSize: 10.5, color: '#6b7280', marginTop: 3 }}>Only Item Master items. New part? Add it in Inventory → Items first.</div>
       </td>
       <td style={{ padding: '8px 12px' }}>
         <input type="number" placeholder="Qty" value={form.qty} onChange={set('qty')} min={0}
@@ -407,20 +422,20 @@ function AddComponentForm({ bomId, parentLineId, level, onSave, onCancel }) {
       <td style={{ padding: '8px 12px' }}>
         <select value={form.unit} onChange={set('unit')}
           style={{ padding: '5px 8px', border: '1px solid #a78bfa', borderRadius: 6, fontSize: 12 }}>
-          {['pcs', 'mtrs', 'kg', 'ltrs', 'set', 'nos', 'rolls'].map(u => <option key={u}>{u}</option>)}
+          {[...new Set(['pcs', 'mtrs', 'kg', 'ltrs', 'set', 'nos', 'rolls', form.unit].filter(Boolean))].map(u => <option key={u}>{u}</option>)}
         </select>
       </td>
       <td style={{ padding: '8px 12px' }}>
-        <input type="number" placeholder="Unit cost ₹" value={form.unit_cost} onChange={set('unit_cost')}
+        <input type="number" placeholder="from item" value={form.unit_cost} onChange={set('unit_cost')}
           style={{ width: 90, padding: '5px 8px', border: '1px solid #a78bfa', borderRadius: 6, fontSize: 13 }} />
       </td>
       <td />
       <td style={{ padding: '8px 12px' }}>
         <div style={{ display: 'flex', gap: 4 }}>
           <button onClick={save}
-            style={{ background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 6, padding: '4px 12px', cursor: 'pointer', fontSize: 12, fontWeight: 700 }}>✓</button>
+            style={{ background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 6, padding: '4px 12px', cursor: 'pointer', fontSize: 12, fontWeight: 700 }}>Add</button>
           <button onClick={onCancel}
-            style={{ background: '#f3f4f6', color: '#374151', border: 'none', borderRadius: 6, padding: '4px 10px', cursor: 'pointer', fontSize: 12 }}>✕</button>
+            style={{ background: '#f3f4f6', color: '#374151', border: 'none', borderRadius: 6, padding: '4px 10px', cursor: 'pointer', fontSize: 12 }}>Cancel</button>
         </div>
       </td>
     </tr>
@@ -437,9 +452,138 @@ const btnPrimary   = { background: '#6B3FDB', color: '#fff', border: 'none', bor
 const btnSecondary = { background: '#f3f4f6', color: '#374151', border: 'none', borderRadius: 8, padding: '9px 20px', cursor: 'pointer', fontWeight: 600, fontSize: 13 };
 
 
+/* ── Edit a component line: qty, unit, cost, and (re)link to an item ── */
+function EditLineDialog({ line, onClose, onSaved }) {
+  const toast = useToast();
+  const lookups = useProductionLookups();
+  const [f, setF] = useState({ component_id: line.component_id || '', qty: line.qty ?? '', unit: line.unit || '', unit_cost: line.unit_cost ?? '' });
+  const [saving, setSaving] = useState(false);
+  const save = async () => {
+    if (!f.component_id) return toast.error('Pick the item from the Item Master list');
+    if (!(parseFloat(f.qty) > 0)) return toast.error('Quantity must be more than zero');
+    setSaving(true);
+    try {
+      await api.put(`/bom/bom/lines/${line.id}`, {
+        qty: parseFloat(f.qty), unit: f.unit || null,
+        unit_cost: f.unit_cost === '' ? null : parseFloat(f.unit_cost),
+        component_id: f.component_id,
+      });
+      toast.success('Component updated');
+      onSaved();
+    } catch (e) { toast.error(e?.response?.data?.error || 'Failed to update component'); } finally { setSaving(false); }
+  };
+  return (
+    <Dialog title={`Edit ${line.component_name}`} onClose={onClose} width={480}>
+      <label style={{ ...lbl, marginTop: 0 }}>Item (from Item Master) *</label>
+      <PickList options={lookups.items} value={f.component_id} allowClear={false} getLabel={itemLabel} getSub={itemSub} placeholder="Not linked — pick the matching item"
+        onChange={(id, row) => setF(p => ({ ...p, component_id: id || '', ...(row && !p.unit ? { unit: row.unit_of_measure || '' } : {}) }))} />
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
+        <div><label style={lbl}>Qty per unit *</label><input type="number" step="any" min="0" style={sel} value={f.qty} onChange={e => setF(p => ({ ...p, qty: e.target.value }))} /></div>
+        <div><label style={lbl}>Unit</label><input style={sel} value={f.unit} onChange={e => setF(p => ({ ...p, unit: e.target.value }))} /></div>
+        <div><label style={lbl}>Unit cost (₹)</label><input type="number" step="any" min="0" style={sel} value={f.unit_cost} onChange={e => setF(p => ({ ...p, unit_cost: e.target.value }))} /></div>
+      </div>
+      <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 18 }}>
+        <button style={btnSecondary} onClick={onClose}>Cancel</button>
+        <button style={btnPrimary} onClick={save} disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
+      </div>
+    </Dialog>
+  );
+}
+
+/* ── Edit the BOM header: product link, name, status, notes ── */
+function EditHeaderDialog({ bom, onClose, onSaved }) {
+  const toast = useToast();
+  const lookups = useProductionLookups();
+  const [f, setF] = useState({ product_id: bom.product_id || '', product_name: bom.product_name || '', status: bom.status || 'draft', notes: bom.notes || '' });
+  const [saving, setSaving] = useState(false);
+  const save = async () => {
+    if (!f.product_id) return toast.error('Pick the product from the Item Master list');
+    setSaving(true);
+    try {
+      await api.put(`/bom/bom/${bom.id}`, { product_id: f.product_id, status: f.status, notes: f.notes });
+      toast.success('BOM updated');
+      onSaved();
+    } catch (e) { toast.error(e?.response?.data?.error || 'Failed to update BOM'); } finally { setSaving(false); }
+  };
+  return (
+    <Dialog title={`Edit BOM — v${bom.version}`} onClose={onClose} width={480}>
+      <label style={{ ...lbl, marginTop: 0 }}>Product *</label>
+      <PickList options={lookups.items} value={f.product_id} allowClear={false} getLabel={itemLabel} getSub={itemSub} placeholder="Pick the finished item…"
+        onChange={(id, row) => setF(p => ({ ...p, product_id: id || '', product_name: row ? row.item_name : '' }))} />
+      {!f.product_id && <div style={{ fontSize: 11.5, color: '#92400e', marginTop: 4 }}>Not linked yet ({bom.product_name}) — pick the matching Item Master item. New product? Add it in Inventory → Items first.</div>}
+      <label style={lbl}>Status</label>
+      <select style={sel} value={f.status} onChange={e => setF(p => ({ ...p, status: e.target.value }))}>
+        {['draft', 'active', 'obsolete'].map(s => <option key={s} value={s}>{s}</option>)}
+      </select>
+      <label style={lbl}>Notes</label>
+      <textarea rows={3} style={ta} value={f.notes} onChange={e => setF(p => ({ ...p, notes: e.target.value }))} />
+      <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 18 }}>
+        <button style={btnSecondary} onClick={onClose}>Cancel</button>
+        <button style={btnPrimary} onClick={save} disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
+      </div>
+    </Dialog>
+  );
+}
+
+/* ── Edit a routing step ── */
+function EditStepDialog({ step, workCentres, onClose, onSaved }) {
+  const toast = useToast();
+  const [f, setF] = useState({
+    step_no: step.step_no ?? '', operation: step.operation || '', work_centre_id: step.work_centre_id || '',
+    std_time_hrs: step.std_time_hrs ?? '', setup_time_hrs: step.setup_time_hrs ?? '', is_inspection: !!step.is_inspection, description: step.description || '',
+  });
+  const [saving, setSaving] = useState(false);
+  const save = async () => {
+    if (!f.operation.trim()) return toast.error('Operation is required');
+    if (!(parseFloat(f.std_time_hrs) >= 0)) return toast.error('Std time is required');
+    setSaving(true);
+    try {
+      await api.put(`/bom/bom/routing/${step.id}`, {
+        ...f, step_no: Number(f.step_no) || step.step_no, work_centre_id: f.work_centre_id || null,
+        std_time_hrs: parseFloat(f.std_time_hrs) || 0, setup_time_hrs: f.setup_time_hrs === '' ? 0 : parseFloat(f.setup_time_hrs),
+      });
+      toast.success('Routing step updated');
+      onSaved();
+    } catch (e) { toast.error(e?.response?.data?.error || 'Failed to update step'); } finally { setSaving(false); }
+  };
+  return (
+    <Dialog title={`Edit step ${step.step_no}`} onClose={onClose} width={520}>
+      <div style={{ display: 'grid', gridTemplateColumns: '90px 1fr', gap: 10 }}>
+        <div><label style={{ ...lbl, marginTop: 0 }}>Step no</label><input type="number" style={sel} value={f.step_no} onChange={e => setF(p => ({ ...p, step_no: e.target.value }))} /></div>
+        <div><label style={{ ...lbl, marginTop: 0 }}>Operation *</label><input style={sel} value={f.operation} onChange={e => setF(p => ({ ...p, operation: e.target.value }))} /></div>
+      </div>
+      <label style={lbl}>Work centre</label>
+      <select style={sel} value={f.work_centre_id} onChange={e => setF(p => ({ ...p, work_centre_id: e.target.value }))}>
+        <option value="">— None —</option>
+        {workCentres.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}
+      </select>
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+        <div><label style={lbl}>Std time per unit (hrs) *</label><input type="number" step="any" min="0" style={sel} value={f.std_time_hrs} onChange={e => setF(p => ({ ...p, std_time_hrs: e.target.value }))} /></div>
+        <div><label style={lbl}>Setup time per order (hrs)</label><input type="number" step="any" min="0" style={sel} value={f.setup_time_hrs} onChange={e => setF(p => ({ ...p, setup_time_hrs: e.target.value }))} /></div>
+      </div>
+      <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#374151', cursor: 'pointer', marginTop: 12 }}>
+        <input type="checkbox" checked={f.is_inspection} onChange={e => setF(p => ({ ...p, is_inspection: e.target.checked }))} />
+        Inspection step (counts as the QC checkpoint)
+      </label>
+      <label style={lbl}>Description</label>
+      <textarea rows={2} style={ta} value={f.description} onChange={e => setF(p => ({ ...p, description: e.target.value }))} />
+      <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 18 }}>
+        <button style={btnSecondary} onClick={onClose}>Cancel</button>
+        <button style={btnPrimary} onClick={save} disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
+      </div>
+    </Dialog>
+  );
+}
+
 /* ── MAIN COMPONENT ── */
 export default function BOMBuilder() {
   const toast = useToast();
+  const lookups = useProductionLookups();
+  const [bomQ, setBomQ]             = useState('');
+  const [bomStatus, setBomStatus]   = useState('');
+  const [editLine, setEditLine]     = useState(null);
+  const [editHeader, setEditHeader] = useState(false);
+  const [editStep, setEditStep]     = useState(null);
   const [boms, setBoms]             = useState([]);
   const [selectedBOM, setSelected]  = useState(null);
   const [detail, setDetail]         = useState(null);
@@ -449,15 +593,11 @@ export default function BOMBuilder() {
   const [addingChild, setAdding]    = useState(null);
   const [showMRP, setShowMRP]       = useState(false);
   const [showNewBOM, setShowNew]    = useState(false);
-  const [newBOMForm, setNewBOM]     = useState({ product_name: '', status: 'draft' });
+  const [newBOMForm, setNewBOM]     = useState({ product_id: '', product_name: '', status: 'draft' });
   const [showVersionModal, setShowVersion] = useState(false);
   const [freezing, setFreezing]     = useState(false);
   const [pendingFreeze, setPendingFreeze] = useState(false);
-  const [mrpFrom, setMrpFrom]       = useState(new Date().toISOString().split('T')[0]);
-  const [mrpTo, setMrpTo]           = useState(new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0]);
-  const [mrpReqData, setMrpReqData] = useState(null);
-  const [mrpReqLoading, setMrpReqLoad] = useState(false);
-  const [genPRLoading, setGenPRLoad]   = useState(false);
+
 
   const [addingStep, setAddingStep]   = useState(false);
   const [stepForm,   setStepForm]     = useState({ operation: '', work_centre_id: '', std_time_hrs: '', setup_time_hrs: '', is_inspection: false, description: '' });
@@ -503,39 +643,13 @@ export default function BOMBuilder() {
   }, [selectedBOM, loadDetail]);
 
   const handleSelect = (bom) => { setSelected(bom); setTab('bom'); };
-
-  const runMRPReqs = async () => {
-    setMrpReqLoad(true);
-    setMrpReqData(null);
-    try {
-      const res = await api.get('/production/mrp/requirements', { params: { from_date: mrpFrom, to_date: mrpTo } });
-      setMrpReqData(res.data);
-    } catch (e) {
-      toast.error(e.response?.data?.error || 'MRP computation failed. Try again.');
-    }
-    setMrpReqLoad(false);
+  const refreshSelected = async () => {
+    await loadBOMs();
+    if (selectedBOM) loadDetail(selectedBOM.id);
   };
-
-  const genMRPPRs = async () => {
-    if (!mrpReqData) return;
-    setGenPRLoad(true);
-    try {
-      const res = await api.post('/production/mrp/requirements/generate-prs', {
-        requirements: mrpReqData.requirements.filter(r => r.shortage_qty > 0),
-        from_date: mrpFrom,
-        to_date: mrpTo,
-      });
-      const count = res.data?.created || 0;
-      if (count > 0) {
-        toast.success(`${count} Purchase Request(s) created. Check Procurement → Purchase Requests.`);
-      } else {
-        toast.info('No shortages to create PRs for.');
-      }
-    } catch (e) {
-      toast.error(e.response?.data?.error || 'Failed to create purchase requests.');
-    }
-    setGenPRLoad(false);
-  };
+  const shownBoms = boms.filter(b =>
+    (!bomStatus || b.status === bomStatus) &&
+    (!bomQ.trim() || [b.product_name, b.bom_number, b.ecn_number].filter(Boolean).join(' ').toLowerCase().includes(bomQ.trim().toLowerCase())));
 
   const handleDelete = async (lineId) => {
     try {
@@ -547,15 +661,7 @@ export default function BOMBuilder() {
     }
   };
 
-  const handleEdit = async (lineId, newQty) => {
-    try {
-      await api.put(`/bom/bom/lines/${lineId}`, { qty: newQty });
-    } catch (e) {
-      toast.error(e.response?.data?.error || 'Failed to update BOM line quantity');
-    } finally {
-      if (selectedBOM) loadDetail(selectedBOM.id);
-    }
-  };
+  const handleEdit = (line) => setEditLine(line);
 
   const handleAddStep = async () => {
     if (!stepForm.operation || !stepForm.std_time_hrs) return toast.error('Operation and time are required');
@@ -597,11 +703,11 @@ export default function BOMBuilder() {
   };
 
   const createBOM = async () => {
-    if (!newBOMForm.product_name) return;
+    if (!newBOMForm.product_id) { toast.error('Pick the product from the Item Master list'); return; }
     try {
-      await api.post('/bom/bom', newBOMForm);
+      await api.post('/bom/bom', { ...newBOMForm, product_id: newBOMForm.product_id || null });
       setShowNew(false);
-      setNewBOM({ product_name: '', status: 'draft' });
+      setNewBOM({ product_id: '', product_name: '', status: 'draft' });
       loadBOMs();
     } catch(e) {
       toast.error(e?.response?.data?.error || e?.message || 'Failed to create BOM');
@@ -623,8 +729,8 @@ export default function BOMBuilder() {
       <PageHero
         icon={Factory}
         eyebrow="Production"
-        title="BOM & MRP Engine"
-        subtitle="Bill of Materials, routing, and Material Requirements Planning"
+        title="BOM Builder"
+        subtitle="Components, routing, phantom & co-products, versions — per bill of materials"
       />
     }>
       <ConfirmDialog
@@ -642,7 +748,7 @@ export default function BOMBuilder() {
         {/* ── Left: BOM List ── */}
         <div style={{ width: 260, flexShrink: 0, background: '#fff', border: '1px solid #e9e4ff', borderRadius: 12, overflow: 'hidden' }}>
           <div style={{ padding: '12px 16px', borderBottom: '1px solid #e9e4ff', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ fontWeight: 700, color: '#4c1d95', fontSize: 14 }}>BOMs ({boms.length})</span>
+            <span style={{ fontWeight: 700, color: '#4c1d95', fontSize: 14 }}>BOMs ({shownBoms.length}{shownBoms.length !== boms.length ? ` of ${boms.length}` : ''})</span>
             <button onClick={() => setShowNew(true)}
               style={{ background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 7, padding: '4px 12px', cursor: 'pointer', fontSize: 12, fontWeight: 600 }}>
               + New
@@ -651,9 +757,12 @@ export default function BOMBuilder() {
 
           {showNewBOM && (
             <div style={{ padding: 12, borderBottom: '1px solid #e9e4ff', background: '#faf5ff' }}>
-              <input placeholder="Product name" value={newBOMForm.product_name}
-                onChange={e => setNewBOM(f => ({ ...f, product_name: e.target.value }))}
-                style={{ width: '100%', boxSizing: 'border-box', padding: '6px 8px', border: '1px solid #a78bfa', borderRadius: 6, fontSize: 13, marginBottom: 6 }} />
+              <div style={{ marginBottom: 6 }}>
+                <PickList options={lookups.items} value={newBOMForm.product_id}
+                  getLabel={itemLabel} getSub={itemSub} placeholder="Product (pick an Item Master item)…"
+                  onChange={(id, row) => setNewBOM(f => ({ ...f, product_id: id || '', product_name: row ? row.item_name : '' }))} />
+                <div style={{ fontSize: 10.5, color: '#6b7280', marginTop: 3 }}>New product? Add it in Inventory → Items first.</div>
+              </div>
               <div style={{ display: 'flex', gap: 6 }}>
                 <button onClick={createBOM}
                   style={{ flex: 1, background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 6, padding: 6, cursor: 'pointer', fontSize: 12, fontWeight: 700 }}>
@@ -667,8 +776,18 @@ export default function BOMBuilder() {
             </div>
           )}
 
+          <div style={{ padding: '8px 12px', borderBottom: '1px solid #e9e4ff', display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <input value={bomQ} onChange={e => setBomQ(e.target.value)} placeholder="Search product, BOM no, ECN…"
+              style={{ width: '100%', boxSizing: 'border-box', padding: '6px 8px', border: '1px solid #e9e4ff', borderRadius: 6, fontSize: 12.5 }} />
+            <select aria-label="BOM status" value={bomStatus} onChange={e => setBomStatus(e.target.value)}
+              style={{ width: '100%', padding: '6px 8px', border: '1px solid #e9e4ff', borderRadius: 6, fontSize: 12.5 }}>
+              <option value="">All statuses</option>
+              {['draft', 'active', 'obsolete'].map(s => <option key={s} value={s}>{s}</option>)}
+            </select>
+          </div>
           <div style={{ maxHeight: 500, overflowY: 'auto' }}>
-            {boms.map(bom => (
+            {shownBoms.length === 0 && <div style={{ padding: 16, fontSize: 12.5, color: '#9ca3af', textAlign: 'center' }}>{boms.length ? 'No BOM matches.' : 'No BOMs yet.'}</div>}
+            {shownBoms.map(bom => (
               <div key={bom.id} onClick={() => handleSelect(bom)}
                 style={{ padding: '12px 16px', cursor: 'pointer', borderBottom: '1px solid #f0ebff',
                   background: selectedBOM?.id === bom.id ? '#ede9fe' : '#fff' }}>
@@ -691,6 +810,7 @@ export default function BOMBuilder() {
                     <span style={{ fontSize: 10, color: '#6B3FDB', fontWeight: 600 }}>{bom.ecn_number}</span>
                   )}
                   <span style={{ fontSize: 10, color: '#9ca3af' }}>{bom.component_count} items</span>
+                  {!bom.product_id && <span title="Product not linked to an item" style={{ fontSize: 10, color: '#92400e', fontWeight: 600 }}>unlinked</span>}
                 </div>
                 <div style={{ fontSize: 11, color: '#6B3FDB', marginTop: 3, fontWeight: 600 }}>
                   {formatINR(bom.total_material_cost)}
@@ -704,7 +824,6 @@ export default function BOMBuilder() {
         <div style={{ flex: 1, minWidth: 0 }}>
           {!selectedBOM ? (
             <div style={{ background: '#fff', border: '1px solid #e9e4ff', borderRadius: 12, padding: 60, textAlign: 'center', color: '#9ca3af' }}>
-              <div style={{ fontSize: 40, marginBottom: 12 }}>📋</div>
               <p>Select a BOM from the list or create a new one</p>
             </div>
           ) : (
@@ -719,7 +838,10 @@ export default function BOMBuilder() {
                   <div>
                     <div style={{ fontWeight: 700, color: '#4c1d95', fontSize: 16 }}>{selectedBOM.product_name}</div>
                     <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 4, flexWrap: 'wrap' }}>
-                      <span style={{ fontSize: 12, color: '#9ca3af' }}>v{selectedBOM.version} · {selectedBOM.status}</span>
+                      <span style={{ fontSize: 12, color: '#9ca3af' }}>{detail?.bom_number ? `${detail.bom_number} · ` : ''}v{selectedBOM.version} · {detail?.status || selectedBOM.status}</span>
+                      {detail && (detail.product_id
+                        ? <span style={{ fontSize: 11, background: '#d1fae5', color: '#047857', padding: '1px 8px', borderRadius: 8, fontWeight: 700 }}>product linked</span>
+                        : <span style={{ fontSize: 11, background: '#fef3c7', color: '#92400e', padding: '1px 8px', borderRadius: 8, fontWeight: 700 }}>product not linked</span>)}
                       {isFrozen && (
                         <span style={{ fontSize: 11, background: '#dbeafe', color: '#1d4ed8', padding: '1px 8px', borderRadius: 8, fontWeight: 700 }}>
                           FROZEN
@@ -743,6 +865,12 @@ export default function BOMBuilder() {
                     )}
                   </div>
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    {!isFrozen && (
+                      <button onClick={() => setEditHeader(true)}
+                        style={{ background: '#ede9fe', color: '#6B3FDB', border: 'none', borderRadius: 8, padding: '7px 14px', cursor: 'pointer', fontWeight: 600, fontSize: 13 }}>
+                        Edit
+                      </button>
+                    )}
                     <button onClick={() => setShowVersion(true)}
                       style={{ background: '#ede9fe', color: '#6B3FDB', border: 'none', borderRadius: 8, padding: '7px 14px', cursor: 'pointer', fontWeight: 600, fontSize: 13 }}>
                       New Version
@@ -755,7 +883,7 @@ export default function BOMBuilder() {
                     )}
                     <button onClick={() => setShowMRP(true)}
                       style={{ background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8, padding: '7px 18px', cursor: 'pointer', fontWeight: 700, fontSize: 13 }}>
-                      ▶ Run MRP
+                      Check materials
                     </button>
                   </div>
                 </div>
@@ -771,7 +899,7 @@ export default function BOMBuilder() {
               <div style={{ display: 'flex', borderBottom: '2px solid #e9e4ff', background: '#fff', borderRadius: '10px 10px 0 0', padding: '0 8px', flexWrap: 'wrap' }}>
                 <button style={tabStyle('bom')} onClick={() => setTab('bom')}>Components</button>
                 <button style={tabStyle('routing')} onClick={() => setTab('routing')}>Routing Steps</button>
-                <button style={tabStyle('mrp')} onClick={() => setTab('mrp')}>MRP Requirements</button>
+                <button style={tabStyle('outputs')} onClick={() => setTab('outputs')}>Phantom & Outputs</button>
                 <button style={tabStyle('history')} onClick={() => setTab('history')}>Version History</button>
               </div>
 
@@ -861,8 +989,9 @@ export default function BOMBuilder() {
                                 <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#374151', cursor: 'pointer' }}>
                                   <input type="checkbox" checked={stepForm.is_inspection}
                                     onChange={e => setStepForm(f => ({ ...f, is_inspection: e.target.checked }))} />
-                                  Inspection gate (blocks next step until QC pass)
+                                  Inspection step (counts as the QC checkpoint)
                                 </label>
+                                <div style={{ fontSize: 11, color: '#9ca3af' }}>Std time is per unit; setup time is once per order. No work centre picked → the default from Production Settings.</div>
                                 <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
                                   <button onClick={() => setAddingStep(false)} style={btnSecondary}>Cancel</button>
                                   <button onClick={handleAddStep} disabled={stepSaving} style={btnPrimary}>
@@ -898,7 +1027,7 @@ export default function BOMBuilder() {
                                     {step.is_inspection && <span style={{ fontSize: 10, background: '#ede9fe', color: '#6d28d9', padding: '1px 6px', borderRadius: 8, fontWeight: 700 }}>QC GATE</span>}
                                   </div>
                                   <div style={{ fontSize: 11, color: '#6b7280', marginTop: 2 }}>
-                                    {step.work_centre_name || '—'} · {step.std_time_hrs}h std{step.setup_time_hrs ? ` · ${step.setup_time_hrs}h setup` : ''}
+                                    {step.work_centre_name || '—'} · {step.std_time_hrs}h per unit{step.setup_time_hrs ? ` · ${step.setup_time_hrs}h setup per order` : ''}
                                   </div>
                                 </div>
                                 <div style={{ textAlign: 'right' }}>
@@ -906,10 +1035,16 @@ export default function BOMBuilder() {
                                   {machineCost > 0 && <div style={{ fontSize: 11, color: '#6b7280' }}>{formatINR(machineCost)}</div>}
                                 </div>
                                 {!isFrozen && (
-                                  <button onClick={() => handleDeleteStep(step.id)}
-                                    style={{ background: '#fee2e2', color: '#dc2626', border: 'none', borderRadius: 5, padding: '4px 8px', cursor: 'pointer', fontSize: 11, fontWeight: 600, flexShrink: 0 }}>
-                                    ✕
-                                  </button>
+                                  <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+                                    <button onClick={() => setEditStep(step)}
+                                      style={{ background: '#ede9fe', color: '#6B3FDB', border: 'none', borderRadius: 5, padding: '4px 8px', cursor: 'pointer', fontSize: 11, fontWeight: 600 }}>
+                                      Edit
+                                    </button>
+                                    <button onClick={() => handleDeleteStep(step.id)}
+                                      style={{ background: '#fee2e2', color: '#dc2626', border: 'none', borderRadius: 5, padding: '4px 8px', cursor: 'pointer', fontSize: 11, fontWeight: 600 }}>
+                                      Remove
+                                    </button>
+                                  </div>
                                 )}
                               </div>
                             );
@@ -918,101 +1053,8 @@ export default function BOMBuilder() {
                       </div>
                     )}
 
-                    {/* MRP REQUIREMENTS TAB */}
-                    {tab === 'mrp' && (
-                      <div style={{ padding: 20 }}>
-                        <p style={{ margin: '0 0 16px', fontSize: 13, color: '#6b7280' }}>
-                          Aggregate material requirements across all planned/released orders in a date range — compared against current stock.
-                        </p>
-                        <div style={{ display: 'flex', gap: 12, alignItems: 'flex-end', marginBottom: 20, flexWrap: 'wrap' }}>
-                          <div>
-                            <div style={{ fontSize: 12, fontWeight: 600, color: '#4c1d95', marginBottom: 4 }}>From Date</div>
-                            <input type="date" value={mrpFrom} onChange={e => setMrpFrom(e.target.value)}
-                              style={{ padding: '7px 10px', border: '1px solid #e9e4ff', borderRadius: 7, fontSize: 13 }} />
-                          </div>
-                          <div>
-                            <div style={{ fontSize: 12, fontWeight: 600, color: '#4c1d95', marginBottom: 4 }}>To Date</div>
-                            <input type="date" value={mrpTo} onChange={e => setMrpTo(e.target.value)}
-                              style={{ padding: '7px 10px', border: '1px solid #e9e4ff', borderRadius: 7, fontSize: 13 }} />
-                          </div>
-                          <button onClick={runMRPReqs} disabled={mrpReqLoading}
-                            style={{ background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8, padding: '8px 22px', cursor: 'pointer', fontWeight: 700, fontSize: 13 }}>
-                            {mrpReqLoading ? 'Computing…' : '▶ Compute Requirements'}
-                          </button>
-                        </div>
-
-                        {mrpReqData && (
-                          <>
-                            <div style={{ display: 'flex', gap: 12, marginBottom: 16, flexWrap: 'wrap' }}>
-                              {[
-                                { label: 'Active Orders', value: mrpReqData.orders_count, color: '#6B3FDB', bg: '#ede9fe' },
-                                { label: 'Material Lines', value: mrpReqData.summary?.total_items, color: '#2563eb', bg: '#dbeafe' },
-                                { label: 'Need Procurement', value: mrpReqData.summary?.shortage_items, color: '#dc2626', bg: '#fee2e2' },
-                                { label: 'Total Est. Cost', value: formatINR(mrpReqData.summary?.total_cost), color: '#16a34a', bg: '#d1fae5' },
-                              ].map(({ label, value, color, bg }) => (
-                                <div key={label} style={{ padding: '10px 18px', background: bg, borderRadius: 8, textAlign: 'center' }}>
-                                  <div style={{ fontSize: 18, fontWeight: 800, color }}>{value}</div>
-                                  <div style={{ fontSize: 11, color: '#374151', fontWeight: 600 }}>{label}</div>
-                                </div>
-                              ))}
-                            </div>
-
-                            {mrpReqData.requirements?.length === 0 ? (
-                              <div style={{ textAlign: 'center', color: '#9ca3af', padding: 24, fontSize: 13 }}>
-                                ✅ All materials are available — no shortages in the selected period.
-                              </div>
-                            ) : (
-                              <>
-                                <div style={{ overflowX: 'auto', marginBottom: 16 }}>
-                                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
-                                    <thead>
-                                      <tr style={{ background: '#f5f3ff' }}>
-                                        {['Item', 'Required', 'In Stock', 'Shortage', 'Suggested PO Qty', 'Est. Cost'].map(h => (
-                                          <th key={h} style={{ padding: '8px 10px', textAlign: 'left', color: '#4c1d95', fontWeight: 600, fontSize: 12, borderBottom: '1px solid #e9e4ff' }}>{h}</th>
-                                        ))}
-                                      </tr>
-                                    </thead>
-                                    <tbody>
-                                      {mrpReqData.requirements.map((r, i) => (
-                                        <tr key={i} style={{ borderBottom: '1px solid #f0ebff', background: r.shortage_qty > 0 ? '#fff5f5' : '#fff' }}>
-                                          <td style={{ padding: '8px 10px', fontWeight: 600, color: '#1f2937' }}>{r.item_name}</td>
-                                          <td style={{ padding: '8px 10px' }}>{r.required_qty} {r.unit}</td>
-                                          <td style={{ padding: '8px 10px', color: r.available_qty < r.required_qty ? '#dc2626' : '#16a34a', fontWeight: 600 }}>{r.available_qty}</td>
-                                          <td style={{ padding: '8px 10px' }}>
-                                            {r.shortage_qty > 0
-                                              ? <span style={{ color: '#dc2626', fontWeight: 700 }}>⚠ {r.shortage_qty} {r.unit}</span>
-                                              : <span style={{ color: '#16a34a' }}>✓ OK</span>}
-                                          </td>
-                                          <td style={{ padding: '8px 10px', color: '#6B3FDB', fontWeight: 600 }}>
-                                            {r.suggested_po_qty > 0 ? `${r.suggested_po_qty} ${r.unit}` : '—'}
-                                          </td>
-                                          <td style={{ padding: '8px 10px', color: '#374151' }}>
-                                            {r.suggested_po_qty > 0 ? formatINR(r.suggested_po_qty * r.unit_cost) : '—'}
-                                          </td>
-                                        </tr>
-                                      ))}
-                                    </tbody>
-                                  </table>
-                                </div>
-
-                                {mrpReqData.summary?.shortage_items > 0 && (
-                                  <button onClick={genMRPPRs} disabled={genPRLoading}
-                                    style={{ background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8, padding: '9px 22px', cursor: 'pointer', fontWeight: 700, fontSize: 13 }}>
-                                    {genPRLoading ? 'Creating…' : `Create Purchase Requests for ${mrpReqData.summary.shortage_items} Shortage Item(s)`}
-                                  </button>
-                                )}
-                              </>
-                            )}
-                          </>
-                        )}
-
-                        {!mrpReqData && !mrpReqLoading && (
-                          <div style={{ textAlign: 'center', padding: '32px 0', color: '#9ca3af' }}>
-                            <div style={{ fontSize: 36, marginBottom: 8 }}>📦</div>
-                            <p style={{ margin: 0, fontSize: 13 }}>Set date range and click <strong>Compute Requirements</strong> to see material planning across all active orders.</p>
-                          </div>
-                        )}
-                      </div>
+                    {tab === 'outputs' && detail && (
+                      <BomOutputsPanel bom={detail} frozen={isFrozen} onChanged={() => loadDetail(selectedBOM.id)} />
                     )}
 
                     {/* HISTORY TAB */}
@@ -1058,6 +1100,26 @@ export default function BOMBuilder() {
           )}
         </div>
       </div>
+
+      {editLine && (
+        <EditLineDialog line={editLine} onClose={() => setEditLine(null)}
+          onSaved={() => { setEditLine(null); refreshSelected(); }} />
+      )}
+      {editHeader && detail && (
+        <EditHeaderDialog bom={detail} onClose={() => setEditHeader(false)}
+          onSaved={async () => {
+            setEditHeader(false);
+            const res = await api.get('/bom/bom').catch(() => null);
+            const list = res?.data || [];
+            setBoms(list);
+            const fresh = list.find(b => b.id === selectedBOM.id);
+            if (fresh) setSelected(fresh); else loadDetail(selectedBOM.id);
+          }} />
+      )}
+      {editStep && (
+        <EditStepDialog step={editStep} workCentres={workCentres} onClose={() => setEditStep(null)}
+          onSaved={() => { setEditStep(null); loadDetail(selectedBOM.id); }} />
+      )}
 
       {showMRP && selectedBOM && (
         <MRPModal bomId={selectedBOM.id} bomName={selectedBOM.product_name} onClose={() => setShowMRP(false)} />

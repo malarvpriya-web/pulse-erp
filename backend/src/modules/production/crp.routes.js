@@ -47,7 +47,8 @@ router.get('/runs', requirePermission('production', 'view'), async (req, res) =>
     const cid = cidOf(req);
     const { rows } = await pool.query(
       `SELECT * FROM crp_runs WHERE ($1::int IS NULL OR company_id = $1 OR company_id IS NULL)
-       ORDER BY created_at DESC LIMIT 100`, [cid]);
+         AND scenario_id IS NULL
+       ORDER BY created_at DESC LIMIT ${Math.min(Math.max(parseInt(req.query.limit, 10) || 30, 1), 200)}`, [cid]);
     res.json(rows);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -55,6 +56,11 @@ router.get('/runs', requirePermission('production', 'view'), async (req, res) =>
 /* GET /crp/runs/:id — run header + full load grid */
 router.get('/runs/:id', requirePermission('production', 'view'), async (req, res) => {
   try {
+    // Company check (was id only — any company's run could be read).
+    const { rows: [own] } = await pool.query(
+      `SELECT id FROM crp_runs WHERE id = $1 AND ($2::int IS NULL OR company_id = $2 OR company_id IS NULL)`,
+      [req.params.id, cidOf(req)]);
+    if (!own) return res.status(404).json({ error: 'Run not found' });
     const [run, load] = await Promise.all([
       pool.query(`SELECT * FROM crp_runs WHERE id = $1`, [req.params.id]),
       pool.query(`SELECT * FROM crp_load WHERE run_id = $1 ORDER BY work_centre_name, bucket_index`, [req.params.id]),
@@ -122,6 +128,7 @@ router.get('/dashboard', requirePermission('production', 'view'), async (req, re
     const cid = cidOf(req);
     const { rows: [last] } = await pool.query(
       `SELECT * FROM crp_runs WHERE ($1::int IS NULL OR company_id = $1 OR company_id IS NULL)
+         AND scenario_id IS NULL
        ORDER BY created_at DESC LIMIT 1`, [cid]);
     let workCentres = [];
     if (last) {

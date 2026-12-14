@@ -19,6 +19,8 @@ import { toCsvObjects } from '../../../shared/csv.js';
 import { deriveResponseFields } from '../services/voc.service.js';   // was used, never imported
 import { createCorrection, resolveCorrection, myCorrections } from '../recordCorrections.js';
 import { ownEmployeeId } from '../../payroll/payrollAccess.js';
+import { slaPolicyLateral, RESOLUTION_HOURS_SQL } from '../ticketSla.js';
+import { resolveTicketLinks } from '../ticketLinks.js';
 
 const router = express.Router();
 
@@ -196,8 +198,6 @@ router.get('/stats', svcAdmin('view'), async (req, res) => {
       GROUP BY assigned_to
       ORDER BY open_tickets DESC
     `, p);
-
-    const slaJoinCond = 'ON LOWER(sp.priority) = LOWER(t.priority)';
     // Same five params, aliased to the joined ticket table.
     const slaWhere = `WHERE t.deleted_at IS NULL
       AND ($1::int IS NULL OR t.company_id = $1)
@@ -207,21 +207,20 @@ router.get('/stats', svcAdmin('view'), async (req, res) => {
       AND ($5::text IS NULL OR LOWER(t.priority) = LOWER($5))`;
     const slaSummaryRaw = await pool.query(`
       SELECT
+        -- The ticket's STORED due time and breach (trg_support_ticket_tracking).
+        -- This read the legacy resolution_time_hours and joined every policy
+        -- of the priority, so it disagreed with the SLA report and counted a
+        -- ticket once per matching policy.
         CASE
-          WHEN sp.id IS NULL THEN 'not_applicable'
-          WHEN t.status IN ('Resolved','Closed')
-            AND t.resolved_at <= t.created_at + sp.resolution_time_hours * INTERVAL '1 hour' THEN 'within_sla'
-          WHEN t.status IN ('Resolved','Closed')
-            AND t.resolved_at > t.created_at + sp.resolution_time_hours * INTERVAL '1 hour' THEN 'breached'
-          WHEN t.status NOT IN ('Resolved','Closed')
-            AND NOW() > t.created_at + sp.resolution_time_hours * INTERVAL '1 hour' THEN 'breached'
-          WHEN t.status NOT IN ('Resolved','Closed')
-            AND NOW() + INTERVAL '4 hours' > t.created_at + sp.resolution_time_hours * INTERVAL '1 hour' THEN 'at_risk'
+          WHEN t.sla_due_date IS NULL THEN 'not_applicable'
+          WHEN t.status IN ('Resolved','Closed') AND t.sla_breached THEN 'breached'
+          WHEN t.status IN ('Resolved','Closed') THEN 'within_sla'
+          WHEN NOW() > t.sla_due_date THEN 'breached'
+          WHEN NOW() + INTERVAL '4 hours' > t.sla_due_date THEN 'at_risk'
           ELSE 'within_sla'
         END AS sla_cat,
         COUNT(*) AS count
       FROM support_tickets t
-      LEFT JOIN sla_policies sp ${slaJoinCond}
       ${slaWhere}
       GROUP BY 1
     `, p).catch(() => ({ rows: [] }));
@@ -514,17 +513,29 @@ router.post('/tickets', svcSelfService, async (req, res) => {
       }
     }
 
+    // The machine this ticket is about, and through it the project / AMC /
+    // customer (staff only, like every other link here). A serial number
+    // matching one installed machine fills whatever the form left blank.
+    const assetLinks = isServiceStaff(req)
+      ? await resolveTicketLinks(pool, companyId, {
+          serial_number: req.body.serial_number, equipment_id: req.body.equipment_id,
+          project_id: req.body.project_id, amc_contract_id: req.body.amc_contract_id,
+          customer_id: req.body.customer_id,
+        })
+      : { equipment_id: null, serial_number: null, project_id: null, amc_contract_id: null, customer_id: null };
+
     const result = await pool.query(
       `INSERT INTO support_tickets
          (ticket_number, title, description, category, priority, status, team, requester_name, requester_email, company_id,
-          ticket_kind, project_id, site_id, customer_id, serial_number, zone, service_type, issue_category_id, complaint_id, assigned_to)
-       VALUES ($1,$2,$3,$4,$5,'Open',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) RETURNING *`,
+          ticket_kind, project_id, site_id, customer_id, serial_number, zone, service_type, issue_category_id, complaint_id, assigned_to,
+          equipment_id, amc_contract_id)
+       VALUES ($1,$2,$3,$4,$5,'Open',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21) RETURNING *`,
       [ticket_number, title, description, category, priority||'Medium', team || ruleTeam, requester_name, requester_email, companyId,
        kind,
-       linkId(req.body.project_id),
+       assetLinks.project_id,
        linkId(req.body.site_id),
-       linkId(req.body.customer_id),
-       link(req.body.serial_number),
+       assetLinks.customer_id,
+       assetLinks.serial_number,
        effZone,
        effServiceType,
        linkId(req.body.issue_category_id),
@@ -538,8 +549,10 @@ router.post('/tickets', svcSelfService, async (req, res) => {
        // my-tickets query below) — this column was previously never populated
        // at creation time, so assignment only ever worked via a later edit
        // (itself broken until AllTickets.jsx's dropdown fix below).
-       explicitAssignedTo || ruleAssignedTo]
+       explicitAssignedTo || ruleAssignedTo,
+       assetLinks.equipment_id, assetLinks.amc_contract_id]
     );
+    // SLA policy / due time are stored by trg_support_ticket_tracking and come back in RETURNING *.
     const ticket = result.rows[0];
     logAudit({ userId: req.user?.userId, module: 'service', recordId: ticket.id, recordType: 'support_ticket', action: 'create', newData: ticket, req });
     const ruleResults = await evaluateRules('service', ticket).catch(() => []);
@@ -610,12 +623,26 @@ router.put('/tickets/:id', svcAdmin('edit'), async (req, res) => {
       }
     }
 
+    // Machine → project / AMC / customer, held to this company. The machine
+    // stays as stored unless the serial number changed or one was named.
+    const old = oldRows[0];
+    const serialChanged = String(serial_number || '') !== String(old.serial_number || '');
+    const assetLinks = await resolveTicketLinks(pool, companyId, {
+      serial_number,
+      equipment_id: req.body.equipment_id ?? (serialChanged ? null : old.equipment_id),
+      project_id, amc_contract_id, customer_id,
+    });
+
+    // Open / resolved / closed times: resolved is stamped on Resolved, and on
+    // Closed when the ticket skipped Resolved; both clear if it is reopened,
+    // so "closed at" always means the final closure (the audit log keeps the
+    // earlier one).
     const result = await pool.query(
       `UPDATE support_tickets
        SET title=$1, description=$2, status=$3, priority=$4, category=$5, team=$6,
            assigned_to=$7,
-           resolved_at = CASE WHEN $3='Resolved' AND resolved_at IS NULL THEN NOW() ELSE resolved_at END,
-           closed_at   = CASE WHEN $3='Closed'   AND closed_at IS NULL   THEN NOW() ELSE closed_at   END,
+           resolved_at = CASE WHEN $3 IN ('Resolved','Closed') THEN COALESCE(resolved_at, NOW()) ELSE NULL END,
+           closed_at   = CASE WHEN $3 = 'Closed' THEN COALESCE(closed_at, NOW()) ELSE NULL END,
            first_responded_at = CASE WHEN first_responded_at IS NULL AND $7 IS NOT NULL THEN NOW() ELSE first_responded_at END,
            due_date=$8, serial_number=$9, customer_id=$10, site_id=$11, amc_contract_id=$12,
            department=COALESCE($13, department),
@@ -623,10 +650,11 @@ router.put('/tickets/:id', svcAdmin('edit'), async (req, res) => {
            zone=COALESCE($15, zone),
            service_type=COALESCE($16, service_type),
            issue_category_id=COALESCE($17, issue_category_id),
+           equipment_id=$20,
            updated_at=NOW()
        WHERE id=$18 AND ($19::int IS NULL OR company_id = $19) RETURNING *`,
       [title, description, status, priority, category, team, assigned_to,
-       due_date||null, serial_number||null, customer_id||null, site_id||null, amc_contract_id||null,
+       due_date||null, assetLinks.serial_number, assetLinks.customer_id, site_id||null, assetLinks.amc_contract_id,
        department||null,
        // COALESCE, not bare overwrite, for the IPS columns: AllTickets.jsx edits
        // the same table and does not send these fields, so a plain assignment
@@ -635,15 +663,17 @@ router.put('/tickets/:id', svcAdmin('edit'), async (req, res) => {
        // (title..amc_contract_id keep their pre-existing overwrite semantics.)
        // zone/service_type are dropped rather than stored when unrecognised, so
        // an unknown value leaves the previous one intact instead of corrupting it.
-       project_id||null,
+       assetLinks.project_id,
        allowedZones.includes(zone) ? zone : null,
        allowedServiceTypes.includes(service_type) ? service_type : null,
        issue_category_id||null,
-       req.params.id, companyId]
+       req.params.id, companyId,
+       assetLinks.equipment_id]
     );
     // ticket_kind is deliberately not updatable: the kind picks the number
     // prefix at creation, so switching it would leave IPS-00001 on a helpdesk
     // ticket (or vice versa).
+    // SLA due time / breached are re-applied by trg_support_ticket_tracking.
     const ticket = result.rows[0];
     logAudit({ userId: req.user?.userId, module: 'service', recordId: req.params.id, recordType: 'support_ticket', action: 'update', oldData: oldRows[0] ?? null, newData: ticket, req });
 
@@ -1010,7 +1040,7 @@ router.put('/field-visits/:id', svcAdmin('edit'), async (req, res) => {
       for (const partId of allPartIds) {
         const delta = (newQty.get(partId) || 0) - (oldQty.get(partId) || 0);
         if (!delta) continue;
-        await postStock(client, {
+        await postStock(client, { department: 'service',
           itemId: partId,
           outQty: delta > 0 ? delta : 0,
           inQty: delta < 0 ? -delta : 0,
@@ -1211,12 +1241,9 @@ router.get('/sla/breaches', svcAdmin('view'), async (req, res) => {
         COALESCE(p.first_response_hours,
           CASE LOWER(t.priority) WHEN 'critical' THEN 0.5 WHEN 'high' THEN 1 WHEN 'medium' THEN 4 ELSE 8 END
         ) AS first_response_hours,
-        COALESCE(p.resolution_hours,
-          CASE LOWER(t.priority) WHEN 'critical' THEN 4 WHEN 'high' THEN 8 WHEN 'medium' THEN 24 ELSE 72 END
-        ) AS resolution_hours
+        ${RESOLUTION_HOURS_SQL('p', 't')} AS resolution_hours
       FROM support_tickets t
-      LEFT JOIN sla_policies p ON LOWER(p.priority) = LOWER(t.priority)
-        AND ($1::int IS NULL OR p.company_id = $1)
+      ${slaPolicyLateral('t', 'p', '$1')}
       WHERE t.status NOT IN ('Resolved', 'Closed')
         AND ($1::int IS NULL OR t.company_id = $1)
     `, [companyId]);
@@ -1257,18 +1284,15 @@ router.get('/sla/compliance', svcAdmin('view'), async (req, res) => {
         COUNT(*) FILTER (
           WHERE t.resolved_at IS NOT NULL
             AND EXTRACT(EPOCH FROM (t.resolved_at - t.created_at)) / 3600 <=
-                COALESCE(p.resolution_hours,
-                  CASE LOWER(t.priority) WHEN 'critical' THEN 4 WHEN 'high' THEN 8 WHEN 'medium' THEN 24 ELSE 72 END)
+                ${RESOLUTION_HOURS_SQL('p', 't')}
         ) AS met,
         COUNT(*) FILTER (
           WHERE t.resolved_at IS NOT NULL
             AND EXTRACT(EPOCH FROM (t.resolved_at - t.created_at)) / 3600 >
-                COALESCE(p.resolution_hours,
-                  CASE LOWER(t.priority) WHEN 'critical' THEN 4 WHEN 'high' THEN 8 WHEN 'medium' THEN 24 ELSE 72 END)
+                ${RESOLUTION_HOURS_SQL('p', 't')}
         ) AS breached
       FROM support_tickets t
-      LEFT JOIN sla_policies p ON LOWER(p.priority) = LOWER(t.priority)
-        AND ($1::int IS NULL OR p.company_id = $1)
+      ${slaPolicyLateral('t', 'p', '$1')}
       WHERE t.resolved_at IS NOT NULL
         AND ($1::int IS NULL OR t.company_id = $1)
       GROUP BY LOWER(t.priority), p.name, p.resolution_hours
@@ -1351,20 +1375,18 @@ router.get('/sla/status', svcAdmin('view'), async (req, res) => {
         CASE
           WHEN sp.id IS NULL THEN 'not_applicable'
           WHEN t.status IN ('Resolved','Closed')
-            AND t.resolved_at <= t.created_at + sp.resolution_hours * INTERVAL '1 hour' THEN 'within_sla'
+            AND t.resolved_at <= t.created_at + (${RESOLUTION_HOURS_SQL('sp', 't')}) * INTERVAL '1 hour' THEN 'within_sla'
           WHEN t.status IN ('Resolved','Closed')
-            AND t.resolved_at > t.created_at + sp.resolution_hours * INTERVAL '1 hour' THEN 'breached'
+            AND t.resolved_at > t.created_at + (${RESOLUTION_HOURS_SQL('sp', 't')}) * INTERVAL '1 hour' THEN 'breached'
           WHEN t.status NOT IN ('Resolved','Closed')
-            AND NOW() > t.created_at + sp.resolution_hours * INTERVAL '1 hour' THEN 'breached'
+            AND NOW() > t.created_at + (${RESOLUTION_HOURS_SQL('sp', 't')}) * INTERVAL '1 hour' THEN 'breached'
           WHEN t.status NOT IN ('Resolved','Closed')
-            AND NOW() + INTERVAL '4 hours' > t.created_at + sp.resolution_hours * INTERVAL '1 hour' THEN 'at_risk'
+            AND NOW() + INTERVAL '4 hours' > t.created_at + (${RESOLUTION_HOURS_SQL('sp', 't')}) * INTERVAL '1 hour' THEN 'at_risk'
           ELSE 'within_sla'
         END AS sla_status,
         COUNT(*) AS count
       FROM support_tickets t
-      LEFT JOIN sla_policies sp
-        ON LOWER(sp.priority) = LOWER(t.priority)
-        AND ($1::int IS NULL OR sp.company_id = $1)
+      ${slaPolicyLateral('t', 'sp', '$1')}
       WHERE ($1::int IS NULL OR t.company_id = $1)
         AND t.deleted_at IS NULL
       GROUP BY 1
@@ -2114,14 +2136,14 @@ router.get('/export/sla-compliance', svcAdmin('view'), async (req, res) => {
     let q = `
       SELECT t.ticket_number, t.title, LOWER(t.priority) AS priority,
              ROUND(CAST(EXTRACT(EPOCH FROM (COALESCE(t.resolved_at,NOW()) - t.created_at))/3600 AS NUMERIC),2) AS elapsed_hrs,
-             COALESCE(p.resolution_hours, CASE LOWER(t.priority) WHEN 'critical' THEN 4 WHEN 'high' THEN 8 WHEN 'medium' THEN 24 ELSE 72 END) AS sla_hrs,
+             ${RESOLUTION_HOURS_SQL('p', 't')} AS sla_hrs,
              CASE WHEN t.resolved_at IS NOT NULL AND
                EXTRACT(EPOCH FROM (t.resolved_at - t.created_at))/3600 <=
-               COALESCE(p.resolution_hours, CASE LOWER(t.priority) WHEN 'critical' THEN 4 WHEN 'high' THEN 8 WHEN 'medium' THEN 24 ELSE 72 END)
+               ${RESOLUTION_HOURS_SQL('p', 't')}
                THEN 'Met' ELSE 'Breached' END AS sla_status,
              t.assigned_to, t.status, t.created_at, t.resolved_at
       FROM support_tickets t
-      LEFT JOIN sla_policies p ON LOWER(p.priority)=LOWER(t.priority) AND ($1::int IS NULL OR p.company_id=$1)
+      ${slaPolicyLateral('t', 'p', '$1')}
       WHERE ($1::int IS NULL OR t.company_id=$1) AND t.deleted_at IS NULL
     `;
     if (date_from) { params.push(date_from); q += ` AND t.created_at >= $${params.length}`; }
@@ -2238,7 +2260,12 @@ router.post('/tickets/:id/field-update', svcSelfService, async (req, res) => {
   try {
     const empId = await callerEmployeeId(req);
     const name = req.user?.name || 'Field Engineer';
-    const t = (await pool.query(`SELECT id, assigned_to, status FROM support_tickets WHERE id = $1 AND deleted_at IS NULL`, [req.params.id])).rows[0];
+    // Held to the caller's company: service staff of one company must not be
+    // able to post updates to another company's ticket.
+    const t = (await pool.query(
+      `SELECT id, assigned_to, status FROM support_tickets
+        WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2)`,
+      [req.params.id, cid(req)])).rows[0];
     if (!t) return res.status(404).json({ error: 'ticket not found' });
     // Only the assigned engineer (or service staff) may post field updates.
     if (t.assigned_to !== empId && !isServiceStaff(req)) return res.status(403).json({ error: 'not your assigned ticket' });
@@ -2257,7 +2284,16 @@ router.post('/tickets/:id/field-update', svcSelfService, async (req, res) => {
       `INSERT INTO ticket_comments (ticket_id, author, body, is_internal) VALUES ($1,$2,$3,true)`,
       [t.id, name || 'Field Engineer', `[Field] ${parts.join(' · ')}`]);
     if (newStatus) {
-      await pool.query(`UPDATE support_tickets SET status = $2, updated_at = NOW() WHERE id = $1`, [t.id, newStatus]);
+      // Resolving from the field stamps the resolved time (it was lost, so the
+      // ticket's resolution time and SLA could not be measured); starting work
+      // counts as the first response.
+      await pool.query(
+        `UPDATE support_tickets
+            SET status = $2::varchar,
+                resolved_at = CASE WHEN $2::varchar = 'Resolved' THEN COALESCE(resolved_at, NOW()) ELSE resolved_at END,
+                first_responded_at = COALESCE(first_responded_at, NOW()),
+                updated_at = NOW()
+          WHERE id = $1`, [t.id, newStatus]);
     }
     res.json({ ok: true, status: newStatus || t.status });
   } catch (e) { res.status(500).json({ error: e.message }); }

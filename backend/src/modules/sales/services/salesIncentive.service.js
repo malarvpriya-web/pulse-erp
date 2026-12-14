@@ -10,8 +10,14 @@
  * ACHIEVED  Worked out from sales orders, never typed: the orders the person created
  *           (sales_orders.created_by is a users.id → users.employee_id), in a status
  *           that counts as a sale, by order date, at the value before GST (subtotal).
- * INCENTIVE Payroll Center → Settings → Sales incentive ('incentive.sales'): slabs on
- *           the achievement %. One slab applies to the whole year:
+ * INCENTIVE Sales → Settings → Commission rules ('incentive.sales'; only sales managers
+ *           and admins change it — owner, 9 Dec 26). Two methods:
+ *           variable_pay (the owner's sheet): variable pay = a % of the person's fixed
+ *             salary for the year, the % chosen by their total-CTC band (fixed × (1 + %));
+ *             paid as variable pay × achievement %, once the achievement reaches min_pct
+ *             (60), up to cap_pct (blank = no cap). Suggested target = target_times_ctc
+ *             (40) × total CTC ÷ min_pct — i.e. at 60% the sales are 40 × CTC.
+ *           slabs: the achievement % picks one slab for the whole year:
  *             pct_salary  % of the year's salary (12 × the full-month Basic or gross
  *                         in force at the end of the year — salary_basis)
  *             pct_sales   % of the sales achieved
@@ -25,9 +31,10 @@ import { computePayroll } from '../../payroll/payrollEngine.js';
 import { fetchPayrollSettings, PayrollHttpError } from '../../payroll/payroll.service.js';
 import { loadRuleRows, resolveRules } from '../../payroll/statutoryRules.js';
 import { addAdjustment } from '../../payroll/payrollAdjustments.service.js';
+import { SALES_ORDER_COUNTED } from '../../../shared/statusSets.js';
 
 /** Order statuses that count as a sale achieved. */
-export const ACHIEVED_STATUSES = ['confirmed', 'dispatched', 'delivered', 'invoiced', 'completed'];
+export const ACHIEVED_STATUSES = SALES_ORDER_COUNTED;
 const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
 const round = (n) => Math.round(num(n));
 const pad = (n) => String(n).padStart(2, '0');
@@ -66,6 +73,60 @@ export function incentiveAmount(slab, { achieved, annualSalary }) {
   if (slab.type === 'pct_sales') return { amount: round((achieved * num(slab.amount)) / 100), basis: `${slab.amount}% of sales ₹${round(achieved).toLocaleString('en-IN')}.` };
   if (annualSalary == null) return { amount: 0, basis: 'No salary is on record, so a % of salary cannot be worked out.' };
   return { amount: round((annualSalary * num(slab.amount)) / 100), basis: `${slab.amount}% of the year's salary ₹${round(annualSalary).toLocaleString('en-IN')}.` };
+}
+
+const inr = (n) => `₹${round(n).toLocaleString('en-IN')}`;
+const methodOf = (rule) => (rule?.method === 'variable_pay' ? 'variable_pay' : 'slabs');
+/** True when the rule would pay anyone at all. */
+export const ruleIsSet = (rule) => (methodOf(rule) === 'variable_pay' ? (rule.variable_bands || []).length > 0 : (rule?.slabs || []).length > 0);
+
+/**
+ * The variable-pay band for a fixed salary: the band its TOTAL CTC (fixed × (1 + %))
+ * falls in, lowest first — the sheet's "Guideline for Variable CTC" is by total CTC.
+ * Falls back to the band the fixed salary itself is in.
+ */
+export function variableBandFor(fixed, bands = []) {
+  const sorted = [...(bands || [])].sort((a, b) => num(a.from_ctc) - num(b.from_ctc));
+  const inBand = (b, v) => v >= num(b.from_ctc) && (b.to_ctc == null || v < num(b.to_ctc));
+  return sorted.find((b) => inBand(b, fixed * (1 + num(b.pct) / 100))) || sorted.find((b) => inBand(b, fixed)) || null;
+}
+
+/** Variable pay: what is due for an achievement % on a fixed salary (null = no salary). */
+export function variablePayAmount(rule, { pct, fixed }) {
+  if (fixed == null) return { amount: 0, basis: 'No salary is on record, so the variable pay cannot be worked out.', variable: null };
+  const band = variableBandFor(fixed, rule.variable_bands);
+  const vPct = num(band?.pct);
+  const variable = round((fixed * vPct) / 100);
+  const totalCtc = round(fixed + variable);
+  const min = num(rule.min_pct);
+  const times = rule.target_times_ctc != null && min > 0 ? num(rule.target_times_ctc) : null;
+  const info = {
+    fixed: round(fixed), variable_pct: vPct, variable, total_ctc: totalCtc,
+    suggested_target: times != null ? round((times * totalCtc) / (min / 100)) : null,
+  };
+  if (!(vPct > 0)) return { amount: 0, basis: `No variable pay for a total CTC of ${inr(totalCtc)}.`, variable: info };
+  if (pct == null || pct < min) return { amount: 0, basis: `Below ${min}% of target, so no variable pay (variable pay ${inr(variable)} = ${vPct}% of fixed ${inr(fixed)}).`, variable: info };
+  const paidPct = rule.cap_pct != null ? Math.min(pct, num(rule.cap_pct)) : pct;
+  return {
+    amount: round((fixed * vPct * paidPct) / 10000),   // rounded once, at the end (as the sheet)
+    basis: `${paidPct}% of variable pay ${inr(variable)} (${vPct}% of fixed ${inr(fixed)})${paidPct < pct ? ` — capped at ${rule.cap_pct}%` : ''}.`,
+    variable: info,
+  };
+}
+
+/**
+ * One person's incentive under the rule in force: { amount, basis, slab, variable }.
+ * salaryOf(basis) returns the year's salary on that basis, or null.
+ */
+export async function incentiveFor(rule, { pct, achieved, salaryOf }) {
+  if (methodOf(rule) === 'variable_pay') {
+    const r = variablePayAmount(rule, { pct, fixed: await salaryOf(rule.salary_basis || 'ctc') });
+    return { ...r, slab: null };
+  }
+  const slab = pct == null ? null : slabFor(pct, rule.slabs);
+  const salary = slab?.type === 'pct_salary' ? await salaryOf(rule.salary_basis) : null;
+  const inc = incentiveAmount(slab, { achieved, annualSalary: salary });
+  return { ...inc, slab: slab ? { from_pct: slab.from_pct, to_pct: slab.to_pct ?? null, type: slab.type, amount: slab.amount } : null, variable: null };
 }
 
 /** The company's incentive setting in force on a date. */
@@ -145,6 +206,7 @@ async function annualSalary(companyId, employeeId, onDate, basis) {
   const basic = num(e?.basic_salary) || num(e?.master_basic);
   if (!e || !(basic > 0)) return null;
   if (basis === 'basic') return basic * 12;
+  const ctc = basis === 'ctc';
   const month = Number(onDate.slice(5, 7)), year = Number(onDate.slice(0, 4));
   const settings = await fetchPayrollSettings(companyId);
   const rules = resolveRules(onDate, await loadRuleRows(pool, companyId)).values;
@@ -152,7 +214,10 @@ async function annualSalary(companyId, employeeId, onDate, basis) {
     { id: e.id, office_id: e.office_id, basic_salary: basic, dob: e.dob, state: e.state, work_state: e.work_state, revision_breakdown: e.breakdown ?? null, joining_date: null, exit_date: null },
     { ...settings, month, year, rules, structureComponents: e.components ?? null, recoveries: [], arrears: null, lop_days: 0, bonus_plans: null, bonus: 0 });
   const regular = num(slip.gross) - num(slip.bonus) - num(slip.overtime_pay) - num(slip.arrears_amount) - num(slip.night_shift_allowance) - num(slip.other_earnings);
-  return regular > 0 ? regular * 12 : null;
+  if (!(regular > 0)) return null;
+  // Fixed CTC = regular gross + the employer's PF/ESI/LWF on it.
+  if (ctc) return (regular + Math.max(0, num(slip.ctc_monthly) - num(slip.gross))) * 12;
+  return regular * 12;
 }
 
 /**
@@ -179,9 +244,7 @@ export async function targetView({ companyId, employeeId, fy = null, today = bus
   const pct = targets.annual > 0 ? Math.round((total / targets.annual) * 1000) / 10 : null;
   const end = months[11].to;
   const rule = await incentiveRule(companyId, end);
-  const slab = pct == null ? null : slabFor(pct, rule.slabs);
-  const salary = slab?.type === 'pct_salary' ? await annualSalary(companyId, employeeId, today < end ? today : end, rule.salary_basis) : null;
-  const inc = incentiveAmount(slab, { achieved: total, annualSalary: salary });
+  const inc = await incentiveFor(rule, { pct, achieved: total, salaryOf: (b) => annualSalary(companyId, employeeId, today < end ? today : end, b) });
   const current = plan.find((m) => m.state === 'current');
   return {
     fy: year, fy_label: fyLabel(year), from: months[0].from, to: end, today,
@@ -192,8 +255,8 @@ export async function targetView({ companyId, employeeId, fy = null, today = bus
     days_left_in_month: current ? current.days_left : 0,
     months: plan,
     incentive: {
-      slabs_set: (rule.slabs || []).length > 0,
-      slab: slab ? { from_pct: slab.from_pct, to_pct: slab.to_pct ?? null, type: slab.type, amount: slab.amount } : null,
+      slabs_set: ruleIsSet(rule), method: methodOf(rule),
+      slab: inc.slab, variable: inc.variable,
       amount_so_far: inc.amount, basis: inc.basis, final: today > end,
     },
   };
@@ -208,7 +271,7 @@ export async function incentiveReport({ companyId, fy }) {
   const targets = await targetsFor(companyId, year);
   const ids = [...targets.entries()].filter(([, t]) => t.annual != null).map(([id]) => id);
   const rule = await incentiveRule(companyId, end);
-  if (!ids.length) return { fy: year, fy_label: fyLabel(year), rule, rows: [], year_closed: businessToday() > end };
+  if (!ids.length) return { fy: year, fy_label: fyLabel(year), rule, method: methodOf(rule), rule_set: ruleIsSet(rule), rows: [], year_closed: businessToday() > end };
   const achieved = await achievedByMonth(companyId, months[0].from, end, ids);
   const { rows: people } = await pool.query(
     `SELECT id, office_id, TRIM(COALESCE(first_name,'') || ' ' || COALESCE(last_name,'')) AS name, status
@@ -225,20 +288,18 @@ export async function incentiveReport({ companyId, fy }) {
     const t = targets.get(p.id);
     const total = round([...(achieved.get(p.id) || new Map()).values()].reduce((s, v) => s + v, 0));
     const pct = t.annual > 0 ? Math.round((total / t.annual) * 1000) / 10 : null;
-    const slab = pct == null ? null : slabFor(pct, rule.slabs);
-    const salary = slab?.type === 'pct_salary' ? await annualSalary(companyId, p.id, today < end ? today : end, rule.salary_basis) : null;
-    const inc = incentiveAmount(slab, { achieved: total, annualSalary: salary });
+    const inc = await incentiveFor(rule, { pct, achieved: total, salaryOf: (b) => annualSalary(companyId, p.id, today < end ? today : end, b) });
     const added = paidBy.get(p.id);
     rows.push({
       employee_id: p.id, employee_code: p.office_id, name: p.name, status: p.status,
       target: round(t.annual), achieved: total, pct,
-      slab: slab ? { from_pct: slab.from_pct, to_pct: slab.to_pct ?? null, type: slab.type, amount: slab.amount } : null,
+      slab: inc.slab, variable: inc.variable,
       amount: inc.amount, basis: inc.basis,
       added_to_payroll: added ? { month: added.month, year: added.year, amount: num(added.amount) } : null,
     });
   }
   rows.sort((a, b) => (b.pct ?? -1) - (a.pct ?? -1));
-  return { fy: year, fy_label: fyLabel(year), label, rule, rows, year_closed: today > end };
+  return { fy: year, fy_label: fyLabel(year), label, rule, method: methodOf(rule), rule_set: ruleIsSet(rule), rows, year_closed: today > end };
 }
 
 /**
@@ -249,7 +310,7 @@ export async function incentiveReport({ companyId, fy }) {
 export async function addIncentivesToPayroll({ companyId, fy, month, year, userId, employeeIds = null }) {
   const report = await incentiveReport({ companyId, fy });
   if (!report.year_closed) throw new PayrollHttpError(409, `${report.fy_label} has not ended yet, so the achievement is not final. Add the incentive after 31 March.`);
-  if (!(report.rule.slabs || []).length) throw new PayrollHttpError(409, 'No incentive slabs are set. Enter them in Payroll Center → Settings → Sales incentive first.');
+  if (!ruleIsSet(report.rule)) throw new PayrollHttpError(409, 'No commission rules are set. Sales enters them in Sales → Settings → Commission rules first.');
   const added = [], skipped = [];
   for (const r of report.rows) {
     if (employeeIds && !employeeIds.includes(r.employee_id)) continue;

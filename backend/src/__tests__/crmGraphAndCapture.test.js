@@ -57,10 +57,9 @@ async function makeAccount(name) {
     [shortCode(), `${TAG} ${name}`, COMPANY]
   );
   ids.parties.push(party.id);
+  // The party trigger (8 Dec 26) already created its CRM account.
   const { rows: [acct] } = await pool.query(
-    `INSERT INTO accounts (name, account_type, company_id, party_id)
-     VALUES ($1, 'Customer', $2, $3) RETURNING id`,
-    [`${TAG} ${name}`, COMPANY, party.id]
+    `SELECT id FROM accounts WHERE party_id = $1 AND deleted_at IS NULL`, [party.id]
   );
   ids.accounts.push(acct.id);
   return acct.id;
@@ -69,6 +68,12 @@ async function makeAccount(name) {
 let A, B, C, employeeId;
 
 beforeAll(async () => {
+  // Leftovers from an interrupted run would block the party trigger's account
+  // (same name in the same company), so clear them first.
+  await pool.query(`DELETE FROM crm_team_members WHERE account_id IN (SELECT id FROM accounts WHERE name LIKE $1)`, [`${TAG}%`]).catch(() => {});
+  await pool.query(`UPDATE accounts SET parent_account_id = NULL WHERE name LIKE $1`, [`${TAG}%`]).catch(() => {});
+  await pool.query(`DELETE FROM accounts WHERE name LIKE $1 AND company_id = $2`, [`${TAG}%`, COMPANY]).catch(() => {});
+  await pool.query(`DELETE FROM parties WHERE name LIKE $1 AND company_id = $2`, [`${TAG}%`, COMPANY]).catch(() => {});
   A = await makeAccount('Parent');
   B = await makeAccount('Child');
   C = await makeAccount('Grandchild');
@@ -83,7 +88,7 @@ afterAll(async () => {
   await pool.query(`DELETE FROM web_lead_forms WHERE id = ANY($1::int[])`, [ids.forms]).catch(() => {});
   await pool.query(`DELETE FROM crm_team_members WHERE account_id = ANY($1::int[])`, [ids.accounts]).catch(() => {});
   await pool.query(`UPDATE accounts SET parent_account_id = NULL WHERE id = ANY($1::int[])`, [ids.accounts]).catch(() => {});
-  await pool.query(`DELETE FROM accounts WHERE id = ANY($1::int[])`, [ids.accounts]).catch(() => {});
+  await pool.query(`DELETE FROM accounts WHERE id = ANY($1::int[]) OR party_id = ANY($2::uuid[])`, [ids.accounts, ids.parties]).catch(() => {});
   await pool.query(`DELETE FROM parties WHERE id = ANY($1::uuid[])`, [ids.parties]).catch(() => {});
 });
 

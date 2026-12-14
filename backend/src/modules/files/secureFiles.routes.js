@@ -397,6 +397,22 @@ async function leaveAttachmentPermission(req, owner) {
  * desks (travelAccess.TRAVEL_ALL_ROLES) and anyone holding expense_claims:view
  * (the Accounts reviewers). Nobody else.
  */
+/**
+ * Sales → Enablement → Documents (9 Dec 26: files are uploaded now, not typed
+ * links). Readable by anyone holding sales:view in the same company.
+ */
+async function salesDocumentOwner(filename) {
+  const { rows } = await pool.query(
+    `SELECT id, company_id FROM sales_documents WHERE file_url LIKE $1 LIMIT 1`, [`%/${filename}`]);
+  return rows[0] || null;
+}
+async function salesViewPermission(req) {
+  try {
+    const perm = await permissionFor(req, 'sales');
+    return perm?.can_view === true;
+  } catch { return false; }
+}
+
 async function claimBillOwner(filename) {
   const { rows } = await pool.query(
     `SELECT ec.employee_id, ec.delegate_approver_id, ec.company_id, e.reporting_manager_id
@@ -487,6 +503,12 @@ async function canReadFile(req, filename) {
     if (bill) {
       if (companyId != null && bill.company_id !== companyId) return false;
       return await claimBillPermission(req, bill);
+    }
+
+    const salesDoc = await salesDocumentOwner(filename);
+    if (salesDoc) {
+      if (companyId != null && salesDoc.company_id !== companyId) return false;
+      return await salesViewPermission(req);
     }
 
     const doc = await employeeDocumentOwner(filename);
@@ -649,6 +671,13 @@ router.get('/:filename', async (req, res) => {
       if (bill) {
         if (companyId != null && bill.company_id !== companyId) return res.status(403).json({ error: 'Forbidden' });
         if (!(await claimBillPermission(req, bill))) return res.status(403).json({ error: 'Forbidden' });
+        return sendFile(req, res, absPath, filename, userId);
+      }
+
+      const salesDoc = await salesDocumentOwner(filename);
+      if (salesDoc) {
+        if (companyId != null && salesDoc.company_id !== companyId) return res.status(403).json({ error: 'Forbidden' });
+        if (!(await salesViewPermission(req))) return res.status(403).json({ error: 'Forbidden' });
         return sendFile(req, res, absPath, filename, userId);
       }
 

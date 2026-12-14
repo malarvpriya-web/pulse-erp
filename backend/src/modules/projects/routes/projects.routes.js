@@ -18,6 +18,7 @@ import { notifyWorkflowEvent } from '../../../services/WorkflowNotificationServi
 import { resolveRange, dimension } from '../../../shared/dashboardFilters.js';
 import { captureBefore } from '../../../middlewares/captureBefore.js';
 import { nextWarrantyNumber, peekProjectCode } from '../../../shared/docNumber.js';
+import { getProjectSettings, pickProjectSettings } from '../services/projectSettings.service.js';
 import {
   ensureProject, ProjectSetupError, setupErrorBody, projectReferenceError,
 } from '../services/projectCreation.service.js';
@@ -76,6 +77,26 @@ function riskLevelOf(value, fallback = 'medium') {
 /** probability x impact on the 1-4 ordinal, so risk_score is always 1..16. */
 const riskScoreOf = (probability, impact) =>
   RISK_ORDINAL[riskLevelOf(probability)] * RISK_ORDINAL[riskLevelOf(impact)];
+
+/** High / Medium / Low band of a 1..16 risk score, from Projects → Settings. */
+function riskBand(score, settings) {
+  const n = Number(score) || 0;
+  if (n >= settings.risk_score_high_threshold) return 'high';
+  if (n >= settings.risk_score_medium_threshold) return 'medium';
+  return 'low';
+}
+
+/** Customer link: the account must be the caller's; returns {account_id, customer_name} or an error. */
+async function resolveAccount(companyId, accountId) {
+  if (accountId === undefined) return {};
+  if (accountId === null || accountId === '') return { account_id: null };
+  const { rows } = await pool.query(
+    `SELECT id, COALESCE(NULLIF(account_name,''), name) AS nm FROM accounts
+      WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2)`,
+    [parseInt(accountId, 10) || 0, companyId]);
+  if (!rows.length) return { error: 'Customer not found in your company' };
+  return { account_id: rows[0].id, customer_name: rows[0].nm };
+}
 
 /** Surface a rejected allSettled leg instead of letting it read as "no rows". */
 function settledRows(result, label) {
@@ -286,6 +307,11 @@ router.post('/projects', requirePermission('projects', 'add'), async (req, res) 
     if (cid(req) == null && req.scope?.isGlobal !== true) {
       return res.status(403).json({ error: 'No company is assigned to this login.' });
     }
+    // Customer comes from the customer list (14 Dec 26); the name is the account's.
+    const acct = await resolveAccount(cid(req), req.body.account_id);
+    if (acct.error) return res.status(400).json({ error: acct.error });
+    Object.assign(req.body, acct);
+    if (!req.body.billing_type) req.body.billing_type = (await getProjectSettings(cid(req))).default_billing_type;
     // Through the one project creator (projects/services/projectCreation.service.js),
     // in one transaction with the project's lifecycle. It assigns the code
     // (a custom code is kept), takes the company from the opportunity or the
@@ -354,6 +380,9 @@ router.put('/projects/:id', requirePermission('projects', 'edit'), async (req, r
     }
     const refError = await projectReferenceError(pool, oldProject.company_id ?? null, changedRefs);
     if (refError) return res.status(400).json({ error: refError });
+    const acct = await resolveAccount(oldProject.company_id ?? cid(req), req.body.account_id);
+    if (acct.error) return res.status(400).json({ error: acct.error });
+    Object.assign(req.body, acct);
     // One project per opportunity: re-pointing this project at an opportunity
     // that already has another live project would make a duplicate.
     if (changedLinks.opportunity_id) {
@@ -445,7 +474,12 @@ router.delete('/projects/:id', requirePermission('projects', 'delete'), async (r
 });
 
 // ── Tasks ─────────────────────────────────────────────────────────────────────
-router.get('/tasks', async (req, res) => {
+// `mine=true` (an employee's own tasks) needs no Projects rights; the full task
+// list does (14 Dec 26 — it had no permission check at all).
+const tasksGate = (req, res, next) => (req.query.mine === 'true'
+  ? next()
+  : requirePermission('projects', 'view')(req, res, next));
+router.get('/tasks', tasksGate, async (req, res) => {
   try {
     // Who the viewer IS comes from the login link, not from matching the login
     // email against company_email (unscoped, LIMIT 1) — an editable HR field.
@@ -544,8 +578,18 @@ router.delete('/tasks/:id', requirePermission('projects', 'delete'), async (req,
 });
 
 // ── Project Costs ─────────────────────────────────────────────────────────────
+// Both read the stored rollup — THE figure (projectFinancials.service.js) —
+// recalculated first so the screen never shows a stale or seeded number.
+async function freshCosts(req) {
+  const { rows } = await pool.query(
+    `SELECT 1 FROM projects WHERE id=$1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id=$2)`,
+    [req.params.id, cid(req)]);
+  if (rows.length) await recalculateProjectCost(req.params.id).catch(() => {});
+}
+
 router.get('/projects/:id/costs', requirePermission('projects', 'view'), async (req, res) => {
   try {
+    await freshCosts(req);
     const costs = await projectCostRepository.findByProject(req.params.id, cid(req));
     res.json(costs || { labour_cost: 0, material_cost: 0, expense_cost: 0, total_cost: 0 });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -554,6 +598,7 @@ router.get('/projects/:id/costs', requirePermission('projects', 'view'), async (
 // Alias for frontend that calls /costing instead of /costs
 router.get('/projects/:id/costing', requirePermission('projects', 'view'), async (req, res) => {
   try {
+    await freshCosts(req);
     const costs = await projectCostRepository.findByProject(req.params.id, cid(req));
     res.json(costs || { labour_cost: 0, material_cost: 0, expense_cost: 0, total_cost: 0 });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -676,10 +721,15 @@ router.get('/costing/in-progress', requirePermission('projects', 'view'), async 
         COALESCE(pcs.travel_cost, 0)       AS travel_cost,
         COALESCE(pcs.manufacturing_cost, 0) AS manufacturing_cost,
         COALESCE(pcs.expense_cost, 0)      AS expense_cost,
-        COALESCE(pcs.total_cost, p.actual_cost, 0) AS total_cost
+        COALESCE(pcs.total_cost, p.actual_cost, 0) AS total_cost,
+        COALESCE(pcs.other_cost, 0)        AS other_cost,
+        COALESCE(pcs.total_revenue, p.budget_amount, p.budget, 0) AS revenue,
+        COALESCE(pcs.profit, 0)            AS profit,
+        COALESCE(pcs.margin_pct, 0)        AS margin_pct
       FROM projects p
       LEFT JOIN project_cost_summary pcs ON pcs.project_id = p.id
       WHERE ($1::int IS NULL OR p.company_id = $1)
+        AND p.deleted_at IS NULL
         -- 'in_progress' / 'in-progress' were also listed here and can NEVER
         -- match: projects_status_check permits exactly
         -- planning | active | on_hold | completed | cancelled.
@@ -807,6 +857,26 @@ router.post('/projects/:id/resources', requirePermission('projects', 'edit'), as
     const closedStatus = await findClosedProjectStatus(req.params.id);
     if (closedStatus) return res.status(400).json({ error: `Cannot assign team members — project is ${closedStatus}` });
     const { employee_id, role, allocation_pct, billing_rate, is_billable, start_date, end_date } = req.body;
+    // Over-allocation guard (Projects → Settings, 14 Dec 26): the employee's
+    // allocation across live projects may not pass 100 % unless the caller
+    // confirms (allow_over_allocation) — the screen asks first.
+    const settings = await getProjectSettings(cid(req));
+    if (settings.over_allocation_warning && !req.body.allow_over_allocation) {
+      const { rows: [load] } = await pool.query(
+        `SELECT COALESCE(SUM(pm.allocation_pct),0)::numeric AS pct
+           FROM project_members pm JOIN projects p ON p.id = pm.project_id
+          WHERE pm.employee_id = $1 AND pm.project_id <> $2 AND p.deleted_at IS NULL
+            AND p.status IN ('active','planning','on_hold')
+            AND (pm.end_date IS NULL OR pm.end_date >= CURRENT_DATE)`,
+        [employee_id, req.params.id]);
+      const total = Number(load.pct) + Number(allocation_pct || 100);
+      if (total > 100) {
+        return res.status(409).json({
+          error: `This would allocate the employee ${total}% across projects (over 100%).`,
+          code: 'OVER_ALLOCATED', total_pct: total,
+        });
+      }
+    }
     // project_members is the canonical team table (role_in_project / allocation_pct);
     // the old `project_resources` twin was never created in this schema.
     const { rows } = await pool.query(
@@ -850,7 +920,8 @@ router.delete('/projects/:id/resources/:employee_id', requirePermission('project
 router.get('/projects/:id/milestones', requirePermission('projects', 'view'), async (req, res) => {
   try {
     const { rows } = await pool.query(
-      `SELECT pm.*, e.first_name||' '||e.last_name AS owner_name
+      // `name` mirrors `title` for screens that read either (14 Dec 26).
+      `SELECT pm.*, pm.title AS name, e.first_name||' '||e.last_name AS owner_name
        FROM project_milestones pm
        LEFT JOIN employees e ON e.id = pm.owner_id
        WHERE pm.project_id = $1
@@ -869,7 +940,10 @@ router.post('/projects/:id/milestones', requirePermission('projects', 'edit'), a
       [req.params.id, cid(req)]
     );
     if (!check.rows.length) return res.status(403).json({ error: 'Project not found in your company' });
-    const { name, due_date, billing_milestone, amount, owner_id, description } = req.body;
+    const { due_date, billing_milestone, amount, owner_id, description } = req.body;
+    // The form field was `name`, the column is `title`; accept both.
+    const name = String(req.body.title ?? req.body.name ?? '').trim();
+    if (!name) return res.status(400).json({ error: 'Milestone name is required' });
     const { rows } = await pool.query(
       `INSERT INTO project_milestones
          (project_id, title, due_date, status, description, billing_milestone, amount, owner_id)
@@ -884,7 +958,11 @@ router.post('/projects/:id/milestones', requirePermission('projects', 'edit'), a
 
 router.put('/projects/milestones/:id', requirePermission('projects', 'edit'), captureBefore('project_milestones'), async (req, res) => {
   try {
-    const { title, due_date, billing_milestone, amount, owner_id, description, status } = req.body;
+    const { due_date, billing_milestone, amount, owner_id, description, status } = req.body;
+    // Edit sent `name` while this read `title`, so every edit nulled the title
+    // (NOT NULL → failed). Accept both, require one.
+    const title = String(req.body.title ?? req.body.name ?? '').trim();
+    if (!title) return res.status(400).json({ error: 'Milestone name is required' });
     const { rows } = await pool.query(
       `UPDATE project_milestones
        SET title=$1, due_date=$2, billing_milestone=$3, amount=$4,
@@ -965,8 +1043,15 @@ router.put('/projects/milestones/:id/complete', requirePermission('projects', 'e
 
         const dueDate = new Date();
         dueDate.setDate(dueDate.getDate() + 30);
+        // The project's own sales order, so the milestone bill shows on that
+        // order's trail (invoices carry sales_order_id, not project_id).
+        const { rows: [projSo] } = await pool.query(
+          `SELECT id FROM sales_orders WHERE project_id = $1 AND deleted_at IS NULL
+              AND ($2::int IS NULL OR company_id = $2) ORDER BY id LIMIT 1`,
+          [milestone.project_id, cid(req)]).catch(() => ({ rows: [] }));
         const createdInvoice = await invoiceService.createInvoice({
           customer_id: customerId,
+          sales_order_id: projSo?.id ?? null,
           party_name: customerId ? null : customerName,
           invoice_date: new Date().toISOString().split('T')[0],
           due_date: dueDate.toISOString().split('T')[0],
@@ -990,6 +1075,9 @@ router.put('/projects/milestones/:id/complete', requirePermission('projects', 'e
           await pool.query(
             `UPDATE project_milestones SET invoice_id=$1, invoice_created=true WHERE id=$2`,
             [invoice.id, milestone.id]
+          );
+          // The invoice knows its project (invoices.project_id, 14 Dec 26).
+          await pool.query(`UPDATE invoices SET project_id=$1 WHERE id=$2`, [milestone.project_id, invoice.id]
           );
         }
       } catch (e) {
@@ -1027,7 +1115,8 @@ router.get('/projects/:id/risks', requirePermission('projects', 'view'), async (
        ORDER BY pr.risk_score DESC, pr.created_at DESC`,
       [req.params.id, cid(req)]
     );
-    res.json(rows);
+    const settings = await getProjectSettings(cid(req));
+    res.json(rows.map(r => ({ ...r, risk_level: riskBand(r.risk_score, settings) })));
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -1215,99 +1304,15 @@ router.get('/projects/:id/fat', requirePermission('projects', 'view'), async (re
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-router.post('/projects/:id/fat', requirePermission('projects', 'edit'), async (req, res) => {
-  try {
-    const check = await pool.query(
-      `SELECT id FROM projects WHERE id=$1 AND ($2::int IS NULL OR company_id=$2)`,
-      [req.params.id, cid(req)]
-    );
-    if (!check.rows.length) return res.status(403).json({ error: 'Project not found in your company' });
-    const {
-      serial_number, product_name, scheduled_date, actual_date, status,
-      test_location, client_witness, engineer_name, test_parameters, punch_points, remarks,
-      production_order_id,
-    } = req.body;
-    // created_by FKs employees(id), so uid() (a users.id) violated the FK and
-    // every FAT save answered 500 — for admin accounts in particular, whose
-    // users.id rarely collides with a valid employees.id.
-    const createdBy = await actingEmployeeId(req);
-    const fatNo = `FAT-${Date.now().toString().slice(-6)}`;
-    const { rows } = await pool.query(
-      `INSERT INTO fat_trackers
-         (project_id, company_id, production_order_id, fat_number, serial_number, product_name,
-          scheduled_date, actual_date, status, test_location, client_witness, engineer_name,
-          test_parameters, punch_points, remarks, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING *`,
-      [req.params.id, cid(req), production_order_id||null, fatNo, serial_number||null,
-       product_name||null, scheduled_date||null, actual_date||null, status||'scheduled',
-       test_location||null, client_witness||null, engineer_name||null,
-       JSON.stringify(test_parameters||[]), JSON.stringify(punch_points||[]),
-       remarks||null, createdBy]
-    );
-    logAudit({ userId: uid(req), module: 'projects', recordId: req.params.id, recordType: 'fat', action: 'create', newData: rows[0], req });
-    res.status(201).json(rows[0]);
-  } catch (err) { res.status(500).json({ error: err.message }); }
+// FAT records are written in Quality → FAT / SAT (test_runs) since 12 Dec 26;
+// fat_trackers / sat_trackers are read-only views over that one record, so the
+// project page and the lifecycle gates still read them here.
+const fatMoved = (req, res) => res.status(410).json({
+  error: 'FAT records now live in Quality → FAT / SAT. Open the project there to add or update one.',
+  code: 'FAT_MOVED_TO_QUALITY', link: '/FATManagement',
 });
-
-router.put('/projects/fat/:id', requirePermission('projects', 'edit'), captureBefore('fat_trackers'), async (req, res) => {
-  try {
-    const {
-      serial_number, product_name, scheduled_date, actual_date, status,
-      test_location, client_witness, engineer_name, test_parameters, punch_points, remarks,
-      failure_description, retest_date, certificate_number, certificate_date,
-    } = req.body;
-    const { rows } = await pool.query(
-      `UPDATE fat_trackers SET
-         serial_number=$1, product_name=$2, scheduled_date=$3, actual_date=$4,
-         status=$5, test_location=$6, client_witness=$7, engineer_name=$8,
-         test_parameters=$9, punch_points=$10, remarks=$11,
-         failure_description=$12, retest_date=$13, certificate_number=$14,
-         certificate_date=$15, updated_at=NOW()
-       WHERE id=$16
-         AND EXISTS (SELECT 1 FROM projects p WHERE p.id=project_id AND ($17::int IS NULL OR p.company_id=$17))
-       RETURNING *`,
-      [serial_number||null, product_name||null, scheduled_date||null, actual_date||null,
-       status||'scheduled', test_location||null, client_witness||null, engineer_name||null,
-       JSON.stringify(test_parameters||[]), JSON.stringify(punch_points||[]), remarks||null,
-       failure_description||null, retest_date||null, certificate_number||null, certificate_date||null,
-       req.params.id, cid(req)]
-    );
-    if (!rows[0]) return res.status(404).json({ error: 'FAT not found' });
-
-    // Notify on FAT pass/fail
-    if (['passed','failed','fail'].includes((status||'').toLowerCase())) {
-      import('../../../services/WorkflowNotificationService.js').then(({ notifyWorkflowEvent }) => {
-        const event = ['passed','completed'].includes((status||'').toLowerCase()) ? 'approved' : 'rejected';
-        notifyWorkflowEvent(event, { module: 'FAT', recordId: rows[0].id, submitterId: uid(req), recipientIds: [] }).catch(() => {});
-      }).catch(() => {});
-    }
-
-    // Auto-upload FAT report to Drive when status is passed/completed
-    if (drive.isDriveConfigured() && ['passed','completed'].includes((status||'').toLowerCase())) {
-      const projRes = await pool.query(
-        `SELECT COALESCE(customer_name, client_name) AS cname FROM projects WHERE id=$1`,
-        [rows[0].project_id]
-      );
-      const customerName = projRes.rows[0]?.cname;
-      if (customerName) {
-        drive.uploadJsonRecord({
-          data:         rows[0],
-          fileName:     `FAT-Report-${rows[0].id}-${rows[0].certificate_number || Date.now()}.json`,
-          customerName,
-          docType:      drive.DOC_TYPES.FAT_REPORT,
-          companyId:    cid(req),
-        }).then(driveRes =>
-          pool.query(
-            `UPDATE fat_trackers SET drive_file_id=$1, drive_link=$2, updated_at=NOW() WHERE id=$3`,
-            [driveRes.drive_file_id, driveRes.drive_link, rows[0].id]
-          )
-        ).catch(e => console.error('[FAT/drive]', e.message));
-      }
-    }
-
-    res.json(rows[0]);
-  } catch (err) { res.status(500).json({ error: err.message }); }
-});
+router.post('/projects/:id/fat', requirePermission('projects', 'edit'), fatMoved);
+router.put('/projects/fat/:id', requirePermission('projects', 'edit'), fatMoved);
 
 // ── SAT Tracker ───────────────────────────────────────────────────────────────
 router.get('/projects/:id/sat', requirePermission('projects', 'view'), async (req, res) => {
@@ -1323,105 +1328,15 @@ router.get('/projects/:id/sat', requirePermission('projects', 'view'), async (re
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-router.post('/projects/:id/sat', requirePermission('projects', 'edit'), async (req, res) => {
-  try {
-    const check = await pool.query(
-      `SELECT id FROM projects WHERE id=$1 AND ($2::int IS NULL OR company_id=$2)`,
-      [req.params.id, cid(req)]
-    );
-    if (!check.rows.length) return res.status(403).json({ error: 'Project not found in your company' });
-    const {
-      serial_number, product_name, site_name, site_address, scheduled_date, actual_date,
-      status, client_representative, client_witness_designation, engineer_name,
-      test_parameters, punch_points, remarks, commissioning_report_id,
-    } = req.body;
-    // created_by FKs employees(id) — same trap as the FAT insert above.
-    const createdBy = await actingEmployeeId(req);
-    const satNo = `SAT-${Date.now().toString().slice(-6)}`;
-    const { rows } = await pool.query(
-      `INSERT INTO sat_trackers
-         (project_id, company_id, commissioning_report_id, sat_number, serial_number, product_name,
-          site_name, site_address, scheduled_date, actual_date, status,
-          client_representative, client_witness_designation, engineer_name,
-          test_parameters, punch_points, remarks, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING *`,
-      [req.params.id, cid(req), commissioning_report_id||null, satNo, serial_number||null,
-       product_name||null, site_name||null, site_address||null, scheduled_date||null,
-       actual_date||null, status||'scheduled', client_representative||null,
-       client_witness_designation||null, engineer_name||null,
-       JSON.stringify(test_parameters||[]), JSON.stringify(punch_points||[]),
-       remarks||null, createdBy]
-    );
-    logAudit({ userId: uid(req), module: 'projects', recordId: req.params.id, recordType: 'sat', action: 'create', newData: rows[0], req });
-    res.status(201).json(rows[0]);
-  } catch (err) { res.status(500).json({ error: err.message }); }
+// SAT records are written in Quality → FAT / SAT (test_runs) since 12 Dec 26;
+// fat_trackers / sat_trackers are read-only views over that one record, so the
+// project page and the lifecycle gates still read them here.
+const satMoved = (req, res) => res.status(410).json({
+  error: 'SAT records now live in Quality → FAT / SAT. Open the project there to add or update one.',
+  code: 'SAT_MOVED_TO_QUALITY', link: '/FATManagement',
 });
-
-router.put('/projects/sat/:id', requirePermission('projects', 'edit'), captureBefore('sat_trackers'), async (req, res) => {
-  try {
-    const {
-      serial_number, product_name, site_name, site_address, scheduled_date, actual_date,
-      status, client_representative, client_witness_designation, engineer_name,
-      test_parameters, punch_points, remarks, failure_description, retest_date,
-      certificate_number, certificate_date, client_signed_off, client_signoff_date,
-    } = req.body;
-    const { rows } = await pool.query(
-      `UPDATE sat_trackers SET
-         serial_number=$1, product_name=$2, site_name=$3, site_address=$4,
-         scheduled_date=$5, actual_date=$6, status=$7,
-         client_representative=$8, client_witness_designation=$9, engineer_name=$10,
-         test_parameters=$11, punch_points=$12, remarks=$13,
-         failure_description=$14, retest_date=$15,
-         certificate_number=$16, certificate_date=$17,
-         client_signed_off=$18, client_signoff_date=$19, updated_at=NOW()
-       WHERE id=$20
-         AND EXISTS (SELECT 1 FROM projects p WHERE p.id=project_id AND ($21::int IS NULL OR p.company_id=$21))
-       RETURNING *`,
-      [serial_number||null, product_name||null, site_name||null, site_address||null,
-       scheduled_date||null, actual_date||null, status||'scheduled',
-       client_representative||null, client_witness_designation||null, engineer_name||null,
-       JSON.stringify(test_parameters||[]), JSON.stringify(punch_points||[]), remarks||null,
-       failure_description||null, retest_date||null,
-       certificate_number||null, certificate_date||null,
-       client_signed_off||false, client_signoff_date||null,
-       req.params.id, cid(req)]
-    );
-    if (!rows[0]) return res.status(404).json({ error: 'SAT not found' });
-
-    // Notify on SAT pass/fail
-    if (['passed','failed','fail'].includes((status||'').toLowerCase())) {
-      import('../../../services/WorkflowNotificationService.js').then(({ notifyWorkflowEvent }) => {
-        const event = ['passed','completed'].includes((status||'').toLowerCase()) ? 'approved' : 'rejected';
-        notifyWorkflowEvent(event, { module: 'SAT', recordId: rows[0].id, submitterId: uid(req), recipientIds: [] }).catch(() => {});
-      }).catch(() => {});
-    }
-
-    // Auto-upload SAT report to Drive when client signs off or status is passed
-    if (drive.isDriveConfigured() && (client_signed_off || ['passed','completed'].includes((status||'').toLowerCase()))) {
-      const projRes = await pool.query(
-        `SELECT COALESCE(customer_name, client_name) AS cname FROM projects WHERE id=$1`,
-        [rows[0].project_id]
-      );
-      const customerName = projRes.rows[0]?.cname;
-      if (customerName) {
-        drive.uploadJsonRecord({
-          data:         rows[0],
-          fileName:     `SAT-Report-${rows[0].id}-${rows[0].certificate_number || Date.now()}.json`,
-          customerName,
-          docType:      drive.DOC_TYPES.SAT_REPORT,
-          companyId:    cid(req),
-        }).then(driveRes =>
-          pool.query(
-            `UPDATE sat_trackers SET drive_file_id=$1, drive_link=$2, updated_at=NOW() WHERE id=$3`,
-            [driveRes.drive_file_id, driveRes.drive_link, rows[0].id]
-          )
-        ).catch(e => console.error('[SAT/drive]', e.message));
-      }
-    }
-
-    res.json(rows[0]);
-  } catch (err) { res.status(500).json({ error: err.message }); }
-});
+router.post('/projects/:id/sat', requirePermission('projects', 'edit'), satMoved);
+router.put('/projects/sat/:id', requirePermission('projects', 'edit'), satMoved);
 
 // ── Warranties ────────────────────────────────────────────────────────────────
 // Unified Warranty Engine (Priority 3) — reads/writes warranty_registrations
@@ -1651,6 +1566,7 @@ router.get('/installation-dashboard', requirePermission('projects', 'view'), asy
     const params = [cid(req)];
     const conds = [
       `($1::int IS NULL OR p.company_id=$1)`,
+      `p.deleted_at IS NULL`,
       `(p.project_type IN ('EPC','Installation','Commissioning','HVDC','STATCOM','SST','O&M')
         OR p.status IN ('active','planning'))`,
     ];
@@ -1740,7 +1656,7 @@ router.get('/installation-dashboard', requirePermission('projects', 'view'), asy
 // (deriving them from the filtered rows would make options vanish as you filter).
 router.get('/installation-dashboard/filters', requirePermission('projects', 'view'), async (req, res) => {
   try {
-    const scope = `($1::int IS NULL OR p.company_id=$1)
+    const scope = `($1::int IS NULL OR p.company_id=$1) AND p.deleted_at IS NULL
       AND (p.project_type IN ('EPC','Installation','Commissioning','HVDC','STATCOM','SST','O&M')
        OR p.status IN ('active','planning'))`;
     const [cust, zones, types] = await Promise.all([
@@ -1905,7 +1821,7 @@ router.get('/upload-bom', requirePermission('projects', 'view'), async (req, res
   try {
     const { rows } = await pool.query(
       `SELECT id, project_code, project_name, status FROM projects
-       WHERE ($1::int IS NULL OR company_id=$1) ORDER BY project_name LIMIT 200`,
+       WHERE ($1::int IS NULL OR company_id=$1) AND deleted_at IS NULL ORDER BY project_name LIMIT 200`,
       [cid(req)]
     );
     res.json(rows);
@@ -1913,25 +1829,185 @@ router.get('/upload-bom', requirePermission('projects', 'view'), async (req, res
 });
 
 // ── Project settings ──────────────────────────────────────────────────────────
+// ONE store (14 Dec 26): company_settings module 'projects' — the row Projects →
+// Settings writes through /settings/projects. This pair used to read and write a
+// separate module_settings copy nobody else read.
 router.get('/settings', requirePermission('projects', 'view'), async (req, res) => {
   try {
-    const { rows } = await pool.query(
-      `SELECT settings_data FROM module_settings WHERE module_name='projects' AND ($1::int IS NULL OR company_id=$1) LIMIT 1`,
-      [cid(req)]
-    );
-    res.json(rows[0]?.settings_data || {});
+    res.json(await getProjectSettings(cid(req)));
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 router.put('/settings', requirePermission('projects', 'edit'), async (req, res) => {
   try {
+    const companyId = cid(req) ?? 0;
+    const next = { ...(await getProjectSettings(companyId)), ...pickProjectSettings(req.body) };
     await pool.query(
-      `INSERT INTO module_settings (module_name, settings_data, company_id)
-       VALUES ('projects', $1, $2)
-       ON CONFLICT (module_name, company_id) DO UPDATE SET settings_data=$1, updated_at=NOW()`,
-      [JSON.stringify(req.body), cid(req)]
+      `INSERT INTO company_settings (company_id, module, settings)
+       VALUES ($1, 'projects', $2::jsonb)
+       ON CONFLICT (company_id, module) DO UPDATE SET settings = EXCLUDED.settings, updated_at = NOW()`,
+      [companyId, JSON.stringify(next)]
     );
-    res.json({ message: 'Settings saved' });
+    res.json({ message: 'Settings saved', settings: next });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ── All-project issue register (14 Dec 26) ───────────────────────────────────
+// Issue Management can show every project's issues at once, filtered.
+router.get('/issues', requirePermission('projects', 'view'), async (req, res) => {
+  try {
+    const { project_id, status, severity, assigned_to, blocker, q } = req.query;
+    const params = [cid(req)];
+    const conds = [`p.deleted_at IS NULL`, `($1::int IS NULL OR p.company_id = $1)`];
+    if (project_id) conds.push(`pi.project_id = $${params.push(project_id)}`);
+    if (status && status !== 'all') conds.push(`pi.status = $${params.push(status)}`);
+    if (severity && severity !== 'all') conds.push(`LOWER(pi.severity) = LOWER($${params.push(severity)})`);
+    if (assigned_to) conds.push(`pi.assigned_to = $${params.push(assigned_to)}`);
+    if (blocker === 'true') conds.push(`pi.is_blocker = TRUE`);
+    if (q) conds.push(`(pi.title ILIKE $${params.push('%' + q + '%')} OR pi.issue_code ILIKE $${params.length})`);
+    const { rows } = await pool.query(
+      `SELECT pi.*, p.project_code, p.project_name,
+              rb.first_name||' '||rb.last_name AS raised_by_name,
+              at.first_name||' '||at.last_name AS assigned_to_name
+         FROM project_issues pi
+         JOIN projects p ON p.id = pi.project_id
+         LEFT JOIN employees rb ON rb.id = pi.raised_by
+         LEFT JOIN employees at ON at.id = pi.assigned_to
+        WHERE ${conds.join(' AND ')}
+        ORDER BY pi.is_blocker DESC NULLS LAST, pi.created_at DESC
+        LIMIT 500`, params);
+    res.json(rows);
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ── Linked records of one project (14 Dec 26) ────────────────────────────────
+// Everything other modules hold against the project, for Project Detail's
+// "Linked records" tab: purchase requests/orders, production orders, sales
+// orders, invoices, timesheet hours, expense claims and travel.
+router.get('/projects/:id/links', requirePermission('projects', 'view'), async (req, res) => {
+  try {
+    const pid = req.params.id;
+    const { rows: own } = await pool.query(
+      `SELECT id, company_id FROM projects WHERE id=$1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id=$2)`,
+      [pid, cid(req)]);
+    if (!own.length) return res.status(404).json({ error: 'Project not found' });
+    const co = own[0].company_id;
+    // One group failing (a column missing on an older table) must not blank the
+    // tab, but it is logged — a silent [] hid an unreferenced-$2 bind error here.
+    const q = (sql) => pool.query(sql, [pid, co]).then(r => r.rows)
+      .catch(err => { console.warn('[projects/links]', err.message); return []; });
+    const [prs, pos, prod, sos, invs, hours, claims, trips] = await Promise.all([
+      q(`SELECT id, COALESCE(pr_number, request_number) AS number, item_name AS title, status,
+                COALESCE(total_amount, estimated_cost, 0) AS amount, request_date AS date
+           FROM purchase_requests WHERE project_id=$1 AND deleted_at IS NULL AND company_id IS NOT DISTINCT FROM $2
+          ORDER BY id DESC LIMIT 100`),
+      q(`SELECT id, po_number AS number, status, COALESCE(total_amount_inr, total_amount, 0) AS amount, order_date AS date
+           FROM purchase_orders WHERE project_id=$1 AND deleted_at IS NULL AND company_id IS NOT DISTINCT FROM $2
+          ORDER BY id DESC LIMIT 100`),
+      q(`SELECT id, production_order_no AS number, product_name AS title, status,
+                quantity_planned AS qty, planned_end_date AS date
+           FROM production_orders WHERE project_id=$1 AND company_id IS NOT DISTINCT FROM $2
+          ORDER BY id DESC LIMIT 100`),
+      q(`SELECT id, order_number AS number, customer_name AS title, order_status AS status,
+                COALESCE(total_amount, 0) AS amount, order_date AS date
+           FROM sales_orders WHERE project_id=$1 AND deleted_at IS NULL AND company_id IS NOT DISTINCT FROM $2
+          ORDER BY id DESC LIMIT 100`),
+      q(`SELECT id, invoice_number AS number, party_name AS title, status,
+                COALESCE(total_amount, 0) AS amount, invoice_date AS date
+           FROM invoices WHERE project_id=$1 AND deleted_at IS NULL AND company_id IS NOT DISTINCT FROM $2
+          ORDER BY id DESC LIMIT 100`),
+      q(`SELECT COALESCE(SUM(COALESCE(hours_worked, hours, 0)),0)::numeric AS hours,
+                COUNT(DISTINCT employee_id)::int AS people, COUNT(*)::int AS entries
+           FROM timesheet_entries WHERE project_id=$1 AND deleted_at IS NULL
+            AND company_id IS NOT DISTINCT FROM $2
+            AND LOWER(COALESCE(status,'')) NOT IN ('draft','rejected')`),
+      q(`SELECT id, claim_number AS number, employee_name AS title, status,
+                COALESCE(total_amount, amount, 0) AS amount, claim_date AS date
+           FROM expense_claims WHERE project_id=$1 AND deleted_at IS NULL AND company_id IS NOT DISTINCT FROM $2
+          ORDER BY id DESC LIMIT 100`),
+      q(`SELECT id, request_number AS number, employee_name AS title, status,
+                COALESCE(estimated_amount, 0) AS amount, from_date AS date
+           FROM travel_requests WHERE project_id=$1 AND company_id IS NOT DISTINCT FROM $2
+          ORDER BY id DESC LIMIT 100`),
+    ]);
+    res.json({
+      purchase_requests: prs, purchase_orders: pos, production_orders: prod,
+      sales_orders: sos, invoices: invs, timesheets: hours[0] || { hours: 0, people: 0, entries: 0 },
+      expense_claims: claims, travel_requests: trips,
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ── Portfolio reports (14 Dec 26) ────────────────────────────────────────────
+// Project Reports used to work one project at a time only. These cover every
+// live project: status, overdue/upcoming milestones, hours, risks.
+router.get('/reports/portfolio/:type', requirePermission('projects', 'view'), async (req, res) => {
+  try {
+    const co = cid(req);
+    const { status, project_type, from, to } = req.query;
+    const params = [co];
+    const conds = [`p.deleted_at IS NULL`, `($1::int IS NULL OR p.company_id = $1)`];
+    if (status && status !== 'all') conds.push(`p.status = $${params.push(status)}`);
+    if (project_type && project_type !== 'all') conds.push(`p.project_type = $${params.push(project_type)}`);
+    const where = conds.join(' AND ');
+    const type = req.params.type;
+    let rows = [];
+    if (type === 'status') {
+      ({ rows } = await pool.query(
+        `SELECT p.id, p.project_code, p.project_name, p.status, p.project_type,
+                COALESCE(p.customer_name, p.client_name) AS customer_name,
+                e.first_name||' '||e.last_name AS manager_name,
+                p.start_date, p.end_date, COALESCE(p.progress_percentage,0) AS progress,
+                COALESCE(p.budget_amount, p.budget, 0) AS contract_value,
+                COALESCE(pcs.total_cost,0) AS total_cost, COALESCE(pcs.profit,0) AS profit,
+                (SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.id AND t.deleted_at IS NULL AND t.status <> 'done')::int AS open_tasks,
+                (SELECT COUNT(*) FROM project_milestones m WHERE m.project_id=p.id AND m.status <> 'completed' AND m.due_date < CURRENT_DATE)::int AS overdue_milestones,
+                (SELECT COUNT(*) FROM project_issues i WHERE i.project_id=p.id AND i.status NOT IN ('resolved','closed'))::int AS open_issues,
+                (SELECT COUNT(*) FROM project_risks r WHERE r.project_id=p.id AND COALESCE(r.status,'open') NOT IN ('closed'))::int AS open_risks
+           FROM projects p
+           LEFT JOIN project_cost_summary pcs ON pcs.project_id = p.id
+           LEFT JOIN employees e ON e.id = p.project_manager_id
+          WHERE ${where} ORDER BY p.end_date NULLS LAST, p.project_name`, params));
+    } else if (type === 'milestones') {
+      if (from) conds.push(`m.due_date >= $${params.push(from)}::date`);
+      if (to) conds.push(`m.due_date <= $${params.push(to)}::date`);
+      ({ rows } = await pool.query(
+        `SELECT m.id, m.title AS milestone, m.due_date, m.status, m.amount, m.billing_milestone,
+                m.completed_date, p.id AS project_id, p.project_code, p.project_name,
+                CASE WHEN m.status <> 'completed' AND m.due_date < CURRENT_DATE
+                     THEN (CURRENT_DATE - m.due_date) ELSE 0 END AS days_overdue
+           FROM project_milestones m JOIN projects p ON p.id = m.project_id
+          WHERE ${conds.join(' AND ')}
+          ORDER BY (m.status = 'completed'), m.due_date`, params));
+    } else if (type === 'hours') {
+      if (from) conds.push(`te.work_date >= $${params.push(from)}::date`);
+      if (to) conds.push(`te.work_date <= $${params.push(to)}::date`);
+      ({ rows } = await pool.query(
+        `SELECT p.id AS project_id, p.project_code, p.project_name,
+                COALESCE(SUM(COALESCE(te.hours_worked, te.hours, 0)),0)::numeric AS hours,
+                COUNT(DISTINCT te.employee_id)::int AS people,
+                COALESCE(SUM(te.billable_amount),0)::numeric AS billable_amount
+           FROM projects p
+           JOIN timesheet_entries te ON te.project_id = p.id AND te.deleted_at IS NULL
+                AND LOWER(COALESCE(te.status,'')) NOT IN ('draft','rejected')
+          WHERE ${conds.join(' AND ')}
+          GROUP BY p.id ORDER BY hours DESC`, params));
+    } else if (type === 'risks') {
+      const settings = await getProjectSettings(co);
+      ({ rows } = await pool.query(
+        `SELECT r.id, r.risk_code, r.title, r.category, r.probability, r.impact, r.risk_score,
+                COALESCE(r.status,'open') AS status, r.mitigation_plan, r.review_date,
+                p.id AS project_id, p.project_code, p.project_name,
+                e.first_name||' '||e.last_name AS owner_name
+           FROM project_risks r JOIN projects p ON p.id = r.project_id
+           LEFT JOIN employees e ON e.id = r.owner_id
+          WHERE ${where}
+          ORDER BY r.risk_score DESC NULLS LAST`, params));
+      rows = rows.map(r => ({ ...r, risk_level: riskBand(r.risk_score, settings) }));
+    } else {
+      return res.status(400).json({ error: 'Unknown report' });
+    }
+    res.json(rows);
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 

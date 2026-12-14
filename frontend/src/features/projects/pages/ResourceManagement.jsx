@@ -1,6 +1,6 @@
 // frontend/src/features/projects/pages/ResourceManagement.jsx
 import React, { useState, useEffect, useCallback } from 'react';
-import { Users, Target, AlertTriangle, FolderKanban } from 'lucide-react';
+import { Users, FolderKanban } from 'lucide-react';
 import api from '@/services/api/client';
 import { PieChart, Pie, Cell, Tooltip, ResponsiveContainer } from 'recharts';
 import { useToast } from '@/context/ToastContext';
@@ -24,8 +24,6 @@ function EmptyState({ icon: Icon, title, sub, action }) {
   );
 }
 
-const fmt = (n) => `₹${parseFloat(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 0 })}`;
-const tabStyle = (a) => ({ padding: '8px 20px', border: 'none', background: a ? '#6B3FDB' : 'transparent', color: a ? '#fff' : '#6b7280', cursor: 'pointer', borderRadius: 8, fontWeight: a ? 600 : 400, fontSize: 14 });
 const cardStyle = { background: '#fff', border: '1px solid #f0f0f4', borderRadius: 12, overflow: 'hidden', marginBottom: 16 };
 const thStyle = { padding: '10px 16px', textAlign: 'left', fontWeight: 600, fontSize: 12, color: '#6b7280', background: '#fafafa', borderBottom: '1px solid #f0f0f4', whiteSpace: 'nowrap' };
 const tdStyle = { padding: '10px 16px', fontSize: 13, color: '#111827', borderBottom: '1px solid #f8f8fc' };
@@ -38,32 +36,19 @@ const ALLOC_COLOR = (pct, target = 80) => {
   return '#f5f3ff';
 };
 
-const RISK_PROB = { low: 1, medium: 2, high: 4 };
-const RISK_IMP = { low: 1, medium: 2, high: 4 };
-const RISK_COLORS = { open: '#dc2626', mitigating: '#6d28d9', closed: '#059669' };
-const STATUS_ICON = { completed: '✅', 'in-progress': '🔄', pending: '⏳', delayed: '⚠️' };
 
 export default function ResourceManagement({ setPage } = {}) {
   const toast = useToast();
   const [utilizationTarget, setUtilizationTarget] = useState(80);
-  const [tab, setTab] = useState(0);
   const [capacity, setCapacity] = useState([]);
-  const [milestones, setMilestones] = useState([]);
-  const [risks, setRisks] = useState([]);
   const [employees, setEmployees] = useState([]);
-  const [selectedMs, setSelectedMs] = useState(null);
-  const [selectedProject, setSelectedProject] = useState(1);
   const [showAssign, setShowAssign] = useState(false);
-  const [showAddMs, setShowAddMs] = useState(false);
-  const [showAddRisk, setShowAddRisk] = useState(false);
+  const [overAlloc, setOverAlloc] = useState(null);   // 409 OVER_ALLOCATED message awaiting confirm
   // project_id used to be a typed number defaulting to 1 (a test project) and
   // a failed assign closed the form silently. This form is how people get onto
   // a project — and so how their timesheet starts filling itself (11-25).
   const [assignForm, setAssignForm] = useState({ project_id: '', employee_id: '', role: '', allocation_pct: 100, start_date: '', end_date: '', billing_rate: 0 });
   const [activeProjects, setActiveProjects] = useState([]);
-  const [msForm, setMsForm] = useState({ name: '', due_date: '', billing_milestone: false, amount: 0, owner_id: '' });
-  const [riskForm, setRiskForm] = useState({ title: '', category: 'technical', probability: 'medium', impact: 'medium', mitigation_plan: '', owner_id: '' });
-  const [pendingInvoiceNav, setPendingInvoiceNav] = useState(null);
 
   useEffect(() => {
     api.get('/projects/employees').then(r => setEmployees(r.data || [])).catch(() => {});
@@ -75,51 +60,37 @@ export default function ResourceManagement({ setPage } = {}) {
       .catch(() => {});
   }, []);
 
+  // Milestones and risks used to have their own tabs here, hard-wired to
+  // project 1 (a deleted test project), duplicating Project Detail's
+  // Milestones / Risks tabs. Removed 14 Dec 26 — one place for each.
   const load = useCallback(async () => {
-    const [r1, r2, r3] = await Promise.allSettled([
-      api.get('/projects/capacity/overview'),
-      api.get(`/projects/projects/${selectedProject}/milestones`),
-      api.get(`/projects/projects/${selectedProject}/risks`)
-    ]);
-    setCapacity(r1.status === 'fulfilled' ? (r1.value.data || []) : []);
-    setMilestones(r2.status === 'fulfilled' ? (r2.value.data || []) : []);
-    setRisks(r3.status === 'fulfilled' ? (r3.value.data || []) : []);
-  }, [selectedProject]);
+    try {
+      const r = await api.get('/projects/capacity/overview');
+      setCapacity(r.data || []);
+    } catch { setCapacity([]); }
+  }, []);
 
   useEffect(() => { load(); }, [load]);
 
-  const completeMilestone = async (id) => {
-    try {
-      const res = await api.put(`/projects/projects/milestones/${id}/complete`);
-      load();
-      if (res.data.invoice) {
-        const num = res.data.invoice.invoice_number;
-        if (typeof setPage === 'function') {
-          setPendingInvoiceNav(num);
-        } else {
-          toast.success(`Draft invoice created: ${num}`);
-        }
-      }
-    } catch (err) { toast.error(err.response?.data?.error || 'Failed to complete milestone'); }
-  };
-
-  const addMilestone = async () => {
-    try { await api.post(`/projects/projects/${selectedProject}/milestones`, msForm); setShowAddMs(false); load(); } catch (_) { setShowAddMs(false); load(); }
-  };
-
-  const addRisk = async () => {
-    try { await api.post(`/projects/projects/${selectedProject}/risks`, riskForm); setShowAddRisk(false); load(); } catch (_) { setShowAddRisk(false); load(); }
-  };
-
-  const addResource = async () => {
+  const addResource = async (allowOver = false) => {
     if (!assignForm.project_id || !assignForm.employee_id) { toast.error('Choose a project and an employee'); return; }
     const pct = Number(assignForm.allocation_pct);
     if (!(pct > 0 && pct <= 100)) { toast.error('Allocation must be between 1 and 100 %'); return; }
     try {
-      await api.post(`/projects/projects/${assignForm.project_id}/resources`, { ...assignForm, allocation_pct: pct });
+      await api.post(`/projects/projects/${assignForm.project_id}/resources`, {
+        ...assignForm, allocation_pct: pct, ...(allowOver ? { allow_over_allocation: true } : {}),
+      });
       toast.success('Added to the project team — their timesheet now fills itself from attendance');
-      setShowAssign(false); load();
-    } catch (e) { toast.error(e.response?.data?.error || 'Could not assign'); }
+      setShowAssign(false); setOverAlloc(null); load();
+    } catch (e) {
+      // Project Settings → "warn on over-allocation": the server refuses above
+      // 100 % unless the user confirms.
+      if (e.response?.status === 409 && e.response?.data?.code === 'OVER_ALLOCATED') {
+        setOverAlloc(e.response.data.error || 'This would allocate the employee over 100 %.');
+        return;
+      }
+      toast.error(e.response?.data?.error || 'Could not assign');
+    }
   };
 
   // One entry per week. Keyed on the full week-start date — slicing to 'YYYY-MM'
@@ -130,36 +101,33 @@ export default function ResourceManagement({ setPage } = {}) {
     return { key: iso, label: d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' }) };
   });
 
-  const _riskMatrix = Array.from({ length: 4 }, (_, y) => Array.from({ length: 4 }, (_, x) => ({ x: x + 1, y: y + 1, risks: risks.filter(r => RISK_PROB[r.probability] === (y + 1) && RISK_IMP[r.impact] === (x + 1)) })));
-
-  const overdue = milestones.filter(m => m.status !== 'completed' && new Date(m.due_date) < new Date());
-
   return (
     <PageShell dock={
       <PageHero
         icon={FolderKanban}
         eyebrow="Projects"
         title="Resource Management"
-        subtitle="Resource allocation, milestones, risk register"
+        subtitle={`Who is on which project, and how loaded they are · utilisation target ${utilizationTarget}%`}
       />
     }>
       <ConfirmDialog
-        open={!!pendingInvoiceNav}
-        title="Invoice Created"
-        message={pendingInvoiceNav ? `Draft invoice ${pendingInvoiceNav} created. Open Invoices now?` : ''}
-        confirmLabel="Open Invoices"
-        variant="info"
-        onConfirm={() => { setPendingInvoiceNav(null); setPage('InvoicesNew'); }}
-        onCancel={() => setPendingInvoiceNav(null)}
+        open={!!overAlloc}
+        title="Over-allocate this person?"
+        message={overAlloc ? `${overAlloc} Assign anyway?` : ''}
+        confirmLabel="Assign anyway"
+        variant="danger"
+        onConfirm={() => addResource(true)}
+        onCancel={() => setOverAlloc(null)}
       />
 
-      <div style={{ display: 'flex', gap: 4, background: '#f0ebff', padding: 4, borderRadius: 10, marginBottom: 24, width: 'fit-content' }}>
-        {['Resource Allocation', 'Milestones', 'Risk Register'].map((t, i) => (
-          <button key={i} style={tabStyle(tab === i)} onClick={() => setTab(i)}>{t}</button>
-        ))}
+      <div style={{ fontSize: 12.5, color: '#6b7280', marginBottom: 16 }}>
+        Milestones and risks are kept on each project:{' '}
+        <button onClick={() => setPage?.('Projects')} style={{ background: 'none', border: 'none', padding: 0, color: 'var(--color-primary)', cursor: 'pointer', fontSize: 12.5, fontWeight: 600 }}>
+          open a project → Milestones / Risks
+        </button>.
       </div>
 
-      {tab === 0 && (
+      {(
         <div>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
             <div style={{ display: 'flex', gap: 16, fontSize: 13 }}>
@@ -210,7 +178,7 @@ export default function ResourceManagement({ setPage } = {}) {
                 ))}
               </div>
               <div style={{ marginTop: 12, display: 'flex', gap: 8 }}>
-                <button onClick={addResource} style={{ padding: '8px 16px', background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8, cursor: 'pointer', fontSize: 13 }}>Assign</button>
+                <button onClick={() => addResource()} style={{ padding: '8px 16px', background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8, cursor: 'pointer', fontSize: 13 }}>Assign</button>
                 <button onClick={() => setShowAssign(false)} style={{ padding: '8px 16px', background: '#f5f3ff', color: '#6b7280', border: 'none', borderRadius: 8, cursor: 'pointer', fontSize: 13 }}>Cancel</button>
               </div>
             </div>
@@ -261,211 +229,6 @@ export default function ResourceManagement({ setPage } = {}) {
         </div>
       )}
 
-      {tab === 1 && (
-        <div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
-            <div>
-              <label style={{ fontSize: 12, color: '#6b7280', marginRight: 8 }}>Project ID:</label>
-              <input type="number" value={selectedProject} onChange={e => setSelectedProject(e.target.value)}
-                style={{ padding: '6px 12px', border: '1px solid #e9e4ff', borderRadius: 8, fontSize: 13, width: 80 }} />
-            </div>
-            <button onClick={() => setShowAddMs(true)} style={{ padding: '8px 16px', background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8, cursor: 'pointer', fontWeight: 600, fontSize: 13 }}>+ Add Milestone</button>
-          </div>
-
-          {showAddMs && (
-            <div style={{ ...cardStyle, padding: 20, marginBottom: 16 }}>
-              <h3 style={{ margin: '0 0 16px', fontSize: 15 }}>New Milestone</h3>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 12 }}>
-                {[{ label: 'Name', key: 'name', type: 'text' }, { label: 'Due Date', key: 'due_date', type: 'date' }, { label: 'Owner ID', key: 'owner_id', type: 'number' }, { label: 'Amount (if billing)', key: 'amount', type: 'number' }].map(f => (
-                  <div key={f.key}>
-                    <label style={{ fontSize: 12, color: '#6b7280', display: 'block', marginBottom: 4 }}>{f.label}</label>
-                    <input type={f.type} value={msForm[f.key]} onChange={e => setMsForm(p => ({ ...p, [f.key]: e.target.value }))}
-                      style={{ width: '100%', padding: '8px 12px', border: '1px solid #e9e4ff', borderRadius: 8, fontSize: 13, boxSizing: 'border-box' }} />
-                  </div>
-                ))}
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, paddingTop: 20 }}>
-                  <input type="checkbox" checked={msForm.billing_milestone} onChange={e => setMsForm(p => ({ ...p, billing_milestone: e.target.checked }))}
-                    style={{ width: 16, height: 16, accentColor: '#6B3FDB' }} />
-                  <label style={{ fontSize: 13, color: '#374151' }}>Billing Milestone</label>
-                </div>
-              </div>
-              <div style={{ marginTop: 12, display: 'flex', gap: 8 }}>
-                <button onClick={addMilestone} style={{ padding: '8px 16px', background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8, cursor: 'pointer', fontSize: 13 }}>Add</button>
-                <button onClick={() => setShowAddMs(false)} style={{ padding: '8px 16px', background: '#f5f3ff', color: '#6b7280', border: 'none', borderRadius: 8, cursor: 'pointer', fontSize: 13 }}>Cancel</button>
-              </div>
-            </div>
-          )}
-
-          {overdue.length > 0 && (
-            <div style={{ ...cardStyle, padding: 16, marginBottom: 16, background: '#fef2f2', border: '1px solid #fecaca' }}>
-              <div style={{ fontWeight: 600, color: '#dc2626', marginBottom: 8 }}>⚠️ Overdue Milestones</div>
-              {overdue.map(m => (
-                <div key={m.id} style={{ fontSize: 13, color: '#7f1d1d', marginBottom: 4 }}>
-                  {m.name} — due {new Date(m.due_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' })} · Owner: {m.owner_name}
-                </div>
-              ))}
-            </div>
-          )}
-
-          {milestones.length === 0 ? (
-            <EmptyState icon={Target} title="No milestones" sub="Add milestones to track project timeline" />
-          ) : null}
-          <div style={{ ...cardStyle, overflowX: 'auto', padding: 20, display: milestones.length === 0 ? 'none' : undefined }}>
-            <div style={{ minWidth: 900, position: 'relative' }}>
-              <div style={{ display: 'flex', alignItems: 'center', marginBottom: 8, paddingBottom: 8, borderBottom: '1px solid #f0f0f4' }}>
-                {['Q1 2026', 'Q2 2026', 'Q3 2026', 'Q4 2026'].map((q, _i) => (
-                  <div key={q} style={{ flex: 1, textAlign: 'center', fontSize: 12, color: '#6b7280', fontWeight: 600 }}>{q}</div>
-                ))}
-              </div>
-              <div style={{ height: 4, background: '#e9e4ff', borderRadius: 2, marginBottom: 24, position: 'relative' }}>
-                <div style={{ position: 'absolute', left: `${((new Date() - new Date('2026-01-01')) / (new Date('2026-12-31') - new Date('2026-01-01'))) * 100}%`, top: -8, width: 2, height: 20, background: '#6B3FDB' }} />
-              </div>
-              {milestones.map((m, i) => {
-                const start = new Date('2026-01-01');
-                const end = new Date('2026-12-31');
-                const total = end - start;
-                const pos = Math.max(0, Math.min(95, ((new Date(m.due_date) - start) / total) * 100));
-                const colors = { completed: '#059669', 'in-progress': '#6B3FDB', pending: '#9ca3af', delayed: '#dc2626' };
-                return (
-                  <div key={i} style={{ marginBottom: 20, position: 'relative', height: 36 }}>
-                    <div style={{ position: 'absolute', left: `${pos}%`, top: 0, transform: 'translateX(-50%)', cursor: 'pointer' }}
-                      onClick={() => setSelectedMs(selectedMs?.id === m.id ? null : m)}>
-                      <div style={{ width: 24, height: 24, background: colors[m.status] || '#9ca3af', transform: 'rotate(45deg)', borderRadius: 3 }} />
-                      <div style={{ position: 'absolute', top: 28, left: '50%', transform: 'translateX(-50%)', whiteSpace: 'nowrap', fontSize: 11, color: '#374151', textAlign: 'center' }}>
-                        {STATUS_ICON[m.status]} {m.name}
-                        {m.billing_milestone && <span style={{ marginLeft: 4, color: '#6B3FDB', fontWeight: 600 }}>₹</span>}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-
-          {selectedMs && (
-            <div style={{ ...cardStyle, padding: 20 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-                <div>
-                  <h3 style={{ margin: '0 0 8px', fontSize: 16 }}>{selectedMs.name}</h3>
-                  <div style={{ fontSize: 13, color: '#6b7280' }}>Due: {new Date(selectedMs.due_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' })} · Owner: {selectedMs.owner_name}</div>
-                  {selectedMs.billing_milestone && <div style={{ fontSize: 13, color: '#6B3FDB', fontWeight: 600, marginTop: 4 }}>Billing Milestone: {fmt(selectedMs.amount)}</div>}
-                </div>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  {selectedMs.status !== 'completed' && (
-                    <button onClick={() => completeMilestone(selectedMs.id)} style={{ padding: '8px 16px', background: '#059669', color: '#fff', border: 'none', borderRadius: 8, cursor: 'pointer', fontSize: 13 }}>
-                      Mark Complete {selectedMs.billing_milestone ? '+ Create Invoice' : ''}
-                    </button>
-                  )}
-                  <button onClick={() => setSelectedMs(null)} style={{ padding: '8px 12px', background: '#f5f3ff', color: '#6b7280', border: 'none', borderRadius: 8, cursor: 'pointer', fontSize: 13 }}>✕</button>
-                </div>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
-      {tab === 2 && (
-        <div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
-            <div style={{ display: 'flex', gap: 12, fontSize: 13 }}>
-              {[['open', '#dc2626'], ['mitigating', '#6d28d9'], ['closed', '#059669']].map(([s, c]) => (
-                <div key={s} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <div style={{ width: 10, height: 10, borderRadius: '50%', background: c }} />
-                  <span>{s}: {risks.filter(r => r.status === s).length}</span>
-                </div>
-              ))}
-            </div>
-            <button onClick={() => setShowAddRisk(true)} style={{ padding: '8px 16px', background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8, cursor: 'pointer', fontWeight: 600, fontSize: 13 }}>+ Add Risk</button>
-          </div>
-
-          {showAddRisk && (
-            <div style={{ ...cardStyle, padding: 20, marginBottom: 16 }}>
-              <h3 style={{ margin: '0 0 16px', fontSize: 15 }}>New Risk</h3>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 12 }}>
-                <div style={{ gridColumn: '1 / -1' }}>
-                  <label style={{ fontSize: 12, color: '#6b7280', display: 'block', marginBottom: 4 }}>Title</label>
-                  <input value={riskForm.title} onChange={e => setRiskForm(p => ({ ...p, title: e.target.value }))}
-                    style={{ width: '100%', padding: '8px 12px', border: '1px solid #e9e4ff', borderRadius: 8, fontSize: 13, boxSizing: 'border-box' }} />
-                </div>
-                {[{ label: 'Category', key: 'category', options: ['technical', 'resource', 'schedule', 'budget', 'external'] },
-                  { label: 'Probability', key: 'probability', options: ['low', 'medium', 'high'] },
-                  { label: 'Impact', key: 'impact', options: ['low', 'medium', 'high'] }].map(f => (
-                  <div key={f.key}>
-                    <label style={{ fontSize: 12, color: '#6b7280', display: 'block', marginBottom: 4 }}>{f.label}</label>
-                    <select value={riskForm[f.key]} onChange={e => setRiskForm(p => ({ ...p, [f.key]: e.target.value }))}
-                      style={{ width: '100%', padding: '8px 12px', border: '1px solid #e9e4ff', borderRadius: 8, fontSize: 13 }}>
-                      {f.options.map(o => <option key={o} value={o}>{o}</option>)}
-                    </select>
-                  </div>
-                ))}
-                <div style={{ gridColumn: '1 / -1' }}>
-                  <label style={{ fontSize: 12, color: '#6b7280', display: 'block', marginBottom: 4 }}>Mitigation Plan</label>
-                  <textarea value={riskForm.mitigation_plan} onChange={e => setRiskForm(p => ({ ...p, mitigation_plan: e.target.value }))}
-                    rows={2} style={{ width: '100%', padding: '8px 12px', border: '1px solid #e9e4ff', borderRadius: 8, fontSize: 13, boxSizing: 'border-box', resize: 'vertical' }} />
-                </div>
-              </div>
-              <div style={{ marginTop: 12, display: 'flex', gap: 8 }}>
-                <button onClick={addRisk} style={{ padding: '8px 16px', background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8, cursor: 'pointer', fontSize: 13 }}>Add Risk</button>
-                <button onClick={() => setShowAddRisk(false)} style={{ padding: '8px 16px', background: '#f5f3ff', color: '#6b7280', border: 'none', borderRadius: 8, cursor: 'pointer', fontSize: 13 }}>Cancel</button>
-              </div>
-            </div>
-          )}
-
-          {risks.length === 0 ? (
-            <EmptyState icon={AlertTriangle} title="No risks logged" sub="Log risks to track project health" />
-          ) : null}
-          <div style={{ display: risks.length === 0 ? 'none' : 'grid', gridTemplateColumns: '280px 1fr', gap: 16, marginBottom: 16 }}>
-            <div style={{ ...cardStyle, padding: 16, marginBottom: 0 }}>
-              <h4 style={{ margin: '0 0 12px', fontSize: 14, fontWeight: 600 }}>Risk Matrix</h4>
-              <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 8 }}>Probability ↑ / Impact →</div>
-              {[3, 2, 1, 0].map(yIdx => (
-                <div key={yIdx} style={{ display: 'flex', gap: 4, marginBottom: 4 }}>
-                  <div style={{ width: 60, fontSize: 10, color: '#6b7280', display: 'flex', alignItems: 'center' }}>{['Low', 'Med', 'High', 'Critical'][yIdx]}</div>
-                  {[0, 1, 2, 3].map(xIdx => {
-                    const cellRisks = risks.filter(r => {
-                      const py = { low: 0, medium: 1, high: 2 }[r.probability] ?? 1;
-                      const ix = { low: 0, medium: 1, high: 2 }[r.impact] ?? 1;
-                      return py === yIdx && ix === xIdx;
-                    });
-                    const cellScore = (yIdx + 1) * (xIdx + 1);
-                    const bg = cellScore >= 9 ? '#fee2e2' : cellScore >= 4 ? '#ede9fe' : '#f0fdf4';
-                    return (
-                      <div key={xIdx} style={{ width: 44, height: 44, background: bg, borderRadius: 6, display: 'flex', alignItems: 'center', justifyContent: 'center', flexWrap: 'wrap', gap: 2 }}>
-                        {cellRisks.map((r, ri) => (
-                          <div key={ri} style={{ width: 12, height: 12, borderRadius: '50%', background: RISK_COLORS[r.status] || '#374151' }} title={r.title} />
-                        ))}
-                      </div>
-                    );
-                  })}
-                </div>
-              ))}
-              <div style={{ display: 'flex', gap: 4, marginTop: 4, paddingLeft: 64 }}>
-                {['Low', 'Med', 'High', 'Crit'].map(l => <div key={l} style={{ width: 44, fontSize: 10, color: '#6b7280', textAlign: 'center' }}>{l}</div>)}
-              </div>
-            </div>
-
-            <div style={cardStyle}>
-              <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-                <thead><tr>{['Risk', 'Category', 'Probability', 'Impact', 'Score', 'Owner', 'Status', 'Mitigation'].map(h => <th key={h} style={thStyle}>{h}</th>)}</tr></thead>
-                <tbody>
-                  {[...risks].sort((a, b) => b.risk_score - a.risk_score).map((r, i) => (
-                    <tr key={i} style={{ background: i % 2 === 0 ? '#fff' : '#fafafa' }}>
-                      <td style={{ ...tdStyle, fontWeight: 600, maxWidth: 160 }}>{r.title}</td>
-                      <td style={tdStyle}><span style={{ padding: '2px 6px', background: '#f0ebff', color: '#6B3FDB', borderRadius: 4, fontSize: 11 }}>{r.category}</span></td>
-                      <td style={tdStyle}><span style={{ padding: '2px 6px', background: r.probability === 'high' ? '#fee2e2' : r.probability === 'medium' ? '#ede9fe' : '#f0fdf4', color: r.probability === 'high' ? '#dc2626' : r.probability === 'medium' ? '#5b21b6' : '#059669', borderRadius: 4, fontSize: 11 }}>{r.probability}</span></td>
-                      <td style={tdStyle}><span style={{ padding: '2px 6px', background: r.impact === 'high' ? '#fee2e2' : r.impact === 'medium' ? '#ede9fe' : '#f0fdf4', color: r.impact === 'high' ? '#dc2626' : r.impact === 'medium' ? '#5b21b6' : '#059669', borderRadius: 4, fontSize: 11 }}>{r.impact}</span></td>
-                      <td style={{ ...tdStyle, fontWeight: 700, color: r.risk_score >= 9 ? '#dc2626' : r.risk_score >= 4 ? '#6d28d9' : '#059669' }}>{r.risk_score}</td>
-                      <td style={tdStyle}>{r.owner_name || '-'}</td>
-                      <td style={tdStyle}><span style={{ padding: '2px 6px', borderRadius: 4, fontSize: 11, background: `${RISK_COLORS[r.status] || '#6b7280'}20`, color: RISK_COLORS[r.status] || '#6b7280' }}>{r.status}</span></td>
-                      <td style={{ ...tdStyle, maxWidth: 200, fontSize: 12, color: '#6b7280' }}>{r.mitigation_plan}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      )}
     </PageShell>
   );
 }

@@ -10,10 +10,12 @@ const MONTHS = [
   'July','August','September','October','November','December',
 ];
 
-const EX_STATUSES = new Set([
-  'left','terminated','resigned','inactive',
-  'ex-employee','notice_period','notice period',
-]);
+// Shown in the picker but labelled. They used to be HIDDEN, together with
+// 'notice' / 'notice_period' — yet payroll pays Notice staff and anyone whose
+// exit date falls in the month (payrollEligibility.js E2/E4), so their last
+// payslips could not be previewed or emailed from here. The server says
+// whether a month is payable, with the reason.
+const EX_STATUSES = new Set(['left','terminated','resigned','inactive','ex-employee']);
 
 function yearRange() {
   const y = new Date().getFullYear();
@@ -120,7 +122,9 @@ export default function PayslipGenerator({ embedded = false } = {}) {
     try {
       const r = await api.get('/employees');
       if (Array.isArray(r.data)) {
-        const list = r.data.filter(e => !EX_STATUSES.has((e.status || '').toLowerCase()));
+        const isEx = e => EX_STATUSES.has((e.status || '').toLowerCase());
+        // Current staff first, then former staff (for their final months).
+        const list = [...r.data.filter(e => !isEx(e)), ...r.data.filter(isEx)];
         setEmployees(list);
         setSelEmployee(prev => prev || (list.length ? String(list[0].id) : ''));
       }
@@ -239,34 +243,44 @@ export default function PayslipGenerator({ embedded = false } = {}) {
     // or are serving notice (they were left out when the list came from the
     // active-employee picker).
     if (!released.length) return flash('No approved payslips for this month.', 'error');
+    // Who already has it (payslip_email_log — also written by the automatic
+    // send after payment), so a second run does not mail everyone twice.
+    const logged = new Map();
+    try {
+      const l = await api.get('/payroll/payslip-email-log', { params: { month, year } });
+      for (const x of l.data?.data || []) logged.set(x.employee_id, x);
+    } catch { /* no log: everyone shows as not yet sent */ }
     const byId = new Map(employees.map(e => [e.id, e]));
-    const rows = released.map(p => ({
-      id: p.employee_id,
-      name: p.name || empDisplayName(byId.get(p.employee_id) || {}),
-      dept: p.department || '—',
-      status: 'queued',
-      error: null,
-      sent_to: byId.get(p.employee_id)?.company_email || byId.get(p.employee_id)?.personal_email || null,
-    }));
+    const rows = released.map(p => {
+      const lg = logged.get(p.employee_id);
+      return {
+        id: p.employee_id,
+        name: p.name || empDisplayName(byId.get(p.employee_id) || {}),
+        dept: p.department || '—',
+        status: lg?.status === 'sent' ? 'sent' : 'queued',
+        error: lg?.status === 'failed' ? lg.error : null,
+        sent_at: lg?.status === 'sent' ? lg.sent_at : null,
+        sent_to: lg?.sent_to || byId.get(p.employee_id)?.company_email || byId.get(p.employee_id)?.personal_email || null,
+      };
+    });
     bulkAbortRef.current = false;
-    setBulkEmail({ show: true, active: false, rows, sent: 0, failed: 0 });
+    setBulkEmail({ show: true, active: false, rows, sent: rows.filter(r => r.status === 'sent').length, failed: 0 });
   };
 
-  const startBulkEmail = async (retryOnly = false) => {
+  // mode: 'unsent' (everyone not yet sent, incl. failed), 'failed' (retry only), 'all' (resend to everyone)
+  const startBulkEmail = async (mode = 'unsent') => {
     bulkAbortRef.current = false;
-    const prevSent  = retryOnly ? bulkEmail.sent : 0;
-    const toProcess = retryOnly
-      ? bulkEmail.rows.filter(r => r.status === 'failed')
-      : bulkEmail.rows;
+    const pick = mode === 'all' ? () => true : mode === 'failed' ? r => r.status === 'failed' : r => r.status !== 'sent';
+    const retryOnly = mode !== 'all';
+    const prevSent  = retryOnly ? bulkEmail.rows.filter(r => r.status === 'sent').length : 0;
+    const toProcess = bulkEmail.rows.filter(pick);
 
     setBulkEmail(prev => ({
       ...prev,
       active: true,
       sent:   prevSent,
       failed: 0,
-      rows: prev.rows.map(r =>
-        (!retryOnly || r.status === 'failed') ? { ...r, status: 'queued', error: null } : r
-      ),
+      rows: prev.rows.map(r => pick(r) ? { ...r, status: 'queued', error: null } : r),
     }));
 
     let sent   = prevSent;
@@ -298,7 +312,7 @@ export default function PayslipGenerator({ embedded = false } = {}) {
             ...prev,
             sent,
             rows: prev.rows.map(r =>
-              r.id === empId ? { ...r, status: 'sent', sent_to: sentTo || r.sent_to } : r
+              r.id === empId ? { ...r, status: 'sent', sent_at: new Date().toISOString(), sent_to: sentTo || r.sent_to } : r
             ),
           }));
         } else {
@@ -319,7 +333,7 @@ export default function PayslipGenerator({ embedded = false } = {}) {
     const newlySent = sent - prevSent;
     flash(
       retryOnly
-        ? `Retry done: ${newlySent} sent, ${failed} still failed.`
+        ? `Done: ${newlySent} sent, ${failed} failed.`
         : `Bulk email done: ${sent} sent, ${failed} failed.`,
       failed > 0 ? 'error' : 'success'
     );
@@ -330,6 +344,7 @@ export default function PayslipGenerator({ embedded = false } = {}) {
 
   const total    = bulkEmail.rows.length;
   const done     = bulkEmail.sent + bulkEmail.failed;
+  const unsent   = bulkEmail.rows.filter(r => r.status !== 'sent').length;
   const progress = total > 0 ? Math.round((done / total) * 100) : 0;
   const hasFailed = bulkEmail.rows.some(r => r.status === 'failed');
 
@@ -392,7 +407,7 @@ export default function PayslipGenerator({ embedded = false } = {}) {
             <label style={lblStyle}>
               Employee
               <span style={{ fontWeight: 400, color: '#9ca3af', marginLeft: 8, fontSize: 11 }}>
-                {loadingEmps ? 'Loading…' : `${employees.length} active`}
+                {loadingEmps ? 'Loading…' : `${employees.length} employees`}
               </span>
             </label>
             <input
@@ -419,6 +434,7 @@ export default function PayslipGenerator({ embedded = false } = {}) {
                 <option key={e.id} value={e.id}>
                   {e.office_id ? `[${e.office_id}] ` : ''}{empDisplayName(e)}
                   {e.department ? ` — ${e.department}` : ''}
+                  {EX_STATUSES.has((e.status || '').toLowerCase()) ? ` (${e.status})` : ''}
                 </option>
               ))}
             </select>
@@ -570,18 +586,18 @@ export default function PayslipGenerator({ embedded = false } = {}) {
               </p>
             </div>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              {!bulkEmail.active && done === 0 && (
-                <button onClick={() => startBulkEmail(false)} style={btnStyle('#16a34a', '9px 16px')}>
-                  Start Sending
+              {!bulkEmail.active && unsent > 0 && (
+                <button onClick={() => startBulkEmail('unsent')} style={btnStyle('#16a34a', '9px 16px')}>
+                  Send to {unsent} not yet emailed
                 </button>
               )}
               {!bulkEmail.active && hasFailed && (
-                <button onClick={() => startBulkEmail(true)} style={btnStyle('#6B3FDB', '9px 16px')}>
-                  Retry Failed ({bulkEmail.failed})
+                <button onClick={() => startBulkEmail('failed')} style={btnStyle('#6B3FDB', '9px 16px')}>
+                  Retry Failed ({bulkEmail.rows.filter(r => r.status === 'failed').length})
                 </button>
               )}
               {!bulkEmail.active && done > 0 && (
-                <button onClick={() => startBulkEmail(false)} style={btnStyle('#6b7280', '9px 16px')}>
+                <button onClick={() => startBulkEmail('all')} style={btnStyle('#6b7280', '9px 16px')}>
                   Send All Again
                 </button>
               )}
@@ -667,7 +683,9 @@ export default function PayslipGenerator({ embedded = false } = {}) {
                             Failed{r.error ? ` — ${r.error.slice(0, 40)}` : ''}
                           </span>
                         ) : (
-                          { queued: 'Queued', sending: 'Sending…', sent: 'Sent' }[r.status]
+                          r.status === 'sent' && r.sent_at
+                            ? `Sent ${new Date(r.sent_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' })}`
+                            : { queued: 'Not yet sent', sending: 'Sending…', sent: 'Sent' }[r.status]
                         )}
                       </span>
                     </td>
@@ -866,7 +884,7 @@ export default function PayslipGenerator({ embedded = false } = {}) {
               ? 'No active employees found.'
               : slip
               ? 'Payslip computed — PDF preview loading.'
-              : 'Select an employee and month, then click Compute Payslip.'}
+              : 'Select an employee and month, then click Preview Payslip.'}
           </p>
         </div>
       )}

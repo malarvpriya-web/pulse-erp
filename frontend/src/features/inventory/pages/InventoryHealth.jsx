@@ -14,6 +14,7 @@ import { useToast } from '@/context/ToastContext';
 import { fmtDate } from '@/utils/dateFormatter';
 import api from '@/services/api/client';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import ListFilters, { useListFilters } from '@/features/procurement/components/ListFilters';
 import {
   KPI, Panel, Pill, Tabs, DataTable, useFetch,
   card, btnS, input, INK, MUT, fmt, inr,
@@ -56,6 +57,14 @@ export default function InventoryHealth() {
   const expiring = asArray(expiry.data?.lots);
   const inbound  = asArray(transit.data?.inbound?.items);
   const outbound = asArray(transit.data?.outbound?.items);
+  const between  = asArray(transit.data?.between_stores?.items);
+
+  // One search box over whichever list the open tab shows.
+  const tabRows = { excess, obsolete, slow, expiry: expiring, transit: [...inbound, ...outbound, ...between] }[tab] || [];
+  const f = useListFilters(tabRows, {
+    search: r => [r.item_code, r.item_name, r.batch_number, r.reference, r.counterparty],
+  });
+  const shown = (list) => list.filter(r => f.rows.includes(r));
 
   // The server already totals each bucket; fall back to summing the rows only
   // if that is missing. `asArray` also keeps a future shape change from taking
@@ -89,6 +98,7 @@ export default function InventoryHealth() {
              hint={pol.near_expiry_days ? `Within ${pol.near_expiry_days} days` : null} />
         <KPI label="In transit (in)" value={fmt(inbound.length)} hint={inr(transit.data?.inbound?.value)} />
         <KPI label="In transit (out)" value={fmt(outbound.length)} hint={inr(transit.data?.outbound?.value)} />
+        <KPI label="Between stores" value={fmt(between.length)} hint={inr(transit.data?.between_stores?.value)} />
       </div>
 
       <div style={{ ...card, marginBottom: 16 }}>
@@ -107,15 +117,17 @@ export default function InventoryHealth() {
         { key: 'obsolete', label: 'Obsolete',     count: obsolete.length },
         { key: 'slow',     label: 'Slow moving',  count: slow.length },
         { key: 'expiry',   label: 'Near expiry',  count: expiring.length },
-        { key: 'transit',  label: 'In transit',   count: inbound.length + outbound.length },
+        { key: 'transit',  label: 'In transit',   count: inbound.length + outbound.length + between.length },
       ]} />
+
+      <ListFilters f={f} placeholder="Search item, lot or reference" />
 
       {['excess', 'obsolete', 'slow'].includes(tab) && (
         <Panel loading={eo.loading} error={eo.error}
                empty={!(tab === 'excess' ? excess : tab === 'obsolete' ? obsolete : slow).length}
                emptyHint="Nothing meets this condition against the current policy — which on healthy stock is the right answer, not a missing feature.">
           <DataTable
-            rows={tab === 'excess' ? excess : tab === 'obsolete' ? obsolete : slow}
+            rows={shown(tab === 'excess' ? excess : tab === 'obsolete' ? obsolete : slow)}
             keyOf={r => r.item_id ?? r.id}
             columns={[
               { key: 'item_code', label: 'Item', render: r => (
@@ -134,7 +146,7 @@ export default function InventoryHealth() {
       {tab === 'expiry' && (
         <Panel loading={expiry.loading} error={expiry.error} empty={!expiring.length}
                emptyHint="No lot is inside the near-expiry window. Lots without an expiry date are not guessed at.">
-          <DataTable rows={expiring} columns={[
+          <DataTable rows={shown(expiring)} columns={[
             { key: 'item_code', label: 'Item' },
             { key: 'batch_number', label: 'Lot' },
             { key: 'quantity_available', label: 'Available', align: 'right', render: r => fmt(r.quantity_available, 2) },
@@ -146,10 +158,10 @@ export default function InventoryHealth() {
       )}
 
       {tab === 'transit' && (
-        <Panel loading={transit.loading} error={transit.error} empty={!inbound.length && !outbound.length}
+        <Panel loading={transit.loading} error={transit.error} empty={!inbound.length && !outbound.length && !between.length}
                emptyHint="Nothing is in transit. Inbound counts dispatched-but-not-received; outbound counts shipped-but-not-delivered.">
           <div style={{ fontSize: 12, fontWeight: 700, color: INK, margin: '4px 0 6px' }}>Inbound</div>
-          <DataTable rows={inbound} empty="Nothing inbound." columns={[
+          <DataTable rows={shown(inbound)} empty="Nothing inbound." columns={[
             { key: 'reference', label: 'Reference', render: r => r.reference || '—' },
             { key: 'counterparty', label: 'From', render: r => r.counterparty || '—' },
             { key: 'item_name', label: 'Item' },
@@ -159,13 +171,23 @@ export default function InventoryHealth() {
             { key: 'value', label: 'Value', align: 'right', render: r => inr(r.value) },
           ]} />
           <div style={{ fontSize: 12, fontWeight: 700, color: INK, margin: '14px 0 6px' }}>Outbound</div>
-          <DataTable rows={outbound} empty="Nothing outbound." columns={[
+          <DataTable rows={shown(outbound)} empty="Nothing outbound." columns={[
             { key: 'reference', label: 'Reference', render: r => r.reference || '—' },
             { key: 'counterparty', label: 'To', render: r => r.counterparty || '—' },
             { key: 'item_name', label: 'Item' },
             { key: 'quantity', label: 'Qty', align: 'right', render: r => fmt(r.quantity, 2) },
             { key: 'due_date', label: 'Promised', render: r => r.due_date ? fmtDate(r.due_date) : '—' },
             { key: 'overdue', label: '', render: r => r.overdue ? <Pill tone="bad">overdue</Pill> : null },
+            { key: 'value', label: 'Value', align: 'right', render: r => inr(r.value) },
+          ]} />
+          <div style={{ fontSize: 12, fontWeight: 700, color: INK, margin: '14px 0 6px' }}>Between stores</div>
+          <DataTable rows={shown(between)} empty="No store transfer is on the way." columns={[
+            { key: 'reference', label: 'Transfer', render: r => r.reference || '—' },
+            { key: 'counterparty', label: 'From → To', render: r => r.counterparty || '—' },
+            { key: 'item_name', label: 'Item', render: r => r.item_name || r.item_code || '—' },
+            { key: 'quantity', label: 'Qty', align: 'right', render: r => fmt(r.quantity, 2) },
+            { key: 'due_date', label: 'Sent', render: r => r.due_date ? fmtDate(r.due_date) : '—' },
+            { key: 'overdue', label: '', render: r => r.overdue ? <Pill tone="bad">not received</Pill> : null },
             { key: 'value', label: 'Value', align: 'right', render: r => inr(r.value) },
           ]} />
         </Panel>

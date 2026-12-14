@@ -19,6 +19,7 @@ import { loadRuleRows, resolveRules } from './statutoryRules.js';
 import { contractBreakdown, solveFromAnnualCtc, resolvePolicy, finalisationBlockers } from './ctcService.js';
 import { normalizePayrollSettings } from './payrollSettings.js';
 import { logAudit } from '../../services/AuditService.js';
+import { isSplitStructure, splitContext, splitBreakdown, grossForEntry, minWageFor, OfferCalcError } from './offerCalculator.service.js';
 
 export class ProposalError extends Error {
   constructor(status, message, extra = {}) { super(message); this.status = status; this.extra = extra; }
@@ -75,12 +76,19 @@ async function employeeFor(client, companyId, employeeId) {
  * Compute a contract breakdown. Exactly one of annual_ctc / basic_monthly.
  * Returns figures plus whether they could be finalised today, and why not.
  */
-export async function computeCtc({ company_id, structure_id = null, employee_id = null, effective_from, annual_ctc = null, basic_monthly = null, client = pool }) {
+export async function computeCtc({ company_id, structure_id = null, employee_id = null, effective_from, annual_ctc = null, basic_monthly = null,
+  gross_monthly = null, take_home_monthly = null, skill = null, client = pool }) {
   if (company_id == null) throw new ProposalError(400, 'Company context required');
   if (!DATE_RE.test(String(effective_from || ''))) throw new ProposalError(400, 'effective_from must be YYYY-MM-DD');
-  const hasCtc = annual_ctc !== null && annual_ctc !== undefined && annual_ctc !== '';
-  const hasBasic = basic_monthly !== null && basic_monthly !== undefined && basic_monthly !== '';
-  if (hasCtc === hasBasic) throw new ProposalError(400, 'Give exactly one of annual_ctc (₹ per year) or basic_monthly (₹ per month)');
+  const given = (v) => v !== null && v !== undefined && v !== '';
+  const hasCtc = given(annual_ctc);
+  const hasBasic = given(basic_monthly);
+  const hasGross = given(gross_monthly), hasTakeHome = given(take_home_monthly);
+  if ([hasCtc, hasBasic, hasGross, hasTakeHome].filter(Boolean).length !== 1) {
+    throw new ProposalError(400, hasGross || hasTakeHome
+      ? 'Give exactly one of annual_ctc, basic_monthly, gross_monthly or take_home_monthly'
+      : 'Give exactly one of annual_ctc (₹ per year) or basic_monthly (₹ per month)');
+  }
   if (hasCtc && Number(annual_ctc) < 60000) {
     throw new ProposalError(422, `₹${Number(annual_ctc).toLocaleString('en-IN')} is below ₹60,000 a year — it looks like a MONTHLY figure. Enter the annual CTC.`);
   }
@@ -97,7 +105,25 @@ export async function computeCtc({ company_id, structure_id = null, employee_id 
   const policy = resolvePolicy(effective_from, ruleRows);
   const ctx = { structureComponents: structure.components, emp, settings, rules, policy: policy.value, asOf: effective_from };
   let basic, breakdown, residual = 0, requested = null;
-  if (hasCtc) {
+  if (isSplitStructure(structure.components)) {
+    // The company's own split (Salary Calculator → Settings): priced exactly as
+    // the calculator shows a candidate, and the amounts are what payroll pays.
+    const sctx = await splitContext(company_id, { asOf: effective_from, emp, client, settings, ruleRows });
+    const wage = minWageFor(sctx.s, skill);
+    if (skill && !wage) throw new ProposalError(400, `Unknown minimum-wage category "${skill}"`);
+    sctx.minWage = wage?.amount || 0;
+    const from = hasCtc ? 'annual_ctc' : hasBasic ? 'basic' : hasGross ? 'gross' : 'take_home';
+    const amount = Number(hasCtc ? annual_ctc : hasBasic ? basic_monthly : hasGross ? gross_monthly : take_home_monthly);
+    if (!(amount > 0)) throw new ProposalError(400, 'The amount must be greater than zero');
+    if (from !== 'annual_ctc' && amount > 2000000) throw new ProposalError(422, `₹${amount.toLocaleString('en-IN')} a month looks like an ANNUAL figure. Enter the monthly amount.`);
+    try { breakdown = splitBreakdown(grossForEntry(from, amount, sctx), sctx); }
+    catch (e) { if (e instanceof OfferCalcError) throw new ProposalError(e.status, e.message); throw e; }
+    breakdown.entry = { from, amount, skill: wage?.label || null };
+    basic = breakdown.split.basic;
+    if (hasCtc) { requested = amount; residual = Math.round((amount - breakdown.annual.ctc) * 100) / 100; }
+  } else if (!hasCtc && !hasBasic) {
+    throw new ProposalError(400, `"${structure.name}" takes an annual CTC or a monthly Basic; monthly gross and take-home work with the Salary Calculator split`);
+  } else if (hasCtc) {
     const s = solveFromAnnualCtc(Number(annual_ctc), ctx);
     basic = s.basicMonthly; breakdown = s.breakdown; residual = s.rounding_residual; requested = Number(annual_ctc);
   } else {
@@ -107,8 +133,11 @@ export async function computeCtc({ company_id, structure_id = null, employee_id 
   }
   const blockers = finalisationBlockers({ policy, rulesApplied: applied });
   return {
+    // gross / take-home entries are stored as 'basic_monthly' (the Basic they gave);
+    // breakdown.entry keeps what was typed so approval recomputes from it.
     entry_mode: hasCtc ? 'annual_ctc' : 'basic_monthly',
-    structure: { id: structure.id, name: structure.name, shared: structure.company_id == null },
+    entry: breakdown.entry || null,
+    structure: { id: structure.id, name: structure.name, shared: structure.company_id == null, salary_calculator_split: isSplitStructure(structure.components) },
     effective_from, basic_monthly: basic, requested_annual_ctc: requested, rounding_residual: residual,
     breakdown, policy: { version: policy.value.version, origin: policy.origin, status: policy.status, maker_checker: !!policy.value.maker_checker },
     finalisable: blockers.length === 0, blockers,
@@ -126,7 +155,8 @@ async function assertMonthOpen(client, employeeId, effectiveFrom) {
   }
 }
 
-export async function createProposal({ company_id, employee_id, structure_id = null, effective_from, annual_ctc = null, basic_monthly = null, source_type = 'manual', source_id = null, userId = null, req = null, client: given = null }) {
+export async function createProposal({ company_id, employee_id, structure_id = null, effective_from, annual_ctc = null, basic_monthly = null,
+  gross_monthly = null, take_home_monthly = null, skill = null, source_type = 'manual', source_id = null, userId = null, req = null, client: given = null }) {
   const client = given || await pool.connect();
   try {
     if (!DATE_RE.test(String(effective_from || ''))) throw new ProposalError(400, 'effective_from must be YYYY-MM-DD');
@@ -140,7 +170,7 @@ export async function createProposal({ company_id, employee_id, structure_id = n
     const { rows: clash } = await client.query(
       `SELECT 1 FROM employee_salary_assignments WHERE employee_id = $1 AND effective_from = $2::date`, [employee_id, effective_from]);
     if (clash.length) throw new ProposalError(409, `A salary revision already exists on ${effective_from}; existing revisions are never overwritten — choose another date`);
-    const c = await computeCtc({ company_id, structure_id, employee_id, effective_from, annual_ctc, basic_monthly, client });
+    const c = await computeCtc({ company_id, structure_id, employee_id, effective_from, annual_ctc, basic_monthly, gross_monthly, take_home_monthly, skill, client });
     let row;
     try {
       ({ rows: [row] } = await client.query(
@@ -177,8 +207,12 @@ export async function approveProposal({ company_id, id, userId, note = null, req
     if (p.status !== 'draft') throw new ProposalError(409, `Proposal is already ${p.status}`);
     const eff = iso(p.effective_from);
     // Recompute with today's policy and rules for that date; refuse if anything moved.
+    const ent = p.breakdown?.entry;
+    const typed = ent && ['gross', 'take_home'].includes(ent.from)
+      ? { [ent.from === 'gross' ? 'gross_monthly' : 'take_home_monthly']: Number(ent.amount) }
+      : (p.entry_mode === 'annual_ctc' ? { annual_ctc: Number(p.requested_annual_ctc) } : { basic_monthly: Number(p.basic_monthly) });
     const c = await computeCtc({ company_id, structure_id: p.structure_id, employee_id: p.employee_id, effective_from: eff,
-      ...(p.entry_mode === 'annual_ctc' ? { annual_ctc: Number(p.requested_annual_ctc) } : { basic_monthly: Number(p.basic_monthly) }), client });
+      ...typed, skill: ent?.skill ?? null, client });
     if (c.policy.maker_checker && userId != null && Number(userId) === Number(p.created_by)) {
       throw new ProposalError(403, 'Maker-checker: the person who prepared this proposal cannot approve it');
     }

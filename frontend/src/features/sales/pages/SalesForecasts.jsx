@@ -21,10 +21,13 @@ const fmtL = (n) => {
 };
 const fmtPct = (n) => (n == null ? '—' : `${Number(n).toFixed(1)}%`);
 
+// Financial-year periods (9 Dec 26), as the server reads them: Q1 = Apr–Jun …
+// Q4 = Jan–Mar; Jan–Mar belong to the next calendar year.
+const fyQuarter = (m) => (m >= 4 ? Math.floor((m - 4) / 3) + 1 : 4);
 function periodLabel(type, year, value) {
   if (type === 'annual')    return `FY ${year}-${String(year + 1).slice(2)}`;
   if (type === 'quarterly') return `Q${value} FY ${year}-${String(year + 1).slice(2)}`;
-  return `${MONTHS[value - 1]} ${year}`;
+  return `${MONTHS[value - 1]} ${value >= 4 ? year : year + 1}`;
 }
 
 /** `embedded` — rendered as a tab inside SalesIntelligence, which already owns
@@ -90,9 +93,9 @@ export default function SalesForecasts({ embedded = false }) {
   for (let y = now.getFullYear() - 3; y <= now.getFullYear() + 1; y++) yearOpts.push(y);
 
   const pvOptions = periodType === 'monthly'
-    ? MONTHS.map((m, i) => ({ label: m, value: i + 1 }))
+    ? [4, 5, 6, 7, 8, 9, 10, 11, 12, 1, 2, 3].map((v) => ({ label: `${MONTHS[v - 1]} ${v >= 4 ? periodYear : periodYear + 1}`, value: v }))
     : periodType === 'quarterly'
-    ? [1, 2, 3, 4].map((q) => ({ label: `Q${q}`, value: q }))
+    ? [['Q1 (Apr–Jun)', 1], ['Q2 (Jul–Sep)', 2], ['Q3 (Oct–Dec)', 3], ['Q4 (Jan–Mar)', 4]].map(([label, value]) => ({ label, value }))
     : [];
 
   const btnBase = { padding: '7px 16px', borderRadius: 7, border: '1px solid #e5e7eb', fontSize: 13, fontWeight: 600, cursor: 'pointer' };
@@ -108,7 +111,7 @@ export default function SalesForecasts({ embedded = false }) {
           <button key={t}
             onClick={() => {
               setPeriodType(t);
-              if (t === 'quarterly') setPeriodValue(Math.ceil((now.getMonth() + 1) / 3));
+              if (t === 'quarterly') setPeriodValue(fyQuarter(now.getMonth() + 1));
               if (t === 'monthly')   setPeriodValue(now.getMonth() + 1);
             }}
             style={{ ...btnBase, background: periodType === t ? '#6B3FDB' : '#fff', color: periodType === t ? '#fff' : '#374151' }}>
@@ -133,7 +136,7 @@ export default function SalesForecasts({ embedded = false }) {
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: 16, marginBottom: 24 }}>
         {[
           { label: 'Total Forecasted', value: fmtL(summary?.forecasted), color: '#6366f1' },
-          { label: 'Total Achieved',   value: fmtL(summary?.achieved),   color: '#10b981' },
+          { label: 'Total Achieved',   value: fmtL(summary?.achieved),   color: '#10b981' },  // before GST, by order date
           { label: 'Target',           value: fmtL(summary?.target),     color: '#7c5cf0' },
           { label: 'Achievement %',    value: fmtPct(pct),               color: pctColor  },
         ].map((k) => (

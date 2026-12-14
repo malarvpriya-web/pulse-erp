@@ -11,8 +11,10 @@ import {
   DashboardFilterBar, PageHero, PageShell, StatBand, Stat, MeterCard, MeterGrid, SectionTitle,
 } from '@/components/pulse-ui';
 import '@/components/dashboard/dashkit.css';
+import { S, fmtN, fmtPct, fmtPpm } from '../components/qualityKit';
 
-export default function QualityDashboard() {
+export default function QualityDashboard({ setPage }) {
+  const go = (page, params) => setPage?.(page, params);
   const toast = useToast();
   const [data, setData] = useState(null);
   const [calAlerts, setCalAlerts] = useState([]);
@@ -51,7 +53,8 @@ export default function QualityDashboard() {
         title="Quality Dashboard"
         subtitle="Inspection pass rate, non-conformances, corrective actions & calibration status"
         meta={d ? [
-          { value: `${d.pass_rate_pct}%`, label: 'pass rate', tone: d.pass_rate_pct >= 95 ? 'good' : d.pass_rate_pct >= 80 ? 'warn' : 'bad' },
+          { value: d.pass_rate_pct != null ? `${d.pass_rate_pct}%` : '—', label: 'lots accepted', tone: d.pass_rate_pct == null ? undefined : d.pass_rate_pct >= 95 ? 'good' : d.pass_rate_pct >= 80 ? 'warn' : 'bad' },
+          { value: fmtPct(d.rejection_pct, 2), label: 'rejection' },
           { value: d.open_ncrs_total, label: 'open NCRs', tone: d.open_ncrs_total > 0 ? 'bad' : 'good' },
           { value: d.overdue_capas, label: 'overdue CAPAs', tone: d.overdue_capas > 0 ? 'bad' : 'good' },
           ...(d.period_label ? [{ value: d.period_label, label: '' }] : []),
@@ -94,22 +97,45 @@ export default function QualityDashboard() {
 
       {/* KPI band */}
       <StatBand cols={6}>
-        <Stat index={0} icon={CheckCircle2}  label="Pass Rate"          value={`${d.pass_rate_pct}%`}   sub={`${d.inspections_in_period ?? d.inspections_this_month} inspections`} tone={d.pass_rate_pct >= 95 ? 'success' : d.pass_rate_pct >= 80 ? 'warning' : 'danger'} />
-        <Stat index={1} icon={AlertTriangle} label="Open NCRs"          value={d.open_ncrs_total}       sub="non-conformances" tone={d.open_ncrs_total > 0 ? 'danger' : 'success'} />
-        <Stat index={2} icon={Repeat}        label="Overdue CAPAs"      value={d.overdue_capas}         sub="past due date"    tone={d.overdue_capas > 0 ? 'danger' : 'success'} />
-        <Stat index={3} icon={Search}        label="Total Inspections"  value={d.total_inspections}     sub="all time"         tone="info" />
-        <Stat index={4} icon={Ruler}         label="Calibration Due"    value={d.calibration_due_count} sub="next 30 days"     tone={d.calibration_due_count > 0 ? 'warning' : 'success'} />
-        <Stat index={5} icon={Pin}           label="Open Punch Points"  value={d.open_punch_points}     sub="FAT / SAT"        tone={d.open_punch_points > 0 ? 'warning' : 'success'} />
+        <Stat index={0} icon={CheckCircle2}  label="Lots Accepted"      value={d.pass_rate_pct != null ? `${d.pass_rate_pct}%` : '—'} sub={`${d.lots_in_period} lots · ${fmtPct(d.rejection_pct, 2)} rejected · ${fmtPpm(d.ppm)} PPM`} tone={d.pass_rate_pct == null ? 'info' : d.pass_rate_pct >= 95 ? 'success' : d.pass_rate_pct >= 80 ? 'warning' : 'danger'} onClick={() => go('InspectionCenter')} />
+        <Stat index={1} icon={AlertTriangle} label="Open NCRs"          value={d.open_ncrs_total}       sub="non-conformances" tone={d.open_ncrs_total > 0 ? 'danger' : 'success'} onClick={() => go('NCRManagement')} />
+        <Stat index={2} icon={Repeat}        label="Overdue CAPAs"      value={d.overdue_capas}         sub="past due date"    tone={d.overdue_capas > 0 ? 'danger' : 'success'} onClick={() => go('CAPAManagement')} />
+        <Stat index={3} icon={Search}        label="Open Inspections"   value={d.open_inspections}      sub={`${d.pending_tests || 0} parameter tests pending`} tone="info" onClick={() => go('InspectionCenter')} />
+        <Stat index={4} icon={Ruler}         label="Calibration Due"    value={d.calibration_due_count} sub={`${d.calibration_overdue || 0} overdue / expired`} tone={d.calibration_overdue > 0 ? 'danger' : d.calibration_due_count > 0 ? 'warning' : 'success'} onClick={() => go('EquipmentCalibration')} />
+        <Stat index={5} icon={Pin}           label="Open Punch Points"  value={d.open_punch_points}     sub={`FAT / SAT · ${d.open_audit_findings || 0} audit findings open`} tone={d.open_punch_points > 0 ? 'warning' : 'success'} onClick={() => go('FATManagement')} />
       </StatBand>
+
+      {/* Inspections by stage — quantities, ratio and rejection (12 Dec 26) */}
+      <div className="dk-anim" style={{ ...S.card, marginBottom: 10, '--dk-i': 5 }}>
+        <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+          <thead><tr>{['Stage', 'Lots', 'Rejected lots', 'Lot qty', 'Inspected', 'Rejected', 'Inspection ratio', 'Rejection %', 'PPM', 'Open'].map((h, i) => <th key={h} style={{ ...S.th, ...(i ? S.num : null) }}>{h}</th>)}</tr></thead>
+          <tbody>
+            {(d.stages || []).map(r => (
+              <tr key={r.stage} style={{ cursor: 'pointer' }} onClick={() => go('InspectionCenter', { stage: r.stage })}>
+                <td style={{ ...S.td, fontWeight: 600 }}>{r.label}</td>
+                <td style={{ ...S.td, ...S.num }}>{fmtN(r.lots)}</td>
+                <td style={{ ...S.td, ...S.num }}>{fmtN(r.failed)}</td>
+                <td style={{ ...S.td, ...S.num }}>{fmtN(r.lot_qty)}</td>
+                <td style={{ ...S.td, ...S.num }}>{fmtN(r.inspected_qty)}</td>
+                <td style={{ ...S.td, ...S.num }}>{fmtN(r.rejected_qty)}</td>
+                <td style={{ ...S.td, ...S.num }}>{fmtPct(r.inspection_ratio_pct)}</td>
+                <td style={{ ...S.td, ...S.num, fontWeight: 600, color: r.rejection_pct > 2 ? '#b91c1c' : undefined }}>{fmtPct(r.rejection_pct, 2)}</td>
+                <td style={{ ...S.td, ...S.num }}>{fmtPpm(r.ppm)}</td>
+                <td style={{ ...S.td, ...S.num }}>{fmtN(r.open)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
 
       {/* Meters */}
       <MeterGrid>
         <MeterCard
-          title="Inspection Pass Rate"
+          title="Lots Accepted"
           value={d.pass_rate_pct || 0}
           legend={[
-            { value: d.inspections_in_period ?? d.inspections_this_month ?? 0, label: 'inspections', color: '#0891b2' },
-            { value: d.total_inspections ?? 0, label: 'all time', color: '#475569' },
+            { value: d.lots_in_period ?? 0, label: 'lots decided', color: '#0891b2' },
+            { value: d.open_inspections ?? 0, label: 'open', color: '#475569' },
           ]}
         />
         <MeterCard
@@ -144,7 +170,7 @@ export default function QualityDashboard() {
             : (d.top_defect_categories || []).map((c, i) => (
               <div key={i} style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 0', borderBottom: '1px solid #f3f4f6', fontSize: 13 }}>
                 <span style={{ textTransform: 'capitalize' }}>{c.category}</span>
-                <span style={{ fontWeight: 700 }}>{c.count}</span>
+                <span style={{ fontWeight: 700 }} title={`${c.count} lots`}>{fmtN(c.qty)} pcs</span>
               </div>
             ))
           }
@@ -168,7 +194,7 @@ export default function QualityDashboard() {
                   const sevColor = { critical:'#dc2626', major:'#6d28d9', minor:'#16a34a' }[r.severity] || '#6b7280';
                   const stBg = r.status === 'closed' ? '#d1fae5' : r.status === 'open' ? '#fee2e2' : '#ede9fe';
                   return (
-                    <tr key={i} style={{ borderBottom: '1px solid #f3f4f6' }}>
+                    <tr key={i} style={{ borderBottom: '1px solid #f3f4f6', cursor: 'pointer' }} onClick={() => go('NCRManagement', { ncr: r.id })}>
                       <td style={{ padding: '8px 12px', fontWeight: 600, color: '#6B3FDB' }}>{r.ncr_number}</td>
                       <td style={{ padding: '8px 12px' }}>{r.title}</td>
                       <td style={{ padding: '8px 12px', color: '#6b7280' }}>{r.vendor_name || '—'}</td>
@@ -192,7 +218,7 @@ export default function QualityDashboard() {
           </div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, maxHeight: 'min(104px, 12vh)', overflowY: 'auto' }}>
             {calAlerts.slice(0, 8).map((e, i) => (
-              <div key={i} style={{ background: '#fff', border: '1px solid #c4b5fd', borderRadius: 8, padding: '8px 14px', fontSize: 12 }}>
+              <div key={i} onClick={() => go('EquipmentCalibration')} style={{ background: '#fff', border: '1px solid #c4b5fd', borderRadius: 8, padding: '8px 14px', fontSize: 12, cursor: 'pointer' }}>
                 <div style={{ fontWeight: 600 }}>{e.name}</div>
                 <div style={{ color: '#6b7280' }}>{e.equipment_id} · {e.location || 'N/A'}</div>
                 <div style={{ color: '#6d28d9', fontWeight: 600, marginTop: 2 }}>Due: {e.next_calibration_date ? new Date(e.next_calibration_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : 'N/A'}</div>

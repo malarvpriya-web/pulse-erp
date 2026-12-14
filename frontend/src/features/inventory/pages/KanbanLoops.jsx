@@ -13,6 +13,7 @@ import { useToast } from '@/context/ToastContext';
 import { fmtDate } from '@/utils/dateFormatter';
 import api from '@/services/api/client';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import ListFilters, { useListFilters } from '@/features/procurement/components/ListFilters';
 import {
   KPI, Panel, Pill, DataTable, useFetch,
   card, btnP, btnS, input, INK, MUT, fmt,
@@ -27,6 +28,13 @@ export default function KanbanLoops() {
   const [form, setForm] = useState({ item_id: '', card_count: 3, container_qty: 50, reorder_days: 7 });
 
   const rows = loops.data?.loops || (Array.isArray(loops.data) ? loops.data : []);
+  const lf = useListFilters(rows, {
+    search: l => [l.loop_code, l.item_code, l.item_name, l.warehouse_name],
+    selects: [
+      { key: 'store', label: 'Store', plural: 'stores', get: l => l.warehouse_name },
+      { key: 'status', label: 'Status', plural: 'statuses', get: l => l.status || 'active' },
+    ],
+  });
   const allCards = rows.flatMap(l => (l.cards || []).map(c => ({ ...c, loop_code: l.loop_code, item_code: l.item_code, item_name: l.item_name })));
 
   const create = async () => {
@@ -110,7 +118,8 @@ export default function KanbanLoops() {
 
       <Panel loading={loops.loading} error={loops.error} empty={!rows.length}
              emptyHint="No pull loops yet. A loop suits a steady, low-value, short-lead-time part — not everything.">
-        {rows.map(loop => (
+        <ListFilters f={lf} placeholder="Search loop or item" />
+        {lf.rows.map(loop => (
           <div key={loop.id} style={{ ...card, marginBottom: 14 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
               <div>

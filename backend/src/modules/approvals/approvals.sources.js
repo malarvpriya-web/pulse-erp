@@ -110,7 +110,7 @@ export async function buildContext(req) {
   // ('hr' and 'it_declarations' also decide Record corrections, `corr`.)
   for (const m of ['leaves', 'procurement', 'finance', 'engineering', 'hr', 'expense_claims', 'it_declarations', 'employee_bank', 'gate_access', 'gate_security',
                    // F&F (fnf): approve = payroll:approve, pay = payroll_payment:approve.
-                   'payroll', 'payroll_payment']) {
+                   'payroll', 'payroll_payment', 'sales']) {
     perms[m] = await permissionFor(req, m).catch(() => null);
   }
 
@@ -1489,9 +1489,74 @@ const dailyPaymentSrc = {
   },
 };
 
+// Quotation approvals (9 Dec 26) — discount above the rule, total above the
+// Sales Settings limit, a line below its price-list minimum. Mirror of
+// pricing.routes.js PUT /pricing/discount-approvals/:id: sales:approve, then
+// authorizeManagerApproval (requester's manager; HR/admin when there is none),
+// never one's own request unless super admin. Rejecting needs a reason.
+const QUOTE_KIND = { discount: 'Discount above the rule', value: 'Above the approval limit', min_price: 'Below minimum price' };
+const quoteKindSql = (a) => `CASE ${a}.kind WHEN 'value' THEN '${QUOTE_KIND.value}' WHEN 'min_price' THEN '${QUOTE_KIND.min_price}' ELSE '${QUOTE_KIND.discount}' END`;
+const quoteApproval = {
+  type: 'quote', label: 'Quotation approval', page: 'PricingEngine', myPage: 'Quotations',
+  pending(companyId) {
+    return q(`
+      SELECT 'quote:' || d.id AS id, d.id::text AS source_id,
+             CONCAT(COALESCE(qt.quotation_number, 'Quotation'), ' · ', ${quoteKindSql('d')}) AS request_title,
+             COALESCE(d.request_note,
+                      CASE WHEN d.requested_discount_pct IS NOT NULL THEN CONCAT(d.requested_discount_pct, '% discount') END,
+                      qt.customer_name) AS description,
+             COALESCE(d.review_value, d.order_value, qt.total_amount) AS amount, 'INR' AS amount_unit,
+             d.requested_by_employee_id AS requester_emp_id,
+             COALESCE(${name('e')}, d.requested_by) AS requested_by, u.email AS requester_email,
+             'Sales' AS department, d.requested_at AS request_date, d.company_id,
+             d.requested_by_user_id AS requester_user_id
+        FROM discount_approvals d
+        LEFT JOIN quotations qt ON qt.id = d.quotation_id
+        LEFT JOIN users u ON u.id = d.requested_by_user_id
+        LEFT JOIN employees e ON e.id = d.requested_by_employee_id
+       WHERE d.status = 'pending' ${cf(companyId, 'd.company_id')}`, cp(companyId));
+  },
+  stage: () => 'Sales manager',
+  canAct: (ctx, r) => {
+    if (!can(ctx, 'sales', 'can_approve')) return false;
+    const owner = holds(ctx, 'super_admin', 'superadmin');
+    if (!owner && r.requester_user_id != null && String(r.requester_user_id) === String(ctx.userId)) return false;
+    if (r.requester_emp_id == null) {
+      return ['admin', 'super_admin', 'hr', 'hr_manager', 'hr_exec'].includes(ctx.primaryRole);
+    }
+    return managerApproves(ctx, r.requester_emp_id, null);
+  },
+  actions: (r) => ({
+    approve: req_('put', `/pricing/discount-approvals/${r.source_id}`, { status: 'approved' }, 'reason'),
+    reject:  req_('put', `/pricing/discount-approvals/${r.source_id}`, { status: 'rejected' }, 'reason', { commentRequired: true }),
+  }),
+  mine(ctx) {
+    return q(`
+      SELECT 'quote:' || d.id AS id, d.id::text AS source_id,
+             CONCAT(COALESCE(qt.quotation_number, 'Quotation'), ' · ', ${quoteKindSql('d')}) AS request_title,
+             COALESCE(d.review_value, d.order_value, qt.total_amount) AS amount, 'INR' AS amount_unit,
+             d.requested_at AS request_date, d.status AS raw_status, d.reason AS comments,
+             CASE WHEN d.status = 'pending' THEN 'Sales manager' END AS current_approver,
+             d.decided_at AS decided_at
+        FROM discount_approvals d
+        LEFT JOIN quotations qt ON qt.id = d.quotation_id
+       WHERE d.requested_by_user_id = $1`, [ctx.userId]);
+  },
+  decided(ctx) {
+    return q(`
+      SELECT 'quote:' || d.id AS id, d.id::text AS source_id,
+             CONCAT(COALESCE(qt.quotation_number, 'Quotation'), ' · ', ${quoteKindSql('d')}) AS request_title,
+             d.requested_by AS requested_by, d.requested_at AS request_date,
+             d.status AS decision, d.decided_at AS decision_date, d.reason AS comments
+        FROM discount_approvals d
+        LEFT JOIN quotations qt ON qt.id = d.quotation_id
+       WHERE d.decided_by_user_id = $1 AND d.status IN ('approved', 'rejected')`, [ctx.userId]);
+  },
+};
+
 export const SOURCES = [leave, regularization, overtime, shiftChange, expense, purchase, ecn, payment, travel, advance, requisition, offer,
   internEval, interviewFeedback, probationReview, probationDecision, gatePass, visitorEntry, itDeclaration, bankChangeSrc, correction, timesheet,
-  fnfSettlement, internStipend, encashment, budgetSrc, dailyPaymentSrc];
+  fnfSettlement, internStipend, encashment, budgetSrc, dailyPaymentSrc, quoteApproval];
 export const SOURCE_BY_TYPE = Object.fromEntries(SOURCES.map(s => [s.type, s]));
 
 /** Types whose decision belongs to a module endpoint, never to /approvals. */

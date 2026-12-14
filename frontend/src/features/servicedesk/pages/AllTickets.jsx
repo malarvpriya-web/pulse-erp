@@ -27,6 +27,13 @@ export default function AllTickets() {
   const [tickets,    setTickets]    = useState([]);
   const [filters,    setFilters]    = useState({ categories: [], teams: [], priorities: [], statuses: [] });
   const [engineers,  setEngineers]  = useState([]);
+  // Real AMC contracts to pick from (the field used to take a typed-in id).
+  const [amcContracts, setAmcContracts] = useState([]);
+  useEffect(() => {
+    api.get('/lifecycle/amc-contracts')
+      .then(r => setAmcContracts(Array.isArray(r.data) ? r.data : (r.data?.data || r.data?.contracts || [])))
+      .catch(() => setAmcContracts([]));
+  }, []);
   const [total,      setTotal]      = useState(0);
   const [loading,    setLoading]    = useState(false);
   const [search,     setSearch]     = useState('');
@@ -399,8 +406,13 @@ export default function AllTickets() {
                   </select>
                 </div>
                 <div className="at-field">
-                  <label>AMC Contract ID</label>
-                  <input type="number" value={form.amc_contract_id} onChange={e => setForm(f => ({ ...f, amc_contract_id: e.target.value }))} placeholder="Optional" />
+                  <label>AMC Contract</label>
+                  <select value={form.amc_contract_id || ''} onChange={e => setForm(f => ({ ...f, amc_contract_id: e.target.value }))}>
+                    <option value="">{form.serial_number ? 'From the machine’s serial number' : 'None'}</option>
+                    {amcContracts.map(a => (
+                      <option key={a.id} value={a.id}>{a.contract_number}{a.serial_number ? ` — ${a.serial_number}` : ''}</option>
+                    ))}
+                  </select>
                 </div>
               </div>
             </div>
@@ -447,7 +459,26 @@ export default function AllTickets() {
                     Due: <strong>{fmtDate(detail.due_date)}</strong>
                   </span>
                 )}
-                {detail.amc_contract_id && <span className="at-detail-meta">AMC: <strong>#{detail.amc_contract_id}</strong></span>}
+                {detail.amc_contract_id && (
+                  <span className="at-detail-meta">AMC: <strong>{amcContracts.find(a => String(a.id) === String(detail.amc_contract_id))?.contract_number || `#${detail.amc_contract_id}`}</strong></span>
+                )}
+              </div>
+              {/* Service timeline: when it was opened, when it is due under the
+                  SLA, when it was resolved and closed. */}
+              <div className="at-detail-meta-row" style={{ display: 'flex', flexWrap: 'wrap', gap: 12, margin: '6px 0' }}>
+                <span className="at-detail-meta">Opened: <strong>{fmtDateTime(detail.created_at)}</strong></span>
+                {detail.sla_due_date && (() => {
+                  const done = ['Resolved', 'Closed'].includes(detail.status);
+                  const late = done ? detail.sla_breached : new Date(detail.sla_due_date) < new Date();
+                  return (
+                    <span className="at-detail-meta" style={{ color: late ? 'var(--color-danger)' : undefined }}>
+                      SLA due: <strong>{fmtDateTime(detail.sla_due_date)}</strong>{late ? (done ? ' · breached' : ' · overdue') : ''}
+                    </span>
+                  );
+                })()}
+                {detail.first_responded_at && <span className="at-detail-meta">First response: <strong>{fmtDateTime(detail.first_responded_at)}</strong></span>}
+                {detail.resolved_at && <span className="at-detail-meta">Resolved: <strong>{fmtDateTime(detail.resolved_at)}</strong></span>}
+                {detail.closed_at && <span className="at-detail-meta">Closed: <strong>{fmtDateTime(detail.closed_at)}</strong></span>}
               </div>
               {detail.description && (
                 <div className="at-detail-desc">{detail.description}</div>

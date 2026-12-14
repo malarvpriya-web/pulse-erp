@@ -134,7 +134,7 @@ describe('Project Reports status report stage', () => {
     });
     render(<ProjectReports />);
     await waitFor(() => expect(screen.getByRole('option', { name: /PRJ-5/ })).toBeTruthy());
-    fireEvent.change(screen.getByRole('combobox'), { target: { value: '5' } });
+    fireEvent.change(screen.getByRole('combobox', { name: 'Project' }), { target: { value: '5' } });
     return screen.findByTestId('report-stage');
   };
 

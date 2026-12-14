@@ -8,6 +8,9 @@ import { PageHero, PageShell } from '@/components/pulse-ui';
 const MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December'];
 const DAYS   = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
 
+// The calendar draws the one activity log (crm_activities, 7 Dec 26), so it
+// also shows what was logged in CRM → Activities; types outside this list are
+// grouped under "Other" and keep their own label.
 const EVENT_TYPES = ['follow_up','demo','meeting','call','proposal'];
 const TYPE_LABEL  = { follow_up:'Follow-up', demo:'Demo', meeting:'Meeting', call:'Call', proposal:'Proposal' };
 const TYPE_COLOR  = {
@@ -20,7 +23,8 @@ const TYPE_COLOR  = {
 
 const VIEWS = ['Month','Week','Day'];
 
-const EMPTY_FORM = { title:'', type:'meeting', start_date:'', start_time:'09:00', end_time:'10:00', all_day:false, notes:'' };
+const EMPTY_FORM = { title:'', type:'meeting', start_date:'', start_time:'09:00', end_time:'10:00', all_day:false, notes:'', account_id:'', opportunity_id:'' };
+const asList = (d) => (Array.isArray(d) ? d : Array.isArray(d?.data) ? d.data : Array.isArray(d?.accounts) ? d.accounts : Array.isArray(d?.opportunities) ? d.opportunities : Array.isArray(d?.rows) ? d.rows : []);
 
 function fmtTime(ts) {
   if (!ts) return '';
@@ -59,9 +63,30 @@ export default function SalesCalendar() {
   const [detail,  setDetail]  = useState(null);     // single event for edit/delete
   const [showAdd, setShowAdd] = useState(false);
   const [form,    setForm]    = useState(EMPTY_FORM);
+  // Customer / deal the event is about (9 Dec 26) — the same activity then
+  // shows on the customer's and the deal's history.
+  const [accounts, setAccounts] = useState([]);
+  const [opps,     setOpps]     = useState([]);
+  useEffect(() => {
+    Promise.allSettled([api.get('/crm/accounts'), api.get('/crm/opportunities')]).then(([a, o]) => {
+      if (a.status === 'fulfilled') setAccounts(asList(a.value.data));
+      if (o.status === 'fulfilled') setOpps(asList(o.value.data));
+    });
+  }, []);
   const [saving,  setSaving]  = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [pendingHandleDelete, setPendingHandleDelete] = useState(null);
+  const [editId, setEditId] = useState(null);   // event being edited (PATCH); null = new
+  // Local date / time of a stored instant — start_at is TIMESTAMPTZ (see dayKey).
+  const localDate = v => new Date(v).toLocaleDateString('en-CA');
+  const localTime = v => { const d = new Date(v); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
+  const openEdit = (ev) => {
+    setForm({ ...EMPTY_FORM, title: ev.title || '', type: ev.type || 'meeting', all_day: !!ev.all_day,
+      start_date: localDate(ev.start_at), start_time: ev.all_day ? EMPTY_FORM.start_time : localTime(ev.start_at),
+      end_time: ev.end_at ? localTime(ev.end_at) : EMPTY_FORM.end_time, notes: ev.notes || '',
+      account_id: ev.account_id ? String(ev.account_id) : '', opportunity_id: ev.opportunity_id ? String(ev.opportunity_id) : '' });
+    setEditId(ev.id); setDetail(null); setShowAdd(true);
+  };
 
   function load() {
     setLoading(true);
@@ -79,7 +104,9 @@ export default function SalesCalendar() {
   // The month itself is the period filter (prev/next); this narrows by type.
   const visibleEvents = typeFilter === 'all'
     ? events
-    : events.filter(e => (e.type || 'meeting') === typeFilter);
+    : typeFilter === 'other'
+      ? events.filter(e => !EVENT_TYPES.includes(e.type || 'meeting'))
+      : events.filter(e => (e.type || 'meeting') === typeFilter);
 
   const eventsOnDay = day => {
     const d = `${year}-${String(month + 1).padStart(2,'0')}-${String(day).padStart(2,'0')}`;
@@ -97,12 +124,13 @@ export default function SalesCalendar() {
       const end_at = form.all_day
         ? null
         : `${form.start_date}T${form.end_time}:00`;
-      await api.post('/sales/calendar/events', {
-        title: form.title, type: form.type, start_at, end_at,
-        all_day: form.all_day, notes: form.notes || null,
-      });
-      toast.success('Event added');
+      const body = { title: form.title, type: form.type, start_at, end_at, all_day: form.all_day, notes: form.notes || null,
+        account_id: form.account_id || null, opportunity_id: form.opportunity_id || null };
+      if (editId) await api.patch(`/sales/calendar/events/${editId}`, body);
+      else await api.post('/sales/calendar/events', body);
+      toast.success(editId ? 'Event updated' : 'Event added');
       setShowAdd(false);
+      setEditId(null);
       setForm(EMPTY_FORM);
       load();
     } catch (err) {
@@ -150,7 +178,7 @@ export default function SalesCalendar() {
             ))}
           <button className="plh-cta plh-cta--ghost" onClick={prev}><ChevronLeft size={16}/></button>
           <button className="plh-cta plh-cta--ghost" onClick={next}><ChevronRight size={16}/></button>
-          <button className="plh-cta" onClick={() => setShowAdd(true)}>
+          <button className="plh-cta" onClick={() => { setEditId(null); setForm(EMPTY_FORM); setShowAdd(true); }}>
             <Plus size={14}/> Add Event
           </button>
         </>}
@@ -168,11 +196,17 @@ export default function SalesCalendar() {
       />
 
 
+      <div style={{ fontSize:12, color:'#6b7280', marginBottom:8 }}>
+        Shows everything logged in CRM → Activities too — one activity log, two views.
+      </div>
       {/* Type filter — doubles as the colour legend */}
       <div style={{ display:'flex', gap:8, marginBottom:14, flexWrap:'wrap' }}>
-        {[{ key:'all', label:'All' }, ...EVENT_TYPES.map(t => ({ key:t, label:TYPE_LABEL[t] }))].map(({ key, label }) => {
+        {[{ key:'all', label:'All' }, ...EVENT_TYPES.map(t => ({ key:t, label:TYPE_LABEL[t] })),
+          ...(events.some(e => !EVENT_TYPES.includes(e.type || 'meeting')) ? [{ key:'other', label:'Other' }] : [])].map(({ key, label }) => {
           const on    = typeFilter === key;
-          const count = key === 'all' ? events.length : events.filter(e => (e.type || 'meeting') === key).length;
+          const count = key === 'all' ? events.length
+            : key === 'other' ? events.filter(e => !EVENT_TYPES.includes(e.type || 'meeting')).length
+            : events.filter(e => (e.type || 'meeting') === key).length;
           return (
             <button key={key} onClick={() => setTypeFilter(key)}
               style={{
@@ -313,9 +347,14 @@ export default function SalesCalendar() {
                   {!detail.all_day && detail.end_at && <p style={{ fontSize:12, color:'#6b7280', margin:'0 0 6px' }}>
                     <strong>End:</strong> {new Date(detail.end_at).toLocaleString('en-GB', { day: '2-digit', month: 'short', year: '2-digit', hour: '2-digit', minute: '2-digit' })}
                   </p>}
+                  {(detail.account_name || detail.opportunity_name) && <p style={{ fontSize:12, color:'#6b7280', margin:'0 0 6px' }}>
+                    {detail.account_name && <><strong>Customer:</strong> {detail.account_name}{detail.opportunity_name ? ' · ' : ''}</>}
+                    {detail.opportunity_name && <><strong>Deal:</strong> {[detail.opportunity_number, detail.opportunity_name].filter(Boolean).join(' ')}</>}
+                  </p>}
                   {detail.notes && <p style={{ fontSize:12, color:'#374151', margin:'10px 0 0', padding:'10px', background:'#f9fafb', borderRadius:8 }}>{detail.notes}</p>}
                   <div style={{ display:'flex', gap:10, justifyContent:'flex-end', marginTop:20 }}>
                     <button onClick={() => setDetail(null)} style={{ padding:'8px 16px', border:'1px solid #e5e7eb', borderRadius:8, background:'#fff', cursor:'pointer', fontSize:13 }}>Close</button>
+                    <button onClick={() => openEdit(detail)} style={{ padding:'8px 16px', border:'1px solid #e5e7eb', borderRadius:8, background:'#fff', cursor:'pointer', fontSize:13, color:'#6B3FDB', fontWeight:600 }}>Edit</button>
                     <button onClick={() => setPendingHandleDelete(detail.id)} disabled={deleting}
                       style={{ padding:'8px 16px', background:'#ef4444', color:'#fff', border:'none', borderRadius:8, cursor:'pointer', fontSize:13, fontWeight:600, opacity: deleting ? 0.6 : 1 }}>
                       {deleting ? 'Deleting...' : 'Delete'}
@@ -333,8 +372,8 @@ export default function SalesCalendar() {
         <div style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.45)', zIndex:1002, display:'flex', alignItems:'center', justifyContent:'center' }}>
           <div style={{ background:'#fff', borderRadius:16, padding:28, width:440, boxShadow:'0 8px 32px rgba(0,0,0,.18)' }}>
             <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:20 }}>
-              <h3 style={{ margin:0, fontSize:16, fontWeight:700, color:'#1f2937' }}>New Event</h3>
-              <button onClick={() => setShowAdd(false)} style={{ background:'none', border:'none', cursor:'pointer', color:'#6b7280' }}><X size={18}/></button>
+              <h3 style={{ margin:0, fontSize:16, fontWeight:700, color:'#1f2937' }}>{editId ? 'Edit Event' : 'New Event'}</h3>
+              <button onClick={() => { setShowAdd(false); setEditId(null); }} style={{ background:'none', border:'none', cursor:'pointer', color:'#6b7280' }}><X size={18}/></button>
             </div>
             <form onSubmit={handleSave} style={{ display:'flex', flexDirection:'column', gap:14 }}>
               <div>
@@ -348,6 +387,7 @@ export default function SalesCalendar() {
                 <select value={form.type} onChange={e => setForm(f => ({...f, type: e.target.value}))}
                   style={{ width:'100%', padding:'8px 12px', border:'1px solid #e5e7eb', borderRadius:8, fontSize:13, outline:'none', background:'#fff', boxSizing:'border-box' }}>
                   {EVENT_TYPES.map(t => <option key={t} value={t}>{TYPE_LABEL[t]}</option>)}
+                  {form.type && !EVENT_TYPES.includes(form.type) && <option value={form.type}>{form.type}</option>}
                 </select>
               </div>
               <div>
@@ -373,6 +413,25 @@ export default function SalesCalendar() {
                   </div>
                 </div>
               )}
+              <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:10 }}>
+                <div>
+                  <label style={{ fontSize:12, fontWeight:600, color:'#374151', display:'block', marginBottom:4 }}>Customer</label>
+                  <select value={form.account_id} onChange={e => setForm(f => ({...f, account_id: e.target.value}))}
+                    style={{ width:'100%', padding:'8px 10px', border:'1px solid #e5e7eb', borderRadius:8, fontSize:13, background:'#fff', boxSizing:'border-box' }}>
+                    <option value="">— None —</option>
+                    {accounts.map(a => <option key={a.id} value={a.id}>{a.name || a.account_name}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <label style={{ fontSize:12, fontWeight:600, color:'#374151', display:'block', marginBottom:4 }}>Deal</label>
+                  <select value={form.opportunity_id} onChange={e => setForm(f => ({...f, opportunity_id: e.target.value}))}
+                    style={{ width:'100%', padding:'8px 10px', border:'1px solid #e5e7eb', borderRadius:8, fontSize:13, background:'#fff', boxSizing:'border-box' }}>
+                    <option value="">— None —</option>
+                    {opps.map(o => <option key={o.id} value={o.id}>{[o.opportunity_number, o.opportunity_name].filter(Boolean).join(' · ')}</option>)}
+                  </select>
+                  <div style={{ fontSize:10, color:'#9ca3af', marginTop:2 }}>With only a deal picked, its customer is filled in.</div>
+                </div>
+              </div>
               <div>
                 <label style={{ fontSize:12, fontWeight:600, color:'#374151', display:'block', marginBottom:4 }}>Notes</label>
                 <textarea value={form.notes} onChange={e => setForm(f => ({...f, notes: e.target.value}))} rows={3}

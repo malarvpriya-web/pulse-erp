@@ -10,6 +10,7 @@ import api from '@/services/api/client';
 import { ChartExpandButton } from '@/components/dashboard/DashCard';
 import '@/components/dashboard/dashkit.css';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import { usePageAccess } from '@/hooks/usePageAccess';
 
 // ── Design tokens ─────────────────────────────────────────────────────────────
 const C = {
@@ -28,6 +29,8 @@ const STATUS_COLOR = {
   Good:      C.good,
   Watchlist: C.watchlist,
   Critical:  C.critical,
+  // No order, invoice, quotation or deal yet — nothing to judge (8 Dec 26).
+  'No history': '#9ca3af',
 };
 
 const RISK_COLOR = {
@@ -355,13 +358,13 @@ function AlertsPanel({ alerts, onResolve }) {
               {new Date(a.triggered_at).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: '2-digit', hour: '2-digit', minute: '2-digit' })}
             </div>
           </div>
-          <button
+          {onResolve && <button
             onClick={() => onResolve(a.id)}
             style={{
               border: '1px solid #d1d5db', background: '#fff', borderRadius: 6,
               padding: '4px 10px', fontSize: 11, cursor: 'pointer', color: '#374151', whiteSpace: 'nowrap',
             }}
-          >Resolve</button>
+          >Resolve</button>}
         </div>
       ))}
     </div>
@@ -370,6 +373,7 @@ function AlertsPanel({ alerts, onResolve }) {
 
 // ── MAIN COMPONENT ────────────────────────────────────────────────────────────
 export default function CustomerHealthDashboard({ setPage }) {
+  const { readOnly } = usePageAccess();
   const [data, setData]           = useState(null);
   const [alerts, setAlerts]       = useState([]);
   const [loading, setLoading]     = useState(true);
@@ -380,6 +384,14 @@ export default function CustomerHealthDashboard({ setPage }) {
   const [search, setSearch]       = useState('');
   const abortRef                  = useRef(null);
 
+  // Recalculate every customer now (8 Dec 26 — the endpoint asked for a permission
+  // action that does not exist, so it had never run; the nightly job still runs).
+  const [recalcing, setRecalcing] = useState(false);
+  const recalcAll = async () => {
+    setRecalcing(true);
+    try { await api.post('/crm/health-engine/recalculate-all'); setTimeout(() => { load(); setRecalcing(false); }, 20000); }
+    catch { setRecalcing(false); }
+  };
   const load = useCallback(async () => {
     abortRef.current?.abort();
     const ctrl = new AbortController();
@@ -428,6 +440,7 @@ export default function CustomerHealthDashboard({ setPage }) {
                       : activeFilter === 'excellent' ? c.health_status === 'Excellent'
                       : activeFilter === 'good'      ? c.health_status === 'Good'
                       : activeFilter === 'watchlist' ? c.health_status === 'Watchlist'
+                      : activeFilter === 'nohistory' ? c.health_status === 'No history'
                       : c.health_status === 'Critical';
     const matchSearch = !search || (c.customer_name || '').toLowerCase().includes(search.toLowerCase()) || (c.city || '').toLowerCase().includes(search.toLowerCase());
     return matchStatus && matchSearch;
@@ -438,6 +451,7 @@ export default function CustomerHealthDashboard({ setPage }) {
     { name: 'Good',      value: dist.Good      || 0, color: C.good      },
     { name: 'Watchlist', value: dist.Watchlist  || 0, color: C.watchlist },
     { name: 'Critical',  value: dist.Critical   || 0, color: C.critical  },
+    { name: 'No history', value: dist['No history'] || 0, color: '#9ca3af' },
   ].filter(d => d.value > 0);
 
   const pieChart = (h, r) => (
@@ -479,6 +493,11 @@ export default function CustomerHealthDashboard({ setPage }) {
               🚨 {alerts.length} Alert{alerts.length !== 1 ? 's' : ''}
             </button>
           )}
+          {!readOnly && (
+            <button className="plh-cta plh-cta--ghost" disabled={recalcing}
+              title="Score every customer again from today's orders, invoices, deals, tickets and activities"
+              onClick={recalcAll}>{recalcing ? 'Recalculating…' : 'Recalculate now'}</button>
+          )}
           <button className="plh-cta"
             onClick={load}>↻ Refresh</button>
         </>}
@@ -501,6 +520,9 @@ export default function CustomerHealthDashboard({ setPage }) {
         <KPICard label="Critical"   count={dist.Critical   || 0} color={C.critical}  icon="🚨" index={3}
           onClick={() => setFilter(activeFilter === 'critical' ? 'all' : 'critical')}
           active={activeFilter === 'critical'} />
+        <KPICard label="No history" count={dist['No history'] || 0} color="#9ca3af" icon="…" index={4}
+          onClick={() => setFilter(activeFilter === 'nohistory' ? 'all' : 'nohistory')}
+          active={activeFilter === 'nohistory'} />
       </div>
 
       {/* Charts Row */}
@@ -586,7 +608,7 @@ export default function CustomerHealthDashboard({ setPage }) {
       <div className="dk-anim" style={{ ...C.card, padding: 0, overflow: 'hidden', '--dk-i': 6 }}>
         {activeTab === 'alerts' ? (
           <div style={{ padding: 16, maxHeight: '55vh', overflowY: 'auto' }}>
-            <AlertsPanel alerts={alerts} onResolve={handleResolve} />
+            <AlertsPanel alerts={alerts} onResolve={readOnly ? null : handleResolve} />
           </div>
         ) : (
           <CustomerTable customers={filtered} onSelect={setSelected} />

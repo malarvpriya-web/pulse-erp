@@ -14,7 +14,10 @@ class InvoiceController {
       const ruleAlerts = ruleResults.filter(r => r.triggered);
       res.status(201).json({ ...invoice, ...(ruleAlerts.length ? { rule_alerts: ruleAlerts } : {}) });
     } catch (error) {
-      res.status(error.status || 500).json({ error: error.message, ...(error.code ? { code: error.code } : {}) });
+      const credit = error.code === 'CREDIT_LIMIT_EXCEEDED'
+        ? { credit_limit: error.credit_limit, outstanding: error.outstanding, this_invoice: error.this_invoice, projected_total: error.projected_total, available_credit: error.available_credit }
+        : {};
+      res.status(error.status || 500).json({ error: error.message, ...(error.code ? { code: error.code } : {}), ...credit });
     }
   }
 

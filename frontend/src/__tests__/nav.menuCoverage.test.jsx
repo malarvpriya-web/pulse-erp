@@ -150,6 +150,7 @@ const NOT_IN_MENU = {
   Login:                   'login screen — App.jsx renders it when signed out',
   NotFound:                'App.jsx catch-all for an unknown path',
   Unauthorized:            'Layout.jsx renders it when a route gate denies',
+  ComplianceSettings:      'its tax editors are rendered by Finance → Settings (FinanceSettingsPanels imports them); /ComplianceSettings redirects there',
   ForcePasswordChange:     'App.jsx forces it when must_change_password is set',
 
   // Fullscreen routes outside the authenticated shell — a menu row cannot lead
@@ -166,7 +167,6 @@ const NOT_IN_MENU = {
   // (App.jsx). Each target was checked to actually carry the feature — a
   // redirect to a page that does NOT cover the source is how gate passes and
   // visitor management went missing, see the /BiometricAccess note in App.jsx.
-  PaymentGateway:          "redirects to PaymentBatch, whose 'Payment Collection' tab renders it",
 
   // Superseded in place, documented at its ROUTES entry.
   EmployeeDocuments:       'retired 11 Nov 26 (owner): documents are collected on Add Employee, HR uploads only; the URL redirects to EmployeeRecords (routes.jsx)',

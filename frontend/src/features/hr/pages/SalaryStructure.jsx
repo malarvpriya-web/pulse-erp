@@ -125,6 +125,10 @@ export default function SalaryStructure({ embedded = false } = {}) {
   // for Finance to raise the salary proposal (owner, 2026-11-26).
   const [hikes,      setHikes]      = useState([]);
   const [hikeBusy,   setHikeBusy]   = useState(null);
+  // The company's own split (Salary Calculator → Settings): same entry choices as the calculator.
+  const [splitAmt,   setSplitAmt]   = useState('');
+  const [skill,      setSkill]      = useState('');
+  const [minWages,   setMinWages]   = useState([]);
   const [assignForm, setAssignForm]   = useState({ structure_id:'', basic_salary:'', special_allowance:'', effective_from:'' });
 
   // bulk assign modal
@@ -161,7 +165,7 @@ export default function SalaryStructure({ embedded = false } = {}) {
 
   const load = useCallback(async () => {
     setLoading(true);
-    const [sRes, aRes, lRes, pRes, setRes, arRes, hRes] = await Promise.allSettled([
+    const [sRes, aRes, lRes, pRes, setRes, arRes, hRes, owRes] = await Promise.allSettled([
       api.get('/salary-structures'),
       api.get('/salary-structures/assignments'),
       api.get('/payroll/loan-advances', { params: { status: loanStatus } }),
@@ -169,7 +173,9 @@ export default function SalaryStructure({ embedded = false } = {}) {
       api.get('/settings/payroll'),
       api.get('/payroll/arrears'),
       api.get('/performance/increments/recommendations', { params: { status: 'approved' } }),
+      api.get('/offer-calculator/settings'),
     ]);
+    if (owRes.status === 'fulfilled') setMinWages(owRes.value.data?.settings?.min_wages || []);
     if (arRes.status === 'fulfilled') setArrearsList(Array.isArray(arRes.value.data) ? arRes.value.data : []);
     if (pRes.status === 'fulfilled') setProposals(Array.isArray(pRes.value.data) ? pRes.value.data : []);
     if (hRes.status === 'fulfilled') setHikes((Array.isArray(hRes.value.data) ? hRes.value.data : []).filter(h => !h.proposal_id && !h.payroll_synced));
@@ -325,11 +331,16 @@ export default function SalaryStructure({ embedded = false } = {}) {
   };
 
   /* ── CTC: preview, propose, decide, copy ── */
+  const isSplit = (s) => Array.isArray(s?.components) && s.components.some(c => c?.source === 'salary_calculator');
+  const splitPicked = isSplit(structures.find(x => String(x.id) === String(assignForm.structure_id)));
   const ctcBody = () => ({
     structure_id: assignForm.structure_id ? Number(assignForm.structure_id) : null,
     employee_id: assignModal?.employee_id,
     effective_from: assignForm.effective_from,
-    ...(entryMode === 'annual_ctc' ? { annual_ctc: Number(annualCtc) } : { basic_monthly: Number(assignForm.basic_salary) }),
+    ...(entryMode === 'annual_ctc' ? { annual_ctc: Number(annualCtc) }
+      : entryMode === 'basic_monthly' ? { basic_monthly: Number(assignForm.basic_salary) }
+      : { [entryMode]: Number(splitAmt) }),
+    ...(splitPicked && skill ? { skill } : {}),
   });
   const previewCtc = async () => {
     setCtcBusy(true); setCtcPreview(null);
@@ -342,7 +353,7 @@ export default function SalaryStructure({ embedded = false } = {}) {
     try {
       await api.post('/salary-structures/proposals', ctcBody());
       flash(`Salary proposal prepared for ${assignModal.employee_name} — awaiting approval`);
-      setAssignModal(null); setCtcPreview(null); setAnnualCtc(''); load();
+      setAssignModal(null); setCtcPreview(null); setAnnualCtc(''); setSplitAmt(''); setSkill(''); load();
     } catch (err) { flash(err.response?.data?.message || 'Could not prepare the proposal', 'error'); }
     finally { setCtcBusy(false); }
   };
@@ -863,7 +874,7 @@ export default function SalaryStructure({ embedded = false } = {}) {
                       <tr key={p.id}>
                         <td style={{ padding: '4px 6px' }}>{p.employee_name} <span style={{ color: '#6b7280' }}>{p.employee_code}</span></td>
                         <td style={{ padding: '4px 6px' }}>{String(p.effective_from).slice(0, 10)}</td>
-                        <td style={{ padding: '4px 6px' }}>{p.entry_mode === 'annual_ctc' ? 'Annual CTC' : 'Monthly Basic'}</td>
+                        <td style={{ padding: '4px 6px' }}>{({ take_home: 'Take-home', gross: 'Monthly Gross' })[p.breakdown?.entry?.from] || (p.entry_mode === 'annual_ctc' ? 'Annual CTC' : 'Monthly Basic')}</td>
                         <td style={{ padding: '4px 6px' }}>{fmtINR(p.annual_ctc)}</td>
                         <td style={{ padding: '4px 6px' }}>{fmtINR(p.basic_monthly)}</td>
                         <td style={{ padding: '4px 6px' }}>{fmtINR(p.breakdown?.monthly?.gross)}</td>
@@ -955,12 +966,37 @@ export default function SalaryStructure({ embedded = false } = {}) {
                       </select>
                     </div>
                     {ctcMode && (
-                      <div style={{ marginBottom: 12, display: 'flex', gap: 14, fontSize: 13 }}>
-                        <label><input type="radio" checked={entryMode === 'annual_ctc'} onChange={() => { setEntryMode('annual_ctc'); setCtcPreview(null); }} /> Annual CTC</label>
+                      <div style={{ marginBottom: 12, display: 'flex', gap: 14, flexWrap: 'wrap', fontSize: 13 }}>
+                        {splitPicked && <label><input type="radio" checked={entryMode === 'take_home_monthly'} onChange={() => { setEntryMode('take_home_monthly'); setCtcPreview(null); }} /> Take-home</label>}
+                        {splitPicked && <label><input type="radio" checked={entryMode === 'gross_monthly'} onChange={() => { setEntryMode('gross_monthly'); setCtcPreview(null); }} /> Monthly Gross</label>}
                         <label><input type="radio" checked={entryMode === 'basic_monthly'} onChange={() => { setEntryMode('basic_monthly'); setCtcPreview(null); }} /> Monthly Basic</label>
+                        <label><input type="radio" checked={entryMode === 'annual_ctc'} onChange={() => { setEntryMode('annual_ctc'); setCtcPreview(null); }} /> Annual CTC</label>
                       </div>
                     )}
-                    {ctcMode && entryMode === 'annual_ctc' ? (
+                    {ctcMode && splitPicked && (
+                      <p data-testid="split-note" style={{ margin: '-4px 0 12px', fontSize: 11, color: '#6b7280', lineHeight: 1.5 }}>
+                        Same calculation as the Salary Calculator (Recruitment → Offer &amp; Onboarding): the figures below are what payroll will pay.
+                      </p>
+                    )}
+                    {ctcMode && splitPicked && minWages.length > 0 && (
+                      <div style={{ marginBottom: 12 }}>
+                        <label style={lbl}>Minimum-wage category</label>
+                        <select value={skill} onChange={e => { setSkill(e.target.value); setCtcPreview(null); }}
+                          style={{ width: '100%', padding: '8px 10px', border: '1px solid #e9e4ff', borderRadius: 7, fontSize: 13 }}>
+                          <option value="">— None —</option>
+                          {minWages.map(w => <option key={w.label} value={w.label}>{w.label} ({fmtINR(w.amount)} a month)</option>)}
+                        </select>
+                      </div>
+                    )}
+                    {ctcMode && (entryMode === 'gross_monthly' || entryMode === 'take_home_monthly') && !splitPicked ? (
+                      <p style={{ margin: '0 0 12px', fontSize: 12, color: '#b91c1c' }}>Take-home and gross entry work with the Salary Calculator split. Pick that structure, or enter a Basic or annual CTC.</p>
+                    ) : null}
+                    {ctcMode && (entryMode === 'gross_monthly' || entryMode === 'take_home_monthly') ? (
+                      <div style={{ marginBottom: 12 }}>
+                        <label style={lbl}>{entryMode === 'gross_monthly' ? 'Monthly Gross (₹ per month) *' : 'Take-home (₹ per month) *'}</label>
+                        <input type="number" min="1" required value={splitAmt} onChange={e => { setSplitAmt(e.target.value); setCtcPreview(null); }} style={inp} />
+                      </div>
+                    ) : ctcMode && entryMode === 'annual_ctc' ? (
                       <div style={{ marginBottom: 12 }}>
                         <label style={lbl}>Annual CTC (₹ per year) *</label>
                         <input type="number" min="60000" required value={annualCtc} onChange={e => { setAnnualCtc(e.target.value); setCtcPreview(null); }} style={inp} />
@@ -999,7 +1035,8 @@ export default function SalaryStructure({ embedded = false } = {}) {
                         <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>Take-home before TDS (per month)</span><span>{fmtINR(ctcPreview.breakdown.monthly.take_home_before_tds)}</span></div>
                         <div style={{ marginTop: 6, color: '#6b7280' }}>Per year:</div>
                         {[['Annual gross', ctcPreview.breakdown.annual.gross], ['Employer PF', ctcPreview.breakdown.annual.employer_pf], ['Employer ESI', ctcPreview.breakdown.annual.employer_esi],
-                          ['Employer LWF', ctcPreview.breakdown.annual.employer_lwf], ['Gratuity accrual', ctcPreview.breakdown.annual.gratuity]].map(([k, v]) => (
+                          ['Employer LWF', ctcPreview.breakdown.annual.employer_lwf], ['Gratuity accrual', ctcPreview.breakdown.annual.gratuity],
+                          ...(ctcPreview.breakdown.annual.earned_leave != null ? [['Earned leave', ctcPreview.breakdown.annual.earned_leave], ['Bonus', ctcPreview.breakdown.annual.bonus]] : [])].map(([k, v]) => (
                           <div key={k} style={{ display: 'flex', justifyContent: 'space-between' }}><span>{k}</span><span>{fmtINR(v)}</span></div>
                         ))}
                         <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700, borderTop: '1px solid #e5e7eb', marginTop: 4, paddingTop: 4 }}><span>Annual CTC</span><span>{fmtINR(ctcPreview.breakdown.annual.ctc)}</span></div>

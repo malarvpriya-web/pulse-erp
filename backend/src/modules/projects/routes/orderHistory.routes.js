@@ -279,10 +279,11 @@ router.get('/:id/full-history', requirePermission('projects', 'view'), async (re
 
     // ── Warranty ──────────────────────────────────────────────────────────
     const warranties = await safeQuery(
-      `SELECT pw.*,
-              CASE WHEN pw.warranty_end_date >= CURRENT_DATE THEN 'active' ELSE 'expired' END AS computed_status
-       FROM project_warranties pw WHERE pw.project_id=$1 AND pw.company_id IS NOT DISTINCT FROM $2
-       ORDER BY pw.warranty_end_date DESC`,
+      // The warranty register (project_warranties retired 14 Dec 26).
+      `SELECT wr.*, wr.warranty_start AS warranty_start_date, wr.warranty_end AS warranty_end_date,
+              CASE WHEN wr.warranty_end >= CURRENT_DATE THEN 'active' ELSE 'expired' END AS computed_status
+       FROM warranty_registrations wr WHERE wr.project_id=$1 AND wr.company_id IS NOT DISTINCT FROM $2
+       ORDER BY wr.warranty_end DESC`,
       [projectId, co]
     );
 

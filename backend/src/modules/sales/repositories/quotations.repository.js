@@ -1,10 +1,11 @@
 import pool from '../../shared/db.js';
-import { nextQuotationNumber } from '../../../shared/docNumber.js';
+import { nextQuotationNumber, peekQuotationNumber } from '../../../shared/docNumber.js';
 
 const QUOTATION_COLUMNS = new Set([
   'company_id', 'customer_id', 'customer_name', 'opportunity_id',
   'quotation_date', 'validity_date', 'status', 'notes',
   'subtotal', 'tax_amount', 'total_amount', 'discount_pct',
+  'campaign_id', 'reject_reason',
 ]);
 
 const quotationsRepository = {
@@ -15,17 +16,25 @@ const quotationsRepository = {
       status = 'draft', notes = null, created_by,
       version = 1, parent_id = null, original_id = null,
       subtotal = 0, tax_amount = 0, total_amount = 0,
-      discount_pct = 0,
+      discount_pct = 0, campaign_id = null,
     } = data;
     const result = await pool.query(
       `INSERT INTO quotations
          (quotation_number, company_id, customer_id, customer_name, opportunity_id,
           quotation_date, validity_date, status, notes, created_by,
-          version, parent_id, original_id, subtotal, tax_amount, total_amount, discount_pct)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING *`,
+          version, parent_id, original_id, subtotal, tax_amount, total_amount, discount_pct,
+          campaign_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,
+         -- Campaign: the one picked on the form if it is this company's, else the
+         -- opportunity's (campaignLink.js — the campaign follows the deal).
+         COALESCE(
+           (SELECT mc.id FROM marketing_campaigns mc
+             WHERE mc.id = $18::int AND ($2::int IS NULL OR mc.company_id = $2::int)),
+           (SELECT o.campaign_id FROM opportunities o WHERE o.id = $5))) RETURNING *`,
       [quotation_number, company_id, customer_id, customer_name, opportunity_id,
        quotation_date, validity_date, status, notes, created_by,
-       version, parent_id, original_id, subtotal, tax_amount, total_amount, discount_pct || 0]
+       version, parent_id, original_id, subtotal, tax_amount, total_amount, discount_pct || 0,
+       campaign_id === '' || campaign_id == null ? null : parseInt(campaign_id, 10) || null]
     );
     return result.rows[0];
   },
@@ -121,21 +130,28 @@ const quotationsRepository = {
     const result = await pool.query(`
       -- company_id inherited from the quotation being revised. Omitting it made
       -- every new revision tenant-less while its parent carried a company.
+      -- customer_name, opportunity_id, campaign_id and supply_type were not
+      -- copied before 3 Dec 26: every revision lost its deal and campaign link
+      -- (and a walk-in customer's name), so conversion counted only v1.
       INSERT INTO quotations
         (quotation_number, customer_id, quotation_date, validity_date,
          status, notes, version, parent_id, original_id, created_by,
-         subtotal, tax_amount, total_amount, discount_pct, company_id)
-      VALUES ($1,$2,CURRENT_DATE,$3,'draft',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+         subtotal, tax_amount, total_amount, discount_pct, company_id,
+         customer_name, opportunity_id, campaign_id, supply_type)
+      VALUES ($1,$2,CURRENT_DATE,$3,'draft',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
       RETURNING *
     `, [
       newNumber, current.customer_id, current.validity_date,
       current.notes, newVersion, current.id, familyId, userId,
       current.subtotal || 0, current.tax_amount || 0, current.total_amount || 0,
       current.discount_pct || 0, current.company_id ?? null,
+      current.customer_name ?? null, current.opportunity_id ?? null,
+      current.campaign_id ?? null, current.supply_type ?? 'intra',
     ]);
     const newQ = result.rows[0];
 
-    // Copy items from current version to the new revision
+    // Copy items from current version to the new revision — every column, not
+    // only the legacy five (item_code, unit, unit_price, discount were dropped).
     const items = await pool.query(
       `SELECT * FROM quotation_items WHERE quotation_id = $1 ORDER BY id`,
       [id]
@@ -143,10 +159,14 @@ const quotationsRepository = {
     for (const item of items.rows) {
       await pool.query(`
         INSERT INTO quotation_items
-          (quotation_id, item_description, quantity, rate, tax_percentage, tax_amount, total)
-        VALUES ($1,$2,$3,$4,$5,$6,$7)
-      `, [newQ.id, item.item_description, item.quantity, item.rate,
-          item.tax_percentage, item.tax_amount, item.total]);
+          (quotation_id, item_code, description, quantity, unit, unit_price, discount_pct,
+           tax_rate, tax_amount, total_amount, item_description, rate, tax_percentage, total,
+           item_id, list_price, min_price, price_list_id)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+      `, [newQ.id, item.item_code, item.description, item.quantity, item.unit, item.unit_price,
+          item.discount_pct, item.tax_rate, item.tax_amount, item.total_amount,
+          item.item_description, item.rate, item.tax_percentage, item.total,
+          item.item_id, item.list_price, item.min_price, item.price_list_id]);
     }
 
     // Mark the superseded version as 'revised' (only if still in a mutable state)
@@ -186,19 +206,37 @@ const quotationsRepository = {
     await pool.query(`UPDATE quotations SET deleted_at = CURRENT_TIMESTAMP WHERE id = $1`, [id]);
   },
 
-  async getNextQuotationNumber(client) {
-    return nextQuotationNumber(client);
+  // companyId → its Sales Settings quotation prefix (7 Dec 26).
+  async getNextQuotationNumber(client, companyId = null) {
+    let prefix;
+    if (companyId != null) {
+      const { rows } = await (client || pool).query('SELECT quotation_prefix AS p FROM sales_settings WHERE company_id = $1', [companyId]);
+      prefix = rows[0]?.p;
+    }
+    return nextQuotationNumber(client, prefix);
+  },
+
+  /** Preview of the next number — does not take it. */
+  async peekNextQuotationNumber(companyId = null) {
+    const { rows } = companyId != null
+      ? await pool.query('SELECT quotation_prefix AS p FROM sales_settings WHERE company_id = $1', [companyId]) : { rows: [] };
+    return peekQuotationNumber(undefined, rows[0]?.p);
   },
 
   async addItem(data) {
-    const { quotation_id, item_description, quantity, rate, tax_percentage } = data;
+    const { quotation_id, item_description, quantity, rate, tax_percentage,
+            item_id = null, item_code = null, list_price = null, min_price = null, price_list_id = null } = data;
     const tax_amount = (quantity * rate * tax_percentage) / 100;
     const total      = quantity * rate + tax_amount;
+    // item_id / list_price / min_price / price_list_id: what the line was priced
+    // against (priceLookup.service.js) — the quotation review reads min_price.
     const result = await pool.query(
       `INSERT INTO quotation_items
-         (quotation_id, item_description, quantity, rate, tax_percentage, tax_amount, total)
-       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-      [quotation_id, item_description, quantity, rate, tax_percentage, tax_amount, total]
+         (quotation_id, item_description, quantity, rate, tax_percentage, tax_amount, total,
+          item_id, item_code, list_price, min_price, price_list_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
+      [quotation_id, item_description, quantity, rate, tax_percentage, tax_amount, total,
+       item_id, item_code, list_price, min_price, price_list_id]
     );
     await this.updateTotals(quotation_id);
     return result.rows[0];
@@ -212,18 +250,28 @@ const quotationsRepository = {
     return result.rows;
   },
 
+  // subtotal = the lines before discount (what the form shows above the
+  // discount row); total = (subtotal − discount) + tax on the discounted
+  // amount. The discount was ignored here, so every discounted quotation was
+  // stored — and approval-checked — at its undiscounted price (7 Dec 26).
   async updateTotals(quotation_id) {
     const result = await pool.query(`
       SELECT
-        COALESCE(SUM(total - tax_amount), 0) AS subtotal,
-        COALESCE(SUM(tax_amount),         0) AS tax_amount,
-        COALESCE(SUM(total),              0) AS total_amount
-      FROM quotation_items WHERE quotation_id = $1
+        COALESCE(SUM(i.total - i.tax_amount), 0) AS subtotal,
+        COALESCE(SUM(i.tax_amount),           0) AS tax_before_discount,
+        LEAST(GREATEST(COALESCE(MAX(q.discount_pct), 0), 0), 100) AS discount_pct
+      FROM quotations q
+      LEFT JOIN quotation_items i ON i.quotation_id = q.id
+      WHERE q.id = $1
     `, [quotation_id]);
-    const { subtotal, tax_amount, total_amount } = result.rows[0];
+    const r = result.rows[0] || {};
+    const subtotal = Number(r.subtotal) || 0;
+    const keep = 1 - (Number(r.discount_pct) || 0) / 100;
+    const tax = Math.round((Number(r.tax_before_discount) || 0) * keep * 100) / 100;
+    const total = Math.round((subtotal * keep + tax) * 100) / 100;
     await pool.query(
       `UPDATE quotations SET subtotal=$1, tax_amount=$2, total_amount=$3 WHERE id=$4`,
-      [subtotal, tax_amount, total_amount, quotation_id]
+      [subtotal, tax, total, quotation_id]
     );
   },
 };

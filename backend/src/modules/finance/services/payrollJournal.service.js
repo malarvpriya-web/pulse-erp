@@ -37,6 +37,7 @@ import pool from '../db.js';
 import { nextAccountingJournalNumber } from '../../../shared/docNumber.js';
 import { getLoanGlMapping } from './loanGlMapping.service.js';
 import journalRepo from '../repositories/journal.repository.js';
+import { departmentCostCentre } from './costCentres.service.js';
 
 const cents = (v) => Math.round(v * 100);
 const COA_CODES = ['5010', '5011', '5012', '5014', '2030', '2031', '2032', '2033', '2003', '2040'];
@@ -71,6 +72,12 @@ export async function postAccrualInTransaction(client, {
   pf_employee = 0, esi_employee = 0, tds = 0, professional_tax = 0,
   lwf_employee = 0, lwf_employer = 0, loan_principal = 0, loan_interest = 0,
   pf_charges = 0, other_deductions = [],
+  // [{ department, gross }] — each department's share of gross pay (3 Dec 26).
+  // When given, the expense lines (salary, employer PF / ESI / LWF) are split by
+  // department in that proportion, each tagged with the department's cost
+  // centre, so department budgets and reports see their staff cost. Totals and
+  // payables are unchanged; without it one line per expense, tagged "General".
+  department_gross = null,
   companyId = null, userId = null,
 }) {
   if (!payroll_run_id || !/^\d{4}-(0[1-9]|1[0-2])$/.test(String(payroll_month || ''))) {
@@ -171,15 +178,40 @@ export async function postAccrualInTransaction(client, {
       reference_type: 'payroll_run', reference_id: ref, description: `Payroll journal — ${payroll_month}`,
       created_by: userId, company_id: companyId,
     });
-    const line = (code, debit, credit, narration) => {
+    const line = async (code, debit, credit, narration, costCenterId = null) => {
       const a = am[code];
-      if (!a || (debit === 0 && credit === 0)) return Promise.resolve();
-      return journalRepo.createLine(client, { journal_entry_id: je.id, account_id: a.id, account_code: code, description: narration, debit, credit, company_id: companyId });
+      if (!a || (debit === 0 && credit === 0)) return null;
+      const l = await journalRepo.createLine(client, { journal_entry_id: je.id, account_id: a.id, account_code: code, description: narration, debit, credit, company_id: companyId });
+      if (costCenterId && l?.id) await client.query('UPDATE journal_lines SET cost_center_id = $2 WHERE id = $1', [l.id, costCenterId]);
+      return l;
     };
-    await line('5010', grossAmt, 0, `Gross salary — ${payroll_month}`);
-    if (empPf > 0) await line('5011', empPf, 0, `PF employer contribution — ${payroll_month}`);
-    if (empEsi > 0) await line('5012', empEsi, 0, `ESI employer contribution — ${payroll_month}`);
-    if (empLwf > 0) await line('5014', empLwf, 0, `LWF employer contribution — ${payroll_month}`);
+    // Department split (3 Dec 26): shares of gross pay; each expense total is
+    // shared out in cents, the remainder going to the largest department, so the
+    // lines add up to exactly the same totals.
+    const split = (Array.isArray(department_gross) ? department_gross : [])
+      .map(d => ({ department: String(d.department || '').trim() || 'General', gross: Math.max(0, parseFloat(d.gross) || 0) }))
+      .filter(d => d.gross > 0);
+    const splitTotal = split.reduce((t, d) => t + d.gross, 0);
+    const expenseLines = async (code, total, label) => {
+      if (!(total > 0)) return;
+      if (split.length < 2 || !(splitTotal > 0)) {
+        const cc = split.length === 1 ? await departmentCostCentre(client, companyId, split[0].department) : null;
+        await line(code, total, 0, `${label} — ${payroll_month}${split.length === 1 ? ` (${split[0].department})` : ''}`, cc);
+        return;
+      }
+      const totalC = cents(total);
+      const parts = split.map(d => ({ ...d, c: Math.floor(totalC * d.gross / splitTotal) }));
+      const rest = totalC - parts.reduce((t, p) => t + p.c, 0);
+      parts.sort((a, b) => b.gross - a.gross)[0].c += rest;
+      for (const p of parts) {
+        if (p.c <= 0) continue;
+        await line(code, p.c / 100, 0, `${label} — ${payroll_month} (${p.department})`, await departmentCostCentre(client, companyId, p.department));
+      }
+    };
+    await expenseLines('5010', grossAmt, 'Gross salary');
+    await expenseLines('5011', empPf, 'PF employer contribution');
+    await expenseLines('5012', empEsi, 'ESI employer contribution');
+    await expenseLines('5014', empLwf, 'LWF employer contribution');
     if (pfPayable > 0) await line('2030', 0, pfPayable, `PF payable (employee ${eePf} + employer ${empPf}) — ${payroll_month}`);
     if (esiPayable > 0) await line('2031', 0, esiPayable, `ESI payable (employee ${eeEsi} + employer ${empEsi}) — ${payroll_month}`);
     if (lwfPayable > 0) await line('2033', 0, lwfPayable, `LWF payable (employee ${eeLwf} + employer ${empLwf}) — ${payroll_month}`);

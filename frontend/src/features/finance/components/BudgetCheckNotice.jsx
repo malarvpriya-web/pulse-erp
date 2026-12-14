@@ -31,7 +31,7 @@ export default function BudgetCheckNotice({ department, costCenterId, prId, amou
   }, [department, costCenterId, prId, amt, date, excludePoId]);
 
   if (!res || res.status === 'no_department') return null;
-  const over = res.status === 'over';
+  const over = res.status === 'over' || res.status === 'quarter_over';   // quarter limit warns the same way (3 Dec 26)
   const none = res.status === 'no_budget';
   const tone = over
     ? { bg: '#fef2f2', bd: '#fecaca', fg: '#b91c1c', Icon: AlertTriangle }

@@ -4,6 +4,7 @@ import { Truck, FileText } from 'lucide-react';
 import api from '@/services/api/client';
 import { useToast } from '@/context/ToastContext';
 import { PageLayout, PageHeader, TableContainer, EmptyState, PageHero, PageShell } from '@/components/pulse-ui';
+import ListFilters, { useListFilters } from '@/features/procurement/components/ListFilters';
 
 function formatINR(n) {
   const num = parseFloat(n);
@@ -49,6 +50,14 @@ function ShipmentsTab() {
     direction:'outbound',
   });
   const [saving, setSaving]  = useState(false);
+  const sf = useListFilters(shipments, {
+    search: s => [s.tracking_number, s.courier_partner, s.to_address],
+    selects: [
+      { key: 'status', label: 'Status', plural: 'statuses', get: s => s.status },
+      { key: 'courier', label: 'Courier', plural: 'couriers', get: s => s.courier_partner },
+    ],
+    date: s => s.dispatch_date,
+  });
 
   const load = useCallback(async () => {
     try {
@@ -153,6 +162,7 @@ function ShipmentsTab() {
         </div>
       )}
 
+      <ListFilters f={sf} placeholder="Search tracking #, courier or address" />
       <TableContainer
         isEmpty={shipments.length === 0}
         emptyState={<EmptyState icon={Truck} title="No shipments yet" />}
@@ -167,7 +177,7 @@ function ShipmentsTab() {
             </tr>
           </thead>
           <tbody>
-            {shipments.map(s=>{
+            {sf.rows.map(s=>{
               const { bg, color } = SHIP_STATUS[s.status] || { bg:'#f3f4f6', color:'#6b7280' };
               const onTime = s.actual_delivery && s.expected_delivery && s.actual_delivery <= s.expected_delivery;
               return (
@@ -260,6 +270,10 @@ function EWayBillsTab() {
     shipment_id:'', goods_description:'',
   });
   const [saving, setSaving]   = useState(false);
+  const bf = useListFilters(bills, {
+    search: b => [b.eway_bill_number, b.supplier_gstin, b.recipient_gstin, b.from_gstin, b.to_gstin, b.vehicle_number],
+    selects: [{ key: 'status', label: 'Status', plural: 'statuses', get: b => b.status === 'cancelled' ? 'cancelled' : (b.expired || b.status === 'expired') ? 'expired' : (b.status || 'active') }],
+  });
 
   const load = useCallback(async () => {
     try {
@@ -377,6 +391,7 @@ function EWayBillsTab() {
         </div>
       )}
 
+      <ListFilters f={bf} placeholder="Search e-way no, GSTIN or vehicle" />
       <TableContainer
         isEmpty={bills.length === 0}
         emptyState={<EmptyState icon={FileText} title="No e-way bills yet" />}
@@ -391,7 +406,7 @@ function EWayBillsTab() {
             </tr>
           </thead>
           <tbody>
-            {bills.map(b => {
+            {bf.rows.map(b => {
               const isExpired = b.expired || b.status === 'expired';
               const displayStatus = b.status === 'cancelled' ? 'cancelled' : isExpired ? 'expired' : (b.status || 'active');
               const { bg, color } = EWAY_STATUS[displayStatus] || { bg:'#f3f4f6', color:'#6b7280' };

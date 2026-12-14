@@ -2,12 +2,11 @@ import { useState, useEffect } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   Calculator, Activity, TrendingUp, List, Layers, IndianRupee,
-  LayoutDashboard, Percent,
+  LayoutDashboard,
 } from 'lucide-react';
 import ProjectCosting from './ProjectCosting';
 import ProjectEVMDashboard from './ProjectEVMDashboard';
 import ProjectProfitabilityDashboard from './ProjectProfitabilityDashboard';
-import ProjectProfitability from './ProjectProfitability';
 import CostTransactions from './CostTransactions';
 import CostCentreTracking from './CostCentreTracking';
 import ProjectRevenueSummary from './ProjectRevenueSummary';
@@ -17,24 +16,25 @@ const TABS = [
   { id: 'costing',       label: 'Project Costing',  icon: Calculator  },
   { id: 'evm',           label: 'EVM Dashboard',     icon: Activity    },
   { id: 'profitability', label: 'Profitability',     icon: TrendingUp  },
-  // Per-project margin table + 'Add Cost Line' (/project-profitability/all,
-  // /cost-lines) — a different page and different endpoints from the
-  // cross-project dashboard above. It was built and routed but linked
-  // nowhere in the app until this tab (2026-09-16).
-  { id: 'margins',       label: 'Margin Analysis',   icon: Percent     },
   { id: 'transactions',  label: 'Transactions',      icon: List        },
   { id: 'cost-centres',  label: 'Cost Centres',      icon: Layers      },
   { id: 'revenue',       label: 'Revenue Summary',   icon: IndianRupee  },
 ];
 const IDS = TABS.map(t => t.id);
+// Margin Analysis was a second profit engine with its own cost lines; it was
+// retired 14 Dec 26 (one figure: the project cost engine). Old links land on
+// Profitability, which shows the same per-project margins.
+const ALIASES = { margins: 'profitability' };
+const resolve = (t) => (IDS.includes(t) ? t : ALIASES[t] || null);
 
 export default function ProjectFinancialsHub({ setPage }) {
   const [sp, setSp] = useSearchParams();
   const urlTab = sp.get('tab');
-  const [active, setActive] = useState(IDS.includes(urlTab) ? urlTab : IDS[0]);
+  const [active, setActive] = useState(resolve(urlTab) || IDS[0]);
 
   useEffect(() => {
-    if (IDS.includes(urlTab) && urlTab !== active) setActive(urlTab);
+    const t = resolve(urlTab);
+    if (t && t !== active) setActive(t);
   }, [urlTab]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const go = id => { setActive(id); setSp({ tab: id }, { replace: true }); };
@@ -49,7 +49,7 @@ export default function ProjectFinancialsHub({ setPage }) {
         actions={TABS.map(({ id, label, icon: Icon }) => {
             const on = active === id;
             return (
-              <button className="plh-cta" key={id} onClick={() => go(id)}>
+              <button className={`plh-cta${on ? '' : ' plh-cta--ghost'}`} aria-pressed={on} key={id} onClick={() => go(id)}>
                 <Icon size={14} />{label}
               </button>
             );
@@ -58,13 +58,12 @@ export default function ProjectFinancialsHub({ setPage }) {
     }>
 
       <div>
-        {active === 'costing'       && <ProjectCosting />}
-        {active === 'evm'           && <ProjectEVMDashboard setPage={setPage} />}
-        {active === 'profitability' && <ProjectProfitabilityDashboard setPage={setPage} />}
-        {active === 'margins'       && <ProjectProfitability setPage={setPage} />}
-        {active === 'transactions'  && <CostTransactions setPage={setPage} />}
-        {active === 'cost-centres'  && <CostCentreTracking setPage={setPage} />}
-        {active === 'revenue'       && <ProjectRevenueSummary setPage={setPage} />}
+        {active === 'costing'       && <ProjectCosting embedded />}
+        {active === 'evm'           && <ProjectEVMDashboard setPage={setPage} embedded />}
+        {active === 'profitability' && <ProjectProfitabilityDashboard setPage={setPage} embedded />}
+        {active === 'transactions'  && <CostTransactions setPage={setPage} embedded />}
+        {active === 'cost-centres'  && <CostCentreTracking setPage={setPage} embedded />}
+        {active === 'revenue'       && <ProjectRevenueSummary setPage={setPage} embedded />}
       </div>
     </PageShell>
   );

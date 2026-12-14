@@ -90,7 +90,7 @@ function SCurveChart({ scurveData, maxHeight = 165 }) {
   );
 }
 
-export default function ProjectEVMDashboard({ setPage }) {
+export default function ProjectEVMDashboard({ setPage, embedded = false }) {
   const [projects,  setProjects]  = useState([]);
   const [selId,     setSelId]     = useState('');
   const [evm,       setEvm]       = useState(null);
@@ -158,7 +158,7 @@ export default function ProjectEVMDashboard({ setPage }) {
   const tcpi = bac > 0 && bac - ac > 0 ? ((bac - ev) / (bac - ac)).toFixed(2) : null;
 
   return (
-    <PageShell dock={
+    <PageShell embedded={embedded} dock={
       <PageHero
         icon={LayoutDashboard}
         eyebrow="Projects"

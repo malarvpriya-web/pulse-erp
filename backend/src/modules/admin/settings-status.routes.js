@@ -135,7 +135,12 @@ const SETTINGS_KEY_ALIAS = {
   // Finance → Tax & Compliance → Settings (GST/TDS due days, alerts). It used
   // to save under 'compliance' — the QC/ISO module the Finance role holds no
   // grant on — so Finance could neither load nor save its own tax settings.
-  tax_compliance:   'finance',
+  tax_compliance:   'finance_settings',
+  // Finance → Settings (2 Dec 26, Finance review): changing a Finance setting is
+  // its own permission — super admin by default, granted per role in Finance →
+  // Settings → "Who can do what in Finance". It used to be finance:edit, which
+  // the accounts executive holds.
+  finance:          'finance_settings',
   // Integration credentials are admin-level, exactly as the real integration
   // config API treats them. See the handlers below — this key does not reach
   // company_settings at all any more.
@@ -265,13 +270,13 @@ router.get('/status', async (req, res) => {
     );
     const companyProfileComplete = !!(company?.gstin && company?.address && company?.state);
 
-    // Finance GST correctness: if place_of_supply_state is saved it must match company state
-    const finRow = await safeRow(
-      `SELECT settings FROM company_settings WHERE module = 'finance' LIMIT 1`
-    );
-    const fs = finRow?.settings ?? {};
-    const gstStateCorrect = financeSettingsCount > 0 &&
-      (!fs.place_of_supply_state || fs.place_of_supply_state === (company?.state ?? ''));
+    // Finance GST correctness: the GSTIN's state prefix must match the company's
+    // state code. (It compared a place_of_supply_state copy in the finance
+    // settings blob, which nothing used for tax — removed 2 Dec 26.)
+    const gstRow = await safeRow(`SELECT gstin, state_code FROM companies ORDER BY id LIMIT 1`);
+    const gstStateCorrect = !!(gstRow?.gstin && gstRow?.state_code
+      && String(gstRow.gstin).slice(0, 2) === String(gstRow.state_code).padStart(2, '0'));
+    void financeSettingsCount;
 
     // ── Domain 1: Company & Organization ──────────────────────────────────────
     // Check 1: company profile complete (GSTIN + address + state filled)
@@ -621,8 +626,26 @@ router.post('/:module', settingsGate('edit'), async (req, res) => {
     // Finance: lock_date belongs to Period Closing (periodClose.service.js
     // syncLockDate) — it is the end of the run of closed periods. The settings
     // form can no longer move it, so the two locks cannot disagree (1 Dec 26).
-    if (module === 'finance' && toSave && typeof toSave === 'object') {
-      toSave = { ...toSave, lock_date: oldSettings?.lock_date ?? '' };
+    //
+    // Finance Settings rebuilt (2 Dec 26): the page offered ~40 keys and only
+    // require_narration and gst_rounding were ever read by any code — the rest
+    // (composition scheme, e-invoice, payroll auto-post, gateway KEY SECRETS in
+    // clear JSONB, forex/Tally/bank-format switches, a second GSTIN/PAN/TAN…)
+    // were saved and ignored, and several contradicted the switches that do
+    // run things. Only the live keys are stored now; anything else is refused
+    // by omission, never silently kept.
+    if (module === 'finance') {
+      const b = toSave && typeof toSave === 'object' ? toSave : {};
+      const rounding = b.gst_rounding ?? oldSettings?.gst_rounding ?? 'round';
+      if (!['round', 'floor', 'ceil', ''].includes(rounding)) {
+        return res.status(422).json({ error: 'GST rounding must be round, floor or ceil' });
+      }
+      const narration = b.require_narration ?? oldSettings?.require_narration ?? false;
+      toSave = {
+        require_narration: narration === true || narration === 'true',
+        gst_rounding: rounding || 'round',
+        lock_date: oldSettings?.lock_date ?? '',
+      };
     }
     // Tax & Compliance settings: only the keys the page offers, validated.
     // The due days drive the compliance calendar and the due-date alerts.

@@ -1,208 +1,184 @@
 // frontend/src/features/quality/pages/SupplierQuality.jsx
-import { useState, useEffect, useCallback } from 'react';
-import {
-  Factory, RefreshCw, Users, Gauge, Award, AlertTriangle, Sigma,
-} from 'lucide-react';
+//
+// Supplier Quality (rebuilt 12 Dec 26) — how each supplier performs, from the
+// supplier (source) and incoming inspections: how much of what they sent was
+// inspected, how much was rejected (% and PPM), how many lots failed, NCRs and
+// audits. Where a supplier has no inspection quantities yet, the GRN lines'
+// rejected quantity is used — the same rule the Procurement scorecard uses, so
+// the two screens never disagree. The scorecard's saved quality / health score
+// is shown alongside.
+import { useCallback, useEffect, useState } from 'react';
+import { Factory, Download, Users, Percent, Gauge, AlertTriangle, ShieldAlert } from 'lucide-react';
 import api from '@/services/api/client';
 import { useToast } from '@/context/ToastContext';
-import { PageHero, PageShell, StatBand, Stat } from '@/components/pulse-ui';
+import { PageHero, PageShell, StatBand, Stat, RecordDialog, rowOpen, SectionTitle } from '@/components/pulse-ui';
+import ListFilters, { useListFilters } from '@/features/procurement/components/ListFilters';
+import { S, Chip, EmptyRow, RESULT_TONE, STATUS_TONE, SEVERITY_TONE, STAGE_LABEL, fmtD, fmtN, fmtPct, fmtPpm, errText, exportRows } from '../components/qualityKit';
 
-function ScoreGauge({ score }) {
-  const color = score >= 90 ? '#16a34a' : score >= 70 ? '#6d28d9' : '#dc2626';
-  const grade = score >= 90 ? 'A' : score >= 80 ? 'B' : score >= 70 ? 'C' : 'D';
-  return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-      <div style={{ width: 80, height: 8, background: '#e5e7eb', borderRadius: 4, overflow: 'hidden' }}>
-        <div style={{ width: `${score}%`, height: '100%', background: color, borderRadius: 4 }} />
-      </div>
-      <span style={{ fontWeight: 700, color, fontSize: 13 }}>{score}% ({grade})</span>
-    </div>
-  );
-}
+const BASIS = { inspection: 'Inspections', grn: 'GRN lines' };
+const healthTone = s => (/approved|good|excellent|preferred/i.test(s || '') ? 'good' : /watch|probation|conditional|review/i.test(s || '') ? 'warn' : s ? 'bad' : 'muted');
 
-function VendorDetail({ vendor_id, vendor_name, onClose }) {
+export default function SupplierQuality({ embedded = false, pageParams, setPage }) {
   const toast = useToast();
-  const [data, setData] = useState(null);
+  const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
-
-  useEffect(() => {
-    api.get(`/quality/supplier-quality/${vendor_id}`).then(r => setData(r.data?.data || r.data)).catch(() => toast.error('Failed to load')).finally(() => setLoading(false));
-  }, [vendor_id, toast]);
-
-  return (
-    <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24 }}>
-      <div style={{ background: '#fff', width: 560, maxWidth: '100%', maxHeight: 'calc(100vh - 48px)', borderRadius: 12, boxShadow: '0 20px 60px rgba(0,0,0,.18)', overflowY: 'auto', padding: 24, display: 'flex', flexDirection: 'column', gap: 20 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <h3 style={{ margin: 0 }}>{vendor_name}</h3>
-          <button onClick={onClose} style={{ background: 'none', border: 'none', fontSize: 22, cursor: 'pointer' }}>×</button>
-        </div>
-
-        {loading ? <div style={{ color: '#6b7280' }}>Loading…</div> : !data ? <div style={{ color: '#dc2626' }}>No data available</div> : (
-          <>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
-              {[
-                { label: 'Quality Score', value: <ScoreGauge score={Math.round(data.quality_score || 0)} /> },
-                { label: 'PPM (Defective Parts per Million)', value: <span style={{ fontWeight: 700, fontSize: 18, color: data.ppm > 1000 ? '#dc2626' : '#16a34a' }}>{Math.round(data.ppm || 0).toLocaleString()}</span> },
-                { label: 'Defect Rate', value: `${(parseFloat(data.defect_rate) || 0).toFixed(2)}%` },
-                { label: 'Total NCRs (12 months)', value: data.total_ncrs || 0 },
-                { label: 'Open NCRs', value: <span style={{ color: data.open_ncrs > 0 ? '#dc2626' : '#16a34a', fontWeight: 700 }}>{data.open_ncrs || 0}</span> },
-                { label: 'Deliveries Inspected', value: data.total_inspections || 0 },
-              ].map(kpi => (
-                <div key={kpi.label} style={{ background: '#f9fafb', borderRadius: 8, padding: 14 }}>
-                  <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 6 }}>{kpi.label}</div>
-                  <div style={{ fontSize: 15, fontWeight: kpi.label === 'Quality Score' ? 400 : 700 }}>{kpi.value}</div>
-                </div>
-              ))}
-            </div>
-
-            {data.ncrs?.length > 0 && (
-              <div>
-                <div style={{ fontWeight: 600, fontSize: 14, marginBottom: 10 }}>Recent NCRs</div>
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
-                  <thead><tr style={{ background: '#f9fafb' }}>{['NCR #','Title','Severity','Status','Date'].map(h => <th key={h} style={{ padding: '7px 10px', textAlign: 'left', color: '#6b7280' }}>{h}</th>)}</tr></thead>
-                  <tbody>
-                    {data.ncrs.map(n => (
-                      <tr key={n.id} style={{ borderTop: '1px solid #f3f4f6' }}>
-                        <td style={{ padding: '7px 10px', fontWeight: 600, color: '#6B3FDB' }}>{n.ncr_number}</td>
-                        <td style={{ padding: '7px 10px' }}>{n.title}</td>
-                        <td style={{ padding: '7px 10px', color: n.severity === 'critical' ? '#dc2626' : n.severity === 'major' ? '#6d28d9' : '#16a34a', fontWeight: 700, fontSize: 11, textTransform: 'uppercase' }}>{n.severity}</td>
-                        <td style={{ padding: '7px 10px' }}>{n.status}</td>
-                        <td style={{ padding: '7px 10px', color: '#9ca3af' }}>{n.created_at ? new Date(n.created_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—'}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-
-            {data.snapshots?.length > 0 && (
-              <div>
-                <div style={{ fontWeight: 600, fontSize: 14, marginBottom: 10 }}>Quality History (Monthly)</div>
-                <div style={{ overflowX: 'auto' }}>
-                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12, minWidth: 400 }}>
-                    <thead><tr style={{ background: '#f9fafb' }}>{['Period','Score','PPM','NCRs'].map(h => <th key={h} style={{ padding: '7px 10px', textAlign: 'left', color: '#6b7280' }}>{h}</th>)}</tr></thead>
-                    <tbody>
-                      {data.snapshots.slice(0,12).map((s, i) => (
-                        <tr key={i} style={{ borderTop: '1px solid #f3f4f6' }}>
-                          <td style={{ padding: '7px 10px' }}>{s.snapshot_month}</td>
-                          <td style={{ padding: '7px 10px' }}>{s.quality_score}%</td>
-                          <td style={{ padding: '7px 10px' }}>{s.ppm}</td>
-                          <td style={{ padding: '7px 10px' }}>{s.ncr_count}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            )}
-          </>
-        )}
-      </div>
-    </div>
-  );
-}
-
-export default function SupplierQuality() {
-  const toast = useToast();
-  const [suppliers, setSuppliers] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [selected, setSelected] = useState(null);
-  const [search, setSearch] = useState('');
+  const [range, setRange] = useState({ from: '', to: '' });
+  const [openId, setOpenId] = useState(() => pageParams?.vendor || new URLSearchParams(window.location.search).get('vendor'));
 
   const load = useCallback(async () => {
     setLoading(true);
-    try {
-      const res = await api.get('/quality/supplier-quality', { params: { limit: 100 } });
-      setSuppliers(res.data?.data || res.data || []);
-    } catch { toast.error('Failed to load supplier quality'); }
+    try { const r = await api.get('/quality/supplier-quality', { params: { from: range.from || undefined, to: range.to || undefined } }); setRows(r.data?.data || []); }
+    catch (e) { toast.error(errText(e, 'Could not load supplier quality')); }
     finally { setLoading(false); }
-  }, [toast]);
-
+  }, [range, toast]);
   useEffect(() => { load(); }, [load]);
 
-  const filtered = suppliers.filter(s => !search || s.vendor_name?.toLowerCase().includes(search.toLowerCase()));
-
-  const scoreOf   = s => Math.round(parseFloat(s.quality_score) || 0);
-  const avgScore  = suppliers.length
-    ? Math.round(suppliers.reduce((a, s) => a + scoreOf(s), 0) / suppliers.length)
-    : 0;
-  const gradeA    = suppliers.filter(s => scoreOf(s) >= 90).length;
-  const atRisk    = suppliers.filter(s => scoreOf(s) < 70).length;
-  const openNcrs  = suppliers.reduce((a, s) => a + (Number(s.open_ncrs) || 0), 0);
-  const avgPpm    = suppliers.length
-    ? Math.round(suppliers.reduce((a, s) => a + (parseFloat(s.ppm) || 0), 0) / suppliers.length)
-    : 0;
+  const active = rows.filter(r => r.basis || r.total_ncrs || r.audits);
+  const f = useListFilters(active, {
+    search: r => [r.vendor_name, r.vendor_code, r.city],
+    selects: [
+      { key: 'health', label: 'Scorecard', plural: 'states', get: r => r.health_status },
+      { key: 'basis', label: 'Measured on', plural: 'bases', get: r => r.basis, labelOf: v => BASIS[v] || v },
+      { key: 'critical', label: 'Critical', plural: 'suppliers', get: r => (r.is_critical_supplier ? 'critical' : 'other'), options: [{ value: 'critical', label: 'Critical suppliers' }, { value: 'other', label: 'Other suppliers' }] },
+      { key: 'ncr', label: 'NCRs', plural: 'NCR states', get: r => (r.open_ncrs > 0 ? 'open' : 'none open'), options: [{ value: 'open', label: 'Has open NCRs' }, { value: 'none open', label: 'No open NCR' }] },
+    ],
+  });
+  const tot = f.rows.reduce((a, r) => ({ i: a.i + Number(r.inspected_qty || 0), r: a.r + Number(r.rejected_qty || 0), lots: a.lots + Number(r.lots || 0), rej: a.rej + Number(r.lots_rejected || 0) }), { i: 0, r: 0, lots: 0, rej: 0 });
 
   return (
-    <PageShell dock={
-        <PageHero
-          icon={Factory}
-          eyebrow="Quality"
-          title="Supplier Quality Scorecards"
-          subtitle="Vendor quality score, defect rate, PPM and non-conformance history"
-          meta={[
-            { value: suppliers.length, label: 'suppliers rated' },
-            { value: `${avgScore}%`, label: 'avg score', tone: avgScore >= 90 ? 'good' : avgScore >= 70 ? 'warn' : 'bad' },
-            { value: atRisk, label: 'at risk', tone: atRisk ? 'bad' : 'good' },
-          ]}
-          actions={
-            <button className="plh-cta" onClick={load} disabled={loading}>
-              <RefreshCw size={14} className={loading ? 'plh-spin' : undefined} />
-              {loading ? 'Refreshing…' : 'Refresh'}
-            </button>
-          }
-        />
-    }>
-
+    <PageShell embedded={embedded} dock={embedded ? null : (
+      <PageHero icon={Factory} eyebrow="Quality" title="Supplier Quality"
+        subtitle="Supplier and incoming inspection results by supplier — rejection %, PPM, lots rejected, NCRs and audits"
+        actions={<button className="plh-cta plh-cta--ghost" disabled={!f.rows.length} onClick={() => exportRows('supplier_quality.csv', [
+          ['Supplier', 'vendor_name'], ['Measured on', r => BASIS[r.basis] || ''], ['Supplier lots', 'supplier_lots'], ['Incoming lots', 'incoming_lots'],
+          ['Inspected qty', 'inspected_qty'], ['Rejected qty', 'rejected_qty'], ['Rejection %', 'rejection_pct'], ['PPM', 'ppm'], ['Inspection ratio %', 'inspection_ratio_pct'],
+          ['Lots rejected', 'lots_rejected'], ['Lots', 'lots'], ['NCRs (12 m)', 'total_ncrs'], ['Open NCRs', 'open_ncrs'], ['Audits', 'audits'], ['Last audit', 'last_audit_result'],
+          ['Quality score', 'quality_score'], ['Health score', 'health_score'], ['Scorecard', 'health_status'],
+        ], f.rows)}><Download size={14} /> Export CSV</button>} />
+    )}>
       <StatBand cols={5}>
-        <Stat index={0} icon={Users}         tone="primary" label="Suppliers"    value={suppliers.length} sub="with quality data" />
-        <Stat index={1} icon={Gauge}         tone={avgScore >= 90 ? 'success' : avgScore >= 70 ? 'warning' : 'danger'} label="Avg Score" value={`${avgScore}%`} sub="quality score" />
-        <Stat index={2} icon={Award}         tone="success" label="Grade A"      value={gradeA}   sub="score ≥ 90%" />
-        <Stat index={3} icon={AlertTriangle} tone={atRisk ? 'danger' : 'success'} label="At Risk" value={atRisk} sub="score < 70%" />
-        <Stat index={4} icon={Sigma}         tone="info"    label="Avg PPM"      value={avgPpm.toLocaleString()} sub={`${openNcrs} open NCRs`} />
+        <Stat index={0} icon={Users} tone="primary" label="Suppliers measured" value={f.rows.length} sub={`${rows.length} suppliers on file`} />
+        <Stat index={1} icon={Percent} tone={tot.i && tot.r * 100 / tot.i > 2 ? 'danger' : 'warning'} label="Rejection" value={tot.i ? fmtPct((tot.r * 100) / tot.i, 2) : '—'} sub={`${fmtN(tot.r)} of ${fmtN(tot.i)} pcs`} />
+        <Stat index={2} icon={Gauge} tone="info" label="PPM" value={tot.i ? fmtPpm(Math.round((tot.r * 1e6) / tot.i)) : '—'} sub="all suppliers shown" />
+        <Stat index={3} icon={AlertTriangle} tone="danger" label="Lots rejected" value={`${tot.rej} / ${tot.lots}`} sub="supplier + incoming inspections" />
+        <Stat index={4} icon={ShieldAlert} tone="danger" label="Open supplier NCRs" value={f.rows.reduce((a, r) => a + Number(r.open_ncrs || 0), 0)} />
       </StatBand>
-
-      <div style={{ marginBottom: 16 }}>
-        <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search supplier…" style={{ padding: '8px 12px', border: '1px solid #d1d5db', borderRadius: 8, fontSize: 13, width: 280 }} />
+      <div style={S.bar}>
+        <span style={S.muted}>Inspections from</span><input type="date" style={{ ...S.inp, width: 150 }} value={range.from} onChange={e => setRange(p => ({ ...p, from: e.target.value }))} />
+        <span style={S.muted}>to</span><input type="date" style={{ ...S.inp, width: 150 }} value={range.to} onChange={e => setRange(p => ({ ...p, to: e.target.value }))} />
+        {(range.from || range.to) ? <button className="pulse-btn-secondary" onClick={() => setRange({ from: '', to: '' })}>Last 12 months</button> : <span style={S.muted}>(blank = last 12 months)</span>}
       </div>
-
-      {loading ? <div style={{ color: '#6b7280', padding: 20 }}>Loading…</div> : (
-        <div style={{ background: '#fff', border: '1px solid #e5e7eb', borderRadius: 12, overflow: 'hidden' }}>
-          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
-            <thead>
-              <tr style={{ background: '#f9fafb' }}>
-                {['Supplier','Quality Score','Defect Rate','PPM','Open NCRs','Total NCRs','Deliveries','Action'].map(h => (
-                  <th key={h} style={{ padding: '10px 14px', textAlign: 'left', fontSize: 12, fontWeight: 600, color: '#6b7280' }}>{h}</th>
-                ))}
+      <ListFilters f={f} placeholder="Search supplier…" />
+      <div style={S.card}>
+        <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+          <thead><tr>{['Supplier', 'Lots (sup. / inc.)', 'Inspected', 'Rejected', 'Rejection %', 'PPM', 'Insp. ratio', 'Lots rejected', 'NCRs open / 12 m', 'Last audit', 'Quality score', 'Scorecard'].map((h, i) => <th key={h} style={{ ...S.th, ...(i && i < 9 ? S.num : null) }}>{h}</th>)}</tr></thead>
+          <tbody>
+            {(loading || !f.rows.length) && <EmptyRow cols={12} loading={loading} any={active.length > 0} none="No supplier has inspections, GRNs, NCRs or audits in this period." />}
+            {!loading && f.rows.map(r => (
+              <tr key={r.vendor_id} {...rowOpen(() => setOpenId(r.vendor_id))}>
+                <td style={{ ...S.td, fontWeight: 600 }}>{r.vendor_name}{r.is_critical_supplier ? <span style={{ marginLeft: 6, fontSize: 11, color: '#b91c1c' }}>critical</span> : null}<div style={S.muted}>measured on {BASIS[r.basis] || '—'}</div></td>
+                <td style={{ ...S.td, ...S.num }}>{r.supplier_lots ?? 0} / {r.incoming_lots ?? 0}</td>
+                <td style={{ ...S.td, ...S.num }}>{fmtN(r.inspected_qty)}</td>
+                <td style={{ ...S.td, ...S.num }}>{fmtN(r.rejected_qty)}</td>
+                <td style={{ ...S.td, ...S.num, fontWeight: 600, color: r.rejection_pct > 2 ? '#b91c1c' : undefined }}>{fmtPct(r.rejection_pct, 2)}</td>
+                <td style={{ ...S.td, ...S.num }}>{fmtPpm(r.ppm)}</td>
+                <td style={{ ...S.td, ...S.num }}>{fmtPct(r.inspection_ratio_pct)}</td>
+                <td style={{ ...S.td, ...S.num }}>{r.lots ? `${r.lots_rejected} / ${r.lots}` : '—'}</td>
+                <td style={{ ...S.td, ...S.num, color: r.open_ncrs ? '#b91c1c' : undefined }}>{r.open_ncrs ?? 0} / {r.total_ncrs ?? 0}</td>
+                <td style={S.td}>{r.last_audit_result ? <><Chip value={r.last_audit_result} map={RESULT_TONE} /><div style={S.muted}>{fmtD(r.last_audit_date)}</div></> : '—'}</td>
+                <td style={S.td}>{r.quality_score != null ? Number(r.quality_score).toFixed(0) : '—'}</td>
+                <td style={S.td}>{r.health_status ? <Chip value={r.health_status} tone={healthTone(r.health_status)} label={`${r.health_status}${r.health_score != null ? ` · ${Number(r.health_score).toFixed(0)}` : ''}`} /> : '—'}</td>
               </tr>
-            </thead>
-            <tbody>
-              {filtered.length === 0
-                ? <tr><td colSpan={8} style={{ padding: 32, textAlign: 'center', color: '#9ca3af' }}>No supplier quality data yet — NCRs with vendor will appear here</td></tr>
-                : filtered.map(s => {
-                  const score = Math.round(parseFloat(s.quality_score) || 0);
-                  return (
-                    <tr key={s.vendor_id} style={{ borderTop: '1px solid #f3f4f6' }}>
-                      <td style={{ padding: '10px 14px', fontWeight: 600 }}>{s.vendor_name || `Vendor #${s.vendor_id}`}</td>
-                      <td style={{ padding: '10px 14px' }}><ScoreGauge score={score} /></td>
-                      <td style={{ padding: '10px 14px', color: parseFloat(s.defect_rate) > 2 ? '#dc2626' : '#374151' }}>{(parseFloat(s.defect_rate) || 0).toFixed(2)}%</td>
-                      <td style={{ padding: '10px 14px', fontWeight: 600 }}>{Math.round(parseFloat(s.ppm) || 0).toLocaleString()}</td>
-                      <td style={{ padding: '10px 14px' }}><span style={{ color: s.open_ncrs > 0 ? '#dc2626' : '#16a34a', fontWeight: 700 }}>{s.open_ncrs || 0}</span></td>
-                      <td style={{ padding: '10px 14px' }}>{s.total_ncrs || 0}</td>
-                      <td style={{ padding: '10px 14px', color: '#6b7280' }}>{s.total_inspections || 0}</td>
-                      <td style={{ padding: '10px 14px' }}>
-                        <button onClick={() => setSelected(s)} style={{ background: '#dbeafe', color: '#2563eb', border: 'none', borderRadius: 6, padding: '4px 10px', cursor: 'pointer', fontSize: 12 }}>Details</button>
-                      </td>
-                    </tr>
-                  );
-                })
-              }
-            </tbody>
-          </table>
-        </div>
-      )}
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p style={{ ...S.muted, marginTop: 8 }}>Rejection % and PPM = pieces rejected ÷ pieces inspected. Inspection ratio = pieces inspected ÷ pieces in the lots. Quality score and scorecard come from Procurement → Vendor Center (recalculated nightly and after each supplier / incoming inspection).</p>
 
-      {selected && <VendorDetail vendor_id={selected.vendor_id} vendor_name={selected.vendor_name} onClose={() => setSelected(null)} />}
+      {openId && <SupplierDialog id={openId} setPage={setPage} onClose={() => setOpenId(null)} />}
     </PageShell>
+  );
+}
+
+function Fig({ label, f }) {
+  return (
+    <div style={{ border: '1px solid #ececf3', borderRadius: 10, padding: 12 }}>
+      <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 6 }}>{label}</div>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6, fontSize: 12.5 }}>
+        <div><div style={S.muted}>Lots</div>{f?.lots ? `${f.lots} (${f.lots_rejected ?? 0} rejected)` : '—'}</div>
+        <div><div style={S.muted}>Inspected / rejected</div>{fmtN(f?.inspected_qty)} / {fmtN(f?.rejected_qty)}</div>
+        <div><div style={S.muted}>Inspection ratio</div>{fmtPct(f?.inspection_ratio_pct)}</div>
+        <div><div style={S.muted}>Rejection</div><b>{fmtPct(f?.rejection_pct, 2)}</b></div>
+        <div><div style={S.muted}>PPM</div>{fmtPpm(f?.ppm)}</div>
+        <div><div style={S.muted}>Lots accepted</div>{fmtPct(f?.lot_acceptance_pct)}</div>
+      </div>
+    </div>
+  );
+}
+
+function SupplierDialog({ id, setPage, onClose }) {
+  const toast = useToast();
+  const [d, setD] = useState(null);
+  useEffect(() => {
+    api.get(`/quality/supplier-quality/${id}`).then(r => setD(r.data?.data)).catch(e => { toast.error(errText(e, 'Could not open the supplier')); onClose(); });
+  }, [id, toast, onClose]);
+  if (!d) return null;
+  const v = d.vendor;
+  const go = (page, params) => { onClose(); setPage?.(page, params); };
+  const mini = (cols, rows, render, none) => (
+    <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+      <thead><tr>{cols.map(h => <th key={h} style={S.th}>{h}</th>)}</tr></thead>
+      <tbody>{rows.length ? rows.map(render) : <EmptyRow cols={cols.length} none={none} />}</tbody>
+    </table>
+  );
+  return (
+    <RecordDialog width={980} title={v.vendor_name} subtitle={[v.vendor_code, v.category, v.city].filter(Boolean).join(' · ')}
+      badge={v.health_status || null} onClose={onClose}
+      fields={[['Quality score', v.quality_score != null ? Number(v.quality_score).toFixed(0) : '—'], ['Delivery score', v.delivery_score != null ? Number(v.delivery_score).toFixed(0) : '—'],
+        ['Health score', v.health_score != null ? Number(v.health_score).toFixed(0) : '—'], ['On-time %', v.on_time_pct != null ? fmtPct(v.on_time_pct) : '—'],
+        ['Measured on', BASIS[d.combined?.basis] || '—'], ['Contact', [v.email, v.phone].filter(Boolean).join(' · ') || '—']]}
+      actions={<button className="pulse-btn-secondary" onClick={() => go('VendorCenter', { vendor: v.id })}>Open in Vendor Center</button>}>
+      <SectionTitle>Last 12 months</SectionTitle>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 10 }}>
+        <Fig label="Supplier + incoming" f={d.combined} />
+        <Fig label={STAGE_LABEL.SUPPLIER} f={d.stages?.SUPPLIER} />
+        <Fig label={STAGE_LABEL.IQC} f={d.stages?.IQC} />
+      </div>
+      <SectionTitle>Trend by month</SectionTitle>
+      {mini(['Month', 'Lots', 'Lots rejected', 'Inspected', 'Rejected', 'Rejection %', 'PPM'], d.trend || [], t => (
+        <tr key={t.month}><td style={S.td}>{t.month}</td><td style={S.td}>{t.lots}</td><td style={S.td}>{t.lots_rejected}</td><td style={S.td}>{fmtN(t.inspected_qty)}</td><td style={S.td}>{fmtN(t.rejected_qty)}</td><td style={S.td}>{fmtPct(t.rejection_pct, 2)}</td><td style={S.td}>{fmtPpm(t.ppm)}</td></tr>
+      ), 'No decided inspections in the last 12 months.')}
+      <SectionTitle>Inspections</SectionTitle>
+      {mini(['Inspection', 'Stage', 'Item', 'GRN', 'Lot', 'Sample', 'Rejected', 'Result', 'Date'], d.inspections || [], i => (
+        <tr key={i.id} {...rowOpen(() => go('InspectionCenter', { stage: i.stage }))}><td style={S.td}>{i.inspection_no}</td><td style={S.td}>{STAGE_LABEL[i.stage]}</td><td style={S.td}>{i.item_name || '—'}</td><td style={S.td}>{i.grn_number || '—'}</td>
+          <td style={S.td}>{fmtN(i.lot_qty, 3)}</td><td style={S.td}>{fmtN(i.sample_qty, 3)}</td><td style={S.td}>{fmtN(i.rejected_qty, 3)}</td><td style={S.td}><Chip value={i.overall_result || i.status} map={{ ...RESULT_TONE, ...STATUS_TONE }} /></td><td style={S.td}>{fmtD(i.completed_at || i.inspected_at)}</td></tr>
+      ), 'No inspections for this supplier.')}
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
+        <div>
+          <SectionTitle>NCRs</SectionTitle>
+          {mini(['NCR', 'Title', 'Severity', 'Status'], d.ncrs || [], n => (
+            <tr key={n.id} {...rowOpen(() => go('NCRManagement', { ncr: n.id }))}><td style={S.td}>{n.ncr_number}</td><td style={S.td}>{n.title}</td><td style={S.td}><Chip value={n.severity} map={SEVERITY_TONE} /></td><td style={S.td}><Chip value={n.status} map={STATUS_TONE} /></td></tr>
+          ), 'No NCRs.')}
+        </div>
+        <div>
+          <SectionTitle>CAPAs</SectionTitle>
+          {mini(['CAPA', 'Action', 'Due', 'Status'], d.capas || [], c => (
+            <tr key={c.id} {...rowOpen(() => go('CAPAManagement', { capa: c.id }))}><td style={S.td}>{c.capa_number || c.id}</td><td style={S.td}>{c.description}</td><td style={S.td}>{fmtD(c.due_date)}</td><td style={S.td}><Chip value={c.status} map={STATUS_TONE} /></td></tr>
+          ), 'No CAPAs.')}
+        </div>
+        <div>
+          <SectionTitle>Audits</SectionTitle>
+          {mini(['Audit', 'Title', 'Result', 'Date'], d.audits || [], a => (
+            <tr key={a.id} {...rowOpen(() => go('QualityAudits'))}><td style={S.td}>{a.audit_no}</td><td style={S.td}>{a.title}</td><td style={S.td}><Chip value={a.result || a.status} map={{ ...RESULT_TONE, ...STATUS_TONE }} /></td><td style={S.td}>{fmtD(a.actual_date || a.planned_date)}</td></tr>
+          ), 'No audits.')}
+        </div>
+        <div>
+          <SectionTitle>Recent receipts (GRN)</SectionTitle>
+          {mini(['GRN', 'Received', 'Qty', 'Rejected', 'Quality'], d.grns || [], g => (
+            <tr key={g.id}><td style={S.td}>{g.grn_number}</td><td style={S.td}>{fmtD(g.received_date)}</td><td style={S.td}>{fmtN(g.received_qty)}</td><td style={S.td}>{fmtN(g.rejected_qty)}</td><td style={S.td}><Chip value={g.quality_status} map={{ passed: 'good', failed: 'bad', pending: 'warn', not_required: 'muted' }} /></td></tr>
+          ), 'No receipts.')}
+        </div>
+      </div>
+    </RecordDialog>
   );
 }

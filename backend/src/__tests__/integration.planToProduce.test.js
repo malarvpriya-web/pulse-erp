@@ -234,7 +234,9 @@ describe('Failed QC holds the production order', () => {
       inspector_name: `${TAG} Inspector`, results: { Visual: false },
     });
     expect(res.status).toBe(201);
-    expect(res.body.data.status).toBe('fail');
+    // A checklist fail decides the inspection: status completed, result fail.
+    expect(res.body.data.status).toBe('completed');
+    expect(res.body.data.overall_result).toBe('fail');
     created.inspection_reports.push(res.body.data.id);
     if (res.body.auto_ncr) created.ncr_reports.push(res.body.auto_ncr.id);
     if (ncrAutoEnabled) expect(res.body.auto_ncr).not.toBeNull();

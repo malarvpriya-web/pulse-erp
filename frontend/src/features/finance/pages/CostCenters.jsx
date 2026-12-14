@@ -21,7 +21,9 @@ export default function CostCenters({ embedded = false }) {
       .then(r => setDepartments(Array.isArray(r.data) ? r.data.map(d => d.name || d) : []))
       .catch(() => setDepartments([]));
   }, []);
-  const [tab, setTab] = useState('list'); // list | pl
+  // The P&L Summary tab was merged into the list (FY net column) — 2 Dec 26.
+  const [q, setQ] = useState('');
+  const [showInactive, setShowInactive] = useState(false);
   const [pendingDel, setPendingDel] = useState(null);
 
   useEffect(() => { loadAll(); }, []);
@@ -88,6 +90,11 @@ export default function CostCenters({ embedded = false }) {
     }
   }
 
+  const fyNet = Object.fromEntries(plSummary.map(r => [r.id, r.net_profit]));
+  const needle = q.trim().toLowerCase();
+  const shownCenters = centers.filter(cc => (showInactive || cc.is_active !== false)
+    && (!needle || [cc.code, cc.name, cc.department, cc.category].some(v => String(v || '').toLowerCase().includes(needle))));
+
   return (
     <PageShell embedded={embedded} dock={
       <PageHero
@@ -113,19 +120,21 @@ export default function CostCenters({ embedded = false }) {
 
       {error && <div style={{ background: '#fee2e2', color: '#dc2626', padding: '10px 14px', borderRadius: 8, marginBottom: 14, fontSize: 13 }}>{error}</div>}
 
-      <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
-        {['list', 'pl'].map(t => (
-          <button key={t} onClick={() => setTab(t)}
-            style={{ padding: '6px 16px', borderRadius: 6, border: '1px solid #e5e7eb', cursor: 'pointer', fontSize: 13,
-              background: tab === t ? '#6B3FDB' : '#fff', color: tab === t ? '#fff' : '#374151', fontWeight: tab === t ? 600 : 400 }}>
-            {t === 'list' ? 'Cost Centers' : 'P&L Summary'}
-          </button>
-        ))}
+      <div style={{ display: 'flex', gap: 10, marginBottom: 16, flexWrap: 'wrap', alignItems: 'center' }}>
+        <input value={q} onChange={e => setQ(e.target.value)} placeholder="Search code, name or department…" aria-label="Search cost centres"
+          style={{ border: '1px solid #e5e7eb', borderRadius: 8, padding: '7px 10px', fontSize: 13, width: 260 }} />
+        <label style={{ fontSize: 13, color: '#374151', display: 'flex', gap: 6, alignItems: 'center' }}>
+          <input type="checkbox" checked={showInactive} onChange={e => setShowInactive(e.target.checked)} /> Show inactive
+        </label>
+        <span style={{ fontSize: 12, color: '#6b7280' }}>
+          Each department has its own cost centre. Full profit &amp; loss by cost centre:{' '}
+          <a href="/FinanceReports?tab=pl" style={{ color: '#6B3FDB' }}>Financial Reports → Profit &amp; Loss</a> (Cost centre filter).
+        </span>
       </div>
 
       {loading ? (
         <div style={{ textAlign: 'center', padding: 40, color: '#9ca3af' }}>Loading…</div>
-      ) : tab === 'list' ? (
+      ) : (
         <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
           <thead>
             <tr style={{ background: '#f9fafb' }}>
@@ -134,15 +143,16 @@ export default function CostCenters({ embedded = false }) {
               <th style={{ padding: '10px 12px', textAlign: 'left', borderBottom: '1px solid #e5e7eb' }}>Category</th>
               <th style={{ padding: '10px 12px', textAlign: 'left', borderBottom: '1px solid #e5e7eb' }}>Department</th>
               <th style={{ padding: '10px 12px', textAlign: 'left', borderBottom: '1px solid #e5e7eb' }}>Description</th>
-              <th style={{ padding: '10px 12px', textAlign: 'right', borderBottom: '1px solid #e5e7eb' }} title="Income minus expense posted to this centre this month">MTD Net P&amp;L</th>
+              <th style={{ padding: '10px 12px', textAlign: 'right', borderBottom: '1px solid #e5e7eb' }} title="Income minus expense posted to this centre this month">This month</th>
+              <th style={{ padding: '10px 12px', textAlign: 'right', borderBottom: '1px solid #e5e7eb' }} title="Income minus expense posted to this centre this financial year">This year</th>
               <th style={{ padding: '10px 12px', textAlign: 'left', borderBottom: '1px solid #e5e7eb' }}>Status</th>
               <th style={{ padding: '10px 12px', textAlign: 'center', borderBottom: '1px solid #e5e7eb' }}>Actions</th>
             </tr>
           </thead>
           <tbody>
-            {centers.length === 0 ? (
-              <tr><td colSpan={8} style={{ padding: 32, textAlign: 'center', color: '#9ca3af' }}>No cost centres yet. Add one, then pick it on journal lines, budgets and purchase orders.</td></tr>
-            ) : centers.map(cc => (
+            {shownCenters.length === 0 ? (
+              <tr><td colSpan={9} style={{ padding: 32, textAlign: 'center', color: '#9ca3af' }}>No cost centres yet. Add one, then pick it on journal lines, budgets and purchase orders.</td></tr>
+            ) : shownCenters.map(cc => (
               <tr key={cc.id} style={{ borderBottom: '1px solid #f3f4f6', opacity: cc.is_active === false ? 0.55 : 1 }}>
                 <td style={{ padding: '10px 12px', fontFamily: 'monospace', fontWeight: 600, color: '#6B3FDB' }}>{cc.code}</td>
                 <td style={{ padding: '10px 12px', fontWeight: 500 }}>{cc.name}</td>
@@ -151,6 +161,9 @@ export default function CostCenters({ embedded = false }) {
                 <td style={{ padding: '10px 12px', color: '#6b7280' }}>{cc.description || '—'}</td>
                 <td style={{ padding: '10px 12px', textAlign: 'right', color: parseFloat(cc.mtd_net || 0) >= 0 ? '#059669' : '#dc2626', fontWeight: 500 }}>
                   {fmt(cc.mtd_net)}
+                </td>
+                <td style={{ padding: '10px 12px', textAlign: 'right', fontWeight: 600, color: parseFloat(fyNet[cc.id] || 0) >= 0 ? '#059669' : '#dc2626' }}>
+                  {fmt(fyNet[cc.id] || 0)}
                 </td>
                 <td style={{ padding: '10px 12px' }}>
                   <button onClick={() => toggleActive(cc)} title={cc.is_active === false ? 'Reactivate' : 'Deactivate'}
@@ -173,35 +186,6 @@ export default function CostCenters({ embedded = false }) {
             ))}
           </tbody>
         </table>
-      ) : (
-        <div>
-          <h3 style={{ fontSize: 15, fontWeight: 600, margin: '0 0 14px' }}>Cost Center P&L — Current Financial Year</h3>
-          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
-            <thead>
-              <tr style={{ background: '#f9fafb' }}>
-                <th style={{ padding: '10px 12px', textAlign: 'left', borderBottom: '1px solid #e5e7eb' }}>Cost Center</th>
-                <th style={{ padding: '10px 12px', textAlign: 'right', borderBottom: '1px solid #e5e7eb' }}>Income</th>
-                <th style={{ padding: '10px 12px', textAlign: 'right', borderBottom: '1px solid #e5e7eb' }}>Expense</th>
-                <th style={{ padding: '10px 12px', textAlign: 'right', borderBottom: '1px solid #e5e7eb' }}>Net P&L</th>
-              </tr>
-            </thead>
-            <tbody>
-              {plSummary.length === 0 ? (
-                <tr><td colSpan={4} style={{ padding: 32, textAlign: 'center', color: '#9ca3af' }}>No figures yet — pick a cost centre on journal entry lines (Accounting Engine → New Entry) and post them</td></tr>
-              ) : plSummary.map(r => (
-                <tr key={r.id} style={{ borderBottom: '1px solid #f3f4f6' }}>
-                  <td style={{ padding: '10px 12px', fontWeight: 500 }}>{r.code} — {r.name}</td>
-                  <td style={{ padding: '10px 12px', textAlign: 'right', color: '#059669' }}>{fmt(r.income)}</td>
-                  <td style={{ padding: '10px 12px', textAlign: 'right', color: '#dc2626' }}>{fmt(r.expense)}</td>
-                  <td style={{ padding: '10px 12px', textAlign: 'right', fontWeight: 700,
-                    color: parseFloat(r.net_profit || 0) >= 0 ? '#059669' : '#dc2626' }}>
-                    {fmt(r.net_profit)}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
       )}
 
       {form.open && (

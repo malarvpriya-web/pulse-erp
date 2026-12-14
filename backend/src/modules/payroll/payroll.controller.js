@@ -155,7 +155,8 @@ export const getEmployeePayslip = wrap(async (req, res) => {
 // Self-service callers (ownPayslipOrForbidden set req.payslipSelfService) see
 // only FINALISED payslips; HR also sees drafts and previews, labelled as such.
 export const getPayslipByQuery = wrap(async (req, res) => {
-  const { employee_id, month, year } = req.query;
+  const { month, year } = req.query;
+  const employee_id = req.query.employee_id ?? req.ownEmployeeId;
   if (!employee_id) return res.status(400).json({ success: false, message: 'employee_id is required' });
   const cid = companyOf(req);
   const saved = await service.getSavedRun({ employee_id, month, year, company_id: cid });
@@ -453,6 +454,43 @@ export const emailPayslip = wrap(async (req, res) => {
   res.json({ success: true, sent_to: r.sent_to, message: `Payslip for ${r.period} sent to ${r.employee_name} (${r.sent_to}), with the PDF attached` });
 });
 
+// POST /payroll/whatsapp-payslip { employee_id, month, year } — tell the
+// employee on WhatsApp that a RELEASED payslip is ready. The number comes from
+// the employee record. The page used to post its own guess to the raw
+// /integrations/whatsapp/send: the payslip carries no phone, so it fell back to
+// the SIGNED-IN user's phone (HR messaged themselves), and an unconfigured
+// WhatsApp answered 200 { success:false } which the page reported as "sent".
+export const whatsappPayslip = wrap(async (req, res) => {
+  const cid = companyOf(req);
+  const { employee_id, month, year } = req.body || {};
+  if (!employee_id) return res.status(400).json({ success: false, error: 'employee_id required' });
+  const run = await service.getSavedRun({ employee_id, month, year, company_id: cid });
+  if (!run || !FINAL_STATUSES.includes(run.status)) {
+    return res.status(409).json({ success: false, error: `Only an approved payslip can be shared — this one is ${run ? `"${run.status}"` : 'not generated'}` });
+  }
+  const { rows: [emp] } = await pool.query(
+    `SELECT first_name, last_name, phone, company_phone FROM employees WHERE id = $1 AND company_id = $2`, [employee_id, cid]);
+  const to = (emp?.phone || emp?.company_phone || '').trim();
+  const name = `${emp?.first_name || ''} ${emp?.last_name || ''}`.trim();
+  if (!to) return res.status(422).json({ success: false, error: `${name || 'This employee'} has no phone number on the employee record` });
+  const { sendWhatsAppMessage } = await import('../integrations/whatsapp.routes.js');
+  const r = await sendWhatsAppMessage({ to, template_name: 'payslip_ready', template_params: [name, `${getMonthName(run.month)} ${run.year}`], companyId: cid });
+  if (!r?.success) return res.status(r?.simulated ? 503 : 502).json({ success: false, error: r?.message || r?.error || 'WhatsApp send failed' });
+  res.json({ success: true, sent_to: to, message: `WhatsApp sent to ${name} (${to})` });
+});
+
+// GET /payroll/payslip-email-log?month&year — who has already been emailed this
+// month's payslip, so Bulk Email can show it and send only the rest.
+export const getPayslipEmailLog = wrap(async (req, res) => {
+  const cid = companyOf(req);
+  const { rows } = await pool.query(
+    `SELECT l.employee_id, l.status, l.sent_to, l.sent_at, l.error
+       FROM payslip_email_log l JOIN employees e ON e.id = l.employee_id
+      WHERE e.company_id = $1 AND l.month = $2 AND l.year = $3`,
+    [cid, parseInt(req.query.month, 10), parseInt(req.query.year, 10)]);
+  res.json({ success: true, data: rows });
+});
+
 export const getMyPayslips = wrap(async (req, res) => {
   // Each slip carries the SAME earnings / deductions / employer lists as the
   // Payslip Viewer and the PDF (shapePayslip), so the Home widget prints the
@@ -632,6 +670,8 @@ async function checkRuleVersion(body, { cid, roles }) {
   // payroll shows such a rule as "no source given" (readiness warning RULE_NO_SOURCE).
   const source_reference = String(body?.source_reference || '').trim() || NO_SOURCE;
   const bad = (status, message) => ({ error: { status, message } });
+  // Owner, 9 Dec 26: only Sales changes the commission rules (Sales → Settings → Commission rules).
+  if (rule_key === 'incentive.sales') return bad(403, 'Commission rules are set by Sales: Sales → Settings → Commission rules.');
   if (!RULE_KEYS.includes(rule_key) && !SETTLEMENT_RULE_KEYS.includes(rule_key) && rule_key !== POLICY_KEY) return bad(400, `rule_key must be one of: ${[...RULE_KEYS, POLICY_KEY].join(', ')}`);
   if (SETTLEMENT_RULE_KEYS.includes(rule_key)) {
     const problem = settlementRuleProblem(rule_key, value);

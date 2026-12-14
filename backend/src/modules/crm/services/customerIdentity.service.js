@@ -27,6 +27,7 @@
  * own transaction; identity creation must commit or roll back with the business
  * record that caused it.
  */
+import { nextCustPartyCode } from '../../../shared/docNumber.js';
 
 /**
  * JS mirror of the `crm_norm_name(text)` SQL function created in migration
@@ -45,13 +46,20 @@ export function normalizeOrgName(name) {
     .replace(/[^a-z0-9]/g, '');
 }
 
-/** Next party_code in the existing CUST-nnn series. Caller must hold a transaction. */
-async function nextPartyCode(client) {
+// Party codes come from the one shared generator (CUST-nnn), the same one
+// Finance's Add Party uses — see shared/docNumber.js.
+const nextPartyCode = (client) => nextCustPartyCode(client);
+
+/**
+ * A party found by GSTIN or name may so far be only a supplier. The same
+ * organisation now buys from us too, so it becomes 'Both' — one identity, not
+ * a second "Customer" row beside the supplier (02 Dec 26).
+ */
+async function asCustomer(client, party) {
+  if (String(party.party_type).toLowerCase() !== 'supplier') return party;
   const { rows } = await client.query(
-    `SELECT COALESCE(MAX(NULLIF(regexp_replace(party_code, '\\D', '', 'g'), ''))::int, 0) AS mx
-       FROM parties`
-  );
-  return `CUST-${String((rows[0]?.mx ?? 0) + 1).padStart(3, '0')}`;
+    `UPDATE parties SET party_type = 'Both', updated_at = NOW() WHERE id = $1 RETURNING *`, [party.id]);
+  return rows[0] || party;
 }
 
 /**
@@ -79,7 +87,7 @@ export async function resolveOrCreateParty(client, {
         LIMIT 1`,
       [gstin, company_id]
     );
-    if (byGstin.rows[0]) return { party: byGstin.rows[0], created: false };
+    if (byGstin.rows[0]) return { party: await asCustomer(client, byGstin.rows[0]), created: false };
   }
 
   const existing = await client.query(
@@ -90,7 +98,7 @@ export async function resolveOrCreateParty(client, {
       LIMIT 1`,
     [company_id, clean]
   );
-  if (existing.rows[0]) return { party: existing.rows[0], created: false };
+  if (existing.rows[0]) return { party: await asCustomer(client, existing.rows[0]), created: false };
 
   const code = await nextPartyCode(client);
   const { rows } = await client.query(

@@ -19,11 +19,19 @@
  */
 
 /** Child references keyed by the CRM `accounts.id` (integer) space. */
+// crm_emails.account_id is the MAILBOX the e-mail went out from, not the
+// customer — the customer is crm_emails.crm_account_id (8 Dec 26). Enquiries,
+// proposals, the account team and child accounts follow the merge too.
 const ACCOUNT_REFS = [
-  { table: 'contacts',       column: 'account_id' },
-  { table: 'opportunities',  column: 'account_id' },
-  { table: 'crm_activities', column: 'account_id' },
-  { table: 'crm_emails',     column: 'account_id' },
+  { table: 'contacts',             column: 'account_id' },
+  { table: 'opportunities',        column: 'account_id' },
+  { table: 'crm_activities',       column: 'account_id' },
+  { table: 'crm_emails',           column: 'crm_account_id' },
+  { table: 'leads',                column: 'account_id' },
+  { table: 'technical_proposals',  column: 'account_id' },
+  { table: 'commercial_proposals', column: 'account_id' },
+  { table: 'crm_team_members',     column: 'account_id' },
+  { table: 'accounts',             column: 'parent_account_id' },
 ];
 
 /** Child references keyed by the canonical `parties.id` (uuid) space. */

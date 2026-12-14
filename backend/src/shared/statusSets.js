@@ -98,6 +98,13 @@ export const OFFER_DECLINED = ['declined', 'rejected'];
 // like the receivable predicates below: a status nobody anticipated lands in the
 // total instead of silently disappearing from it.
 export const SALES_ORDER_VOID    = ['draft', 'cancelled', 'rejected'];
+/**
+ * Orders that count as a SALE for targets, achievement, incentive and commission
+ * (9 Dec 26 — one list; Command Center, Forecasts, Targets and the yearly
+ * incentive each had their own). Confirmed onwards, at the value before GST, by
+ * order date. 'pending' (not yet confirmed) does not count.
+ */
+export const SALES_ORDER_COUNTED = ['confirmed', 'picking', 'packed', 'dispatched', 'delivered', 'invoiced', 'completed'];
 export const SALES_ORDER_INVOICED = ['invoiced'];
 /**
  * The full lifecycle, DECLARED rather than only described in the comment above.
@@ -115,6 +122,9 @@ export const SALES_ORDER_INVOICED = ['invoiced'];
 export const SALES_ORDER_LIFECYCLE = [
   'draft', 'pending', 'confirmed', 'picking', 'packed',
   'dispatched', 'delivered', 'invoiced', 'cancelled', 'rejected',
+  // 'completed' = the 24 legacy SO-REF orders reconciled 28 Oct 26
+  // (migration 20261028000011): fulfilled, deliberately unbillable.
+  'completed',
 ];
 
 // ── purchase orders / requests ───────────────────────────────────────────────
@@ -257,6 +267,8 @@ export const sqlBillOutstanding = (col = 'status') =>
 
 /** Sales orders that count as booked revenue — everything except draft/cancelled/rejected. */
 export const sqlSalesOrderBooked = (col = 'order_status') => notIn(col, SALES_ORDER_VOID);
+/** Sales orders that count as a sale (SALES_ORDER_COUNTED). */
+export const sqlSalesOrderCounted = (col = 'order_status') => isIn(col, SALES_ORDER_COUNTED);
 /** Purchase orders still awaiting action. */
 export const sqlPoOpen  = (col = 'status') => notIn(col, PO_CLOSED);
 /** Purchase orders the vendor actually delivered against — numerator of the fulfilment rate. */
@@ -301,7 +313,7 @@ export default {
   LEAVE_APPROVED, LEAVE_PENDING,
   OPENING_OPEN, OFFER_EXTENDED, OFFER_ACCEPTED, OFFER_DECLINED,
   VENDOR_BLOCKED, NCR_CLOSED, AMC_ACTIVE,
-  SALES_ORDER_VOID, SALES_ORDER_INVOICED,
+  SALES_ORDER_VOID, SALES_ORDER_INVOICED, SALES_ORDER_COUNTED,
   PO_CLOSED, PO_FULFILLED, PO_VOID, PR_CLOSED,
   ATTENDANCE_PRESENT, ATTENDANCE_ABSENT, ATTENDANCE_LEAVE, ATTENDANCE_OFF,
   LEAD_CONVERTED, LEAD_LOST, LEAD_CLOSED, LEAD_UNWORKED, LEAD_DISQUALIFIED,
@@ -312,7 +324,7 @@ export default {
   sqlEmployeeActive, sqlEmployeeExited, sqlTicketOpen, sqlProjectOpen,
   sqlInvoicePaid, sqlInvoiceUnpaid, sqlBillUnpaid,
   sqlInvoiceOutstanding, sqlBillOutstanding,
-  sqlSalesOrderBooked, sqlPoOpen, sqlPoFulfilled, sqlPoCommitted, sqlPrOpen,
+  sqlSalesOrderBooked, sqlSalesOrderCounted, sqlPoOpen, sqlPoFulfilled, sqlPoCommitted, sqlPrOpen,
   sqlAttendancePresent, sqlAttendanceAbsent, sqlAttendanceLeave, sqlAttendanceOff,
   sqlLeadConverted, sqlLeadLost, sqlLeadOpen, sqlLeadQualified,
   sqlOpportunityWon, sqlOpportunityLost, sqlOpportunityClosed, sqlOpportunityOpen,

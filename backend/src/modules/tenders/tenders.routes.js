@@ -15,6 +15,8 @@ import { requirePermission } from '../../middlewares/auth.middleware.js';
 import { companyOf } from '../../shared/scope.js';
 import { pickUpdatable } from '../../shared/safeUpdate.js';
 import { captureBefore } from '../../middlewares/captureBefore.js';
+import { resolveCustomer } from '../crm/services/customerIdentity.service.js';
+import { resolveCampaignId } from '../marketing/campaignLink.js';
 
 const router = Router();
 const crm = (a) => requirePermission('crm', a);
@@ -102,7 +104,7 @@ const TENDER_FIELDS = ['tender_number', 'tender_source', 'bid_type', 'submission
 
 router.post('/', crm('add'), async (req, res) => {
   try {
-    const cid = companyOf(req) ?? 1;
+    const cid = companyOf(req);
     const { opportunity_name, stage = 'bidding' } = req.body || {};
     if (!opportunity_name) return res.status(400).json({ error: 'opportunity_name (tender title) is required' });
     if (['won', 'lost'].includes(String(stage).trim().toLowerCase())) {
@@ -110,16 +112,47 @@ router.post('/', crm('add'), async (req, res) => {
     }
     const nn =(v) => (v === '' || v === undefined ? null : v);
 
-    const cols = ['opportunity_name', 'stage', 'company_id', 'created_by'];
-    const vals = [opportunity_name, stage, cid, req.user?.userId ?? null];
+    // Every opportunity belongs to a customer — a tender too (3 Dec 26). The
+    // main create path (POST /crm/opportunities) has refused a customer-less
+    // deal for months; this one inserted it anyway, so tenders were the deals
+    // no customer owned. Resolution order matches: account, enquiry's company,
+    // a typed buyer name (e.g. "TNEB").
+    let accountId = nn(req.body.account_id);
+    if (accountId) {
+      const ok = await pool.query(
+        `SELECT id FROM accounts WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2)`,
+        [accountId, cid]);
+      if (!ok.rowCount) return res.status(400).json({ error: 'Account not found' });
+    } else {
+      let name = String(req.body.company_name || '').trim();
+      if (!name && req.body.lead_id) {
+        const { rows: [l] } = await pool.query(
+          `SELECT company_name FROM leads WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2)`,
+          [req.body.lead_id, cid]);
+        name = String(l?.company_name || '').trim();
+      }
+      if (!name) return res.status(400).json({ error: 'A tender must name its buyer — pick the customer account, the enquiry, or type the buyer name.' });
+      const client = await pool.connect();
+      try { accountId = (await resolveCustomer(client, { name, company_id: cid })).account.id; }
+      finally { client.release(); }
+    }
+
+    const cols = ['opportunity_name', 'stage', 'company_id', 'created_by', 'account_id', 'campaign_id'];
+    const vals = [opportunity_name, stage, cid, req.user?.userId ?? null, accountId,
+      await resolveCampaignId(pool, cid, { campaign_id: req.body.campaign_id, lead_id: req.body.lead_id })];
     for (const f of TENDER_FIELDS) if (req.body[f] !== undefined) { cols.push(f); vals.push(nn(req.body[f])); }
     // opportunity_number is a GENERATED column ('IPM-' || lpad(id,6,'0')) — never set it.
     const ph = vals.map((_, i) => `$${i + 1}`);
     const { rows } = await pool.query(
       `INSERT INTO opportunities (${cols.join(', ')}) VALUES (${ph.join(', ')}) RETURNING *`,
       vals);
+    // Opening stage row, as every other create path writes — velocity needs a t0.
+    await pool.query(
+      `INSERT INTO opportunity_stage_history (opportunity_id, company_id, from_stage, to_stage, changed_by, notes)
+       VALUES ($1, $2, NULL, $3, $4, 'Tender created')`,
+      [rows[0].id, cid, rows[0].stage, req.user?.userId ?? null]).catch(() => {});
     res.status(201).json(rows[0]);
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.statusCode || 500).json({ error: e.message }); }
 });
 
 // ── PUT /tenders/:id ──────────────────────────────────────────────────────────
@@ -170,7 +203,7 @@ router.get('/:id/documents', crm('view'), async (req, res) => {
 
 router.post('/:id/documents', crm('add'), async (req, res) => {
   try {
-    const cid = companyOf(req) ?? 1;
+    const cid = companyOf(req);
     const { doc_name, doc_type = 'other', status = 'pending', due_date = null, file_url = null, notes = null } = req.body || {};
     if (!doc_name) return res.status(400).json({ error: 'doc_name is required' });
     const { rows } = await pool.query(

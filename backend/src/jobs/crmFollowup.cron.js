@@ -1,7 +1,7 @@
 /**
  * CRM Follow-up Reminder Cron
  * ──────────────────────────────────────────────────────────────────────────────
- * lead_activities.next_followup_date and opportunities.follow_up_date have been
+ * crm_activities.next_followup_date (lead rows; was lead_activities until 7 Dec 26) and opportunities.follow_up_date have been
  * recorded since 20260717000005 / 20260714000001 respectively, but nothing ever
  * read either column outside of on-demand GETs — a follow-up date sat silently
  * ignored unless someone happened to open the record. This closes that gap the
@@ -68,7 +68,7 @@ async function runLeadFollowupCheck() {
   const { rows } = await pool.query(`
     SELECT DISTINCT ON (la.lead_id)
            la.lead_id, la.next_followup_date, l.company_name, l.assigned_to, l.iem_no
-      FROM lead_activities la
+      FROM crm_activities la           -- the one activity log (7 Dec 26)
       JOIN leads l ON l.id = la.lead_id
      WHERE la.deleted_at IS NULL
        AND la.next_followup_date IS NOT NULL

@@ -52,7 +52,7 @@ function MiniBar({ value, max, color }) {
 
 const TABS = ['Overview', 'Projects', 'Cost Breakdown', 'Revenue vs Cost', 'Over Budget', 'Loss Projects'];
 
-export default function ProjectProfitabilityDashboard({ setPage }) {
+export default function ProjectProfitabilityDashboard({ setPage, embedded = false }) {
   const [tab, setTab]         = useState('Overview');
   const [data, setData]       = useState(null);
   const [loading, setLoading] = useState(true);
@@ -82,14 +82,13 @@ export default function ProjectProfitabilityDashboard({ setPage }) {
   const load = useCallback(async () => {
     setLoading(true);
     try {
+      // One source: the project cost engine (the same figure as Revenue, Cost
+      // Centres and the CEO view). The old fallback to a second endpoint showed
+      // different totals whenever this one failed (14 Dec 26).
       const res = await api.get('/project-cost-engine/dashboard', { params });
       setData(res.data);
-    } catch {
-      try {
-        const res = await api.get('/project-profitability/dashboard-kpis');
-        setData({ kpis: { ...res.data, total_contract_value: res.data.total_revenue }, projects: [] });
-      } catch { setData(null); }
-    } finally { setLoading(false); }
+    } catch { setData(null); }
+    finally { setLoading(false); }
   }, [params]);
 
   useEffect(() => { load(); }, [load]);
@@ -127,7 +126,7 @@ export default function ProjectProfitabilityDashboard({ setPage }) {
   const sortIcon = (col) => sortBy === col ? (sortDir === 'asc' ? ' ▲' : ' ▼') : '';
 
   return (
-    <PageShell dock={
+    <PageShell embedded={embedded} dock={
       <PageHero
         icon={LayoutDashboard}
         eyebrow="Projects"
@@ -154,7 +153,7 @@ export default function ProjectProfitabilityDashboard({ setPage }) {
 
       {/* KPI Cards */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(155px, 1fr))', gap: 10, marginBottom: 14 }}>
-        <KPICard index={0} label="Total Contract Value"  value={cr(kpis.total_contract_value)} sub={`${kpis.total_projects || 0} projects`} />
+        <KPICard index={0} label="Total Revenue"  value={cr(kpis.total_revenue ?? kpis.total_contract_value)} sub={`Contract ${cr(kpis.total_contract_value)} + AMC · ${kpis.total_projects || 0} projects`} />
         <KPICard index={1} label="Total Project Cost"    value={cr(kpis.total_cost)}           sub="All modules combined" />
         <KPICard index={2} label="Total Invoiced"        value={cr(kpis.total_invoiced)}        sub="Revenue billed" />
         <KPICard index={3} label="Total Profit"          value={cr(kpis.total_profit)} warn={parseFloat(kpis.total_profit || 0) < 0} sub="Revenue − Cost" />
@@ -361,7 +360,7 @@ export default function ProjectProfitabilityDashboard({ setPage }) {
           {sorted.length === 0 ? (
             <div style={{ textAlign: 'center', color: '#9ca3af', padding: 40 }}>No data to display.</div>
           ) : sorted.slice(0, 20).map(p => {
-            const rev  = parseFloat(p.contract_value || 0);
+            const rev  = parseFloat(p.revenue || p.contract_value || 0);
             const cost = parseFloat(p.total_cost || 0);
             const maxV = Math.max(rev, cost, 1);
             const isLoss = cost > rev;

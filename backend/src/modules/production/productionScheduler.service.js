@@ -46,6 +46,7 @@
  * and preview mode lets the planner compare rules before committing one.
  */
 import pool from '../../config/db.js';
+import { getProductionSettings } from './productionSettings.js';
 
 const HOURS = 3600 * 1000;
 const num = (v) => (v === null || v === undefined || v === '' ? 0 : Number(v) || 0);
@@ -165,6 +166,7 @@ const DUE = `COALESCE(p.planned_end_date, so.promised_date, so.delivery_date, p.
  */
 export async function finiteSchedule({
   companyId = null, horizonDays = 60, rule = 'edd', actor = {}, persist = true, now = new Date(),
+  bufferMinutes = null,
 } = {}) {
   const chosen = SEQUENCING_RULES[rule] ? rule : 'edd';
   const client = await pool.connect();
@@ -173,6 +175,14 @@ export async function finiteSchedule({
     // One committed run at a time per company; two planners pressing the
     // button together would otherwise interleave their writes.
     if (persist) await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`prod-schedule:${companyId ?? 'all'}`]);
+
+    // Production → Settings "Buffer time between operations": the gap left
+    // between one operation of an order finishing and its next one starting
+    // (moving, setting down, paperwork). Read by nothing before 12 Dec 26.
+    const bufferMin = bufferMinutes != null
+      ? Math.max(0, Number(bufferMinutes) || 0)
+      : (await getProductionSettings(client, companyId)).buffer_time_minutes;
+    const bufferMs = bufferMin * 60000;
 
     const { rows: centres } = await client.query(`
       SELECT id, name, capacity_hours_per_day, shift_hours, efficiency_pct,
@@ -258,7 +268,7 @@ export async function finiteSchedule({
       const win = conflict[0];
 
       cursors.get(win.wcId)[win.stream] = win.end;
-      win.ch.readyAt = win.end;
+      win.ch.readyAt = new Date(win.end.getTime() + bufferMs);
       win.ch.idx += 1;
       scheduled.push({ ...win.op, scheduled_start: win.start, scheduled_end: win.end,
         stream: win.stream + 1, late: isLate(win.end, win.op.due_date) });

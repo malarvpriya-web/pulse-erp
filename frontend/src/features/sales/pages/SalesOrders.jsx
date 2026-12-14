@@ -2,12 +2,13 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import api from '@/services/api/client';
 import {
   Plus, Search, ShoppingCart, X, Receipt, Users, RefreshCw,
-  CheckCircle, Truck, PackageCheck, FileText, XCircle,
+  CheckCircle, Truck, PackageCheck, FileText, XCircle, Pencil, Download,
 } from 'lucide-react';
 import './SalesOrders.css';
 import { usePageAccess } from '@/hooks/usePageAccess';
 import ReadOnlyBanner from '@/components/ReadOnlyBanner';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import useOpenRecord from '@/hooks/useOpenRecord';
 
 const fmtAmt   = n => `₹${Number(n||0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const fmtL     = n => {
@@ -28,10 +29,18 @@ const STATUS_COLOR = {
   delivered:  { bg: '#d1fae5', color: '#065f46' },
   invoiced:   { bg: '#ccfbf1', color: '#0f766e' },
   cancelled:  { bg: '#fee2e2', color: '#991b1b' },
+  picking:    { bg: '#e0f2fe', color: '#0369a1' },
+  packed:     { bg: '#e0f2fe', color: '#0369a1' },
+  completed:  { bg: '#d1fae5', color: '#065f46' },
 };
 
-const ALL_STATUSES = ['All', 'draft', 'confirmed', 'pending', 'dispatched', 'delivered', 'invoiced', 'cancelled'];
-const BLANK_ITEM   = () => ({ item_description: '', quantity: 1, rate: 0, tax_percentage: 18 });
+const ALL_STATUSES = ['All', 'draft', 'confirmed', 'pending', 'picking', 'packed', 'dispatched', 'delivered', 'invoiced', 'completed', 'cancelled'];
+const BLANK_ITEM   = () => ({ item_id: '', item_description: '', quantity: 1, rate: 0, tax_percentage: 18 });
+// What can still change on an order (9 Dec 26 — mirrors PUT /sales/orders/:id):
+// a draft everything; once confirmed the delivery date, notes and campaign; a
+// closed order nothing here.
+const HEADER_EDITABLE = ['confirmed', 'pending', 'picking', 'packed', 'dispatched', 'delivered'];
+const csvCell = v => { const t = v == null ? '' : String(v); return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
 
 function StatusBadge({ status }) {
   const s = (status || 'draft').toLowerCase();
@@ -78,6 +87,8 @@ function GstBreakdown({ items, supplyType }) {
 }
 
 function DetailDrawer({ order, items, invoice, loading, onClose, onAction, actioning, readOnly }) {
+  const canEdit = !readOnly && ((order.status || order.order_status || 'draft').toLowerCase() === 'draft'
+    || HEADER_EDITABLE.includes((order.status || order.order_status || '').toLowerCase()));
   const s = (order.status || order.order_status || 'draft').toLowerCase();
 
   return (
@@ -138,7 +149,7 @@ function DetailDrawer({ order, items, invoice, loading, onClose, onAction, actio
                       const sub = (Number(it.quantity)||0) * (Number(it.rate)||0);
                       return (
                         <tr key={i} style={{ borderTop: '1px solid #f3f4f6' }}>
-                          <td style={{ padding: '8px 10px', color: '#111827' }}>{it.item_description || '—'}</td>
+                          <td style={{ padding: '8px 10px', color: '#111827' }}>{it.item_description || '—'}{it.item_code ? <span style={{ color: '#9ca3af', marginLeft: 6, fontSize: 11 }}>{it.item_code}</span> : null}</td>
                           <td style={{ padding: '8px 10px', color: '#374151' }}>{it.quantity}</td>
                           <td style={{ padding: '8px 10px', whiteSpace: 'nowrap' }}>₹{Number(it.rate||0).toLocaleString('en-IN')}</td>
                           <td style={{ padding: '8px 10px', color: '#6b7280' }}>{it.tax_percentage}%</td>
@@ -179,6 +190,11 @@ function DetailDrawer({ order, items, invoice, loading, onClose, onAction, actio
 
         {/* Action footer */}
         <div className="so-drawer-ft">
+          {canEdit && (
+            <button className="so-action-btn" disabled={actioning} onClick={() => onAction('edit')} title={s === 'draft' ? 'Edit the order and its lines' : 'Edit the delivery date, notes or campaign'}>
+              <Pencil size={13} /> Edit
+            </button>
+          )}
           {!readOnly && <>
           {s === 'draft' && (
             <>
@@ -381,6 +397,7 @@ export default function SalesOrders() {
   const [customers,        setCustomers]       = useState([]);
   const [submitting,       setSubmitting]      = useState(false);
   const [formError,        setFormError]       = useState('');
+  const [campaignList,     setCampaignList]    = useState([]);
   const [form,             setForm]            = useState({
     order_number: '', customer_id: '', customer_name: '',
     order_date: new Date().toISOString().split('T')[0],
@@ -398,6 +415,12 @@ export default function SalesOrders() {
   const [showDispatch,     setShowDispatch]    = useState(false);
   const [showCancel,       setShowCancel]      = useState(false);
   const [toast,            setToast]           = useState(null);
+  const [editingOrder,     setEditingOrder]    = useState(null);   // { id, status } while editing
+  const [products,         setProducts]        = useState([]);
+  const [dateFrom,         setDateFrom]        = useState('');
+  const [dateTo,           setDateTo]          = useState('');
+  const [customerFilter,   setCustomerFilter]  = useState('');
+  const [campaignFilter,   setCampaignFilter]  = useState('');
 
   const isMounted = useRef(true);
   useEffect(() => {
@@ -456,10 +479,13 @@ export default function SalesOrders() {
       if (isMounted.current) setLoadingDetail(false);
     }
   };
+  // ?open=<id> opens that record (links from Marketing and other pages, 7 Dec 26).
+  useOpenRecord(orders, openDetail);
 
   const handleAction = async (type) => {
     if (!detailOrder) return;
     if (type === 'dispatch') { setShowDispatch(true); return; }
+    if (type === 'edit')     { openEdit(detailOrder, detailItems); return; }
     if (type === 'cancel')   { setShowCancel(true);   return; }
 
     setActioning(true);
@@ -468,8 +494,12 @@ export default function SalesOrders() {
         await api.patch(`/sales/orders/${detailOrder.id}/confirm`);
         showToast('Order confirmed.');
       } else if (type === 'deliver') {
-        await api.put(`/sales/orders/${detailOrder.id}/deliver`);
-        showToast('Marked as delivered.');
+        const res = await api.put(`/sales/orders/${detailOrder.id}/deliver`);
+        // Sales Settings → invoice automatically on delivery.
+        const ai = res.data?.auto_invoice;
+        if (ai?.invoiced) showToast(`Marked as delivered — invoice ${ai.invoice_number || ''} raised.`);
+        else if (ai) showToast(`Marked as delivered. No invoice raised: ${ai.reason || 'see the order'}`, 'error');
+        else showToast('Marked as delivered.');
       } else if (type === 'invoice') {
         const res = await api.patch(`/sales/orders/${detailOrder.id}/invoice`);
         const invId = res.data?.invoice_id;
@@ -511,38 +541,108 @@ export default function SalesOrders() {
       if (!isMounted.current) return;
       setForm({ order_number: '', customer_id: '', customer_name: '', order_date: new Date().toISOString().split('T')[0], delivery_date: '', notes: '', order_status: 'draft', supply_type: 'intra' });
     }
+    loadLists();
+    if (!isMounted.current) return;
+    setEditingOrder(null);
+    setShowForm(true);
+  };
+
+  // Customers, campaigns and items for the form (loaded once).
+  const loadLists = () => {
     if (customers.length === 0) {
       api.get('/finance/parties?type=customer')
         .then(r => { if (isMounted.current) setCustomers(r.data || []); })
         .catch(() => { if (isMounted.current) showToast('Failed to load customers', 'error'); });
     }
-    if (!isMounted.current) return;
+    if (campaignList.length === 0) {
+      api.get('/marketing/campaigns')
+        .then(r => { if (isMounted.current) setCampaignList(Array.isArray(r.data) ? r.data : []); })
+        .catch(() => {});
+    }
+    if (products.length === 0) {
+      api.get('/inventory/items', { params: { limit: 1000 } })
+        .then(r => {
+          const list = Array.isArray(r.data) ? r.data : (r.data?.data || r.data?.items || []);
+          if (isMounted.current) setProducts(list);
+        })
+        .catch(() => {});
+    }
+  };
+
+  // Edit (9 Dec 26): a draft edits everything including its lines; a confirmed
+  // order only its delivery date, notes and campaign.
+  const openEdit = (order, orderItems) => {
+    setFormError('');
+    loadLists();
+    const day = v => (v ? String(v).slice(0, 10) : '');
+    setForm({
+      order_number: order.order_number, customer_id: order.customer_id || '', customer_name: order.customer_name || '',
+      order_date: day(order.order_date), delivery_date: day(order.delivery_date), notes: order.notes || '',
+      order_status: order.order_status || order.status, supply_type: order.supply_type || 'intra',
+      campaign_id: order.campaign_id ? String(order.campaign_id) : '',
+    });
+    setItems((orderItems || []).length ? orderItems.map(it => ({
+      item_id: it.item_id ? String(it.item_id) : '', item_description: it.item_description || '',
+      quantity: Number(it.quantity) || 1, rate: Number(it.rate) || 0, tax_percentage: Number(it.tax_percentage ?? 18),
+    })) : [BLANK_ITEM()]);
+    setEditingOrder({ id: order.id, status: String(order.order_status || order.status || 'draft').toLowerCase() });
+    setDetailOrder(null);
     setShowForm(true);
   };
+  const isDraftForm = !editingOrder || editingOrder.status === 'draft';
 
   const addItem    = () => setItems(p => [...p, BLANK_ITEM()]);
   const removeItem = i  => setItems(p => p.filter((_, j) => j !== i));
   const updateItem = (i, field, val) => setItems(p => p.map((it, j) => j === i ? { ...it, [field]: val } : it));
+  // Picking an item fills its name and starts at the customer's price-list price
+  // (and any running promotion); the server refuses a rate below the list minimum.
+  const pickItem = async (i, itemId) => {
+    const p = products.find(x => String(x.id) === String(itemId));
+    setItems(prev => prev.map((it, j) => j === i ? { ...it, item_id: itemId, item_description: p ? (p.item_name || p.name || '') : it.item_description, price_note: '' } : it));
+    if (!itemId) return;
+    try {
+      const { data } = await api.get('/pricing/item-price', { params: { item_id: itemId, customer_id: form.customer_id || undefined } });
+      if (!isMounted.current || !data?.price_list_id) return;
+      const start = data.offer_price ?? data.list_price;
+      setItems(prev => prev.map((it, j) => j === i && String(it.item_id) === String(itemId) ? {
+        ...it, rate: start ?? it.rate,
+        price_note: `${data.price_list_name}${data.min_price != null ? ` · min ₹${Number(data.min_price).toLocaleString('en-IN')}` : ''}${data.promotion ? ` · ${data.promotion.name} −${data.promotion.discount_pct}%` : ''}`,
+      } : it));
+    } catch { /* no price list — keep the typed rate */ }
+  };
 
   const itemSubtotal = items.reduce((s, it) => s + (parseFloat(it.quantity)||0) * (parseFloat(it.rate)||0), 0);
 
   const handleSubmit = async e => {
     e.preventDefault();
     if (!form.customer_id && !form.customer_name) { setFormError('Please select a customer.'); return; }
+    const lines = items.filter(it => it.item_id || String(it.item_description || '').trim())
+      .map(it => ({ item_id: it.item_id || null, item_description: it.item_description, quantity: it.quantity, rate: it.rate, tax_percentage: it.tax_percentage }));
+    if (isDraftForm && !lines.length) { setFormError('Add at least one line.'); return; }
     setSubmitting(true); setFormError('');
     try {
-      const res = await api.post('/sales/orders', form);
-      const id = res.data?.data?.id ?? res.data?.id;
-      if (id) {
-        await Promise.all(
-          items.filter(it => it.item_description).map(it => api.post(`/sales/orders/${id}/items`, it))
-        );
+      if (editingOrder) {
+        const body = isDraftForm
+          ? { customer_id: form.customer_id || undefined, order_date: form.order_date, delivery_date: form.delivery_date || null,
+              notes: form.notes, campaign_id: form.campaign_id || null, supply_type: form.supply_type }
+          : { delivery_date: form.delivery_date || null, notes: form.notes, campaign_id: form.campaign_id || null };
+        if (!HEADER_EDITABLE.includes(editingOrder.status) && !isDraftForm) { delete body.delivery_date; delete body.campaign_id; }
+        await api.put(`/sales/orders/${editingOrder.id}`, body);
+        if (isDraftForm) await api.put(`/sales/orders/${editingOrder.id}/items`, { items: lines });
+      } else {
+        const { order_number: _preview, ...header } = form;
+        const res = await api.post('/sales/orders', header);
+        const id = res.data?.data?.id ?? res.data?.id;
+        // One call for every line: validated together (item, minimum price).
+        if (id) await api.put(`/sales/orders/${id}/items`, { items: lines });
       }
       if (!isMounted.current) return;
       setShowForm(false);
+      const wasEdit = !!editingOrder;
+      setEditingOrder(null);
       load();
       if (activeTab === 'customers') setCustomerSummary([]);
-      showToast('Order created successfully.');
+      showToast(wasEdit ? 'Order saved.' : 'Order created successfully.');
     } catch (err) {
       if (!isMounted.current) return;
       setFormError(err.response?.data?.error || err.message || 'Failed to create order.');
@@ -554,8 +654,29 @@ export default function SalesOrders() {
     const matchStatus = statusFilter === 'All' || s === statusFilter;
     const matchSearch = !search || [o.order_number, o.customer_name]
       .some(v => (v||'').toLowerCase().includes(search.toLowerCase()));
-    return matchStatus && matchSearch;
+    const d = String(o.order_date || o.created_at || '').slice(0, 10);
+    const matchFrom = !dateFrom || (d && d >= dateFrom);
+    const matchTo   = !dateTo   || (d && d <= dateTo);
+    const matchCust = !customerFilter || (o.customer_name || '') === customerFilter;
+    const matchCamp = !campaignFilter || String(o.campaign_id || '') === campaignFilter;
+    return matchStatus && matchSearch && matchFrom && matchTo && matchCust && matchCamp;
   });
+  const customerNames = [...new Set(orders.map(o => o.customer_name).filter(Boolean))].sort();
+  const campaignIds = [...new Set(orders.map(o => o.campaign_id).filter(Boolean).map(String))];
+  const filtersOn = !!(dateFrom || dateTo || customerFilter || campaignFilter);
+  useEffect(() => {
+    if (campaignIds.length && campaignList.length === 0) {
+      api.get('/marketing/campaigns').then(r => { if (isMounted.current) setCampaignList(Array.isArray(r.data) ? r.data : []); }).catch(() => {});
+    }
+  }, [campaignIds.length]); // eslint-disable-line react-hooks/exhaustive-deps
+  const exportCsv = () => {
+    const head = ['Order #', 'Customer', 'Order date', 'Delivery date', 'Status', 'Items', 'Before GST', 'GST', 'Total'];
+    const rows = filtered.map(o => [o.order_number, o.customer_name, String(o.order_date || '').slice(0, 10), String(o.delivery_date || '').slice(0, 10),
+      o.status || o.order_status, o.item_count, o.subtotal, o.tax_amount, o.total_amount]);
+    const blob = new Blob([[head, ...rows].map(r => r.map(csvCell).join(',')).join('\n')], { type: 'text/csv' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `sales-orders-${new Date().toISOString().slice(0, 10)}.csv`; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  };
 
   const bs = stats.by_status || {};
 
@@ -567,6 +688,7 @@ export default function SalesOrders() {
         title="Sales Orders"
         actions={<>
           <button className="plh-cta plh-cta--ghost" onClick={load} title="Refresh"><RefreshCw size={14} /></button>
+          <button className="plh-cta plh-cta--ghost" onClick={exportCsv} title="Download the orders shown as CSV"><Download size={14} /> CSV</button>
           {!readOnly && (
             <button className="plh-cta" onClick={openNew}>
               <Plus size={15} /> New Order
@@ -607,6 +729,19 @@ export default function SalesOrders() {
               <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search order, customer…" />
               {search && <button onClick={() => setSearch('')}><X size={12} /></button>}
             </div>
+            <label className="so-filter">From <input type="date" value={dateFrom} onChange={e => setDateFrom(e.target.value)} aria-label="Order date from" /></label>
+            <label className="so-filter">To <input type="date" value={dateTo} onChange={e => setDateTo(e.target.value)} aria-label="Order date to" /></label>
+            <select className="so-filter" value={customerFilter} onChange={e => setCustomerFilter(e.target.value)} aria-label="Customer">
+              <option value="">All customers</option>
+              {customerNames.map(n => <option key={n} value={n}>{n}</option>)}
+            </select>
+            {campaignIds.length > 0 && (
+              <select className="so-filter" value={campaignFilter} onChange={e => setCampaignFilter(e.target.value)} aria-label="Campaign">
+                <option value="">All campaigns</option>
+                {campaignIds.map(id => <option key={id} value={id}>{campaignList.find(c => String(c.id) === id)?.name || `Campaign ${id}`}</option>)}
+              </select>
+            )}
+            {filtersOn && <button type="button" className="so-btn-outline" onClick={() => { setDateFrom(''); setDateTo(''); setCustomerFilter(''); setCampaignFilter(''); }}>Clear</button>}
             <div className="so-tabs">
               {ALL_STATUSES.map(s => {
                 const count = s === 'All' ? stats.total : (bs[s.toLowerCase()] ?? 0);
@@ -627,7 +762,7 @@ export default function SalesOrders() {
             ) : filtered.length === 0 ? (
               <div className="so-empty">
                 <ShoppingCart size={36} color="#d1d5db" />
-                <p>{search || statusFilter !== 'All' ? 'No orders match your filters.' : 'No sales orders yet.'}</p>
+                <p>{search || statusFilter !== 'All' || filtersOn ? 'No orders match your filters.' : 'No sales orders yet.'}</p>
               </div>
             ) : (
               <table className="so-table">
@@ -704,8 +839,9 @@ export default function SalesOrders() {
           <div style={{ background: '#fff', borderRadius: 16, width: 640, maxWidth: '96vw', maxHeight: '90vh', overflow: 'auto', boxShadow: '0 20px 60px rgba(0,0,0,.2)' }}>
             <div style={{ padding: '20px 24px', borderBottom: '1px solid #e9e4ff', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <div>
-                <div style={{ fontWeight: 700, fontSize: 16, color: '#1a1a2e' }}>New Sales Order</div>
-                {form.order_number && <div style={{ fontSize: 12, color: '#9ca3af', marginTop: 2 }}>{form.order_number}</div>}
+                <div style={{ fontWeight: 700, fontSize: 16, color: '#1a1a2e' }}>{editingOrder ? 'Edit Sales Order' : 'New Sales Order'}</div>
+                {form.order_number && <div style={{ fontSize: 12, color: '#9ca3af', marginTop: 2 }}>{form.order_number}{editingOrder ? '' : ' (number given on save)'}</div>}
+                {editingOrder && !isDraftForm && <div style={{ fontSize: 12, color: '#6b7280', marginTop: 4 }}>Confirmed — only the delivery date, notes and campaign can change. Lines are fixed once an order is confirmed.</div>}
               </div>
               <button onClick={() => setShowForm(false)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#6b7280' }}><X size={18} /></button>
             </div>
@@ -719,7 +855,7 @@ export default function SalesOrders() {
                 <div style={{ gridColumn: '1/-1' }}>
                   <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: '#374151', marginBottom: 4 }}>Customer *</label>
                   {customers.length > 0 ? (
-                    <select value={form.customer_id}
+                    <select value={form.customer_id} disabled={!isDraftForm}
                       onChange={e => {
                         const c = customers.find(x => String(x.id) === e.target.value);
                         setForm(p => ({ ...p, customer_id: e.target.value, customer_name: c?.name || '' }));
@@ -736,9 +872,17 @@ export default function SalesOrders() {
                       style={{ width: '100%', padding: '8px 12px', border: '1px solid #e9e4ff', borderRadius: 8, fontSize: 14, boxSizing: 'border-box' }} />
                   )}
                 </div>
+                <div style={{ gridColumn: '1/-1' }}>
+                  <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: '#374151', marginBottom: 4 }}>Campaign</label>
+                  <select value={form.campaign_id || ''} onChange={e => setForm(p => ({ ...p, campaign_id: e.target.value }))}
+                    style={{ width: '100%', padding: '8px 12px', border: '1px solid #e9e4ff', borderRadius: 8, fontSize: 14, background: '#fff', boxSizing: 'border-box' }}>
+                    <option value="">— None (orders from a quotation take its campaign) —</option>
+                    {campaignList.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                  </select>
+                </div>
                 <div>
                   <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: '#374151', marginBottom: 4 }}>Order Date *</label>
-                  <input type="date" value={form.order_date} onChange={e => setForm(p => ({ ...p, order_date: e.target.value }))} required
+                  <input type="date" value={form.order_date} disabled={!isDraftForm} onChange={e => setForm(p => ({ ...p, order_date: e.target.value }))} required
                     style={{ width: '100%', padding: '8px 12px', border: '1px solid #e9e4ff', borderRadius: 8, fontSize: 14, boxSizing: 'border-box' }} />
                 </div>
                 <div>
@@ -748,7 +892,7 @@ export default function SalesOrders() {
                 </div>
                 <div>
                   <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: '#374151', marginBottom: 4 }}>GST Type</label>
-                  <select value={form.supply_type || 'intra'} onChange={e => setForm(p => ({ ...p, supply_type: e.target.value }))}
+                  <select value={form.supply_type || 'intra'} disabled={!isDraftForm} onChange={e => setForm(p => ({ ...p, supply_type: e.target.value }))}
                     style={{ width: '100%', padding: '8px 12px', border: '1px solid #e9e4ff', borderRadius: 8, fontSize: 14, background: '#fff', boxSizing: 'border-box' }}>
                     <option value="intra">Intra-state (CGST + SGST)</option>
                     <option value="inter">Inter-state (IGST)</option>
@@ -761,7 +905,7 @@ export default function SalesOrders() {
                 </div>
               </div>
 
-              <div style={{ marginBottom: 16 }}>
+              {isDraftForm && <div style={{ marginBottom: 16 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
                   <span style={{ fontSize: 13, fontWeight: 700, color: '#374151' }}>Line Items</span>
                   <button type="button" onClick={addItem} className="so-add-line-btn"><Plus size={12} /> Add Item</button>
@@ -770,7 +914,7 @@ export default function SalesOrders() {
                   <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
                     <thead>
                       <tr style={{ background: '#f5f3ff' }}>
-                        {['Description', 'Qty', 'Rate (₹)', 'Tax %', 'Total', ''].map(h => (
+                        {['Item / description', 'Qty', 'Rate (₹)', 'Tax %', 'Total', ''].map(h => (
                           <th key={h} style={{ padding: '7px 10px', textAlign: 'left', fontWeight: 700, color: '#6b7280' }}>{h}</th>
                         ))}
                       </tr>
@@ -779,8 +923,14 @@ export default function SalesOrders() {
                       {items.map((it, i) => (
                         <tr key={i} style={{ borderTop: '1px solid #f0f0f4' }}>
                           <td style={{ padding: '6px 8px' }}>
+                            <select value={it.item_id || ''} onChange={e => pickItem(i, e.target.value)} aria-label="Item"
+                              style={{ width: '100%', padding: '4px 6px', border: '1px solid #e9e4ff', borderRadius: 6, fontSize: 12, boxSizing: 'border-box', marginBottom: 4, background: '#fff' }}>
+                              <option value="">— Not a stock item —</option>
+                              {products.map(p => <option key={p.id} value={p.id}>{[p.item_code, p.item_name || p.name].filter(Boolean).join(' · ')}</option>)}
+                            </select>
                             <input value={it.item_description} onChange={e => updateItem(i, 'item_description', e.target.value)}
-                              style={{ width: '100%', padding: '4px 6px', border: '1px solid #e9e4ff', borderRadius: 6, fontSize: 12, boxSizing: 'border-box' }} placeholder="Item description" />
+                              style={{ width: '100%', padding: '4px 6px', border: '1px solid #e9e4ff', borderRadius: 6, fontSize: 12, boxSizing: 'border-box' }} placeholder="Description" />
+                            {it.price_note && <div style={{ fontSize: 10, color: '#6b7280', marginTop: 2 }}>{it.price_note}</div>}
                           </td>
                           <td style={{ padding: '6px 8px', width: 60 }}>
                             <input type="number" min="1" value={it.quantity} onChange={e => updateItem(i, 'quantity', e.target.value)}
@@ -810,12 +960,12 @@ export default function SalesOrders() {
                 <div style={{ textAlign: 'right', marginTop: 8, fontSize: 13, color: '#374151' }}>
                   Subtotal: <strong>₹{itemSubtotal.toLocaleString('en-IN')}</strong>
                 </div>
-              </div>
+              </div>}
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
-                <button type="button" onClick={() => setShowForm(false)} className="so-btn-outline">Cancel</button>
+                <button type="button" onClick={() => { setShowForm(false); setEditingOrder(null); }} className="so-btn-outline">Cancel</button>
                 <button type="submit" disabled={submitting} className="so-btn-primary">
-                  {submitting ? 'Creating…' : 'Create Order'}
+                  {submitting ? 'Saving…' : editingOrder ? 'Save' : 'Create Order'}
                 </button>
               </div>
             </form>

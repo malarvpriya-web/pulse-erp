@@ -142,19 +142,9 @@ router.put('/', allowRoles(...ADMIN_ROLES), async (req, res) => {
       res.status(201).json(savedRow);
     }
 
-    // Auto-sync Finance Settings GST state from GSTIN (fire-and-forget).
-    // This fixes "Finance Settings defaulting to Maharashtra" when company
-    // is in Karnataka (GSTIN prefix 29).
-    if (derivedState && savedRow?.id != null) {
-      const cid = savedRow.id;
-      pool.query(
-        `INSERT INTO company_settings (company_id, module, settings, updated_at)
-         VALUES ($1, 'finance', $2::JSONB, NOW())
-         ON CONFLICT (company_id, module)
-         DO UPDATE SET settings = company_settings.settings || $2::JSONB, updated_at = NOW()`,
-        [cid, JSON.stringify({ place_of_supply_state: derivedState })]
-      ).catch(() => {});
-    }
+    // (A fire-and-forget copy of the GSTIN's state into the finance settings
+    // blob used to run here. Nothing read that copy — tax uses the company
+    // row — so it was removed with the dead Finance Settings keys, 2 Dec 26.)
   } catch (e) {
     if (e.message.includes('chk_companies_gstin_format')) {
       return res.status(400).json({ error: 'Invalid GSTIN format. Expected: 29AAAAA0000A1Z5' });

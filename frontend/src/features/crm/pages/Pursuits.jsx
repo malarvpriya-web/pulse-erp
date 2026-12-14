@@ -1,10 +1,6 @@
 import { useState, useEffect, useCallback, useRef, useMemo, Fragment } from 'react';
 import {
-  BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend,
-  ResponsiveContainer, PieChart, Pie, Cell,
-} from 'recharts';
-import {
-  RefreshCw, Plus, X, TrendingUp, SlidersHorizontal, Download, Star,
+  RefreshCw, Plus, X, Download, Star,
   Pencil, ChevronRight, ChevronDown, ChevronUp, Inbox, Search, Contact,
 } from 'lucide-react';
 import api from '@/services/api/client';
@@ -12,12 +8,14 @@ import { fmtL } from '@/utils/format';
 import { usePageAccess } from '@/hooks/usePageAccess';
 import ReadOnlyBanner from '@/components/ReadOnlyBanner';
 import './Pursuits.css';
-import { PageHero, PageShell } from '@/components/pulse-ui';
+import '@/features/marketing/marketing.css';
+import { PageHero, PageShell, rowOpen } from "@/components/pulse-ui";
+import OpportunityFormDialog from '../components/OpportunityFormDialog';
+import useOpenRecord from '@/hooks/useOpenRecord';
 
 // Value in whole rupees -> "12.50" lakh (bare number; the column header carries the unit).
 const toLac = v => (Number(v || 0) / 100000).toFixed(2);
 
-const BRAND = '#6B3FDB';
 
 // Pipeline order drives the per-row stage-progress bar. Won completes it; Lost
 // and Shelved are terminal off-ramps rendered as their own colour.
@@ -51,15 +49,7 @@ const stageProgress = (stage) => {
   return 100; // Lost / Shelved are closed
 };
 
-// Stable categorical hues for whatever zone labels the data carries. Region
-// names are configured elsewhere (Settings) — this only needs to keep a colour
-// attached to a label consistently, and give a neutral to "Unassigned".
-const ZONE_PALETTE = ['#6B3FDB', '#6d28d9', '#0d9488', '#db2777', '#0284c7', '#7c3aed', '#7c5cf0', '#0891b2'];
-const zoneColor = (zone, i) => (zone === 'Unassigned' ? '#9ca3af' : ZONE_PALETTE[i % ZONE_PALETTE.length]);
 
-const GRID = { strokeDasharray: '3 3', stroke: '#f0f0f4' };
-const TICK = { fontSize: 11, fill: '#6b7280' };
-const axisLac = v => (v ? `${(v / 100000).toFixed(0)}L` : '0');
 const fyLabel = y => `FY ${y}-${String(y + 1).slice(2)}`;
 const fmtDMY = v => (v ? new Date(v).toLocaleDateString('en-GB') : '—'); // DD/MM/YYYY
 
@@ -72,12 +62,6 @@ const VALUE_BANDS = [
   { key: '50+',   label: '50 L +',    min: 5000000,  max: null },
 ];
 
-const emptyForm = () => ({
-  opportunity_name: '', lead_id: '', expected_value: '', estimate_value: '',
-  probability_percentage: 50, stage: 'Prospecting', assigned_to: '', held_by: '',
-  expected_closing_date: '', follow_up_date: '', notes: '',
-});
-
 const PAGE_SIZES = [10, 20, 50, 100];
 
 export default function Pursuits() {
@@ -85,7 +69,6 @@ export default function Pursuits() {
 
   const [rows,      setRows]      = useState([]);
   const [an,        setAn]        = useState(null);
-  const [forecast,  setForecast]  = useState(null);
   const [employees, setEmployees] = useState([]);
   const [loading,   setLoading]   = useState(false);
   const [anError,   setAnError]   = useState(false);
@@ -94,7 +77,13 @@ export default function Pursuits() {
   const [fy,       setFy]       = useState(null);   // null => server picks
   const [owner,    setOwner]    = useState('');
   const [valBand,  setValBand]  = useState('all');
-  const [showFilter, setShowFilter] = useState(false);
+  // 8 Dec 26: stage / customer / campaign / close-date filters, in a visible
+  // filter row (the Owner / Value / Year pop-up was the only filter).
+  const [stage,    setStage]    = useState('');
+  const [customer, setCustomer] = useState('');
+  const [campaign, setCampaign] = useState('');
+  const [closeFrom, setCloseFrom] = useState('');
+  const [closeTo,   setCloseTo]   = useState('');
 
   // grid controls
   const [search,   setSearch]   = useState('');
@@ -105,11 +94,9 @@ export default function Pursuits() {
   const [ratingMode, setRatingMode] = useState(false);
   const [expanded, setExpanded] = useState(null);
 
-  // forecast panel + form drawer
-  const [showForecast, setShowForecast] = useState(false);
-  const [drawer, setDrawer] = useState(null);   // null | 'create' | row
-  const [form,   setForm]   = useState(emptyForm());
-  const [saving, setSaving] = useState(false);
+  // create/edit dialog: null | 'create' | row. The forecast panel that sat here
+  // was removed 3 Dec 26 — Sales → Intelligence → Forecasts is the one forecast.
+  const [dialog, setDialog] = useState(null);
   const [toast,  setToast]  = useState(null);
 
   const mounted = useRef(true);
@@ -162,16 +149,8 @@ export default function Pursuits() {
   }, [gridParams, anParams]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => { load(); }, [load]);
-  useEffect(() => { setPage(1); }, [search, pageSize, owner, valBand, fy, sort, dir]);
+  useEffect(() => { setPage(1); }, [search, pageSize, owner, valBand, fy, sort, dir, stage, customer, campaign, closeFrom, closeTo]);
 
-  const loadForecast = useCallback(async () => {
-    try {
-      const res = await api.get('/crm/pursuits/forecast', { params: anParams() });
-      if (mounted.current) setForecast(res.data || null);
-    } catch { if (mounted.current) setForecast(null); }
-  }, [anParams]);
-
-  const openForecast = () => { setShowForecast(true); loadForecast(); };
 
   // ── grid derived state ──────────────────────────────────────────────────────
   const selectedFy = fy ?? an?.fy ?? '';
@@ -195,12 +174,22 @@ export default function Pursuits() {
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return rows.filter(r => inFy(r) && (!q ||
+    return rows.filter(r => inFy(r)
+      && (!stage || String(r.stage || '').toLowerCase() === stage.toLowerCase())
+      && (!customer || String(r.account_id) === customer)
+      && (!campaign || String(r.campaign_id) === campaign)
+      && (!closeFrom || String(r.expected_closing_date || '').slice(0, 10) >= closeFrom)
+      && (!closeTo || (r.expected_closing_date && String(r.expected_closing_date).slice(0, 10) <= closeTo))
+      && (!q ||
       (r.opportunity_number || '').toLowerCase().includes(q) ||
       (r.opportunity_name || '').toLowerCase().includes(q) ||
       (r.company_name || '').toLowerCase().includes(q) ||
       (r.assigned_to_name || '').toLowerCase().includes(q)));
-  }, [rows, search, selectedFy]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [rows, search, selectedFy, stage, customer, campaign, closeFrom, closeTo]); // eslint-disable-line react-hooks/exhaustive-deps
+  const customers = useMemo(() => [...new Map(rows.filter(r => r.account_id).map(r => [r.account_id, r.company_name || `#${r.account_id}`])).entries()].sort((a, b) => String(a[1]).localeCompare(String(b[1]))), [rows]);
+  const campaigns = useMemo(() => [...new Map(rows.filter(r => r.campaign_id).map(r => [r.campaign_id, r.campaign_name || `#${r.campaign_id}`])).entries()], [rows]);
+  const anyFilter = owner || valBand !== 'all' || fy != null || stage || customer || campaign || closeFrom || closeTo;
+  const resetFilters = () => { setOwner(''); setValBand('all'); setFy(null); setStage(''); setCustomer(''); setCampaign(''); setCloseFrom(''); setCloseTo(''); };
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const paged = filtered.slice((page - 1) * pageSize, page * pageSize);
@@ -226,61 +215,17 @@ export default function Pursuits() {
     } catch { showToast('Export failed', 'error'); }
   };
 
-  // ── form ────────────────────────────────────────────────────────────────────
-  const openCreate = () => { setForm(emptyForm()); setDrawer('create'); };
-  const openEdit = (r) => {
-    setForm({
-      opportunity_name: r.opportunity_name || '',
-      lead_id: r.lead_id || '',
-      expected_value: r.expected_value ?? '',
-      estimate_value: r.estimate_value ?? '',
-      probability_percentage: r.probability_percentage ?? 50,
-      stage: stageLabel(r.stage) || 'Prospecting',
-      assigned_to: r.assigned_to || '',
-      held_by: r.held_by || '',
-      expected_closing_date: r.expected_closing_date ? String(r.expected_closing_date).slice(0, 10) : '',
-      follow_up_date: r.follow_up_date ? String(r.follow_up_date).slice(0, 10) : '',
-      notes: r.notes || '',
-    });
-    setDrawer(r);
-  };
-  const setF = (k, v) => setForm(f => ({ ...f, [k]: v }));
-
-  const submit = async (e) => {
-    e.preventDefault();
-    if (!form.opportunity_name.trim()) return showToast('Pursuit name is required', 'error');
-    setSaving(true);
-    try {
-      if (drawer === 'create') { await api.post('/crm/opportunities', form); showToast('Pursuit created'); }
-      else { await api.put(`/crm/opportunities/${drawer.id}`, form); showToast('Pursuit updated'); }
-      setDrawer(null);
-      load();
-    } catch (err) {
-      showToast(err.response?.data?.error || 'Save failed', 'error');
-    } finally { setSaving(false); }
-  };
+  // ── form: the shared OpportunityFormDialog (was a side drawer that sent no
+  // customer, so New could never save — see the dialog's header) ──────────
+  const openCreate = () => setDialog('create');
+  const openEdit = (r) => setDialog(r);
+  // ?open=<id> opens that record (links from Marketing and other pages, 7 Dec 26).
+  useOpenRecord(rows, openEdit);
 
   const empName = id => {
     const e = employees.find(e => String(e.id) === String(id));
     return e ? (e.name || `${e.first_name || ''} ${e.last_name || ''}`.trim()) : '';
   };
-
-  // ── widget data ─────────────────────────────────────────────────────────────
-  const monthly  = an?.monthly   || [];
-  const byZone   = an?.by_zone    || [];
-  const byStatus = an?.by_status  || [];
-  const summary  = an?.summary    || null;
-  const zoneData = byZone.filter(z => z.value > 0 || z.count > 0);
-
-  const SUMMARY_ROWS = summary ? [
-    { label: 'Conversion rate', pct: summary.conversion_rate, cell: null },
-    { label: 'Total pursuits',  cell: summary.total },
-    { label: 'Total won',       cell: summary.won },
-    { label: 'Total lost',      cell: summary.lost },
-    { label: 'Total shelved',   cell: summary.shelved },
-  ] : [];
-
-  const filterChip = `Owner: ${owner ? empName(owner) || '—' : 'All'} · Value: ${band.label} · Year: ${selectedFy ? fyLabel(selectedFy) : 'All'}`;
 
   const Th = ({ col, children, align = 'left' }) => (
     <th
@@ -300,10 +245,9 @@ export default function Pursuits() {
       <PageHero
         icon={Contact}
         eyebrow="CRM"
-        title="Pursuits"
+        title="Pipeline table"
+        subtitle="Every opportunity by financial year, with value, estimate and owner"
         actions={<>
-          <button className="plh-cta plh-cta--ghost" onClick={openForecast}><TrendingUp size={14} /> Forecast</button>
-          <button className="plh-cta plh-cta--ghost" onClick={() => setShowFilter(true)}><SlidersHorizontal size={14} /> Set Filter</button>
           <button className="plh-cta" onClick={load} title="Refresh"><RefreshCw size={14} /></button>
         </>}
       />
@@ -314,100 +258,21 @@ export default function Pursuits() {
       {/* ── Toolbar ── */}
 
 
-      {/* applied-filter chip */}
-      <div className="pu-chip-row">
-        <span className="pu-chip">Filter applied: {filterChip}</span>
-        {(owner || valBand !== 'all' || fy != null) && (
-          <button className="pu-chip-clear" onClick={() => { setOwner(''); setValBand('all'); setFy(null); }}>Reset</button>
-        )}
-      </div>
-
-      {/* ── Summary widgets row ── */}
-      <div className="pu-widgets">
-        <div className="pu-card pu-span4">
-          <div className="pu-card-hd"><span className="pu-card-title">Pursuits by Month</span></div>
-          <div className="pu-card-body">
-            {anError ? <Empty title="Couldn't load analytics" />
-              : monthly.some(m => m.count > 0)
-                ? <ResponsiveContainer width="100%" height={200}>
-                    <BarChart data={monthly} margin={{ top: 4, right: 8, left: 0, bottom: 4 }}>
-                      <CartesianGrid {...GRID} vertical={false} />
-                      <XAxis dataKey="month" tick={{ ...TICK, fontSize: 10 }} />
-                      <YAxis tick={TICK} allowDecimals={false} />
-                      <Tooltip cursor={{ fill: 'rgba(107,63,219,0.05)' }} />
-                      <Bar dataKey="count" name="Pursuits" fill={BRAND} radius={[4, 4, 0, 0]} maxBarSize={34} />
-                    </BarChart>
-                  </ResponsiveContainer>
-                : <Empty title="No pursuits this year" />}
-          </div>
-        </div>
-
-        <div className="pu-card pu-span4">
-          <div className="pu-card-hd"><span className="pu-card-title">Pursuits by Zone</span></div>
-          <div className="pu-card-body">
-            {zoneData.length
-              ? <ResponsiveContainer width="100%" height={200}>
-                  <PieChart>
-                    <Pie data={zoneData} dataKey="count" nameKey="zone" cx="50%" cy="50%"
-                      innerRadius={46} outerRadius={74} paddingAngle={2} stroke="#fff" strokeWidth={2} labelLine={false}>
-                      {zoneData.map((z, i) => <Cell key={z.zone} fill={zoneColor(z.zone, i)} />)}
-                    </Pie>
-                    <Tooltip />
-                    <Legend iconType="circle" iconSize={8} wrapperStyle={{ fontSize: 11 }} />
-                  </PieChart>
-                </ResponsiveContainer>
-              : <Empty title="No zone data" />}
-          </div>
-        </div>
-
-        <div className="pu-card pu-span4">
-          <div className="pu-card-hd"><span className="pu-card-title">Pursuits by Status</span></div>
-          <div className="pu-card-body">
-            {byStatus.some(s => s.count > 0)
-              ? <ResponsiveContainer width="100%" height={200}>
-                  <BarChart data={byStatus} layout="vertical" margin={{ top: 4, right: 30, left: 4, bottom: 4 }}>
-                    <CartesianGrid {...GRID} horizontal={false} />
-                    <XAxis type="number" tick={TICK} allowDecimals={false} />
-                    <YAxis type="category" dataKey="stage" tick={{ ...TICK, fontSize: 11 }} width={86} />
-                    <Tooltip cursor={{ fill: 'rgba(107,63,219,0.05)' }} />
-                    <Bar dataKey="count" radius={[0, 4, 4, 0]} barSize={16}>
-                      {byStatus.map(s => <Cell key={s.stage} fill={sm(s.stage).color} />)}
-                    </Bar>
-                  </BarChart>
-                </ResponsiveContainer>
-              : <Empty title="No status data" />}
-          </div>
-        </div>
-
-        {/* Value / Estimate summary table */}
-        <div className="pu-card pu-span12">
-          <div className="pu-card-hd"><span className="pu-card-title">Value &amp; Estimate Summary</span></div>
-          <div className="pu-card-body" style={{ overflowX: 'auto' }}>
-            {summary ? (
-              <table className="pu-summary">
-                <thead>
-                  <tr><th>Metric</th><th className="pu-num">Count</th><th className="pu-num">Value (Lac)</th><th className="pu-num">Estimate (Lac)</th></tr>
-                </thead>
-                <tbody>
-                  {SUMMARY_ROWS.map(r => (
-                    <tr key={r.label}>
-                      <td>{r.label}</td>
-                      {r.pct != null ? (
-                        <><td className="pu-num pu-strong">{r.pct}%</td><td className="pu-num">—</td><td className="pu-num">—</td></>
-                      ) : (
-                        <>
-                          <td className="pu-num">{r.cell?.count ?? 0}</td>
-                          <td className="pu-num">{toLac(r.cell?.value)}</td>
-                          <td className="pu-num">{toLac(r.cell?.estimate)}</td>
-                        </>
-                      )}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            ) : <Empty title="No summary data" />}
-          </div>
-        </div>
+      {/* Filters (8 Dec 26). The charts that sat here repeated the CRM Dashboard
+          (opportunities by month / zone / status) — charts live on the Dashboard only. */}
+      <div className="mk-filters">
+        <label>Year<select value={selectedFy} onChange={e => setFy(e.target.value === '' ? null : Number(e.target.value))}>
+          {fyChoices.map(y => <option key={y} value={y}>{fyLabel(y)}{y === an?.current_fy ? ' (current)' : ''}</option>)}
+        </select></label>
+        <label>Stage<select value={stage} onChange={e => setStage(e.target.value)}><option value="">All</option>{ALL_STAGES.map(st => <option key={st} value={st}>{st}</option>)}</select></label>
+        <label>Owner<select value={owner} onChange={e => setOwner(e.target.value)}><option value="">All owners</option>{owners.map(o => <option key={o.id} value={o.id}>{o.name}</option>)}</select></label>
+        <label>Customer<select value={customer} onChange={e => setCustomer(e.target.value)}><option value="">All</option>{customers.map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select></label>
+        <label>Campaign<select value={campaign} onChange={e => setCampaign(e.target.value)}><option value="">All</option>{campaigns.map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select></label>
+        <label>Value<select value={valBand} onChange={e => setValBand(e.target.value)}>{VALUE_BANDS.map(b => <option key={b.key} value={b.key}>{b.label}</option>)}</select></label>
+        <label>Closing from<input type="date" value={closeFrom} onChange={e => setCloseFrom(e.target.value)} /></label>
+        <label>to<input type="date" value={closeTo} onChange={e => setCloseTo(e.target.value)} /></label>
+        <span className="mk-spacer" />
+        {anyFilter && <button type="button" className="mk-btn mk-btn--ghost mk-btn--sm" onClick={resetFilters}>Reset</button>}
       </div>
 
       {/* ── Data grid toolbar ── */}
@@ -434,7 +299,7 @@ export default function Pursuits() {
             <tr>
               <th className="pu-th" style={{ width: 30 }} />
               <Th col="opportunity_number">ID</Th>
-              <Th col="opportunity_name">Pursuit</Th>
+              <Th col="opportunity_name">Opportunity</Th>
               <Th col="company_name">Customer</Th>
               <Th col="expected_value" align="right">Value (Lac)</Th>
               <Th col="probability_percentage" align="right">Prob %</Th>
@@ -457,7 +322,7 @@ export default function Pursuits() {
               const isOpen = expanded === r.id;
               return (
                 <Fragment key={r.id}>
-                  <tr className="pu-row">
+                  <tr {...rowOpen(() => openEdit(r), undefined, "pu-row")}>
                     <td className="pu-td">
                       <button className="pu-expand" onClick={() => setExpanded(isOpen ? null : r.id)} title="Quick actions">
                         {isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
@@ -518,124 +383,14 @@ export default function Pursuits() {
         </div>
       )}
 
-      {/* ── Filter modal ── */}
-      {showFilter && (
-        <div className="pu-overlay" onClick={() => setShowFilter(false)}>
-          <div className="pu-modal" onClick={e => e.stopPropagation()}>
-            <div className="pu-modal-hd"><h3>Set Filter</h3><button className="pu-icon-btn" onClick={() => setShowFilter(false)}><X size={16} /></button></div>
-            <div className="pu-modal-body">
-              <div className="pu-field">
-                <label>Owner</label>
-                <select value={owner} onChange={e => setOwner(e.target.value)}>
-                  <option value="">All owners</option>
-                  {owners.map(o => <option key={o.id} value={o.id}>{o.name}</option>)}
-                </select>
-              </div>
-              <div className="pu-field">
-                <label>Value</label>
-                <select value={valBand} onChange={e => setValBand(e.target.value)}>
-                  {VALUE_BANDS.map(b => <option key={b.key} value={b.key}>{b.label}</option>)}
-                </select>
-              </div>
-              <div className="pu-field">
-                <label>Financial Year</label>
-                <select value={selectedFy} onChange={e => setFy(Number(e.target.value))}>
-                  {fyChoices.length === 0 && <option value="">—</option>}
-                  {fyChoices.map(y => <option key={y} value={y}>{fyLabel(y)}{y === an?.current_fy ? ' (current)' : ''}</option>)}
-                </select>
-              </div>
-            </div>
-            <div className="pu-modal-ft">
-              <button className="pu-btn-outline" onClick={() => { setOwner(''); setValBand('all'); setFy(null); }}>Reset</button>
-              <button className="pu-btn-primary" onClick={() => setShowFilter(false)}>Apply</button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ── Forecast panel ── */}
-      {showForecast && (
-        <div className="pu-overlay" onClick={() => setShowForecast(false)}>
-          <div className="pu-modal pu-modal-lg" onClick={e => e.stopPropagation()}>
-            <div className="pu-modal-hd"><h3>Forecast · {selectedFy ? fyLabel(selectedFy) : ''}</h3><button className="pu-icon-btn" onClick={() => setShowForecast(false)}><X size={16} /></button></div>
-            <div className="pu-modal-body">
-              <div className="pu-fc-kpis">
-                <div className="pu-fc-kpi"><span>Committed (Won)</span><b style={{ color: '#16a34a' }}>{fmtL(forecast?.committed_total)}</b></div>
-                <div className="pu-fc-kpi"><span>Weighted pipeline</span><b style={{ color: BRAND }}>{fmtL(forecast?.weighted_total)}</b></div>
-                <div className="pu-fc-kpi"><span>Best case (open)</span><b style={{ color: '#3b82f6' }}>{fmtL(forecast?.best_case_total)}</b></div>
-              </div>
-              {forecast?.monthly?.length ? (
-                <ResponsiveContainer width="100%" height={260}>
-                  <BarChart data={forecast.monthly} margin={{ top: 8, right: 12, left: 0, bottom: 4 }}>
-                    <CartesianGrid {...GRID} vertical={false} />
-                    <XAxis dataKey="month" tick={{ ...TICK, fontSize: 10 }} />
-                    <YAxis tick={TICK} tickFormatter={axisLac} />
-                    <Tooltip formatter={v => fmtL(v)} />
-                    <Legend iconType="circle" iconSize={8} wrapperStyle={{ fontSize: 11 }} />
-                    <Bar dataKey="committed" name="Committed" stackId="a" fill="#16a34a" radius={[0, 0, 0, 0]} maxBarSize={30} />
-                    <Bar dataKey="weighted"  name="Weighted"  stackId="a" fill={BRAND} radius={[3, 3, 0, 0]} maxBarSize={30} />
-                  </BarChart>
-                </ResponsiveContainer>
-              ) : <Empty title="No forecast data for this year" />}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ── Create / Edit drawer ── */}
-      {drawer !== null && (
-        <div className="pu-overlay" onClick={() => setDrawer(null)}>
-          <div className="pu-drawer" onClick={e => e.stopPropagation()}>
-            <div className="pu-modal-hd">
-              <h3>{drawer === 'create' ? 'New Pursuit' : `Edit ${drawer.opportunity_number || 'Pursuit'}`}</h3>
-              <button className="pu-icon-btn" onClick={() => setDrawer(null)}><X size={16} /></button>
-            </div>
-            <form className="pu-modal-body" onSubmit={submit}>
-              <div className="pu-field">
-                <label>Pursuit Name *</label>
-                <input value={form.opportunity_name} onChange={e => setF('opportunity_name', e.target.value)} placeholder="Deal / project name…" />
-              </div>
-              <div className="pu-row2">
-                <div className="pu-field"><label>Value (₹)</label>
-                  <input type="number" min="0" value={form.expected_value} onChange={e => setF('expected_value', e.target.value)} placeholder="0" /></div>
-                <div className="pu-field"><label>Estimate (₹)</label>
-                  <input type="number" min="0" value={form.estimate_value} onChange={e => setF('estimate_value', e.target.value)} placeholder="0" /></div>
-              </div>
-              <div className="pu-row2">
-                <div className="pu-field"><label>Probability %</label>
-                  <input type="number" min="0" max="100" value={form.probability_percentage} onChange={e => setF('probability_percentage', e.target.value)} /></div>
-                <div className="pu-field"><label>Status</label>
-                  <select value={form.stage} onChange={e => setF('stage', e.target.value)}>
-                    {ALL_STAGES.map(s => <option key={s} value={s}>{s}</option>)}
-                  </select></div>
-              </div>
-              <div className="pu-row2">
-                <div className="pu-field"><label>Owner</label>
-                  <select value={form.assigned_to} onChange={e => setF('assigned_to', e.target.value)}>
-                    <option value="">— Select —</option>
-                    {employees.map(e => <option key={e.id} value={e.id}>{e.name || `${e.first_name || ''} ${e.last_name || ''}`.trim()}</option>)}
-                  </select></div>
-                <div className="pu-field"><label>Held By</label>
-                  <select value={form.held_by} onChange={e => setF('held_by', e.target.value)}>
-                    <option value="">— Select —</option>
-                    {employees.map(e => <option key={e.id} value={e.id}>{e.name || `${e.first_name || ''} ${e.last_name || ''}`.trim()}</option>)}
-                  </select></div>
-              </div>
-              <div className="pu-row2">
-                <div className="pu-field"><label>Follow-up Date</label>
-                  <input type="date" value={form.follow_up_date} onChange={e => setF('follow_up_date', e.target.value)} /></div>
-                <div className="pu-field"><label>Expected Close</label>
-                  <input type="date" value={form.expected_closing_date} onChange={e => setF('expected_closing_date', e.target.value)} /></div>
-              </div>
-              <div className="pu-field"><label>Notes</label>
-                <textarea rows={3} value={form.notes} onChange={e => setF('notes', e.target.value)} /></div>
-              <div className="pu-modal-ft">
-                <button type="button" className="pu-btn-outline" onClick={() => setDrawer(null)}>Cancel</button>
-                <button type="submit" className="pu-btn-primary" disabled={saving}>{saving ? 'Saving…' : drawer === 'create' ? 'Create' : 'Save'}</button>
-              </div>
-            </form>
-          </div>
-        </div>
+      {/* ── Create / Edit — the shared opportunity dialog (centred; one form for Board, Table, Tenders) ── */}
+      {dialog && (
+        <OpportunityFormDialog
+          record={dialog === 'create' ? null : dialog}
+          onClose={() => setDialog(null)}
+          onSaved={() => { showToast(dialog === 'create' ? 'Opportunity created' : 'Opportunity updated'); load(); }}
+          readOnly={readOnly}
+        />
       )}
     </PageShell>
   );

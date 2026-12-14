@@ -108,7 +108,7 @@ const TABLE_CHECKS = [
   { table: 'warehouses',               minExpected: 0,   module: 'Inventory' },
   { table: 'warehouse_zones',          minExpected: 0,   module: 'Inventory' },
   { table: 'warehouse_bins',           minExpected: 0,   module: 'Inventory' },
-  { table: 'stock_transfers',          minExpected: 0,   module: 'Inventory' },
+  { table: 'warehouse_transfers',      minExpected: 0,   module: 'Inventory' },
   { table: 'stock_adjustments',        minExpected: 0,   module: 'Inventory' },
   { table: 'reorder_rules',            minExpected: 0,   module: 'Inventory' },
   { table: 'landed_costs',             minExpected: 0,   module: 'Inventory' },

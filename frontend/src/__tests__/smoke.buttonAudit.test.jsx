@@ -14,7 +14,7 @@ vi.mock('../services/api/client', () => ({
 
 // ── Auth context mock (needed by LearningDevelopment) ─────────────────────────
 vi.mock('../context/AuthContext', () => ({
-  useAuth: () => ({ user: { employee_id: 7, id: 3, company_id: 1 } }),
+  useAuth: () => ({ user: { employee_id: 7, id: 3, company_id: 1 }, hasPermission: () => true }),
 }));
 
 // ── Toast context mock ────────────────────────────────────────────────────────
@@ -51,6 +51,7 @@ import api from '../services/api/client';
 import SalesDocuments    from '../features/sales/pages/SalesDocuments';
 import GSTModule         from '../features/finance/pages/GSTModule';
 import CRMEmail          from '../features/crm/pages/CRMEmail';
+import MarketingJourneys  from '../features/crm/pages/MarketingJourneys';
 import LearningDevelopment from '../features/hr/pages/LearningDevelopment';
 
 beforeEach(() => {
@@ -74,14 +75,14 @@ describe('SalesDocuments — Upload Document button', () => {
     await waitFor(() => expect(screen.getByText('Add Document')).toBeDefined());
   });
 
-  it('upload modal has Document Name, Type, Customer Name, File URL fields', async () => {
+  it('upload modal has Document Name, Type, Customer Name, File fields (upload since 9 Dec 26)', async () => {
     render(<SalesDocuments />);
     fireEvent.click(screen.getByText('Upload Document'));
     await waitFor(() => {
       expect(screen.getByText('Document Name *')).toBeDefined();
       expect(screen.getByText('Type')).toBeDefined();
       expect(screen.getByText('Customer')).toBeDefined();
-      expect(screen.getByText('File URL')).toBeDefined();
+      expect(screen.getByText('File')).toBeDefined();
     });
   });
 
@@ -165,124 +166,99 @@ describe('GSTModule — JSON button', () => {
   });
 });
 
-// ── 3. CRMEmail — Forward, Sequence Edit & Delete ────────────────────────────
-describe('CRMEmail — dead button fixes', () => {
-  const mockEmail = {
-    id: 1, subject: 'Hello', from_email: 'vendor@example.com',
-    to_emails: ['me@company.com'], direction: 'inbound',
-    body_text: 'Body text here.', sent_at: new Date().toISOString(),
+// ── 3. CRMEmail — rebuilt 8 Dec 26 ────────────────────────────────────────────
+// CRM Email sends through the company mail server, files every e-mail on its
+// record, and never reports "sent" when the mail server refused it.
+describe('CRMEmail — company mail, honest sending', () => {
+  const sent = {
+    id: 1, subject: 'Hello', direction: 'outbound', status: 'sent', to_emails: ['buyer@customer.com'],
+    body_html: '<p>Body text here.</p>', sent_at: new Date().toISOString(), lead_name: 'Acme', iem_no: 'IEM/1',
+  };
+  const mockGet = (configured) => (url) => {
+    if (url === '/crm/emails') return Promise.resolve({ data: { data: [sent], total: 1, counts: { sent: 1 }, company_mail: { configured, from: configured ? 'sales@co.in' : null } } });
+    if (url === '/crm/emails/recipients') return Promise.resolve({ data: { data: [] } });
+    return Promise.resolve({ data: { data: [] } });
   };
 
-  const mockSequence = {
-    id: 10, name: 'Nurture Flow', trigger_stage: 'Prospecting',
-    steps: [{ day_offset: 0, template_id: '' }],
-    enrolled_count: 2, is_active: true, step_count: 1,
-  };
-
-  beforeEach(() => {
-    api.get.mockImplementation((url) => {
-      if (url === '/crm/emails') return Promise.resolve({ data: { data: [mockEmail] } });
-      if (url === '/crm/email-templates') return Promise.resolve({ data: { data: [] } });
-      if (url === '/crm/email-sequences') return Promise.resolve({ data: { data: [mockSequence] } });
-      if (url === '/crm/email-analytics') return Promise.resolve({ data: { data: null } });
-      if (url === '/crm/email-accounts') return Promise.resolve({ data: { data: [{ id: 1, email_address: 'test@company.com', sync_status: 'synced', display_name: 'Test' }] } });
-      return Promise.resolve({ data: { data: [] } });
-    });
+  it('renders the sent list', async () => {
+    api.get.mockImplementation(mockGet(true));
+    render(<MemoryRouter><CRMEmail /></MemoryRouter>);
+    expect(await screen.findByText('Hello')).toBeDefined();
   });
 
-  it('renders without crashing', () => {
-    render(<CRMEmail />);
-    expect(document.body.firstChild).not.toBeNull();
+  it('has no Sequences tab and no personal-mailbox connect', async () => {
+    api.get.mockImplementation(mockGet(true));
+    render(<MemoryRouter><CRMEmail /></MemoryRouter>);
+    await screen.findByText('Hello');
+    expect(screen.queryByText(/^Sequences$/)).toBeNull();
+    expect(screen.queryByText(/Connect (SMTP|mailbox)/i)).toBeNull();
   });
 
-  it('navigating to Sequences tab shows Edit and Delete buttons', async () => {
-    render(<CRMEmail />);
-    fireEvent.click(screen.getByText(/Sequences/, { selector: 'span' }));
-    await waitFor(() => {
-      expect(screen.getByText('Nurture Flow')).toBeDefined();
-      expect(screen.getByText('Edit')).toBeDefined();
-      expect(screen.getByText('Delete')).toBeDefined();
-    });
+  it('says plainly when the company mail server is not set up', async () => {
+    api.get.mockImplementation(mockGet(false));
+    render(<MemoryRouter><CRMEmail /></MemoryRouter>);
+    expect(await screen.findByText(/company mail server is not set up/i)).toBeDefined();
   });
 
-  it('clicking Edit on a sequence opens the SequenceDrawer in edit mode', async () => {
-    render(<CRMEmail />);
-    fireEvent.click(screen.getByText(/Sequences/, { selector: 'span' }));
-    await waitFor(() => screen.getByText('Edit'));
-    fireEvent.click(screen.getByText('Edit'));
-    await waitFor(() => expect(screen.getByText('Edit Sequence')).toBeDefined());
-  });
-
-  // Deleting a sequence goes through ConfirmDialog, not window.confirm — this
-  // page moved off the native dialog in the alert()->ConfirmDialog cleanup, so
-  // the old window.confirm spy meant the DELETE never fired and the test failed.
-  it('clicking Delete on a sequence opens ConfirmDialog and does not delete yet', async () => {
-    api.delete.mockResolvedValue({ data: {} });
-    render(<CRMEmail />);
-    fireEvent.click(screen.getByText(/Sequences/, { selector: 'span' }));
-    await waitFor(() => screen.getByText('Delete'));
-    fireEvent.click(screen.getByText('Delete'));
-
-    await waitFor(() => expect(screen.getByRole('dialog')).toBeDefined());
-    expect(screen.getByText('Delete Sequence')).toBeDefined();
-    expect(api.delete).not.toHaveBeenCalled();
-  });
-
-  it('confirming the dialog calls the DELETE API', async () => {
-    api.delete.mockResolvedValue({ data: {} });
-    render(<CRMEmail />);
-    fireEvent.click(screen.getByText(/Sequences/, { selector: 'span' }));
-    await waitFor(() => screen.getByText('Delete'));
-    fireEvent.click(screen.getByText('Delete'));
-
-    // The row button and the dialog's confirm button share the label "Delete" —
-    // scope to the dialog so this clicks the confirm, not the row again.
+  it('a refused send is reported as not sent', async () => {
+    api.get.mockImplementation(mockGet(false));
+    api.post.mockResolvedValue({ data: { data: { id: 9, status: 'failed', send_error: 'The company mail server is not set up' }, send_error: 'The company mail server is not set up' } });
+    render(<MemoryRouter><CRMEmail /></MemoryRouter>);
+    fireEvent.click(await screen.findByText('New e-mail'));
     const dialog = await screen.findByRole('dialog');
-    fireEvent.click(within(dialog).getByText('Delete'));
-
-    await waitFor(() =>
-      expect(api.delete).toHaveBeenCalledWith('/crm/email-sequences/10')
-    );
-  });
-
-  it('cancelling the dialog does not delete', async () => {
-    api.delete.mockResolvedValue({ data: {} });
-    render(<CRMEmail />);
-    fireEvent.click(screen.getByText(/Sequences/, { selector: 'span' }));
-    await waitFor(() => screen.getByText('Delete'));
-    fireEvent.click(screen.getByText('Delete'));
-
-    const dialog = await screen.findByRole('dialog');
-    fireEvent.click(within(dialog).getByText('Cancel'));
-
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    expect(api.delete).not.toHaveBeenCalled();
-  });
-
-  it('Forward button is present in email detail when email is selected', async () => {
-    render(<CRMEmail />);
-    // Select the email in the inbox panel
-    await waitFor(() => screen.getByText('Hello'));
-    fireEvent.click(screen.getByText('Hello'));
-    await waitFor(() => expect(screen.getByText('Forward')).toBeDefined());
-  });
-
-  it('clicking Forward opens ComposeDrawer with Fwd: prefilled subject', async () => {
-    render(<CRMEmail />);
-    await waitFor(() => screen.getByText('Hello'));
-    fireEvent.click(screen.getByText('Hello'));
-    await waitFor(() => screen.getByText('Forward'));
-    fireEvent.click(screen.getByText('Forward'));
-    await waitFor(() => {
-      const subjectInput = screen.getByPlaceholderText('Email subject');
-      expect(subjectInput.value).toContain('Fwd:');
-    });
+    fireEvent.change(within(dialog).getByPlaceholderText('name@customer.com, …'), { target: { value: 'buyer@customer.com' } });
+    const inputs = within(dialog).getAllByRole('textbox');
+    const subject = inputs.find(i => i.closest('label')?.textContent?.startsWith('Subject'));
+    fireEvent.change(subject, { target: { value: 'Quote' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Send' }));
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith('/crm/emails', expect.objectContaining({ action: 'send', subject: 'Quote' })));
   });
 });
 
 // ── 4. Trainings (LearningDevelopment) — open a training, enrol, complete ──
 // Rewritten 2026-11-18 with the Learning Center consolidation: HR enrols the
 // people they pick (not themselves) and completion goes through a dialog.
+// ── 3b. Marketing → Journeys — sequence Edit & Delete (moved from CRM Email) ──
+describe('MarketingJourneys — sequence edit & delete', () => {
+  const journey = { id: 10, name: 'Nurture Flow', is_active: true, step_count: 1, active: 0, emails_sent: 0, completed: 0, failed: 0, due_now: 0 };
+  const sequence = { id: 10, name: 'Nurture Flow', trigger_stage: 'Prospecting', is_active: true,
+    steps: [{ step_order: 1, delay_days: 2, subject: 'Hi', body_html: '<p>Hi</p>' }] };
+  beforeEach(() => {
+    api.get.mockImplementation((url) => {
+      if (url === '/crm/journeys') return Promise.resolve({ data: { data: [journey], delivery: { configured: true } } });
+      if (url === '/crm/email-sequences') return Promise.resolve({ data: { data: [sequence] } });
+      return Promise.resolve({ data: { data: [] } });
+    });
+  });
+
+  it('Edit opens the sequence editor with its saved step', async () => {
+    render(<MarketingJourneys />);
+    fireEvent.click(await screen.findByTitle('Edit steps'));
+    await waitFor(() => expect(screen.getByText('Edit sequence')).toBeDefined());
+    expect(screen.getByDisplayValue('Hi')).toBeDefined();
+  });
+
+  it('Delete asks first, and confirming calls the DELETE API', async () => {
+    api.delete.mockResolvedValue({ data: {} });
+    render(<MarketingJourneys />);
+    fireEvent.click(await screen.findByTitle('Delete'));
+    const dialog = await screen.findByRole('dialog');
+    expect(api.delete).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByText('Delete'));
+    await waitFor(() => expect(api.delete).toHaveBeenCalledWith('/crm/email-sequences/10'));
+  });
+
+  it('cancelling the dialog does not delete', async () => {
+    api.delete.mockResolvedValue({ data: {} });
+    render(<MarketingJourneys />);
+    fireEvent.click(await screen.findByTitle('Delete'));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByText('Cancel'));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(api.delete).not.toHaveBeenCalled();
+  });
+});
+
 describe('Trainings — open, enrol and complete', () => {
   const _now = new Date();
   const month = `${_now.getFullYear()}-${String(_now.getMonth() + 1).padStart(2, '0')}`;

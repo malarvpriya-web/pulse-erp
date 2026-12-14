@@ -1,171 +1,127 @@
-import { useState, useEffect, useCallback } from 'react';
-import { RefreshCw, Users, ChevronUp, ChevronDown, Target } from 'lucide-react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { RefreshCw, Download, CheckCircle, AlertTriangle, Clock, PhoneCall, UserPlus } from 'lucide-react';
 import api from '@/services/api/client';
-import { PageHero, PageShell } from '@/components/pulse-ui';
+import { RecordDialog, StatBand, Stat } from '@/components/pulse-ui';
+import { useWorkMonths, downloadCsv, MkShell, Action, Filters, Spacer, MkTable, Badge } from '../marketingShared';
 
-const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-
-function monthYearOptions() {
-  const opts = [];
-  const now = new Date();
-  for (let i = 0; i < 12; i++) {
-    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-    opts.push({ month: d.getMonth() + 1, year: d.getFullYear(), label: `${MONTHS[d.getMonth()]} ${d.getFullYear()}` });
-  }
-  return opts;
-}
-
-const COLS = [
-  { key: 'name',                label: 'Name',                sortable: true },
-  { key: 'designation',         label: 'Designation',         sortable: true },
-  { key: 'tasks_completed',     label: 'Tasks Done',           sortable: true, align: 'center' },
-  { key: 'tasks_assigned',      label: 'Tasks Assigned',       sortable: true, align: 'center' },
-  { key: 'hours_logged',        label: 'Hours Logged',         sortable: true, align: 'center' },
-  { key: 'pursuits_converted',  label: 'Pursuits Converted',   sortable: true, align: 'center' },
-  { key: '_progress',           label: 'Completion',           sortable: false },
+const METRICS = [
+  { key: 'tasks_completed', label: 'Tasks done' },
+  { key: 'tasks_assigned', label: 'Tasks due' },
+  { key: 'tasks_overdue', label: 'Overdue' },
+  { key: 'hours_logged', label: 'Campaign hours' },
+  { key: 'activities_logged', label: 'Calls / meetings' },
+  { key: 'enquiries_handed', label: 'Enquiries to CRM' },
 ];
+const n = (v) => Number(v) || 0;
+const pctOf = (r) => (n(r.tasks_assigned) > 0 ? Math.round((n(r.tasks_completed) / n(r.tasks_assigned)) * 100) : null);
+const leaver = (s) => s && !/^(active|probation)$/i.test(s);
 
+/**
+ * Team Performance — the second tab of Marketing → Dashboard.
+ * One row per person for the SELECTED MONTH: tasks due (and done / overdue),
+ * campaign hours from My Timesheet, calls and meetings on target accounts,
+ * enquiries handed to CRM. This is the one place for hours per person
+ * (Campaign Hours no longer repeats it). Click a person for their numbers
+ * and links to their tasks and hours.
+ */
 export default function UserPerformance() {
-  const [rows, setRows]       = useState([]);
+  const navigate = useNavigate();
+  const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
   const [sortKey, setSortKey] = useState('tasks_completed');
-  const [sortDir, setSortDir] = useState('desc');
-  const [search, setSearch]   = useState('');
-  const monthOpts = monthYearOptions();
-  const [selectedMY, setSelectedMY] = useState(0);
+  const [search, setSearch] = useState('');
+  const [openRow, setOpenRow] = useState(null);
+  const { opts: monthOpts, idx: selectedMY, setIdx: setSelectedMY, latest, has } = useWorkMonths();
+  const month = monthOpts[selectedMY];
 
   const load = useCallback(async () => {
-    setLoading(true);
-    const opt = monthOpts[selectedMY];
+    setLoading(true); setError('');
     try {
-      const res = await api.get('/marketing/user-performance', {
-        params: { month: opt.month, year: opt.year },
-      });
+      const res = await api.get('/marketing/user-performance', { params: { month: month.month, year: month.year } });
       setRows(Array.isArray(res.data) ? res.data : []);
-    } catch { setRows([]); }
+    } catch (e) { setRows([]); setError(e?.response?.data?.error || 'Team performance could not be loaded.'); }
     finally { setLoading(false); }
   }, [selectedMY]); // eslint-disable-line react-hooks/exhaustive-deps
-
   useEffect(() => { load(); }, [load]);
 
-  const handleSort = (key) => {
-    if (sortKey === key) setSortDir(d => d === 'asc' ? 'desc' : 'asc');
-    else { setSortKey(key); setSortDir('desc'); }
-  };
+  const shown = useMemo(() => rows
+    .filter(r => !search || [r.name, r.designation].some(v => String(v || '').toLowerCase().includes(search.toLowerCase())))
+    .sort((a, b) => (sortKey === 'name' ? String(a.name || '').localeCompare(String(b.name || '')) : n(b[sortKey]) - n(a[sortKey]))),
+  [rows, search, sortKey]);
+  const total = (k) => shown.reduce((s, r) => s + n(r[k]), 0);
 
-  const filtered = rows.filter(r =>
-    !search || JSON.stringify(r).toLowerCase().includes(search.toLowerCase())
-  );
-
-  const sorted = [...filtered].sort((a, b) => {
-    const av = a[sortKey] ?? 0;
-    const bv = b[sortKey] ?? 0;
-    const cmp = typeof av === 'number' && typeof bv === 'number'
-      ? av - bv
-      : String(av).localeCompare(String(bv));
-    return sortDir === 'asc' ? cmp : -cmp;
-  });
+  const exportCsv = () => downloadCsv(`marketing-team-performance-${month.label.replace(' ', '-')}.csv`,
+    [{ key: 'name', label: 'Name' }, { key: 'designation', label: 'Designation' }, ...METRICS,
+      { label: 'Completion %', get: r => pctOf(r) ?? '' }, { key: 'employee_status', label: 'Employee status' }], shown);
 
   return (
-    <PageShell dock={
-      <PageHero
-        icon={Target}
-        eyebrow="Marketing"
-        title="User Performance"
-        subtitle="Per-member marketing activity for the selected month"
-      />
-    }>
-      <style>{`@keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.4} }`}</style>
+    // A tab of Marketing → Dashboard — the hub draws the page header.
+    <MkShell embedded subtitle={`Every column is ${month.label} (tasks by due date)`}
+      actions={<>
+        <Action icon={RefreshCw} onClick={load} title="Refresh" iconOnly>Refresh</Action>
+        <Action icon={Download} onClick={exportCsv} disabled={!shown.length} title="Download this table">Export</Action>
+      </>}>
 
-      <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 20, flexWrap: 'wrap' }}>
-        <div style={{ flex: 1 }}>
+      <StatBand cols={5}>
+        <Stat index={0} icon={CheckCircle} tone="success" label="Tasks done" value={`${total('tasks_completed')} / ${total('tasks_assigned')}`} loading={loading} />
+        <Stat index={1} icon={AlertTriangle} tone="danger" label="Overdue" value={total('tasks_overdue')} loading={loading} />
+        <Stat index={2} icon={Clock} label="Campaign hours" value={`${total('hours_logged').toFixed(1)}h`} loading={loading} />
+        <Stat index={3} icon={PhoneCall} tone="info" label="Calls / meetings" value={total('activities_logged')} loading={loading} />
+        <Stat index={4} icon={UserPlus} tone="teal" label="Enquiries to CRM" value={total('enquiries_handed')} loading={loading} />
+      </StatBand>
 
+      <Filters>
+        <label>Search<input className="mk-search" value={search} onChange={e => setSearch(e.target.value)} placeholder="Name or designation…" /></label>
+        <label>Month
+          <select value={selectedMY} onChange={e => setSelectedMY(Number(e.target.value))} title="• = a month with marketing work">
+            {monthOpts.map((o, i) => <option key={i} value={i}>{o.label}{has(o) ? ' •' : ''}</option>)}
+          </select>
+        </label>
+        <label>Sort by
+          <select value={sortKey} onChange={e => setSortKey(e.target.value)}>
+            {METRICS.map(m => <option key={m.key} value={m.key}>{m.label}</option>)}
+            <option value="name">Name</option>
+          </select>
+        </label>
+        <Spacer />
+      </Filters>
 
-        </div>
-        <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search…"
-          style={{ padding: '7px 12px', border: '0.5px solid var(--color-border-tertiary)', borderRadius: 7, fontSize: 13, background: 'var(--color-background-secondary)', color: 'var(--color-text-primary)', width: 180 }} />
-        <select value={selectedMY} onChange={e => setSelectedMY(Number(e.target.value))}
-          style={{ padding: '7px 10px', border: '0.5px solid var(--color-border-tertiary)', borderRadius: 7, fontSize: 13, background: 'var(--color-background-secondary)', color: 'var(--color-text-primary)' }}>
-          {monthOpts.map((o, i) => <option key={i} value={i}>{o.label}</option>)}
-        </select>
-        <button onClick={load} style={{ padding: '7px 12px', border: '0.5px solid var(--color-border-tertiary)', borderRadius: 7, background: 'var(--color-background-secondary)', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6, color: 'var(--color-text-secondary)', fontSize: 13 }}>
-          <RefreshCw size={14} /> Refresh
-        </button>
-      </div>
+      <MkTable loading={loading} error={error} rows={shown} onOpen={setOpenRow}
+        empty={`Nothing due, logged or handed to CRM in ${month.label}.`}
+        emptyActions={latest >= 0 && latest !== selectedMY
+          ? <button type="button" className="pulse-btn-secondary" onClick={() => setSelectedMY(latest)}>Show {monthOpts[latest].label} — the latest month with work</button> : null}
+        foot={shown.length > 1 ? ['Team', '', total('tasks_completed'), total('tasks_assigned'), total('tasks_overdue'),
+          `${total('hours_logged').toFixed(1)}h`, total('activities_logged'), total('enquiries_handed'), ''] : null}
+        cols={[
+          { label: 'Name', strong: true, get: r => <>{r.name || '—'}{leaver(r.employee_status) ? <> <Badge value="left" tone="muted" text={r.employee_status} /></> : null}</> },
+          { label: 'Designation', get: r => r.designation || '—' },
+          { label: 'Tasks done', num: true, get: r => n(r.tasks_completed) },
+          { label: 'Tasks due', num: true, get: r => n(r.tasks_assigned) },
+          { label: 'Overdue', num: true, get: r => (n(r.tasks_overdue) > 0 ? <span className="mk-warn-text">{n(r.tasks_overdue)}</span> : 0) },
+          { label: 'Campaign hours', num: true, get: r => `${n(r.hours_logged).toFixed(1)}h` },
+          { label: 'Calls / meetings', num: true, get: r => n(r.activities_logged) },
+          { label: 'Enquiries to CRM', num: true, get: r => n(r.enquiries_handed) },
+          { label: 'Completion', get: r => {
+            const p = pctOf(r);
+            return p == null ? <span className="mk-muted">—</span>
+              : <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}><div className="mk-bar" style={{ flex: 1 }}><span style={{ width: `${p}%` }} /></div><span className="mk-muted">{p}%</span></div>;
+          } },
+        ]} />
 
-      <div style={{ background: 'var(--color-background-primary)', border: '0.5px solid var(--color-border-tertiary)', borderRadius: 10, overflow: 'hidden' }}>
-        {loading ? (
-          [1,2,3].map(i => (
-            <div key={i} style={{ display: 'flex', gap: 12, padding: '12px 16px', borderBottom: '0.5px solid var(--color-border-tertiary)' }}>
-              {[130, 110, 80, 80, 80, 90, 150].map((w, j) => (
-                <div key={j} style={{ height: 14, width: w, background: 'var(--color-background-secondary)', borderRadius: 4, animation: 'pulse 1.5s ease-in-out infinite' }} />
-              ))}
-            </div>
-          ))
-        ) : sorted.length === 0 ? (
-          <div style={{ padding: 24 }}>
-            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', padding: '48px 24px', textAlign: 'center', background: 'var(--color-background-secondary)', borderRadius: 10, border: '0.5px solid var(--color-border-tertiary)' }}>
-              <Users size={36} style={{ color: 'var(--color-text-secondary)', marginBottom: 12 }} />
-              <p style={{ fontWeight: 500, fontSize: 15, color: 'var(--color-text-primary)', margin: '0 0 4px' }}>No performance data</p>
-              <p style={{ fontSize: 13, color: 'var(--color-text-secondary)', margin: 0 }}>Assign tasks or log timesheets to see team performance.</p>
-            </div>
-          </div>
-        ) : (
-          <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
-              <thead>
-                <tr style={{ background: 'var(--color-background-secondary)' }}>
-                  {COLS.map(col => (
-                    <th key={col.key}
-                      onClick={() => col.sortable && handleSort(col.key)}
-                      style={{ padding: '10px 14px', textAlign: col.align || 'left', fontWeight: 600, color: sortKey === col.key ? 'var(--color-text-primary)' : 'var(--color-text-secondary)', borderBottom: '0.5px solid var(--color-border-tertiary)', whiteSpace: 'nowrap', cursor: col.sortable ? 'pointer' : 'default', userSelect: 'none' }}>
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                        {col.label}
-                        {col.sortable && (sortKey === col.key
-                          ? (sortDir === 'asc' ? <ChevronUp size={12} /> : <ChevronDown size={12} />)
-                          : <ChevronUp size={12} style={{ opacity: 0.3 }} />)}
-                      </span>
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {sorted.map((r, i) => {
-                  const assigned  = parseInt(r.tasks_assigned  || 0);
-                  const completed = parseInt(r.tasks_completed || 0);
-                  const pct = assigned > 0 ? Math.round(completed / assigned * 100) : 0;
-                  return (
-                    <tr key={r.id ?? i} style={{ borderBottom: '0.5px solid var(--color-border-tertiary)' }}>
-                      <td style={{ padding: '10px 14px', fontWeight: 600, color: 'var(--color-text-primary)' }}>{r.name || '—'}</td>
-                      <td style={{ padding: '10px 14px', color: 'var(--color-text-secondary)' }}>{r.designation || '—'}</td>
-                      <td style={{ padding: '10px 14px', textAlign: 'center', fontWeight: 700, color: completed > 0 ? '#16a34a' : 'var(--color-text-secondary)' }}>{completed}</td>
-                      <td style={{ padding: '10px 14px', textAlign: 'center', color: 'var(--color-text-secondary)' }}>{assigned}</td>
-                      <td style={{ padding: '10px 14px', textAlign: 'center', fontWeight: 600, color: '#6B3FDB' }}>
-                        {parseFloat(r.hours_logged || 0).toFixed(1)}h
-                      </td>
-                      <td style={{ padding: '10px 14px', textAlign: 'center', color: 'var(--color-text-secondary)' }}>{r.pursuits_converted || 0}</td>
-                      <td style={{ padding: '10px 14px', minWidth: 140 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                          <div style={{ flex: 1, height: 6, background: 'var(--color-border-tertiary)', borderRadius: 3 }}>
-                            <div style={{ height: '100%', width: `${pct}%`, background: pct >= 80 ? '#16a34a' : pct >= 50 ? '#6d28d9' : '#6B3FDB', borderRadius: 3, transition: 'width 0.3s ease' }} />
-                          </div>
-                          <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--color-text-secondary)', whiteSpace: 'nowrap' }}>{pct}%</span>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
-
-      {!loading && sorted.length > 0 && (
-        <div style={{ marginTop: 10, fontSize: 12, color: 'var(--color-text-secondary)' }}>
-          {sorted.length} team members · Click column headers to sort
-        </div>
+      {openRow && (
+        <RecordDialog title={openRow.name} subtitle={`${openRow.designation || ''}${openRow.designation ? ' · ' : ''}${month.label}`}
+          badge={leaver(openRow.employee_status) ? <Badge value="left" tone="muted" text={openRow.employee_status} /> : null}
+          onClose={() => setOpenRow(null)}
+          fields={[...METRICS.map(m => [m.label, m.key === 'hours_logged' ? `${n(openRow[m.key]).toFixed(1)}h` : String(n(openRow[m.key]))]),
+            ['Completion', pctOf(openRow) == null ? '—' : `${pctOf(openRow)}%`]]}
+          actions={<>
+            <button type="button" className="pulse-btn-secondary" onClick={() => navigate('/MarketingTeamWork?tab=tasks')}>Open tasks</button>
+            <button type="button" className="pulse-btn-secondary" onClick={() => navigate('/MarketingTeamWork?tab=timesheet')}>Open campaign hours</button>
+            <button type="button" className="pulse-btn-primary" onClick={() => setOpenRow(null)}>Close</button>
+          </>} />
       )}
-    </PageShell>
+    </MkShell>
   );
 }

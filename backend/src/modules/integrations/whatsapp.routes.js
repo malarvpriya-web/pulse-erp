@@ -96,7 +96,10 @@ export async function sendWhatsAppMessage({ to, template_name, template_params =
 }
 
 /* ── POST /api/integrations/whatsapp/send ── */
-router.post('/send', async (req, res) => {
+// Raw template send to ANY number: administrators only (Integrations test). It
+// had no gate, so every signed-in user could message any number. Payslips use
+// POST /payroll/whatsapp-payslip, which takes the number from the record.
+router.post('/send', requirePermission('settings', 'edit'), async (req, res) => {
   const { to, template_name, template_params = [] } = req.body;
   if (!to || !template_name) {
     return res.status(400).json({ success: false, message: 'to and template_name are required' });

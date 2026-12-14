@@ -264,7 +264,11 @@ export async function sendSignerOtp(toEmail, otp, { documentTitle, companyId = n
 // goes, without it. Losing the PDF costs the vendor a nicety; losing the mail
 // costs them the order. Note the PDF says `Rs.` where this body says `₹` — see
 // that module's header, pdfkit's built-in fonts cannot encode U+20B9.
-export async function sendPurchaseOrderToVendor(toEmail, { poNumber, vendorName, items, totalAmount, expectedDeliveryDate, termsConditions, companyId = null }) {
+// 10 Dec 26: `pdf` lets the caller pass the full document it already rendered
+// (the GET /purchase-orders/:id/pdf builder — GST, vendor address, revision),
+// and `headline` marks a re-send or an amendment. Text is HTML-escaped: vendor
+// and item names can come from the public self-registration portal.
+export async function sendPurchaseOrderToVendor(toEmail, { poNumber, vendorName, items, totalAmount, expectedDeliveryDate, termsConditions, companyId = null, pdf = null, headline = null }) {
   const mailer = await createTransport(companyId);
   if (!mailer) {
     console.log(`[mailer] SMTP not configured — PO email skipped for ${toEmail}: ${poNumber}`);
@@ -277,7 +281,7 @@ export async function sendPurchaseOrderToVendor(toEmail, { poNumber, vendorName,
   ).join('\n');
   const htmlRows = (items || []).map((it) => `
     <tr>
-      <td style="padding:8px 12px;border-bottom:1px solid #eee">${it.item_name || it.item_code || 'Item'}</td>
+      <td style="padding:8px 12px;border-bottom:1px solid #eee">${escapeHtml(it.item_name || it.item_code || 'Item')}</td>
       <td style="padding:8px 12px;border-bottom:1px solid #eee;text-align:right">${it.quantity} ${it.unit_of_measure || ''}</td>
       <td style="padding:8px 12px;border-bottom:1px solid #eee;text-align:right">${fmt(it.rate)}</td>
       <td style="padding:8px 12px;border-bottom:1px solid #eee;text-align:right">${fmt(it.total_amount)}</td>
@@ -285,12 +289,12 @@ export async function sendPurchaseOrderToVendor(toEmail, { poNumber, vendorName,
 
   let attachments;
   try {
-    const pdf = await buildPurchaseOrderPdf({
+    const doc = pdf || await buildPurchaseOrderPdf({
       poNumber, vendorName, items, totalAmount, expectedDeliveryDate, termsConditions,
     });
     attachments = [{
       filename: `PO_${String(poNumber || 'order').replace(/[^\w.-]+/g, '_')}.pdf`,
-      content: pdf,
+      content: doc,
       contentType: 'application/pdf',
     }];
   } catch (err) {
@@ -301,7 +305,7 @@ export async function sendPurchaseOrderToVendor(toEmail, { poNumber, vendorName,
     from: mailer.from,
     to: toEmail,
     ...(attachments ? { attachments } : {}),
-    subject: `Purchase Order ${poNumber} — Approved`,
+    subject: `Purchase Order ${poNumber} — ${headline || 'Approved'}`,
     text: [
       `Dear ${vendorName || 'Vendor'},`, '',
       `Purchase Order ${poNumber} has been approved and issued to you.`, '',
@@ -314,8 +318,8 @@ export async function sendPurchaseOrderToVendor(toEmail, { poNumber, vendorName,
     html: `
       <div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;color:#111">
         <h2 style="color:#7c3aed;margin-bottom:4px">Purchase Order ${poNumber}</h2>
-        <p>Dear <strong>${vendorName || 'Vendor'}</strong>,</p>
-        <p>This Purchase Order has been approved and issued to you.</p>
+        <p>Dear <strong>${escapeHtml(vendorName || 'Vendor')}</strong>,</p>
+        <p>${headline ? `This Purchase Order (${escapeHtml(headline)}) is attached.` : 'This Purchase Order has been approved and issued to you.'}</p>
         <table style="width:100%;border-collapse:collapse;margin:16px 0">
           <tr style="background:#f5f3ff">
             <td style="padding:8px 12px;font-weight:600">Item</td>
@@ -330,7 +334,7 @@ export async function sendPurchaseOrderToVendor(toEmail, { poNumber, vendorName,
           </tr>
         </table>
         ${expectedDeliveryDate ? `<p>Expected delivery: <strong>${expectedDeliveryDate}</strong></p>` : ''}
-        ${termsConditions ? `<p style="color:#6b7280;font-size:13px">Terms: ${termsConditions}</p>` : ''}
+        ${termsConditions ? `<p style="color:#6b7280;font-size:13px">Terms: ${escapeHtml(termsConditions)}</p>` : ''}
         <p style="color:#9ca3af;font-size:12px;margin-top:24px">This is an automated message from Pulse ERP. Please do not reply.</p>
       </div>
     `,

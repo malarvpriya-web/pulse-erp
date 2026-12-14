@@ -24,13 +24,14 @@
  */
 import express from 'express';
 import pool from '../../config/db.js';
-import { requirePermission, permissionFor, hasRole } from '../../middlewares/auth.middleware.js';
+import { requirePermission, permissionFor, hasRole, rolesOf } from '../../middlewares/auth.middleware.js';
 import { logAudit } from '../../services/AuditService.js';
-import { companyOf } from '../../shared/scope.js';
+import { companyOf, employeeOf } from '../../shared/scope.js';
 import {
   budgetPositions, budgetCheck, parseFy, currentFy, ALL_STATUSES,
 } from './services/budgetFigures.service.js';
 import { checkBudgetAlerts, financeApprovers, notifyUsers } from './services/budgetAlerts.service.js';
+import { getBudgetPool, setBudgetPool, checkAllocation } from './services/budgetPool.service.js';
 
 const router = express.Router();
 
@@ -69,6 +70,83 @@ router.get('/check', async (req, res) => {
       date: req.query.date || new Date(), excludePoId: req.query.exclude_po_id || null,
     });
     return res.json(out);
+  } catch (err) {
+    return fail(res, 500, err.message);
+  }
+});
+
+// ── GET /my-department — a department head's own budget, read-only ─────────
+// (Finance review, 2 Dec 26; owner: department heads see their department's
+// budget.) Mounted before the finance:view gate, because a head holds no
+// Finance rights. Only approved / closed budgets, only the departments the
+// caller heads — mapped on HR → Department Heads, or their own department when
+// they hold the department_head role. Figures are the same budgetPositions()
+// the Budgets page shows; nothing here can change a budget.
+// Last year's budget and spend for each department shown (3 Dec 26) — the head
+// sees how much they were given and how much they used, year on year.
+async function withLastYear(companyId, fyLabel, budgets) {
+  const prev = parseFy(fyLabel); if (!prev) return budgets;
+  const last = `${prev.startYear - 1}-${prev.startYear}`;
+  const out = [];
+  for (const b of budgets) {
+    const p = await budgetPositions({ companyId, financialYear: last, department: b.department });
+    const lb = (p.budgets || []).find(x => !x.superseded_by);
+    out.push({ ...b, last_year: { financial_year: last, budget: lb ? r2(Number(lb.total_amount) + Number(lb.carried_in || 0)) : null, spent: lb ? lb.actual : null } });
+  }
+  return out;
+}
+
+router.get('/my-department', async (req, res) => {
+  try {
+    const companyId = companyOf(req);
+    const fyPick = parseFy(req.query.financial_year) || currentFy();
+    // The super admin may open any department, to see the page exactly as that
+    // department's head sees it (owner, 3 Dec 26). ?department= picks it;
+    // without one, the first department that has an approved budget.
+    if (isOwner(req)) {
+      const { rows: depts } = await pool.query(
+        `SELECT TRIM(name) AS name FROM master_departments WHERE is_active = true AND TRIM(COALESCE(name, '')) <> '' ORDER BY name`);
+      const all = depts.map(r => r.name);
+      const { rows: heads } = await pool.query(
+        `SELECT md.name, TRIM(CONCAT(e.first_name, ' ', COALESCE(e.last_name, ''))) AS head
+           FROM department_heads dh JOIN master_departments md ON md.id = dh.department_id
+           JOIN employees e ON e.id = dh.head_employee_id
+          WHERE dh.ended_at IS NULL AND ($1::int IS NULL OR dh.company_id = $1)`, [companyId ?? null]);
+      const headOf = Object.fromEntries(heads.map(h => [String(h.name).trim().toLowerCase(), h.head]));
+      let pick = String(req.query.department || '').trim();
+      if (!pick) {
+        const counted = await budgetPositions({ companyId, financialYear: fyPick.label });
+        pick = counted.budgets?.[0]?.department || all[0] || '';
+      }
+      const pos = pick ? await budgetPositions({ companyId, financialYear: fyPick.label, department: pick }) : { budgets: [] };
+      return res.json({
+        financial_year: fyPick.label, departments: pick ? [pick] : [], budgets: await withLastYear(companyId, fyPick.label, (pos.budgets || []).map(b => ({ ...b, allowed: {} }))),
+        can_pick: true, all_departments: all, selected: pick, head: headOf[pick.toLowerCase()] || null, message: null,
+      });
+    }
+    const me = await employeeOf(req, pool);
+    const roles = rolesOf(req);
+    if (!me) return res.json({ departments: [], budgets: [], message: 'Your login is not linked to an employee record.' });
+    const { rows } = await pool.query(
+      `SELECT md.name
+         FROM department_heads dh JOIN master_departments md ON md.id = dh.department_id
+        WHERE dh.head_employee_id = $1 AND dh.ended_at IS NULL AND md.is_active
+          AND ($2::int IS NULL OR dh.company_id = $2)
+       UNION
+       SELECT e.department FROM employees e
+        WHERE e.id = $1 AND e.department IS NOT NULL AND $3::boolean`,
+      [me, companyId ?? null, roles.includes('department_head')]);
+    const departments = [...new Set(rows.map(r => String(r.name || '').trim()).filter(Boolean))];
+    const fy = parseFy(req.query.financial_year) || currentFy();
+    const out = [];
+    for (const d of departments) {
+      const pos = await budgetPositions({ companyId, financialYear: fy.label, department: d });
+      for (const b of pos.budgets || []) out.push({ ...b, allowed: {} });
+    }
+    return res.json({
+      financial_year: fy.label, departments, budgets: await withLastYear(companyId, fy.label, out),
+      message: departments.length ? null : 'You are not the head of any department.',
+    });
   } catch (err) {
     return fail(res, 500, err.message);
   }
@@ -224,6 +302,126 @@ router.get('/', async (req, res) => {
   }
 });
 
+// ── Profit pool (3 Dec 26) ───────────────────────────────────────────────────
+// GET  /pool?financial_year=   — last year's profit × share %, approved / proposed / left
+// PUT  /pool                   — super admin sets the share % (and, optionally, the profit)
+router.get('/pool', async (req, res) => {
+  try {
+    const fy = parseFy(req.query.financial_year) || currentFy();
+    return res.json({ ...(await getBudgetPool(companyOf(req), fy.label)), can_edit: isOwner(req) });
+  } catch (err) { return fail(res, err.status || 500, err.message); }
+});
+router.put('/pool', async (req, res) => {
+  try {
+    if (!isOwner(req)) return fail(res, 403, 'Only the super admin sets the profit pool.');
+    const out = await setBudgetPool(companyOf(req), req.body || {}, uid(req));
+    logAudit({ userId: uid(req), module: 'budgets', recordId: out.financial_year, recordType: 'budget_pool', action: 'update', newData: out, req });
+    return res.json({ ...out, can_edit: true });
+  } catch (err) { return fail(res, err.status || 500, err.message); }
+});
+
+// ── Year end (3 Dec 26): unused money lapses; only open orders and ongoing
+// projects move to next year, each approved by the super admin. ──────────────
+const nextFyLabel = (label) => { const f = parseFy(label); return f ? `${f.startYear + 1}-${f.startYear + 2}` : null; };
+
+async function yearEndOf(b, companyId) {
+  const pos = await budgetPositions({ companyId, financialYear: b.financial_year, department: b.department, statuses: ['approved', 'closed'] });
+  const me = (pos.budgets || []).find(x => x.id === b.id) || null;
+  const { rows: carried } = await pool.query(
+    `SELECT cf.id, cf.kind, cf.po_id, po.po_number, cf.description, cf.amount::float AS amount, cf.to_financial_year, cf.created_at
+       FROM budget_carry_forwards cf LEFT JOIN purchase_orders po ON po.id = cf.po_id
+      WHERE cf.from_budget_id = $1 AND cf.cancelled_at IS NULL ORDER BY cf.id`, [b.id]).catch(() => ({ rows: [] }));
+  const carriedOrder = new Map();
+  for (const c of carried) if (c.kind === 'order' && c.po_id) carriedOrder.set(c.po_id, (carriedOrder.get(c.po_id) || 0) + c.amount);
+  const carriedProjects = carried.filter(c => c.kind === 'project').reduce((t, c) => t + c.amount, 0);
+  const unused = me ? r2(Math.max(0, me.available)) : 0;
+  // Overspent = posted spend beyond the budget (fresh + carried in). Orders not
+  // yet billed are not overspend until they are billed. (3 Dec 26)
+  const overspent = me ? r2(Math.max(0, Number(me.actual) - Number(me.total_amount) - Number(me.carried_in || 0))) : 0;
+  const deducted = carried.filter(c => c.kind === 'overspend').reduce((t, c) => t + c.amount, 0);
+  return {
+    budget_id: b.id, department: b.department, financial_year: b.financial_year, next_financial_year: nextFyLabel(b.financial_year),
+    budget: me ? r2(Number(me.total_amount) + Number(me.carried_in || 0)) : r2(b.total_amount),
+    spent: me?.actual ?? 0, ordered: me?.committed ?? 0, unused,
+    open_orders: (me?.committed_pos || []).map(p => ({ ...p, already_carried: r2(carriedOrder.get(p.id) || 0), can_carry: r2(Math.max(0, p.open_amount - (carriedOrder.get(p.id) || 0))) })),
+    project_room: r2(Math.max(0, unused - carriedProjects)),
+    carried: carried.map(c => ({ ...c, amount: r2(c.amount) })),
+    lapses: r2(Math.max(0, unused - carriedProjects)),
+    overspent, overspend_deducted: r2(deducted), can_deduct: r2(Math.max(0, overspent - deducted)),
+  };
+}
+
+router.get('/:id/year-end', async (req, res) => {
+  try {
+    const b = await loadBudget(req.params.id, companyOf(req));
+    if (!b) return fail(res, 404, 'Budget not found');
+    if (!['approved', 'closed'].includes(b.status)) return fail(res, 409, 'Only an approved or closed budget has a year end.');
+    return res.json({ ...(await yearEndOf(b, companyOf(req))), can_approve: isOwner(req) });
+  } catch (err) { return fail(res, 500, err.message); }
+});
+
+// body: { items: [{ kind: 'order', po_id, amount } | { kind: 'project', description, amount }] }
+router.post('/:id/carry-forward', async (req, res) => {
+  const client = await pool.connect();
+  try {
+    if (!isOwner(req)) return fail(res, 403, 'Only the super admin approves what moves to next year.');
+    const companyId = companyOf(req);
+    const b = await loadBudget(req.params.id, companyId);
+    if (!b) return fail(res, 404, 'Budget not found');
+    if (!['approved', 'closed'].includes(b.status)) return fail(res, 409, 'Only an approved or closed budget can carry anything forward.');
+    const items = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (!items.length) return fail(res, 422, 'Choose at least one open order or project to carry forward.');
+    const ye = await yearEndOf(b, companyId);
+    let projectRoom = ye.project_room;
+    const rows = [];
+    for (const it of items) {
+      const amt = r2(it.amount);
+      if (!(amt > 0)) return fail(res, 422, 'Each amount must be more than zero.');
+      if (it.kind === 'order') {
+        const o = ye.open_orders.find(p => String(p.id) === String(it.po_id));
+        if (!o) return fail(res, 422, 'That purchase order is not an open order of this budget.');
+        if (amt > o.can_carry + 0.005) return fail(res, 422, `${o.po_number}: at most ${o.can_carry} can be carried (its unbilled value).`);
+        rows.push({ kind: 'order', po_id: o.id, description: `Open order ${o.po_number}`, amount: amt });
+      } else if (it.kind === 'project') {
+        const d = String(it.description || '').trim();
+        if (d.length < 3) return fail(res, 422, 'Describe the project being carried forward.');
+        if (amt > projectRoom + 0.005) return fail(res, 422, `At most ${projectRoom} of unused budget is left to carry for projects.`);
+        projectRoom = r2(projectRoom - amt);
+        rows.push({ kind: 'project', po_id: null, description: d, amount: amt });
+      } else if (it.kind === 'overspend') {
+        if (amt > ye.can_deduct + 0.005) return fail(res, 422, `At most ${ye.can_deduct} was overspent and not yet deducted.`);
+        rows.push({ kind: 'overspend', po_id: null, description: `Overspent in FY ${b.financial_year} — deducted from next year's allocation`, amount: amt });
+      } else return fail(res, 422, 'Each item is an open order, a project or an overspend deduction.');
+    }
+    await client.query('BEGIN');
+    for (const r of rows) {
+      await client.query(
+        `INSERT INTO budget_carry_forwards (company_id, from_budget_id, department, from_financial_year, to_financial_year, kind, po_id, description, amount, approved_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+        [b.company_id ?? companyId, b.id, b.department, b.financial_year, ye.next_financial_year, r.kind, r.po_id, r.description, r.amount, uid(req)]);
+    }
+    await client.query('COMMIT');
+    await audit(req, b, 'carry_forward', { items: rows, to: ye.next_financial_year });
+    return res.json(await yearEndOf(b, companyId));
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    return fail(res, 500, err.message);
+  } finally { client.release(); }
+});
+
+router.delete('/carry-forward/:cfId', async (req, res) => {
+  try {
+    if (!isOwner(req)) return fail(res, 403, 'Only the super admin cancels a carry-forward.');
+    const { rows: [c] } = await pool.query(
+      `UPDATE budget_carry_forwards SET cancelled_at = NOW(), cancelled_by = $3
+        WHERE id = $1 AND cancelled_at IS NULL AND ($2::int IS NULL OR company_id = $2::int) RETURNING *`,
+      [parseInt(req.params.cfId, 10) || 0, companyOf(req) ?? null, uid(req)]);
+    if (!c) return fail(res, 404, 'Carry-forward not found');
+    logAudit({ userId: uid(req), module: 'budgets', recordId: String(c.from_budget_id), recordType: 'budget', action: 'carry_forward_cancel', newData: c, req });
+    return res.json({ cancelled: c.id });
+  } catch (err) { return fail(res, 500, err.message); }
+});
+
 // ── GET /:id — one budget: figures, lines, history, revisions ───────────────
 router.get('/:id', async (req, res) => {
   try {
@@ -363,6 +561,9 @@ router.post('/:id/submit', requirePermission('finance', 'edit'), async (req, res
     if (!b) return fail(res, 404, 'Budget not found');
     if (!OPEN.includes(b.status)) return fail(res, 409, `A ${b.status} budget can't be submitted.`);
     if (!(Number(b.total_amount) > 0)) return fail(res, 422, 'Enter an amount (or line items) before submitting.');
+    // Within the department's share of the profit pool (3 Dec 26).
+    const overAlloc = await checkAllocation(companyId, b);
+    if (overAlloc) return fail(res, 422, overAlloc, { code: 'OVER_ALLOCATION' });
     const { rows: [u] } = await pool.query(`
       UPDATE budgets SET status = 'submitted', submitted_by = $1, submitted_at = NOW(),
              rejected_by = NULL, rejected_at = NULL, updated_at = NOW()
@@ -397,6 +598,8 @@ async function decide(req, res, decision) {
     }
     let u;
     if (decision === 'approve') {
+      const overAlloc = await checkAllocation(companyId, b, client);
+      if (overAlloc) { await client.query('ROLLBACK'); return fail(res, 422, overAlloc, { code: 'OVER_ALLOCATION' }); }
       if (b.revision_of) {
         await client.query(`UPDATE budgets SET status = 'superseded', superseded_by = $1, superseded_at = NOW(), updated_at = NOW()
                              WHERE id = $2 AND status IN ('approved','closed')`, [b.id, b.revision_of]);

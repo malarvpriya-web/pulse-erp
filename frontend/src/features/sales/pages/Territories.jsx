@@ -29,6 +29,7 @@ export default function Territories() {
   const [form,        setForm]        = useState(EMPTY);
   const [saving,      setSaving]      = useState(false);
   const [search,      setSearch]      = useState('');
+  const [stateFilter, setStateFilter] = useState('active');   // 9 Dec 26: archived ones looked live
   const [pendingHandleDelete, setPendingHandleDelete] = useState(null);
 
   function load() {
@@ -91,9 +92,13 @@ export default function Territories() {
     }
   }
 
+  const stOf = (t) => String(t.status || 'active').toLowerCase();
   const filtered = territories.filter(t =>
-    !search || [t.name, t.region, t.assigned_to_name, t.assigned_to].some(v => (v||'').toLowerCase().includes(search.toLowerCase()))
+    (stateFilter === 'all' || stOf(t) === stateFilter) &&
+    (!search || [t.name, t.region, t.assigned_to_name, t.assigned_to].some(v => (v||'').toLowerCase().includes(search.toLowerCase())))
   );
+  const stateCounts = { all: territories.length, active: 0, archived: 0 };
+  territories.forEach(t => { const k = stOf(t); stateCounts[k] = (stateCounts[k] || 0) + 1; });
 
   return (
     <PageShell dock={
@@ -122,13 +127,22 @@ export default function Territories() {
         <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search name, region..."
           style={{ width:'100%', paddingLeft:32, paddingRight:12, paddingTop:8, paddingBottom:8, border:'1px solid #e5e7eb', borderRadius:8, fontSize:13, outline:'none', boxSizing:'border-box' }}/>
       </div>
+      <div style={{ display:'flex', gap:6, marginBottom:16 }}>
+        {[['active','Active'],['archived','Archived'],['all','All']].map(([k, label]) => (
+          <button key={k} onClick={() => setStateFilter(k)}
+            style={{ padding:'5px 14px', borderRadius:20, fontSize:12, fontWeight:600, cursor:'pointer', border:'none',
+              background: stateFilter === k ? '#6B3FDB' : '#f3f4f6', color: stateFilter === k ? '#fff' : '#374151' }}>
+            {label} ({stateCounts[k] || 0})
+          </button>
+        ))}
+      </div>
 
       {loading ? (
         <div style={{ textAlign:'center', padding:40, color:'#9ca3af' }}>Loading...</div>
       ) : filtered.length === 0 ? (
         <div style={{ background:'#fff', borderRadius:12, padding:60, textAlign:'center', border:'1px solid #f0f0f4' }}>
           <Map size={40} color="#d1d5db" style={{ marginBottom:12 }}/>
-          <p style={{ color:'#9ca3af', margin:'0 0 16px' }}>No territories defined</p>
+          <p style={{ color:'#9ca3af', margin:'0 0 16px' }}>{territories.length ? 'No territories match the filter' : 'No territories defined'}</p>
           <button onClick={openAdd} style={{ padding:'9px 20px', background:'#6B3FDB', color:'#fff', border:'none', borderRadius:8, cursor:'pointer', fontSize:13, fontWeight:600 }}>Create First Territory</button>
         </div>
       ) : (
@@ -144,6 +158,7 @@ export default function Territories() {
                   <div style={{ flex:1, minWidth:0 }}>
                     <p style={{ fontSize:14, fontWeight:600, color:'#1f2937', margin:0 }}>{t.name}</p>
                     {t.region && <p style={{ fontSize:11, color:'#9ca3af', margin:'2px 0 0' }}>{t.region}</p>}
+                    {stOf(t) !== 'active' && <span style={{ display:'inline-block', marginTop:4, background:'#f3f4f6', color:'#6b7280', padding:'1px 8px', borderRadius:10, fontSize:10, fontWeight:600, textTransform:'capitalize' }}>{stOf(t)}</span>}
                   </div>
                 </div>
                 {(t.assigned_to_name || t.assigned_to) && (

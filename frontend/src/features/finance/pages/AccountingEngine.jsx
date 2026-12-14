@@ -1,5 +1,7 @@
 // frontend/src/features/finance/pages/AccountingEngine.jsx
 import React, { useState, useEffect, useCallback, Suspense } from 'react';
+import { createPortal } from 'react-dom';
+import DepartmentSelect from '../components/DepartmentSelect';
 import { useNavigate } from 'react-router-dom';
 import { Contact } from 'lucide-react';
 import api from '@/services/api/client';
@@ -73,15 +75,22 @@ function StatusBadge({ status, reversed = false }) {
 // latest 50 vouchers. Ask for more and say so when the cap is reached.
 const JE_PAGE_LIMIT = 1000;
 
-const TABS = ['Journal Entries', null, null, null, 'General Ledger', null, 'Contra', 'Day Book', 'Cash/Bank Book', 'Interest', 'Advanced Vouchers', 'Cheque Print', null];
+// Slot 7 (Day Book) was folded into Journal Entries on 2 Dec 26: the list has a
+// voucher-type filter and a "Today" button, which is all the Day Book did.
+// Each finance hub shows the slots it needs through the `only` prop
+// (Accounting: 0, 4, 9, 10 · Bank & Cash: 6, 8 · Payments: 11).
+const TABS = ['Journal Entries', null, null, null, 'General Ledger', null, 'Contra', null, 'Cash/Bank Book', 'Interest', 'Recurring & Special', 'Cheque Print', null];
+const VOUCHER_TYPES = ['Journal', 'Invoice', 'Bill', 'Receipt', 'Payment', 'Contra', 'CreditNote', 'DebitNote', 'Depreciation', 'AssetOpening', 'AssetPurchase', 'AssetDisposal', 'Payroll'];
 
 
 // ─── Main Component ────────────────────────────────────────────────────────────
-export default function AccountingEngine({ embedded = false }) {
+export default function AccountingEngine({ embedded = false, only }) {
+  // `only`: the tab slots this instance shows (a hub tab passes one slot).
+  const shown = Array.isArray(only) && only.length ? only : null;
   const toast = useToast();
   const navigate = useNavigate();
   const { fyParams, isCurrentFY } = useFY();
-  const [activeTab, setActiveTab] = useState(0);
+  const [activeTab, setActiveTab] = useState(shown ? shown[0] : 0);
   const today = localToday();
   const currentYear = new Date().getMonth() >= 3 ? new Date().getFullYear() : new Date().getFullYear() - 1;
   const fyStart = `${currentYear}-04-01`;
@@ -97,6 +106,7 @@ export default function AccountingEngine({ embedded = false }) {
   const [jeFilterTo, setJeFilterTo] = useState(today);
   const [jeFilterStatus, setJeFilterStatus] = useState('');
   const [jeSearch, setJeSearch] = useState('');
+  const [jeType, setJeType] = useState('');
   const [showJEForm, setShowJEForm] = useState(false);
   const [editingEntry, setEditingEntry] = useState(null); // a draft being edited
   const [selectedEntry, setSelectedEntry] = useState(null);
@@ -117,12 +127,6 @@ export default function AccountingEngine({ embedded = false }) {
   const [contraSaving, setContraSaving] = useState(false);
 
   // Tab 7 — Day Book
-  const [dbFrom, setDbFrom] = useState(today);
-  const [dbTo, setDbTo] = useState(today);
-  const [dbType, setDbType] = useState('');
-  const [dayBook, setDayBook] = useState(null);
-  const [dbLoading, setDbLoading] = useState(false);
-  const [dbExpanded, setDbExpanded] = useState({});
 
   // Tab 8 — Cash/Bank Book
   const [cbBook, setCbBook] = useState('both');
@@ -207,17 +211,6 @@ export default function AccountingEngine({ embedded = false }) {
     } else {
       toast.error(res.reason?.response?.data?.error || 'Failed to post contra voucher');
     }
-  }
-
-  // ── Day Book ──────────────────────────────────────────────────────────────────
-  async function fetchDayBook() {
-    setDbLoading(true);
-    const params = { date_from: dbFrom, date_to: dbTo };
-    if (dbType) params.voucher_type = dbType;
-    const [res] = await Promise.allSettled([api.get('/accounting/day-book', { params })]);
-    setDayBook(res.status === 'fulfilled' ? res.value.data : null);
-    setDbExpanded({});
-    setDbLoading(false);
   }
 
   // ── Cash/Bank Book ────────────────────────────────────────────────────────────
@@ -315,6 +308,7 @@ export default function AccountingEngine({ embedded = false }) {
   useEffect(() => { fetchJournalEntries(); }, [fetchJournalEntries]);
 
   const filteredEntries = journalEntries.filter(e => {
+    if (jeType && String(e.entry_type || 'Journal').toLowerCase() !== jeType.toLowerCase()) return false;
     if (!jeSearch) return true;
     const s = jeSearch.toLowerCase();
     return e.entry_number?.toLowerCase().includes(s) || e.description?.toLowerCase().includes(s);
@@ -405,6 +399,7 @@ export default function AccountingEngine({ embedded = false }) {
     const gl = sp.get('gl');
     if (!gl) return;
     const isDate = (v) => /^\d{4}-\d{2}-\d{2}$/.test(v || '');
+    if (shown && !shown.includes(4)) return;
     setActiveTab(4);
     setGlAccountId(gl);
     if (isDate(sp.get('from'))) setGlDateFrom(sp.get('from'));
@@ -446,9 +441,10 @@ export default function AccountingEngine({ embedded = false }) {
         onCancel={() => setPendingReverseEntry(null)}
       />
 
-      {/* Tab Bar */}
+      {/* Tab Bar — only when this instance shows more than one slot */}
+      {(!shown || shown.length > 1) && <>
       <div style={{ display: 'flex', gap: 4, background: '#fff', borderRadius: 10, padding: 4, border: '1px solid #e9e4ff', marginBottom: 24, width: 'fit-content' }}>
-        {TABS.map((tab, i) => tab && (
+        {TABS.map((tab, i) => tab && (!shown || shown.includes(i)) && (
           <button key={i} onClick={() => setActiveTab(i)} style={{
             padding: '8px 18px', borderRadius: 8, border: 'none', cursor: 'pointer', fontWeight: 500, fontSize: 14,
             background: activeTab === i ? '#6B3FDB' : 'transparent',
@@ -464,6 +460,7 @@ export default function AccountingEngine({ embedded = false }) {
         <button type="button" onClick={() => navigate('/FinanceReports?tab=ff')}
           style={{ background: 'none', border: 'none', padding: 0, color: '#6B3FDB', cursor: 'pointer', textDecoration: 'underline', font: 'inherit' }}>Finance → Financial Reports</button>.
       </div>
+      </>}
 
       {/* ─── Tab 0: Journal Entries ─────────────────────────────────────────── */}
       {activeTab === 0 && (
@@ -493,7 +490,12 @@ export default function AccountingEngine({ embedded = false }) {
               <option value="posted">Posted</option>
               <option value="reversed">Reversed</option>
             </select>
+            <select value={jeType} onChange={e => setJeType(e.target.value)} style={inputStyle} aria-label="Voucher type">
+              <option value="">All voucher types</option>
+              {VOUCHER_TYPES.map(t => <option key={t} value={t}>{t.replace(/([a-z])([A-Z])/g, '$1 $2')}</option>)}
+            </select>
             <input value={jeSearch} onChange={e => setJeSearch(e.target.value)} placeholder="Search entry # or description..." style={{ ...inputStyle, width: 240 }} />
+            <button type="button" onClick={() => { setJeFilterFrom(today); setJeFilterTo(today); }} style={btnSecondary} title="Every entry dated today (what the Day Book showed)">Today</button>
             <button onClick={fetchJournalEntries} style={btnSecondary}>Filter</button>
           </div>
 
@@ -760,83 +762,6 @@ export default function AccountingEngine({ embedded = false }) {
                 </button>
               </div>
             </div>
-          )}
-        </div>
-      )}
-
-      {/* ─── Tab 7: Day Book ─────────────────────────────────────────────────── */}
-      {activeTab === 7 && (
-        <div>
-          <h2 style={{ margin: '0 0 16px', fontSize: 20, fontWeight: 600, color: '#1e1b4b' }}>Day Book</h2>
-          <div style={{ display: 'flex', gap: 10, marginBottom: 20, flexWrap: 'wrap', alignItems: 'flex-end' }}>
-            <div><label style={labelStyle}>From</label><input type="date" value={dbFrom} onChange={e => setDbFrom(e.target.value)} style={inputStyle} /></div>
-            <div><label style={labelStyle}>To</label><input type="date" value={dbTo} onChange={e => setDbTo(e.target.value)} style={inputStyle} /></div>
-            <div>
-              <label style={labelStyle}>Voucher Type</label>
-              <select value={dbType} onChange={e => setDbType(e.target.value)} style={inputStyle}>
-                {['', 'Contra', 'Payment', 'Receipt', 'Sales', 'Purchase', 'Journal', 'Credit Note', 'Debit Note'].map(t => (
-                  <option key={t} value={t}>{t || 'All Types'}</option>
-                ))}
-              </select>
-            </div>
-            <button onClick={fetchDayBook} style={btnPrimary}>{dbLoading ? 'Loading…' : 'View Day Book'}</button>
-          </div>
-
-          {dayBook && (
-            <>
-              <div style={{ display: 'flex', gap: 16, marginBottom: 16, flexWrap: 'wrap' }}>
-                <div style={infoCard}><div style={{ fontSize: 12, color: '#6b7280' }}>Vouchers</div><div style={{ fontWeight: 700, color: '#6B3FDB' }}>{dayBook.summary?.total_vouchers || 0}</div></div>
-                <div style={infoCard}><div style={{ fontSize: 12, color: '#6b7280' }}>Total Value</div><div style={{ fontWeight: 700 }}>{formatINR(dayBook.summary?.total_amount)}</div></div>
-                {Object.entries(dayBook.summary?.by_type || {}).map(([t, v]) => (
-                  <div key={t} style={infoCard}><div style={{ fontSize: 12, color: '#6b7280' }}>{t}</div><div style={{ fontWeight: 600 }}>{formatINR(v)}</div></div>
-                ))}
-              </div>
-
-              <div style={tableWrap}>
-                <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-                  <thead>
-                    <tr style={{ background: '#6B3FDB' }}>
-                      {['Date', 'Voucher #', 'Type', 'Particulars', 'Status', 'Amount', ''].map(h => (
-                        <th key={h} style={{ ...thStyle, color: '#fff', background: 'transparent' }}>{h}</th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {(dayBook.vouchers || []).length === 0 ? (
-                      <tr><td colSpan={7} style={{ textAlign: 'center', padding: 40, color: '#9ca3af' }}>No vouchers in this period.</td></tr>
-                    ) : dayBook.vouchers.map((v, i) => (
-                      <React.Fragment key={v.id}>
-                        <tr style={{ borderBottom: '1px solid #f0f0f4', background: i % 2 === 0 ? '#fff' : '#fafafa', cursor: 'pointer' }}
-                            onClick={() => setDbExpanded(p => ({ ...p, [v.id]: !p[v.id] }))}>
-                          <td style={tdStyle}>{v.entry_date?.toString().slice(0, 10)}</td>
-                          <td style={{ ...tdStyle, color: '#6B3FDB', fontWeight: 600 }}>{v.entry_number}</td>
-                          <td style={tdStyle}><span style={{ fontSize: 12, background: '#f5f3ff', color: '#6B3FDB', padding: '2px 8px', borderRadius: 12, fontWeight: 600 }}>{v.voucher_type}</span></td>
-                          <td style={{ ...tdStyle, maxWidth: 320, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{v.description || '—'}</td>
-                          <td style={tdStyle}><StatusBadge status={v.status} /></td>
-                          <td style={{ ...tdStyle, textAlign: 'right', fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>{formatINR(v.amount)}</td>
-                          <td style={{ ...tdStyle, textAlign: 'center', color: '#9ca3af' }}>{dbExpanded[v.id] ? '▲' : '▼'}</td>
-                        </tr>
-                        {dbExpanded[v.id] && (v.lines || []).map((l, li) => (
-                          <tr key={`${v.id}-${li}`} style={{ background: '#faf9ff', fontSize: 13 }}>
-                            <td style={tdStyle}></td>
-                            <td colSpan={3} style={{ ...tdStyle, paddingLeft: 28, color: '#374151' }}>
-                              <span style={{ color: '#6B3FDB', fontWeight: 600 }}>{l.account_code}</span> {l.account_name}
-                              {l.narration ? <span style={{ color: '#9ca3af' }}> — {l.narration}</span> : null}
-                            </td>
-                            <td style={{ ...tdStyle, textAlign: 'right', color: '#16a34a' }}>{parseFloat(l.debit) > 0 ? formatINR(l.debit) : ''}</td>
-                            <td style={{ ...tdStyle, textAlign: 'right', color: '#dc2626' }}>{parseFloat(l.credit) > 0 ? `(${formatINR(l.credit)})` : ''}</td>
-                            <td style={tdStyle}></td>
-                          </tr>
-                        ))}
-                      </React.Fragment>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </>
-          )}
-          {!dayBook && !dbLoading && (
-            <div style={{ textAlign: 'center', padding: 60, color: '#9ca3af' }}>Select a date range and click “View Day Book”.</div>
           )}
         </div>
       )}
@@ -1203,6 +1128,10 @@ function JournalEntryModal({ accounts, onClose, onSaved, toast, editEntry = null
   const isEdit = !!editEntry;
   const [entryDate, setEntryDate] = useState(isEdit ? String(editEntry.entry_date || today).slice(0, 10) : today);
   const [description, setDescription] = useState(isEdit ? (editEntry.description || '') : '');
+  // Department (2 Dec 26): income / expense lines without their own cost centre
+  // take it; the server refuses a journal with such lines and no department.
+  const [department, setDepartment] = useState(isEdit ? (editEntry.department || '') : '');
+  const deptBody = department ? { department } : (isEdit && editEntry.cost_center_id ? { cost_center_id: editEntry.cost_center_id } : {});
   const [refType, setRefType] = useState(isEdit ? (editEntry.reference_type || 'manual') : 'manual');
   const [refNum, setRefNum] = useState(isEdit ? String(editEntry.reference_id ?? '') : '');
   const [bookEffect, setBookEffect] = useState('regular'); // regular | memorandum | optional
@@ -1243,7 +1172,20 @@ function JournalEntryModal({ accounts, onClose, onSaved, toast, editEntry = null
   const accCode = (a) => a?.code ?? a?.account_code ?? '';
   const accName = (a) => a?.name ?? a?.account_name ?? '';
   const [accSearch, setAccSearch] = useState({});
-  const [showAccDrop, setShowAccDrop] = useState({});
+  // Account picker (3 Dec 26): the list was absolutely positioned inside the
+  // lines table, whose wrapper has overflow:hidden and sits in a scrolling body —
+  // so it was clipped. It now floats above the modal (portal, fixed position),
+  // is wider than the cell, flips upward near the bottom and closes on blur.
+  const [accDrop, setAccDrop] = useState(null); // { idx, top, left, width, up }
+  const openAccDrop = (idx, el) => {
+    const r = el.getBoundingClientRect();
+    const up = window.innerHeight - r.bottom < 260 && r.top > 260;
+    setAccDrop({ idx, left: r.left, width: Math.max(r.width, 380), top: up ? r.top - 4 : r.bottom + 4, up });
+  };
+  const closeAccDrop = () => setAccDrop(null);
+  const accLabel = (a) => (a ? `${accCode(a)} - ${accName(a)}` : '');
+  const fieldStyle = { ...inputStyle, width: '100%', height: 38 };
+  const cellInput = { ...inputStyle, width: '100%', height: 34, fontSize: 13, padding: '6px 9px' };
 
   const totalDebit = lines.reduce((s, l) => s + (parseFloat(l.debit) || 0), 0);
   const totalCredit = lines.reduce((s, l) => s + (parseFloat(l.credit) || 0), 0);
@@ -1289,7 +1231,7 @@ function JournalEntryModal({ accounts, onClose, onSaved, toast, editEntry = null
 
       if (isEdit) {
         const [res] = await Promise.allSettled([api.put(`/accounting/journal-entries/${editEntry.id}`, {
-          entry_date: entryDate, description, reference_type: refType,
+          entry_date: entryDate, description, reference_type: refType, ...deptBody,
           reference_id: refNum.trim() || null, lines: mappedLines,
           payment_request_line_id: payLineId || null,
         })]);
@@ -1305,6 +1247,7 @@ function JournalEntryModal({ accounts, onClose, onSaved, toast, editEntry = null
       const payload = {
         entry_date: entryDate,
         description,
+        ...deptBody,
         reference_type: refType,
         // reference_id is text: parseInt('INV-001') dropped every typed reference.
         reference_id: refNum.trim() || undefined,
@@ -1341,15 +1284,20 @@ function JournalEntryModal({ accounts, onClose, onSaved, toast, editEntry = null
         </div>
 
         {/* Modal body */}
-        <div style={{ padding: 24, overflowY: 'auto', flex: 1 }}>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16, marginBottom: 20 }}>
+        <div style={{ padding: 24, overflowY: 'auto', flex: 1 }} onScroll={() => { if (accDrop) closeAccDrop(); }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '14px 16px', marginBottom: 20, alignItems: 'start' }}>
             <div>
-              <label style={labelStyle}>Entry Date *</label>
-              <input type="date" value={entryDate} onChange={e => setEntryDate(e.target.value)} style={{ ...inputStyle, width: '100%' }} />
+              <label style={labelStyle} htmlFor="je-date">Entry Date *</label>
+              <input id="je-date" type="date" value={entryDate} onChange={e => setEntryDate(e.target.value)} style={fieldStyle} />
+            </div>
+            <div>
+              <label style={labelStyle} htmlFor="je-department">Department *</label>
+              <DepartmentSelect id="je-department" value={department} onChange={setDepartment} required={false} style={fieldStyle} />
+              <div style={{ fontSize: 11, color: '#6b7280', marginTop: 4 }}>Needed when the entry has an income or expense line.</div>
             </div>
             {!isEdit && <div>
-              <label style={labelStyle}>Book Effect</label>
-              <select value={bookEffect} onChange={e => setBookEffect(e.target.value)} style={{ ...inputStyle, width: '100%' }}>
+              <label style={labelStyle} htmlFor="je-book">Book Effect</label>
+              <select id="je-book" value={bookEffect} onChange={e => setBookEffect(e.target.value)} style={fieldStyle}>
                 <option value="regular">Regular (affects books)</option>
                 <option value="memorandum">Memorandum (out of books)</option>
                 <option value="optional">Optional (out of books)</option>
@@ -1357,8 +1305,8 @@ function JournalEntryModal({ accounts, onClose, onSaved, toast, editEntry = null
             </div>}
             {bookEffect === 'regular' && (
               <div>
-                <label style={labelStyle}>Reference Type</label>
-                <select value={refType} onChange={e => setRefType(e.target.value)} style={{ ...inputStyle, width: '100%' }}>
+                <label style={labelStyle} htmlFor="je-reftype">Reference Type</label>
+                <select id="je-reftype" value={refType} onChange={e => setRefType(e.target.value)} style={fieldStyle}>
                   <option value="manual">Manual</option>
                   <option value="invoice">Invoice</option>
                   <option value="payment">Payment</option>
@@ -1366,19 +1314,14 @@ function JournalEntryModal({ accounts, onClose, onSaved, toast, editEntry = null
                 </select>
               </div>
             )}
-            <div style={{ gridColumn: '1 / -1' }}>
-              <label style={labelStyle}>Description</label>
-              <textarea value={description} onChange={e => setDescription(e.target.value)} rows={2}
-                style={{ ...inputStyle, width: '100%', resize: 'vertical', fontFamily: 'inherit' }} placeholder="Entry description..." />
-            </div>
             <div>
-              <label style={labelStyle}>Reference #</label>
-              <input value={refNum} onChange={e => setRefNum(e.target.value)} style={{ ...inputStyle, width: '100%' }} placeholder="e.g. INV-001" />
+              <label style={labelStyle} htmlFor="je-refno">Reference #</label>
+              <input id="je-refno" value={refNum} onChange={e => setRefNum(e.target.value)} style={fieldStyle} placeholder="e.g. INV-001" />
             </div>
             {bookEffect === 'regular' && (
               <div style={{ gridColumn: '1 / -1' }}>
-                <label style={labelStyle}>Approved payment (Daily Payment Request) — needed when money leaves a bank or cash account</label>
-                <select value={payLineId} onChange={e => setPayLineId(e.target.value)} style={{ ...inputStyle, width: '100%' }}>
+                <label style={labelStyle} htmlFor="je-payline">Approved payment (Daily Payment Request) — needed when money leaves a bank or cash account</label>
+                <select id="je-payline" value={payLineId} onChange={e => setPayLineId(e.target.value)} style={fieldStyle}>
                   <option value="">— Not a payment —</option>
                   {payLines.map(l => (
                     <option key={l.id} value={String(l.id)}>
@@ -1388,90 +1331,124 @@ function JournalEntryModal({ accounts, onClose, onSaved, toast, editEntry = null
                 </select>
               </div>
             )}
+            <div style={{ gridColumn: '1 / -1' }}>
+              <label style={labelStyle} htmlFor="je-desc">Description</label>
+              <textarea id="je-desc" value={description} onChange={e => setDescription(e.target.value)} rows={2}
+                style={{ ...inputStyle, width: '100%', resize: 'vertical', fontFamily: 'inherit', display: 'block' }} placeholder="Entry description..." />
+            </div>
           </div>
 
           {/* Lines table */}
           <div style={{ border: '1px solid #e9e4ff', borderRadius: 10, overflow: 'hidden', marginBottom: 12 }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', tableLayout: 'fixed' }}>
+              <colgroup>
+                <col style={{ width: '27%' }} />
+                <col />
+                <col style={{ width: '14%' }} />
+                <col style={{ width: '12%' }} />
+                <col style={{ width: '11%' }} />
+                <col style={{ width: '11%' }} />
+                <col style={{ width: 40 }} />
+              </colgroup>
               <thead>
                 <tr style={{ background: '#f5f3ff' }}>
-                  <th style={thStyle}>Account</th>
-                  <th style={thStyle}>Narration</th>
-                  <th style={thStyle}>Cost centre</th>
-                  <th style={thStyle}>Project</th>
-                  <th style={{ ...thStyle, textAlign: 'right' }}>Debit (₹)</th>
-                  <th style={{ ...thStyle, textAlign: 'right' }}>Credit (₹)</th>
-                  <th style={{ ...thStyle, width: 40 }}></th>
+                  <th style={jeTh}>Account</th>
+                  <th style={jeTh}>Narration</th>
+                  <th style={jeTh}>Cost centre</th>
+                  <th style={jeTh}>Project</th>
+                  <th style={{ ...jeTh, textAlign: 'right' }}>Debit (₹)</th>
+                  <th style={{ ...jeTh, textAlign: 'right' }}>Credit (₹)</th>
+                  <th style={jeTh} aria-label="Remove line"></th>
                 </tr>
               </thead>
               <tbody>
-                {lines.map((line, idx) => (
+                {lines.map((line, idx) => {
+                  const picked = accounts.find(x => String(x.id) === String(line.account_id));
+                  return (
                   <tr key={idx} style={{ borderBottom: '1px solid #f0f0f4' }}>
-                    <td style={{ padding: '8px 12px', width: 220, position: 'relative' }}>
+                    <td style={jeTd}>
                       <input
-                        value={accSearch[idx] !== undefined ? accSearch[idx] : (() => { const a = accounts.find(x => String(x.id) === String(line.account_id)); return a ? `${accCode(a)} - ${accName(a)}` : ''; })()}
-                        onChange={e => { setAccSearch(p => ({ ...p, [idx]: e.target.value })); setShowAccDrop(p => ({ ...p, [idx]: true })); updateLine(idx, 'account_id', ''); }}
-                        onFocus={() => setShowAccDrop(p => ({ ...p, [idx]: true }))}
+                        value={accSearch[idx] !== undefined ? accSearch[idx] : accLabel(picked)}
+                        title={accLabel(picked)}
+                        onChange={e => { setAccSearch(p => ({ ...p, [idx]: e.target.value })); updateLine(idx, 'account_id', ''); openAccDrop(idx, e.currentTarget); }}
+                        onFocus={e => { e.currentTarget.select(); openAccDrop(idx, e.currentTarget); }}
+                        onBlur={() => setTimeout(() => setAccDrop(d => (d && d.idx === idx ? null : d)), 120)}
+                        onKeyDown={e => { if (e.key === 'Escape') closeAccDrop(); }}
                         placeholder="Search account..."
-                        style={{ ...inputStyle, width: '100%', fontSize: 13 }}
+                        aria-label="Account"
+                        style={{ ...cellInput, textOverflow: 'ellipsis' }}
                       />
-                      {showAccDrop[idx] && (
-                        <div style={{ position: 'absolute', top: '100%', left: 0, right: 0, zIndex: 200, background: '#fff', border: '1px solid #e9e4ff', borderRadius: 8, maxHeight: 180, overflowY: 'auto', boxShadow: '0 4px 12px rgba(0,0,0,0.1)' }}>
-                          {accounts.filter(a => {
-                            const q = (accSearch[idx] || '').toLowerCase();
-                            return `${accCode(a)} ${accName(a)}`.toLowerCase().includes(q);
-                          }).slice(0, 10).map(a => (
-                            <div key={a.id}
-                              onClick={() => {
-                                updateLine(idx, 'account_id', a.id);
-                                setAccSearch(p => ({ ...p, [idx]: `${accCode(a)} - ${accName(a)}` }));
-                                setShowAccDrop(p => ({ ...p, [idx]: false }));
-                              }}
-                              style={{ padding: '7px 12px', cursor: 'pointer', fontSize: 13, borderBottom: '1px solid #f0f0f4' }}
-                              onMouseEnter={e => e.currentTarget.style.background = '#f5f3ff'}
-                              onMouseLeave={e => e.currentTarget.style.background = '#fff'}>
-                              <span style={{ color: '#6B3FDB', fontWeight: 600 }}>{accCode(a)}</span> — {accName(a)}
-                            </div>
-                          ))}
-                        </div>
-                      )}
                     </td>
-                    <td style={{ padding: '8px 12px' }}>
-                      <input value={line.narration} onChange={e => updateLine(idx, 'narration', e.target.value)} placeholder="Narration" style={{ ...inputStyle, width: '100%', fontSize: 13 }} />
+                    <td style={jeTd}>
+                      <input value={line.narration} onChange={e => updateLine(idx, 'narration', e.target.value)} placeholder="Narration" aria-label="Narration" style={cellInput} />
                     </td>
-                    <td style={{ padding: '8px 12px' }}>
+                    <td style={jeTd}>
                       <select value={line.cost_center_id} onChange={e => updateLine(idx, 'cost_center_id', e.target.value)}
-                        aria-label="Cost centre" style={{ ...inputStyle, width: 150, fontSize: 13 }}>
+                        aria-label="Cost centre" style={cellInput}>
                         <option value="">—</option>
-                        {dimOpts.cost_centers.map(c => <option key={c.id} value={c.id}>{c.name}{c.department ? ` · ${c.department}` : ''}</option>)}
+                        {dimOpts.cost_centers.map(c => <option key={c.id} value={c.id}>{c.name}{c.department && c.department.trim().toLowerCase() !== String(c.name || '').trim().toLowerCase() ? ` · ${c.department}` : ''}</option>)}
                       </select>
                     </td>
-                    <td style={{ padding: '8px 12px' }}>
+                    <td style={jeTd}>
                       <select value={line.project_id} onChange={e => updateLine(idx, 'project_id', e.target.value)}
-                        aria-label="Project" style={{ ...inputStyle, width: 150, fontSize: 13 }}>
+                        aria-label="Project" style={cellInput}>
                         <option value="">—</option>
                         {dimOpts.projects.map(pr => <option key={pr.id} value={pr.id}>{pr.project_code || pr.project_name}</option>)}
                       </select>
                     </td>
-                    <td style={{ padding: '8px 12px', textAlign: 'right' }}>
-                      <input type="number" value={line.debit} onChange={e => updateLine(idx, 'debit', e.target.value)} placeholder="0.00" style={{ ...inputStyle, width: 110, textAlign: 'right', fontSize: 13 }} min="0" />
+                    <td style={jeTd}>
+                      <input type="number" value={line.debit} onChange={e => updateLine(idx, 'debit', e.target.value)} placeholder="0.00" aria-label="Debit" style={{ ...cellInput, textAlign: 'right' }} min="0" />
                     </td>
-                    <td style={{ padding: '8px 12px', textAlign: 'right' }}>
-                      <input type="number" value={line.credit} onChange={e => updateLine(idx, 'credit', e.target.value)} placeholder="0.00" style={{ ...inputStyle, width: 110, textAlign: 'right', fontSize: 13 }} min="0" />
+                    <td style={jeTd}>
+                      <input type="number" value={line.credit} onChange={e => updateLine(idx, 'credit', e.target.value)} placeholder="0.00" aria-label="Credit" style={{ ...cellInput, textAlign: 'right' }} min="0" />
                     </td>
-                    <td style={{ padding: '8px 12px', textAlign: 'center' }}>
-                      <button onClick={() => removeLine(idx)} style={{ background: 'none', border: 'none', color: '#dc2626', cursor: 'pointer', fontSize: 18, lineHeight: 1 }}>×</button>
+                    <td style={{ ...jeTd, textAlign: 'center', padding: '8px 4px' }}>
+                      <button onClick={() => removeLine(idx)} disabled={lines.length <= 2} title={lines.length <= 2 ? 'A journal needs at least two lines' : 'Remove line'}
+                        aria-label="Remove line"
+                        style={{ background: 'none', border: 'none', color: lines.length <= 2 ? '#d1d5db' : '#dc2626', cursor: lines.length <= 2 ? 'not-allowed' : 'pointer', fontSize: 18, lineHeight: 1, width: 28, height: 28 }}>×</button>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
 
+          {accDrop && createPortal((() => {
+            const q = (accSearch[accDrop.idx] || '').toLowerCase();
+            const list = accounts.filter(a => `${accCode(a)} ${accName(a)}`.toLowerCase().includes(q)).slice(0, 50);
+            return (
+              <div role="listbox"
+                onMouseDown={e => e.preventDefault()}
+                style={{
+                  position: 'fixed', left: Math.min(accDrop.left, window.innerWidth - accDrop.width - 8), width: accDrop.width,
+                  ...(accDrop.up ? { bottom: window.innerHeight - accDrop.top } : { top: accDrop.top }),
+                  zIndex: 1100, background: '#fff', border: '1px solid #e9e4ff', borderRadius: 8,
+                  maxHeight: 250, overflowY: 'auto', boxShadow: '0 8px 24px rgba(0,0,0,0.14)',
+                }}>
+                {list.length === 0 && <div style={{ padding: '10px 12px', fontSize: 13, color: '#6b7280' }}>No matching account</div>}
+                {list.map(a => (
+                  <div key={a.id} role="option" aria-selected={String(a.id) === String(lines[accDrop.idx]?.account_id)}
+                    onClick={() => {
+                      updateLine(accDrop.idx, 'account_id', a.id);
+                      setAccSearch(p => ({ ...p, [accDrop.idx]: accLabel(a) }));
+                      closeAccDrop();
+                    }}
+                    style={{ display: 'flex', gap: 10, alignItems: 'baseline', padding: '8px 12px', cursor: 'pointer', fontSize: 13, borderBottom: '1px solid #f0f0f4' }}
+                    onMouseEnter={e => { e.currentTarget.style.background = '#f5f3ff'; }}
+                    onMouseLeave={e => { e.currentTarget.style.background = '#fff'; }}>
+                    <span style={{ color: '#6B3FDB', fontWeight: 600, minWidth: 48, flexShrink: 0 }}>{accCode(a)}</span>
+                    <span style={{ color: '#374151', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{accName(a)}</span>
+                  </div>
+                ))}
+              </div>
+            );
+          })(), document.body)}
+
           <button onClick={addLine} style={{ ...btnSecondary, fontSize: 13, marginBottom: 16 }}>+ Add Line</button>
 
           {/* Summary footer */}
-          <div style={{ background: '#f5f3ff', borderRadius: 10, padding: '12px 16px', display: 'flex', gap: 32, alignItems: 'center' }}>
+          <div style={{ background: '#f5f3ff', borderRadius: 10, padding: '12px 16px', display: 'flex', gap: 32, alignItems: 'center', flexWrap: 'wrap' }}>
             <div>
               <span style={{ fontSize: 12, color: '#6b7280' }}>Total Debit</span>
               <div style={{ fontWeight: 700, color: '#1e1b4b', fontSize: 15 }}>{formatINR(totalDebit)}</div>
@@ -1651,8 +1628,14 @@ function EntryDrawer({ entry, onClose, onPost, onReverse, onDelete, onEdit }) {
 // ─── Shared Styles ────────────────────────────────────────────────────────────
 const inputStyle = {
   border: '1px solid #e9e4ff', borderRadius: 8, padding: '7px 11px', fontSize: 14,
-  outline: 'none', background: '#fff', color: '#374151',
+  outline: 'none', background: '#fff', color: '#374151', boxSizing: 'border-box',
 };
+// Journal entry lines table — tighter than thStyle/tdStyle so seven columns fit.
+const jeTh = {
+  padding: '10px 8px', textAlign: 'left', fontSize: 12, fontWeight: 600,
+  color: '#374151', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
+};
+const jeTd = { padding: '8px', verticalAlign: 'middle' };
 const thStyle = {
   padding: '10px 14px', textAlign: 'left', fontSize: 13, fontWeight: 600,
   color: '#374151', whiteSpace: 'nowrap',

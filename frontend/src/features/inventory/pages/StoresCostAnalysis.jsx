@@ -7,6 +7,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Package, IndianRupee, TrendingUp, Archive, Settings, Wallet } from 'lucide-react';
 import api from '@/services/api/client';
 import { PageLayout, PageHeader, KPICardGrid, KPICard, ContentCard, TableContainer, EmptyState, PageHero, PageShell } from '@/components/pulse-ui';
+import ListFilters, { useListFilters } from '@/features/procurement/components/ListFilters';
 
 const COLUMNS = [
   'item_code', 'item_name', 'unit_of_measure', 'abc_category',
@@ -169,6 +170,10 @@ export default function StoresCostAnalysis() {
   const active = activeTab === 'consolidated'
     ? { label: 'All Stores', items: data?.consolidated?.items || [], totals: data?.consolidated?.totals, warehouses: [] }
     : departments.find(d => d.department === activeTab) || { label: '', items: [], totals: null, warehouses: [] };
+  const f = useListFilters(active.items, {
+    search: r => [r.item_code, r.item_name],
+    selects: [{ key: 'abc', label: 'ABC', plural: 'classes', get: r => r.abc_category }],
+  });
 
   return (
     <PageShell dock={
@@ -218,7 +223,8 @@ export default function StoresCostAnalysis() {
             </div>
           )}
           <TotalsPanel totals={active.totals} config={data.config} />
-          <ItemsTable items={active.items} />
+          <ListFilters f={f} placeholder="Search item" />
+          <ItemsTable items={f.rows} />
         </>
       )}
     </PageShell>

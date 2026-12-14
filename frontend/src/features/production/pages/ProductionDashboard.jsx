@@ -34,8 +34,8 @@ const STATUS_HUE = {
 const RATING_META = [
   { key: 'excellent', label: 'Excellent',    color: '#16a34a' },
   { key: 'good',      label: 'Good',         color: '#84cc16' },
-  { key: 'fair',      label: 'Fair',         color: '#7c5cf0' },
-  { key: 'poor',      label: 'Poor',         color: '#7c5cf0' },
+  { key: 'fair',      label: 'Fair',         color: '#eab308' },
+  { key: 'poor',      label: 'Poor',         color: '#f97316' },
   { key: 'critical',  label: 'Critical',     color: '#ef4444' },
 ];
 
@@ -107,7 +107,12 @@ function Legend({ items }) {
   );
 }
 
-export default function ProductionDashboard({ setPage }) {
+export default function ProductionDashboard({ setPage, setSelectedProduction }) {
+  const openOrder = (o) => {
+    if (!setSelectedProduction || !o?.id) return;
+    setSelectedProduction({ id: o.id, production_order_no: o.production_order_no, product_name: o.product_name });
+    setPage('ProductionDetail');
+  };
   const toast = useToast();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -151,7 +156,6 @@ export default function ProductionDashboard({ setPage }) {
   if (loading) {
     return (
       <div style={{ padding: 32, textAlign: 'center', color: '#9ca3af' }}>
-        <div style={{ fontSize: 32, marginBottom: 12 }}>⚙️</div>
         Loading Production Dashboard…
       </div>
     );
@@ -172,7 +176,7 @@ export default function ProductionDashboard({ setPage }) {
       <PageHero
         icon={LayoutDashboard}
         eyebrow="Production"
-        title="Advanced Production Dashboard"
+        title="Production Dashboard"
         subtitle="Live manufacturing status · each batch = one production order"
         actions={<button className="plh-cta" onClick={() => setPage('ProductionOrders')}>
           + New Order
@@ -186,7 +190,7 @@ export default function ProductionDashboard({ setPage }) {
       {delayed_orders.length > 0 && (
         <div className="dk-anim" style={{ background: '#fef2f2', border: '1px solid #fecaca', borderLeft: '4px solid #dc2626', borderRadius: 10, padding: '11px 15px', marginBottom: 12, '--dk-i': 0 }}>
           <div style={{ fontWeight: 700, color: '#dc2626', fontSize: 13.5, marginBottom: 7, display: 'flex', alignItems: 'center', gap: 6 }}>
-            🚨 Production Delay Alert — {delayed_orders.length} batch{delayed_orders.length > 1 ? 'es' : ''} overdue
+            Production Delay Alert — {delayed_orders.length} batch{delayed_orders.length > 1 ? 'es' : ''} overdue
             <span style={{ fontWeight: 500, color: '#991b1b', fontSize: 12 }}>
               · batches over {criticalDays} days late are Critical and will be stopped if not completed by their deadline
             </span>
@@ -195,9 +199,11 @@ export default function ProductionDashboard({ setPage }) {
             {delayed_orders.slice(0, 6).map((o) => {
               const crit = o.days_delayed > criticalDays;
               return (
-                <span key={o.id} style={{
+                <span key={o.id} role="button" tabIndex={0} title="Open the order"
+                  onClick={() => openOrder(o)} onKeyDown={e => { if (e.key === 'Enter') openOrder(o); }}
+                  style={{
                   background: '#fff', border: `1px solid ${crit ? '#dc2626' : '#fecaca'}`, borderRadius: 6,
-                  padding: '4px 10px', fontSize: 12, color: '#991b1b', fontWeight: 600,
+                  padding: '4px 10px', fontSize: 12, color: '#991b1b', fontWeight: 600, cursor: 'pointer',
                 }}>
                   <b style={{ color: '#dc2626' }}>{o.production_order_no}</b> · {o.days_delayed}d late · due {fmtDate(o.planned_end_date)}
                   {crit && <span style={{ marginLeft: 6, background: '#dc2626', color: '#fff', borderRadius: 4, padding: '1px 6px', fontSize: 10 }}>CRITICAL</span>}
@@ -269,10 +275,10 @@ export default function ProductionDashboard({ setPage }) {
       {tab === 'Overview' && (
         <OverviewTab data={data} statusChart={statusChart} ratingChart={ratingChart}
           capacity_utilization={capacity_utilization} material_shortage={material_shortage}
-          recent_orders={recent_orders} setPage={setPage} />
+          recent_orders={recent_orders} setPage={setPage} openOrder={openOrder} />
       )}
       {tab === 'Production Lines' && <ProductionLinesTab data={data} />}
-      {tab === 'Delay Analysis' && <DelayAnalysisTab delayed={delayed_orders} criticalDays={criticalDays} />}
+      {tab === 'Delay Analysis' && <DelayAnalysisTab delayed={delayed_orders} criticalDays={criticalDays} openOrder={openOrder} />}
       {tab === 'Performance Metrics' && <PerformanceTab perf={data.performance || {}} />}
       {tab === 'Detailed Status' && <DetailedStatusTab rows={data.detailed_status || []} criticalDays={criticalDays} setPage={setPage} />}
     </PageShell>
@@ -280,7 +286,7 @@ export default function ProductionDashboard({ setPage }) {
 }
 
 /* ═══════════════════ OVERVIEW TAB ═══════════════════ */
-function OverviewTab({ data, statusChart, ratingChart, capacity_utilization, material_shortage, recent_orders, setPage }) {
+function OverviewTab({ data, statusChart, ratingChart, capacity_utilization, material_shortage, recent_orders, setPage, openOrder }) {
   const moduleChart = (data.module_output || []).slice(0, 8);
   const dailyChart = (data.daily_output || []).map(d => ({ ...d, label: fmtDate(d.day) }));
   const totalStatus = statusChart.reduce((a, b) => a + b.value, 0);
@@ -371,7 +377,7 @@ function OverviewTab({ data, statusChart, ratingChart, capacity_utilization, mat
                 <div key={wc.id}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
                     <span style={{ fontSize: 12.5, fontWeight: 600, color: '#1f2937' }}>{wc.name}</span>
-                    <span style={{ fontSize: 11.5, color: '#6b7280' }}>{fmtNum(wc.week_load)} / {fmtNum(wc.week_capacity)} hrs · <b style={{ color: barColor }}>{pct}%</b></span>
+                    <span style={{ fontSize: 11.5, color: '#6b7280' }}>{fmtNum(wc.week_load)} / {fmtNum(wc.week_capacity)} hrs · <b style={{ color: barColor }}>{pct}%</b>{pct > 100 ? <b style={{ color: '#ef4444' }}> · over capacity</b> : null}</span>
                   </div>
                   <div style={{ height: 9, background: '#f0ebff', borderRadius: 5, overflow: 'hidden' }}>
                     <div style={{ height: '100%', width: `${Math.min(pct, 100)}%`, background: barColor, borderRadius: 5 }} />
@@ -407,7 +413,9 @@ function OverviewTab({ data, statusChart, ratingChart, capacity_utilization, mat
           ) : (
             <div>
               {recent_orders.map(o => (
-                <div key={o.id} style={{ padding: '7px 0', borderBottom: '1px solid #f0ebff', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div key={o.id} role="button" tabIndex={0} title="Open the order" onClick={() => openOrder(o)}
+                  onKeyDown={e => { if (e.key === 'Enter') openOrder(o); }}
+                  style={{ padding: '7px 0', borderBottom: '1px solid #f0ebff', display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer' }}>
                   <div>
                     <div style={{ fontWeight: 700, color: '#6B3FDB', fontSize: 13 }}>{o.production_order_no}</div>
                     <div style={{ fontSize: 12, color: '#6b7280' }}>{o.product_name} · Qty {fmtNum(o.quantity_planned)}</div>
@@ -477,7 +485,7 @@ function ProductionLinesTab({ data }) {
 }
 
 /* ═══════════════════ DELAY ANALYSIS TAB ═══════════════════ */
-function DelayAnalysisTab({ delayed, criticalDays }) {
+function DelayAnalysisTab({ delayed, criticalDays, openOrder }) {
   if (delayed.length === 0) {
     return <ChartCard title="Delay Analysis"><div style={{ padding: 20, textAlign: 'center', color: '#16a34a', fontSize: 14, fontWeight: 600 }}>✓ No delayed batches — all on schedule</div></ChartCard>;
   }
@@ -506,7 +514,7 @@ function DelayAnalysisTab({ delayed, criticalDays }) {
               {delayed.map(o => {
                 const crit = o.days_delayed > criticalDays;
                 return (
-                  <tr key={o.id} style={{ borderBottom: '1px solid #f5f3ff' }}>
+                  <tr key={o.id} style={{ borderBottom: '1px solid #f5f3ff', cursor: 'pointer' }} onClick={() => openOrder(o)} title="Open the order">
                     <td style={{ ...td, fontWeight: 700, color: '#6B3FDB' }}>{o.production_order_no}</td>
                     <td style={td}>{o.product_name}</td>
                     <td style={tdC}><StatusBadge status={o.status} /></td>

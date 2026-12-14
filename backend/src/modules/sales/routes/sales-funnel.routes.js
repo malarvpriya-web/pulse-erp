@@ -3,15 +3,16 @@ import pool from '../../../config/db.js';
 import { companyOf } from '../../../shared/scope.js';
 import { requirePermission } from '../../../middlewares/auth.middleware.js';
 import {
-  sqlSalesOrderBooked, sqlLeadQualified,
+  sqlSalesOrderCounted, sqlLeadQualified,
   sqlOpportunityWon, sqlOpportunityLost,
   LEAD_UNWORKED, LEAD_DISQUALIFIED, SALES_ORDER_VOID,
 } from '../../../shared/statusSets.js';
+import { softFail } from '../../../shared/softFail.js';
 
 /**
  * Sales funnel / conversion analytics.
  *
- * Every query in this file used to end in `.catch(() => ({ rows: [] }))`. Three
+ * Every query in this file used to end in `.catch(softFail('sales.funnel'))`. Three
  * of them threw on EVERY request and nobody could see it:
  *   - /monthly appended a second WHERE to a query that already had one
  *     ("syntax error at or near WHERE") - all six series, so Monthly Trends has
@@ -100,9 +101,9 @@ router.get('/monthly', requirePermission('sales', 'view'), async (req, res) => {
       ord AS (
         SELECT TO_CHAR(DATE_TRUNC('month', order_date), 'YYYY-MM') AS month,
                COUNT(*)::int AS n,
-               COALESCE(SUM(total_amount), 0) AS revenue
+               COALESCE(SUM(COALESCE(subtotal, total_amount)), 0) AS revenue
         FROM sales_orders, bounds
-        WHERE ${live()} AND ${scope()} AND ${sqlSalesOrderBooked('order_status')}
+        WHERE ${live()} AND ${scope()} AND ${sqlSalesOrderCounted('order_status')}
           AND order_date >= bounds.from_month
         GROUP BY 1
       )
@@ -165,7 +166,7 @@ router.get('/conversion-ratios', requirePermission('sales', 'view'), async (req,
         (SELECT COUNT(*)::int FROM quotations
           WHERE ${live()} AND ${scope()})                                        AS quotations,
         (SELECT COUNT(*)::int FROM sales_orders
-          WHERE ${live()} AND ${scope()} AND ${sqlSalesOrderBooked('order_status')}) AS orders,
+          WHERE ${live()} AND ${scope()} AND ${sqlSalesOrderCounted('order_status')}) AS orders,
 
         -- Linkage: numerators are DISTINCT parents so one lead with three
         -- opportunities can never push the ratio past 100%.
@@ -185,9 +186,9 @@ router.get('/conversion-ratios', requirePermission('sales', 'view'), async (req,
         (SELECT COUNT(DISTINCT s.quotation_id)::int
            FROM sales_orders s
            JOIN quotations q ON q.id = s.quotation_id AND ${live('q')} AND ${scope('q')}
-          WHERE ${live('s')} AND ${scope('s')} AND ${sqlSalesOrderBooked('s.order_status')}) AS quotations_with_order,
+          WHERE ${live('s')} AND ${scope('s')} AND ${sqlSalesOrderCounted('s.order_status')}) AS quotations_with_order,
         (SELECT COUNT(*)::int FROM sales_orders s
-          WHERE ${live('s')} AND ${scope('s')} AND ${sqlSalesOrderBooked('s.order_status')}
+          WHERE ${live('s')} AND ${scope('s')} AND ${sqlSalesOrderCounted('s.order_status')}
             AND s.quotation_id IS NOT NULL)                                      AS orders_with_quotation
     `, [companyId]);
 
@@ -252,7 +253,7 @@ router.get('/salesperson-performance', requirePermission('sales', 'view'), async
     // Orders and quotations are aggregated in SEPARATE CTEs, then joined.
     // Joining both directly onto sales_targets produced an orders x quotations
     // cartesian per owner: COUNT(so.id) counted every order once per quotation,
-    // and SUM(so.total_amount) - the "Achieved" column and its achievement % -
+    // and SUM(COALESCE(so.subtotal, so.total_amount)) - the "Achieved" column and its achievement % -
     // was multiplied by that owner's quotation count.
     const { rows } = await pool.query(`
       WITH tgt AS (
@@ -267,11 +268,11 @@ router.get('/salesperson-performance', requirePermission('sales', 'view'), async
       ord AS (
         SELECT u.employee_id AS owner_id,
                COUNT(*)::int AS orders_won,
-               COALESCE(SUM(so.total_amount), 0) AS achieved
+               COALESCE(SUM(COALESCE(so.subtotal, so.total_amount)), 0) AS achieved
         FROM sales_orders so
         JOIN users u ON u.id = so.created_by
         WHERE ${live('so')} AND ($1::int IS NULL OR so.company_id = $1)
-          AND ${sqlSalesOrderBooked('so.order_status')}
+          AND ${sqlSalesOrderCounted('so.order_status')}
           AND so.order_date BETWEEN $3 AND $4
           AND u.employee_id IS NOT NULL
         GROUP BY 1
@@ -312,11 +313,11 @@ router.get('/salesperson-performance', requirePermission('sales', 'view'), async
     // and the money silently disappears between the two panels.
     const { rows: [orphan] } = await pool.query(`
       SELECT COUNT(*)::int AS orders_won,
-             COALESCE(SUM(so.total_amount), 0) AS achieved
+             COALESCE(SUM(COALESCE(so.subtotal, so.total_amount)), 0) AS achieved
       FROM sales_orders so
       LEFT JOIN users u ON u.id = so.created_by
       WHERE ${live('so')} AND ($1::int IS NULL OR so.company_id = $1)
-        AND ${sqlSalesOrderBooked('so.order_status')}
+        AND ${sqlSalesOrderCounted('so.order_status')}
         AND so.order_date BETWEEN $2 AND $3
         AND u.employee_id IS NULL
     `, [companyId, fyStart, fyEnd]);

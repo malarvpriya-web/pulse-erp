@@ -1,3 +1,4 @@
+import { resolveCampaignId } from '../../marketing/campaignLink.js';
 /**
  * bill.service.js — supplier bills and the payments made against them.
  *
@@ -28,6 +29,7 @@
  *    Cr the bank account's ledger, a bank book line for reconciliation.
  */
 import pool from '../db.js';
+import { setDocumentCostCentre, billDepartmentFromPo } from './costCentres.service.js';
 import billRepo from '../repositories/bill.repository.js';
 import { paymentRepository } from '../repositories/payment.repository.js';
 import journalRepo from '../repositories/journal.repository.js';
@@ -41,6 +43,17 @@ const isDate = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || ''));
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Statuses before the bill is in the ledger — editable, deletable. */
+// Marketing spend (8 Dec 26): a bill may name the campaign it paid for. The
+// campaign's spend is its ledger bills (ex-GST) + its typed "other spend" — see
+// SPEND_JOIN in marketing.routes.js. Tenant-checked by resolveCampaignId; a
+// key the form did not send leaves the bill's campaign as it is.
+async function setBillCampaign(client, billId, companyId, data) {
+  if (data.campaign_id === undefined) return;
+  const campaignId = (data.campaign_id === null || data.campaign_id === '')
+    ? null : await resolveCampaignId(client, companyId, { campaign_id: data.campaign_id });
+  await client.query(`UPDATE bills SET campaign_id = $1 WHERE id = $2`, [campaignId, billId]);
+}
+
 export const PRE_LEDGER = ['draft', 'pending', 'rejected'];
 /** Statuses that are NOT an open payable (everything else with a balance is). */
 export const NOT_OPEN = ['draft', 'pending', 'rejected', 'paid', 'cancelled', 'void'];
@@ -154,6 +167,9 @@ class BillService {
       const billNumber = b.bill_number || await billRepo.getNextNumber(client);
       const bill = await billRepo.create(client, { ...b, bill_number: billNumber, status, company_id: companyId, created_by: userId });
       for (const l of b.lines) await billRepo.createItem(client, { bill_id: bill.id, ...l });
+      await setDocumentCostCentre(client, 'bills', bill.id, companyId, data);   // department (2 Dec 26)
+      await setBillCampaign(client, bill.id, companyId, data);   // marketing spend (8 Dec 26)
+      await billDepartmentFromPo(client, bill.id, companyId);   // else the PO's department (3 Dec 26)
       await client.query('COMMIT');
       return await this.getBillById(bill.id, companyId);
     } catch (error) {
@@ -186,6 +202,9 @@ class BillService {
          b.net_payable, b.currency, b.exchange_rate, b.po_id, status, cur.id]);
       await client.query(`DELETE FROM bill_items WHERE bill_id = $1`, [cur.id]);
       for (const l of b.lines) await billRepo.createItem(client, { bill_id: cur.id, ...l });
+      await setDocumentCostCentre(client, 'bills', cur.id, companyId, data);
+      await setBillCampaign(client, cur.id, companyId, data);
+      await billDepartmentFromPo(client, cur.id, companyId);
       await client.query('COMMIT');
       return await this.getBillById(cur.id, companyId);
     } catch (error) {

@@ -136,14 +136,17 @@ describe('document-number sequences', () => {
       const { rows: [party] } = await pool.query(
         `INSERT INTO parties (party_code, party_type, name, company_id, is_active) VALUES ($1, 'Customer', 'ZZ Customer', $2, true) RETURNING id`,
         [`ZZ-${letters}`, co.companyId]);
+      // The party trigger (8 Dec 26) already created its CRM account.
       const { rows: [account] } = await pool.query(
-        `INSERT INTO accounts (name, company_id, party_id) VALUES ('ZZ Customer', $1, $2) RETURNING id`, [co.companyId, party.id]);
+        `SELECT id FROM accounts WHERE party_id = $1 AND deleted_at IS NULL`, [party.id]);
       const { rows: [opp] } = await pool.query(
         `INSERT INTO opportunities (opportunity_name, company_id, account_id, stage, expected_value) VALUES ('ZZ Opp', $1, $2, 'qualification', 1000) RETURNING id`,
         [co.companyId, account.id]);
       const r = await request(app).post(`/api/crm/opportunities/${opp.id}/create-quotation`).set('Authorization', `Bearer ${u.token()}`).send({});
       expect(r.status, JSON.stringify(r.body)).toBe(201);
-      expect(r.body.quotation.quotation_number).toMatch(/^QT-\d{4}-\d{4,}$/);
+      // One quotation numbering since 7 Dec 26: CRM uses the Sales Settings prefix
+      // (QT-0001), not its own QT-2026-NNNN.
+      expect(r.body.quotation.quotation_number).toMatch(/^[A-Z0-9/]{1,12}-\d{4,}$/);
     });
   });
 });

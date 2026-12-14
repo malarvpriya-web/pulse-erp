@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
+import DepartmentSelect from '../components/DepartmentSelect';
 import {
   Plus, Search, Filter, Download, Eye, Send, CheckCircle,
   AlertTriangle, Clock, X, ChevronDown, FileText, Printer, Paperclip,
@@ -42,6 +43,17 @@ export default function Invoices() {
   const { fyParams } = useFY();
   const [invoices,   setInvoices]   = useState([]);
   const [customers,  setCustomers]  = useState([]);
+  // Open sales orders, so an invoice can name the order it bills and the
+  // order's trail shows its billing (end-to-end order trace).
+  const [salesOrders, setSalesOrders] = useState([]);
+  useEffect(() => {
+    api.get('/finance/invoices/sales-orders')   // finance:view (2 Dec 26) — /sales/orders needs Sales rights
+      .then(r => {
+        const rows = Array.isArray(r.data) ? r.data : (r.data?.data || []);
+        setSalesOrders(rows.filter(o => String(o.order_status || '').toLowerCase() !== 'cancelled'));
+      })
+      .catch(() => setSalesOrders([]));
+  }, []);
   const [editMode,    setEditMode]   = useState(false);
   const [loading,    setLoading]    = useState(false);
   const [drawer,     setDrawer]     = useState(null); // null | 'create' | invoice object
@@ -62,7 +74,7 @@ export default function Invoices() {
   const [actionLoading, setActionLoading] = useState(false);
 
   const [form, setForm] = useState({
-    customer_id: '', invoice_date: new Date().toISOString().split('T')[0],
+    customer_id: '', sales_order_id: '', department: '', invoice_date: new Date().toISOString().split('T')[0],
     due_date: '', notes: '', terms: 'Net 30',
     accounts_receivable_id: '', revenue_account_id: '', tax_account_id: '',
     currency: 'INR', exchange_rate: 1,
@@ -130,10 +142,12 @@ export default function Invoices() {
   const handleSubmit = async (status = 'pending') => {
     if (!form.customer_id) { showToast('Select a customer', 'error'); return; }
     if (!form.due_date)    { showToast('Set a due date',    'error'); return; }
+    // Department: whose sale this is — department reports count it (2 Dec 26).
+    if (!form.department)  { showToast('Choose the department this sale belongs to', 'error'); return; }
     setSubmitting(true);
     try {
       const totals = calcTotals();
-      const payload = { ...form, status, subtotal: totals.taxable, tax_amount: totals.gst, total_amount: totals.total, items: totals.items };
+      const payload = { ...form, sales_order_id: form.sales_order_id || null, status, subtotal: totals.taxable, tax_amount: totals.gst, total_amount: totals.total, items: totals.items };
       let invoice;
       if (editMode && drawer && drawer !== 'create') {
         invoice = await updateInvoice(drawer.id, payload);
@@ -154,7 +168,7 @@ export default function Invoices() {
       setDrawer(null);
       setEditMode(false);
       setAttachmentFile(null);
-      setForm({ customer_id:'', invoice_date:new Date().toISOString().split('T')[0],
+      setForm({ customer_id:'', sales_order_id:'', department:'', invoice_date:new Date().toISOString().split('T')[0],
         due_date:'', notes:'', terms:'Net 30',
         accounts_receivable_id:'', revenue_account_id:'', tax_account_id:'',
         currency:'INR', exchange_rate:1,
@@ -428,6 +442,7 @@ export default function Invoices() {
                   <div className="inv-view-grid">
                     <div className="inv-view-field"><span>Invoice Date</span><strong>{drawer.invoice_date ? new Date(drawer.invoice_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—'}</strong></div>
                     <div className="inv-view-field"><span>Due Date</span><strong className={(drawer.status||'').toLowerCase()==='overdue'?'red':''}>{drawer.due_date ? new Date(drawer.due_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—'}</strong></div>
+                    <div className="inv-view-field"><span>Department</span><strong>{drawer.department || '—'}</strong></div>
                     <div className="inv-view-field"><span>Total Amount</span><strong>{fmtFull(drawer.total_amount)}</strong></div>
                     <div className="inv-view-field"><span>Balance Due</span><strong>{fmtFull(drawer.balance??drawer.total_amount)}</strong></div>
                   </div>
@@ -442,6 +457,7 @@ export default function Invoices() {
                       <button className="inv-btn-outline" onClick={() => {
                         setForm({
                           customer_id: drawer.customer_id || drawer.party_id || '',
+                          department: drawer.department || '',
                           invoice_date: drawer.invoice_date?.split('T')[0] || new Date().toISOString().split('T')[0],
                           due_date: drawer.due_date?.split('T')[0] || '',
                           notes: drawer.notes || '',
@@ -488,6 +504,21 @@ export default function Invoices() {
                         <option value="">— Select Customer —</option>
                         {customers.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}
                       </select>
+                    </div>
+                    {!editMode && (
+                      <div className="inv-field">
+                        <label>Sales Order</label>
+                        <select value={form.sales_order_id}
+                          onChange={e=>setForm(f=>({...f,sales_order_id:e.target.value}))}>
+                          <option value="">— Not against an order —</option>
+                          {salesOrders.map(o=><option key={o.id} value={o.id}>{o.order_number}{o.customer_name ? ` — ${o.customer_name}` : ''}</option>)}
+                        </select>
+                      </div>
+                    )}
+                    <div className="inv-field">
+                      <label htmlFor="inv-department">Department *</label>
+                      <DepartmentSelect id="inv-department" value={form.department}
+                        onChange={v=>setForm(f=>({...f,department:v}))}/>
                     </div>
                     <div className="inv-field">
                       <label>Invoice Date *</label>

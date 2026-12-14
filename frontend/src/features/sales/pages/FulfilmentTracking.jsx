@@ -20,7 +20,6 @@ const fmtDate = (d) => {
   return new Date(d).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' });
 };
 
-const TODAY = new Date().toISOString().split('T')[0];
 
 // ── Shared styles ────────────────────────────────────────────────────────────
 const thS = {
@@ -112,74 +111,6 @@ function StatusBadge({ status, isOverdue }) {
   );
 }
 
-// ── Dispatch modal ───────────────────────────────────────────────────────────
-function DispatchModal({ order, onClose, onDone }) {
-  const toast = useToast();
-  const [form, setForm] = useState({ courier_name: '', tracking_number: '', dispatch_date: TODAY });
-  const [saving, setSaving] = useState(false);
-
-  const submit = async () => {
-    setSaving(true);
-    try {
-      await api.put(`/sales/orders/${order.id}/dispatch`, {
-        carrier:          form.courier_name,
-        tracking_number:  form.tracking_number,
-        dispatch_date:    form.dispatch_date,
-      });
-      onDone();
-    } catch (e) {
-      toast.error(e?.response?.data?.error || 'Dispatch failed');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  return (
-    <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.45)', zIndex: 60, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-      <div style={{ background: '#fff', borderRadius: 16, padding: 28, width: 440, boxShadow: '0 20px 60px rgba(0,0,0,0.2)' }}>
-        <h3 style={{ margin: '0 0 6px', fontSize: 16, fontWeight: 700 }}>Dispatch Order</h3>
-        <p style={{ margin: '0 0 20px', fontSize: 13, color: '#6b7280' }}>{order?.order_number} — {order?.customer_name}</p>
-
-        {[
-          { label: 'Courier Name', key: 'courier_name', placeholder: 'BlueDart / DTDC / FedEx…' },
-          { label: 'Tracking Number', key: 'tracking_number', placeholder: 'BD123456789' },
-        ].map(f => (
-          <div key={f.key} style={{ marginBottom: 14 }}>
-            <label style={{ fontSize: 12, color: '#6b7280', display: 'block', marginBottom: 4 }}>{f.label}</label>
-            <input
-              value={form[f.key]}
-              placeholder={f.placeholder}
-              onChange={e => setForm(p => ({ ...p, [f.key]: e.target.value }))}
-              style={inputS}
-            />
-          </div>
-        ))}
-
-        <div style={{ marginBottom: 20 }}>
-          <label style={{ fontSize: 12, color: '#6b7280', display: 'block', marginBottom: 4 }}>Dispatch Date</label>
-          <input
-            type="date"
-            value={form.dispatch_date}
-            onChange={e => setForm(p => ({ ...p, dispatch_date: e.target.value }))}
-            style={inputS}
-          />
-        </div>
-
-        <div style={{ display: 'flex', gap: 8 }}>
-          <button onClick={submit} disabled={saving}
-            style={{ ...btnS('#6B3FDB', '#fff'), flex: 1, padding: '10px', fontSize: 14 }}>
-            {saving ? 'Dispatching…' : 'Dispatch'}
-          </button>
-          <button onClick={onClose}
-            style={{ ...btnS('#f5f3ff', '#6b7280'), flex: 1, padding: '10px', fontSize: 14 }}>
-            Cancel
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
 // ── Credit Limit modal ───────────────────────────────────────────────────────
 function CreditLimitModal({ customer, onClose, onDone }) {
   const toast = useToast();
@@ -215,9 +146,14 @@ function CreditLimitModal({ customer, onClose, onDone }) {
 
         <div style={{ marginBottom: 14 }}>
           <label style={{ fontSize: 12, color: '#6b7280', display: 'block', marginBottom: 4 }}>Credit Limit (₹)</label>
-          <input type="number" value={form.credit_limit}
+          <input type="number" min="0" value={form.credit_limit}
             onChange={e => setForm(p => ({ ...p, credit_limit: e.target.value }))}
-            style={inputS} placeholder="500000" />
+            style={inputS} placeholder="No limit" />
+          {/* 2 Dec 26: one limit per customer — this is the same field as Finance →
+              Customers & Suppliers, and the one invoices and orders are checked against. */}
+          <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 4 }}>
+            Blank = no limit · 0 = cash only. Same limit as Finance → Customers &amp; Suppliers.
+          </div>
         </div>
         <div style={{ marginBottom: 20 }}>
           <label style={{ fontSize: 12, color: '#6b7280', display: 'block', marginBottom: 4 }}>Payment Terms (days)</label>
@@ -260,7 +196,6 @@ export default function FulfilmentTracking() {
   const [loading,    setLoading]    = useState(true);
   const [error,      setError]      = useState(null);
 
-  const [dispatchTarget, setDispatchTarget] = useState(null);
   const [creditTarget,   setCreditTarget]   = useState(null);
 
   // Filters — one pair per list tab. The KPI row above the tabs stays
@@ -299,16 +234,7 @@ export default function FulfilmentTracking() {
 
   useEffect(() => { load(); return () => abortRef.current?.abort(); }, [load]);
 
-  const markDelivered = async (id) => {
-    try {
-      await api.put(`/sales/orders/${id}/deliver`, {});
-      toast.success('Order marked as delivered.');
-      load();
-    } catch (e) {
-      toast.error(e?.response?.data?.error || 'Failed to mark delivered.');
-      load();
-    }
-  };
+
 
   const blockCustomer = async (cust, block) => {
     try {
@@ -393,13 +319,6 @@ export default function FulfilmentTracking() {
       {/* ── Tab 0: Delivery Orders ──────────────────────────────────────────── */}
       {!loading && tab === 0 && (
         <>
-          {dispatchTarget && (
-            <DispatchModal
-              order={dispatchTarget}
-              onClose={() => setDispatchTarget(null)}
-              onDone={() => { setDispatchTarget(null); load(); }}
-            />
-          )}
 
           <FilterBar
             query={orderQuery} onQuery={setOrderQuery}
@@ -445,15 +364,17 @@ export default function FulfilmentTracking() {
                       </td>
                       <td style={{ ...tdS }}>
                         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                          {/* Dispatch and delivery are done on the order itself
+                              (Sales Orders), one place for both — 9 Dec 26. */}
                           {o.status === 'confirmed' && (
-                            <button onClick={() => setDispatchTarget(o)}
-                              style={btnS('#6B3FDB', '#fff')}>Dispatch</button>
+                            <button onClick={() => navigate(`/SalesOrders?open=${o.id}`)}
+                              style={btnS('#6B3FDB', '#fff')} title="Open the order to dispatch it">Dispatch</button>
                           )}
                           {o.status === 'dispatched' && (
-                            <button onClick={() => markDelivered(o.id)}
-                              style={btnS('#d1fae5', '#065f46')}>Mark Delivered</button>
+                            <button onClick={() => navigate(`/SalesOrders?open=${o.id}`)}
+                              style={btnS('#d1fae5', '#065f46')} title="Open the order to mark it delivered">Mark Delivered</button>
                           )}
-                          <button onClick={() => navigate('/SalesOrders')}
+                          <button onClick={() => navigate(`/SalesOrders?open=${o.id}`)}
                             style={btnS('#f3f4f6', '#374151')}>
                             View
                           </button>

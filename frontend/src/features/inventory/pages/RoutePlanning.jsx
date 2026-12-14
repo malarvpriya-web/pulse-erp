@@ -20,6 +20,7 @@ import { useToast } from '@/context/ToastContext';
 import { fmtDate } from '@/utils/dateFormatter';
 import api from '@/services/api/client';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import ListFilters, { useListFilters } from '@/features/procurement/components/ListFilters';
 import {
   KPI, Panel, Pill, Tabs, DataTable, useFetch,
   card, btnP, btnS, input, INK, MUT, fmt, pct,
@@ -37,6 +38,11 @@ export default function RoutePlanning() {
   const [detail, setDetail] = useState(null);
 
   const routeRows = routes.data?.routes || (Array.isArray(routes.data) ? routes.data : []);
+  const rf = useListFilters(routeRows, {
+    search: r => [r.route_no, r.name, r.vehicle_no, r.driver_name],
+    selects: [{ key: 'status', label: 'Status', plural: 'statuses', get: r => r.status }],
+    date: r => r.route_date || r.planned_date || r.created_at,
+  });
   const candRows  = candidates.data?.candidates || (Array.isArray(candidates.data) ? candidates.data : []);
 
   const toggle = (id) => setSelected(s => s.includes(id) ? s.filter(x => x !== id) : [...s, id]);
@@ -106,10 +112,11 @@ export default function RoutePlanning() {
         ...(detail ? [{ key: 'detail', label: detail.route_no || 'Route detail' }] : []),
       ]} />
 
+      {tab === 'routes' && <ListFilters f={rf} placeholder="Search route, vehicle or driver" />}
       {tab === 'routes' && (
         <Panel loading={routes.loading} error={routes.error} empty={!routeRows.length}
                emptyHint="No routes built. Use “Plan a route” to group dispatched shipments by destination.">
-          <DataTable rows={routeRows} columns={[
+          <DataTable rows={rf.rows} columns={[
             { key: 'route_no', label: 'Route' },
             { key: 'name', label: 'Name' },
             { key: 'route_date', label: 'Date', render: r => r.route_date ? fmtDate(r.route_date) : fmtDate(r.created_at) },

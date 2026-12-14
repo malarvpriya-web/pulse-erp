@@ -140,7 +140,7 @@ export default function ProjectsDashboard({ setPage }) {
   const openProject = p => {
     sessionStorage.setItem('selectedProjectId', p.id);
     sessionStorage.setItem('selectedProject', JSON.stringify(p));
-    if (setPage) setPage('ProjectDetail');
+    if (setPage) setPage('ProjectDetail', { id: p.id });
   };
 
 

@@ -510,7 +510,7 @@ function GstPaymentsTab({ canPay, canCancel }) {
     <>
       <Note>
         GST cash is paid only after the super admin approves it on the{' '}
-        <button type="button" className="tax-link" onClick={() => navigate('/DailyPaymentRequest')}>Daily Payment Request</button>
+        <button type="button" className="tax-link" onClick={() => navigate('/PaymentBatch?tab=request')}>Daily Payment Request</button>
         {' '}(type &quot;GST payment&quot;, the month is listed there once it ends). A month fully covered by input credit needs no approval — record it to post the set-off.
       </Note>
       <div className="tax-kpis">

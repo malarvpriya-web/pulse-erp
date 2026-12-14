@@ -7,6 +7,7 @@ import api from '@/services/api/client';
 import { getProjects } from '../services/projectsService';
 import { projectStageOf } from '../shared/projectStage';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import PortfolioReports from '../components/PortfolioReports';
 
 const fmt = (n) => {
   const v = parseFloat(n || 0);
@@ -61,14 +62,14 @@ export default function ProjectReports({ setPage }) {
     if (reportType === 'milestone') {
       rows = [['Name', 'Due Date', 'Status', 'Amount', 'Billing', 'Invoice Created']];
       (data.milestones || data || []).forEach(m => {
-        rows.push([m.name, m.due_date ? new Date(m.due_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '', m.status, m.amount || 0, m.billing_milestone ? 'Yes' : 'No', m.invoice_id ? 'Yes' : 'No']);
+        rows.push([m.name || m.title, m.due_date ? new Date(m.due_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '', m.status, m.amount || 0, m.billing_milestone ? 'Yes' : 'No', m.invoice_id ? 'Yes' : 'No']);
       });
     } else if (reportType === 'pl') {
       const c = data.costing || data;
       rows = [['Metric', 'Value'], ['Contract Value', c.contract_value || 0], ['Total Budget', c.total_budget || 0], ['Actual Cost', c.actual_cost || 0], ['Labour Cost', c.labour_cost || 0], ['Material Cost', c.material_cost || 0], ['Overhead', c.overhead || 0], ['Revenue', c.revenue || 0], ['Profit', c.profit || 0], ['Margin %', c.margin_pct || 0]];
     } else if (reportType === 'risk') {
       rows = [['Code', 'Description', 'Category', 'Probability', 'Impact', 'Score', 'Status']];
-      (data.risks || data || []).forEach(r => rows.push([r.risk_code, r.description, r.category, r.probability, r.impact, r.risk_score, r.status]));
+      (data.risks || data || []).forEach(r => rows.push([r.risk_code, r.title || r.description, r.category, r.probability, r.impact, r.risk_score, r.status]));
     }
     if (!rows.length) { showToast('No data to export', 'error'); return; }
     const csv = rows.map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\n');
@@ -100,11 +101,11 @@ export default function ProjectReports({ setPage }) {
 
 
       <div style={{ display: 'flex', gap: 12, marginBottom: 20 }}>
-        <select value={selId} onChange={e => setSelId(e.target.value)} style={{ flex: 1, padding: '9px 12px', border: '1px solid var(--color-border)', borderRadius: 6, background: 'var(--color-background)', color: 'var(--color-text-primary)', fontSize: 14 }}>
-          <option value="">— Select Project —</option>
+        <select aria-label="Project" value={selId} onChange={e => setSelId(e.target.value)} style={{ flex: 1, padding: '9px 12px', border: '1px solid var(--color-border)', borderRadius: 6, background: 'var(--color-background)', color: 'var(--color-text-primary)', fontSize: 14 }}>
+          <option value="">All projects (portfolio)</option>
           {projects.map(p => <option key={p.id} value={p.id}>{p.project_code} — {p.project_name}</option>)}
         </select>
-        <div style={{ display: 'flex', border: '1px solid var(--color-border)', borderRadius: 6, overflow: 'hidden' }}>
+        {selId && <div style={{ display: 'flex', border: '1px solid var(--color-border)', borderRadius: 6, overflow: 'hidden' }}>
           {[
             { id: 'status', label: 'Status Report', icon: <FileText size={13} /> },
             { id: 'pl', label: 'P&L', icon: <IndianRupee size={13} /> },
@@ -115,15 +116,10 @@ export default function ProjectReports({ setPage }) {
               {r.icon} {r.label}
             </button>
           ))}
-        </div>
+        </div>}
       </div>
 
-      {!selId && (
-        <div style={{ textAlign: 'center', padding: 60, color: '#9ca3af' }}>
-          <FileText size={40} style={{ marginBottom: 10 }} />
-          <p>Select a project to generate a report</p>
-        </div>
-      )}
+      {!selId && <PortfolioReports />}
 
       {selId && loading && <div style={{ textAlign: 'center', padding: 60, color: '#6b7280' }}>Generating report…</div>}
 
@@ -167,7 +163,7 @@ export default function ProjectReports({ setPage }) {
                     <div style={{ fontWeight: 600, marginBottom: 10 }}>Recent Milestones</div>
                     {r.recent_milestones.map((m, i) => (
                       <div key={i} style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', borderBottom: '1px solid var(--color-border-tertiary)', fontSize: 13 }}>
-                        <span>{m.name}</span>
+                        <span>{m.name || m.title}</span>
                         <span style={{ color: m.status === 'completed' ? '#15803d' : '#7c5cf0', fontWeight: 600 }}>{m.status}</span>
                       </div>
                     ))}
@@ -272,7 +268,7 @@ export default function ProjectReports({ setPage }) {
                       {milestones.map((m, i) => (
                         <tr key={m.id} style={{ borderBottom: '1px solid var(--color-border-tertiary)' }}>
                           <td style={{ padding: '10px 12px', fontSize: 12, color: '#9ca3af' }}>{i + 1}</td>
-                          <td style={{ padding: '10px 12px', fontSize: 13, fontWeight: 500 }}>{m.name}</td>
+                          <td style={{ padding: '10px 12px', fontSize: 13, fontWeight: 500 }}>{m.name || m.title}</td>
                           <td style={{ padding: '10px 12px', fontSize: 12, color: '#6b7280' }}>{m.due_date ? new Date(m.due_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—'}</td>
                           <td style={{ padding: '10px 12px', fontSize: 13, fontWeight: 600, color: '#0369a1' }}>{fmt(m.amount)}</td>
                           <td style={{ padding: '10px 12px' }}>{m.billing_milestone ? <span style={{ padding: '2px 6px', borderRadius: 4, fontSize: 11, background: '#ede9fe', color: '#7c5cf0', fontWeight: 600 }}>Billing</span> : <span style={{ fontSize: 11, color: '#9ca3af' }}>—</span>}</td>
@@ -327,7 +323,7 @@ export default function ProjectReports({ setPage }) {
                               <span style={{ padding: '2px 6px', borderRadius: 4, fontSize: 11, fontWeight: 700, background: riskColor + '22', color: riskColor }}>Score: {score}</span>
                               <span style={{ padding: '2px 6px', borderRadius: 4, fontSize: 11, background: '#f3f4f6', color: '#6b7280' }}>{r.category}</span>
                             </div>
-                            <div style={{ fontWeight: 600, fontSize: 14 }}>{r.description}</div>
+                            <div style={{ fontWeight: 600, fontSize: 14 }}>{r.title || r.description}</div>
                             {r.contingency_plan && <div style={{ fontSize: 12, color: '#6b7280', marginTop: 4 }}>Mitigation: {r.contingency_plan}</div>}
                           </div>
                           <div style={{ textAlign: 'right', fontSize: 12, color: '#9ca3af', flexShrink: 0, marginLeft: 16 }}>

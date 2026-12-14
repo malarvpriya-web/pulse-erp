@@ -1,0 +1,58 @@
+/* Finance → Settings (2 Dec 26). Rides on the Tax & Compliance styles (.tax-root). */
+.fset-root .fset-toolbar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+.fset-root .fset-search { display: inline-flex; align-items: center; gap: 6px; color: var(--color-text-muted, #9ca3af); flex: 1; min-width: 220px; max-width: 420px; }
+.fset-root .fset-search .tax-input { flex: 1; }
+.fset-root .fset-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.fset-root .fset-chip { border: 1px solid var(--color-border, #e5e7eb); background: var(--color-bg-card, #fff); color: var(--color-text-secondary, #6b7280); border-radius: 999px; padding: 5px 12px; font-size: 12px; font-weight: 500; cursor: pointer; }
+.fset-root .fset-chip:hover { border-color: var(--color-primary, #6B3FDB); color: var(--color-primary, #6B3FDB); }
+.fset-root .fset-chip.is-on { background: var(--color-primary, #6B3FDB); border-color: var(--color-primary, #6B3FDB); color: #fff; }
+.fset-root .fset-list { display: flex; flex-direction: column; }
+.fset-root .fset-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 6px; border: none; border-bottom: 1px solid var(--color-border-light, #f3f4f6); background: none; text-align: left; cursor: pointer; color: var(--color-text, #111827); font-size: 13.5px; }
+.fset-root .fset-row:last-child { border-bottom: none; }
+.fset-root .fset-row:hover { background: var(--color-bg-page, #f8f9fc); }
+.fset-root .fset-row.is-attn .fset-row-label { color: var(--color-danger, #dc2626); }
+.fset-root .fset-row-label { display: flex; flex-direction: column; gap: 2px; font-weight: 500; min-width: 0; }
+.fset-root .fset-row-tab { font-size: 11.5px; font-weight: 400; color: var(--color-text-muted, #9ca3af); }
+.fset-root .fset-row .tax-badge { white-space: normal; text-align: right; max-width: 55%; }
+.fset-root .fset-empty { padding: 24px; text-align: center; color: var(--color-text-muted, #9ca3af); font-size: 13px; }
+.fset-root .fset-kv { display: flex; gap: 8px; font-size: 13px; align-items: baseline; flex-wrap: wrap; }
+.fset-root .fset-kv span { color: var(--color-text-muted, #9ca3af); }
+.fset-root .fset-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+.fset-root .fset-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 12px; flex-wrap: wrap; }
+.fset-root .fset-title-icon { display: inline-flex; align-items: center; gap: 8px; }
+.fset-root .fset-rule { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.fset-root .fset-rule-state { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; color: var(--color-danger, #dc2626); }
+.fset-root .fset-rule-state.is-on { color: var(--color-success, #15803d); }
+
+/* Expandable list (2 Dec 26): one row per setting; the arrow opens it in place. */
+.fset-root .fset-toolbar .fset-expand { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; }
+.fset-root .fset-group { margin-top: 18px; }
+.fset-root .fset-group-title { margin: 0 0 6px; font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--color-text-secondary, #6b7280); }
+.fset-root .fset-group-note { margin: -2px 0 8px; font-size: 12px; color: var(--color-text-muted, #9ca3af); }
+.fset-root .fset-acc { background: var(--color-bg-card, #fff); border: 1px solid var(--color-border, #e5e7eb); border-radius: 12px; overflow: hidden; }
+.fset-root .fset-acc-item + .fset-acc-item, .fset-root .fset-acc > .fset-acc-head + .fset-acc-head { border-top: 1px solid var(--color-border-light, #f3f4f6); }
+.fset-root .fset-acc-head { display: flex; align-items: center; gap: 10px; width: 100%; padding: 12px 14px; border: none; background: none; text-align: left; cursor: pointer; color: var(--color-text, #111827); font-size: 13.5px; }
+.fset-root .fset-acc-head:hover { background: var(--color-bg-page, #f8f9fc); }
+.fset-root .fset-acc-head:focus-visible { outline: 2px solid var(--color-primary, #6B3FDB); outline-offset: -2px; }
+.fset-root .fset-acc-chev { flex: none; color: var(--color-text-muted, #9ca3af); transition: transform .15s ease; }
+.fset-root .fset-acc-item.is-open .fset-acc-chev { transform: rotate(90deg); color: var(--color-primary, #6B3FDB); }
+.fset-root .fset-acc-item.is-open > .fset-acc-head { background: var(--color-bg-page, #f8f9fc); }
+.fset-root .fset-acc-label { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; font-weight: 500; }
+.fset-root .fset-acc-item.is-attn .fset-acc-label { color: var(--color-danger, #dc2626); }
+.fset-root .fset-acc-head .tax-badge { white-space: normal; text-align: right; max-width: 50%; }
+.fset-root .fset-acc-go { flex: none; color: var(--color-text-muted, #9ca3af); }
+.fset-root .fset-acc-body { padding: 14px 16px 16px 40px; border-top: 1px solid var(--color-border-light, #f3f4f6); display: flex; flex-direction: column; gap: 10px; }
+.fset-root .fset-acc-body > .fset-actions { margin-top: 2px; }
+.fset-root .fset-body-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+.fset-root .fset-body-head > :first-child { flex: 1; min-width: 220px; }
+@media (max-width: 640px) {
+  .fset-root .fset-toolbar .fset-expand { margin-left: 0; }
+  .fset-root .fset-acc-body { padding-left: 16px; }
+  .fset-root .fset-acc-head { flex-wrap: wrap; }
+  .fset-root .fset-acc-head .tax-badge { max-width: 100%; margin-left: 26px; }
+}
+
+/* Who can do what in Finance (2 Dec 26) */
+.fset-access { border-collapse: collapse; font-size: 13px; min-width: 520px; }
+.fset-access th, .fset-access td { padding: 6px 10px; border-bottom: 1px solid #eef0f3; text-align: center; }
+.fset-access th { font-size: 12px; color: #6b7280; font-weight: 600; }

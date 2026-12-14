@@ -131,7 +131,9 @@ describe('hub consolidation', () => {
       // workflows sharing one hub row confused people more than a 13th row does.
       // 14: HR's self-service block gained My Learning (Learning Center, owner 2026-11-18) —
       // every employee reaches their own pages through the HR menu, so it cannot move.
-      .filter(([, n]) => n > 14);
+      // 15: My Payslip joined HR's self-service block (Finance review, 2 Dec 26) —
+      // it is the employee's own page and moved out of the Finance menu.
+      .filter(([, n]) => n > 15);
     expect(oversized).toEqual([]);
   });
 });

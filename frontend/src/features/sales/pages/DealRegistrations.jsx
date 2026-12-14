@@ -65,6 +65,7 @@ export default function DealRegistrations() {
   const [form, setForm] = useState(EMPTY);
   const [availability, setAvailability] = useState(null);
   const [saving, setSaving] = useState(false);
+  const [editingId, setEditingId] = useState(null);   // edit while pending (9 Dec 26)
   const toast = useToast();
 
   const load = useCallback(() => {
@@ -109,16 +110,20 @@ export default function DealRegistrations() {
     if (!form.partner_id || !form.customer_name) return;
     setSaving(true);
     try {
-      const { data } = await api.post('/sales/deal-registrations', {
+      const body = {
         ...form,
         estimated_value: form.estimated_value === '' ? null : Number(form.estimated_value),
         expected_close_date: form.expected_close_date || null,
         protection_days: Number(form.protection_days) || 90,
-      });
-      setShowForm(false); setForm(EMPTY); setAvailability(null); load();
+      };
+      const { data } = editingId
+        ? await api.put(`/sales/deal-registrations/${editingId}`, body)
+        : await api.post('/sales/deal-registrations', body);
+      const wasEdit = !!editingId;
+      setShowForm(false); setForm(EMPTY); setAvailability(null); setEditingId(null); load();
       // The warning is the useful part when a customer is already claimed.
       if (data?.warning) toast.error(data.warning);
-      else toast.success(`${data.registration_number} registered — awaiting approval`);
+      else toast.success(wasEdit ? `${data.registration_number} saved` : `${data.registration_number} registered — awaiting approval`);
     } catch (err) {
       toast.error(err.response?.data?.error || 'Could not register that deal');
     } finally { setSaving(false); }
@@ -147,7 +152,7 @@ export default function DealRegistrations() {
         icon={Handshake}
         eyebrow="Partner Channel"
         title="Deal Registration"
-        actions={<button className="plh-cta" onClick={() => setShowForm(true)} disabled={denied}>
+        actions={<button className="plh-cta" onClick={() => { setEditingId(null); setForm(EMPTY); setShowForm(true); }} disabled={denied}>
           <Plus size={15} /> Register a Deal
         </button>}
       />
@@ -195,7 +200,7 @@ export default function DealRegistrations() {
         <div style={{ ...card, padding: 60, textAlign: 'center' }}>
           <Handshake size={40} color="#d1d5db" style={{ marginBottom: 12 }} />
           <p style={{ color: '#9ca3af', margin: '0 0 16px' }}>No registrations yet</p>
-          <button onClick={() => setShowForm(true)}
+          <button onClick={() => { setEditingId(null); setForm(EMPTY); setShowForm(true); }}
             style={{ padding: '9px 20px', background: '#6B3FDB', color: '#fff', border: 'none',
                      borderRadius: 8, cursor: 'pointer', fontSize: 13, fontWeight: 600 }}>
             Register the First Deal
@@ -252,6 +257,14 @@ export default function DealRegistrations() {
                     <td style={{ padding: '10px 12px', textAlign: 'right', whiteSpace: 'nowrap' }}>
                       {r.status === 'submitted' && (
                         <>
+                          <button style={{ ...btn, marginRight: 6 }} onClick={() => {
+                            const day = v => (v ? String(v).slice(0, 10) : '');
+                            setForm({ partner_id: r.partner_id ?? '', customer_name: r.customer_name || '', contact_name: r.contact_name || '',
+                              contact_email: r.contact_email || '', region: r.region || '', deal_description: r.deal_description || '',
+                              estimated_value: r.estimated_value ?? '', expected_close_date: day(r.expected_close_date),
+                              protection_days: r.protection_days || 90 });
+                            setEditingId(r.id); setAvailability(null); setShowForm(true);
+                          }}>Edit</button>
                           <button style={btn} onClick={() => act(r, 'approve')}>
                             <Check size={12} /> Approve
                           </button>
@@ -287,9 +300,9 @@ export default function DealRegistrations() {
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center',
                           marginBottom: 20 }}>
               <h2 style={{ fontSize: 17, fontWeight: 700, color: '#1f2937', margin: 0 }}>
-                Register a Deal
+                {editingId ? 'Edit Registration' : 'Register a Deal'}
               </h2>
-              <button onClick={() => { setShowForm(false); setAvailability(null); }}
+              <button onClick={() => { setShowForm(false); setAvailability(null); setEditingId(null); }}
                 style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#9ca3af' }}>
                 <X size={20} />
               </button>
@@ -370,14 +383,14 @@ export default function DealRegistrations() {
             </div>
 
             <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 20 }}>
-              <button onClick={() => { setShowForm(false); setAvailability(null); }}
+              <button onClick={() => { setShowForm(false); setAvailability(null); setEditingId(null); }}
                 style={{ padding: '9px 18px', border: '1px solid #e5e7eb', borderRadius: 8,
                          background: '#fff', cursor: 'pointer', fontSize: 13 }}>Cancel</button>
               <button onClick={submit} disabled={saving || !form.partner_id || !form.customer_name}
                 style={{ padding: '9px 18px', background: '#6B3FDB', color: '#fff', border: 'none',
                          borderRadius: 8, cursor: 'pointer', fontSize: 13, fontWeight: 600,
                          opacity: (saving || !form.partner_id || !form.customer_name) ? .6 : 1 }}>
-                {saving ? 'Registering…' : 'Register'}
+                {saving ? 'Saving…' : editingId ? 'Save' : 'Register'}
               </button>
             </div>
           </div>

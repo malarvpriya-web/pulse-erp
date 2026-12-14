@@ -1,9 +1,9 @@
 // Tax & Compliance → Calendar (1 Dec 26). One list of every statutory due
 // date for the FY — GSTR-1 / GSTR-3B per period with its filing status, TDS
 // deposits still open, the quarterly TDS returns and GSTR-9 — using the due
-// days set on the Settings tab.
+// days set in Finance → Settings → Tax & Compliance.
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useSearchParams, useNavigate } from 'react-router-dom';
 import { RefreshCw, AlertCircle } from 'lucide-react';
 import api from '@/services/api/client';
 import FYSelector from '@/components/core/FYSelector';
@@ -16,6 +16,7 @@ const TAB_FOR = { gstr1: 'gst', gstr3b: 'gst', gstr9: 'gst', tds_deposit: 'tds',
 export default function TaxCalendar() {
   const fy = useTaxFY();
   const [, setSp] = useSearchParams();
+  const navigate = useNavigate();
   const [items, setItems] = useState([]);
   const [freq, setFreq] = useState('Monthly');
   const [err, setErr] = useState('');
@@ -60,7 +61,7 @@ export default function TaxCalendar() {
         <Kpi label="Overdue" value={overdue.length} tone={overdue.length ? 'danger' : 'success'} onClick={() => setStatus('overdue')} />
         <Kpi label="Due in 7 days" value={soon.length} onClick={() => setStatus('open')} />
         <Kpi label="Done this year" value={items.filter(i => i.status === 'filed').length} tone="success" onClick={() => setStatus('filed')} />
-        <Kpi label="GST filing" value={freq} sub="change on the Settings tab" />
+        <Kpi label="GST filing" value={freq} sub="change in Finance Settings" onClick={() => navigate('/FinanceSettings?open=gstfreq')} />
       </div>
       <Card title={`Due dates — ${fy.label}`} sub="Click a row to open the return or the TDS register" flush>
         <table className="tax-table">

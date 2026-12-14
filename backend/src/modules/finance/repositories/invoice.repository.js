@@ -49,7 +49,8 @@ class InvoiceRepository {
     const result = await pool.query(
       `SELECT i.*,
               COALESCE(p.name, i.party_name) as customer_name,
-              p.email as customer_email, p.phone as customer_phone
+              p.email as customer_email, p.phone as customer_phone,
+              (SELECT COALESCE(cc.department, cc.name) FROM cost_centers cc WHERE cc.id = i.cost_center_id) AS department
        FROM invoices i
        LEFT JOIN parties p ON i.customer_id = p.id
        WHERE i.id = $1 AND i.deleted_at IS NULL${scope}`,
@@ -60,7 +61,8 @@ class InvoiceRepository {
 
   async findAll(filters = {}) {
     let query = `SELECT i.*,
-                        COALESCE(p.name, i.party_name) as customer_name
+                        COALESCE(p.name, i.party_name) as customer_name,
+                        (SELECT COALESCE(cc.department, cc.name) FROM cost_centers cc WHERE cc.id = i.cost_center_id) AS department
                  FROM invoices i
                  LEFT JOIN parties p ON i.customer_id = p.id
                  WHERE i.deleted_at IS NULL`;

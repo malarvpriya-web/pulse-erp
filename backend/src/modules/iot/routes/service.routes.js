@@ -11,6 +11,8 @@
  *
  * ENDPOINTS
  *   GET    /iot/equipment/:id/genealogy      as-built + as-maintained picture
+ *   GET    /iot/equipment/:id/serial-candidates  factory serials this unit can link to
+ *   PUT    /iot/equipment/:id/serial-link   link / unlink the unit to its factory serial
  *   GET    /iot/equipment/:id/service-parts  parts consumed on this unit
  *   POST   /iot/equipment/:id/service-parts  issue a part (the whole chain)
  *   POST   /iot/service-parts/:id/reverse    reverse an issue
@@ -27,7 +29,7 @@ import pool from '../../../config/db.js';
 import { requirePermission } from '../../../middlewares/auth.middleware.js';
 import { logAudit } from '../../../services/AuditService.js';
 import { iotScope, denyScope, companyPredicate, scopedEquipment, writeCompany } from '../scope.js';
-import { issuePart, reverseIssue, equipmentGenealogy, resolveCover } from '../serviceParts.js';
+import { issuePart, reverseIssue, equipmentGenealogy, resolveCover, serialLinkCandidates, linkEquipmentSerial } from '../serviceParts.js';
 import { channelAvailability } from '../notify.js';
 import { invalidateMetricCache } from '../metricRegistry.js';
 
@@ -46,6 +48,54 @@ router.get('/equipment/:id/genealogy', requirePermission('iot', 'view'), async (
   } catch (e) {
     console.error('[iot genealogy]', e.message);
     res.status(500).json({ error: 'failed to load genealogy' });
+  }
+});
+
+// ── GET /iot/equipment/:id/serial-candidates ──────────────────────────────────
+router.get('/equipment/:id/serial-candidates', requirePermission('iot', 'view'), async (req, res) => {
+  const scope = iotScope(req);
+  if (!scope.ok) return denyScope(res, scope);
+  try {
+    const eq = await scopedEquipment(pool, req.params.id, scope);
+    if (!eq) return res.status(404).json({ error: 'equipment not found' });
+    const rows = await serialLinkCandidates(pool, {
+      equipmentId: eq.id, companyId: eq.company_id, q: String(req.query.q || '').trim().slice(0, 80) || null,
+    });
+    res.json({ rows, current_serial_id: eq.serial_id ?? null });
+  } catch (e) {
+    console.error('[iot serial-candidates]', e.message);
+    res.status(500).json({ error: 'failed to load serials' });
+  }
+});
+
+// ── PUT /iot/equipment/:id/serial-link ────────────────────────────────────────
+// Body: { serial_id: number | null }. The real link Equipment 360 follows to
+// production genealogy; null unlinks.
+router.put('/equipment/:id/serial-link', requirePermission('iot', 'edit'), async (req, res) => {
+  const scope = iotScope(req);
+  if (!scope.ok) return denyScope(res, scope);
+  try {
+    const eq = await scopedEquipment(pool, req.params.id, scope);
+    if (!eq) return res.status(404).json({ error: 'equipment not found' });
+    const raw = req.body?.serial_id;
+    const serialId = raw === null || raw === '' || raw === undefined ? null : parseInt(String(raw), 10);
+    if (serialId !== null && !Number.isInteger(serialId)) return res.status(400).json({ error: 'serial_id must be a number or null' });
+    const result = await linkEquipmentSerial(pool, { equipmentId: eq.id, companyId: eq.company_id, serialId });
+    if (!result.ok) {
+      const status = result.code === 'SERIAL_TAKEN' ? 409 : 404;
+      return res.status(status).json({ error: result.detail || (result.code === 'SERIAL_NOT_FOUND' ? 'serial not found in this company' : 'equipment not found'), code: result.code });
+    }
+    logAudit({
+      userId: req.user?.userId, module: 'iot', recordId: eq.id,
+      recordType: 'customer_equipment', action: 'update',
+      oldData: { serial_id: eq.serial_id ?? null }, newData: { serial_id: result.row.serial_id },
+      req, company_id: eq.company_id,
+    });
+    res.json(result);
+  } catch (e) {
+    if (e.code === '23505') return res.status(409).json({ error: 'That serial is already linked to another unit.' });
+    console.error('[iot serial-link]', e.message);
+    res.status(500).json({ error: 'failed to link serial' });
   }
 });
 

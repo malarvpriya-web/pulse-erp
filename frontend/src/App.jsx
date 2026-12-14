@@ -129,23 +129,30 @@ function App() {
         <Route path="/JournalEntry"          element={<Navigate to="/FinanceAccounting" replace />} />
         <Route path="/FinancialStatements"   element={<Navigate to="/FinanceReports" replace />} />
         <Route path="/FinancialRatios"       element={<Navigate to="/FinanceReports" replace />} />
-        <Route path="/CustomerOutstanding"   element={<Navigate to="/ReceivablesPage" replace />} />
-        <Route path="/CreditNotes"           element={<Navigate to="/ReceivablesPage" replace />} />
+        <Route path="/CustomerOutstanding"   element={<ToHubTab to="/ReceivablesPage" tab="outstanding" />} />
+        <Route path="/CreditNotes"           element={<ToHubTab to="/ReceivablesPage" tab="credit-notes" />} />
+        <Route path="/InvoicesNew"           element={<ToHubTab to="/ReceivablesPage" tab="invoices" />} />
         <Route path="/SupplierOutstanding"   element={<ToHubTab to="/PayablesPage" tab="outstanding" />} />
         <Route path="/SupplierBills"         element={<ToHubTab to="/PayablesPage" tab="bills" />} />
         <Route path="/DebitNotes"            element={<ToHubTab to="/PayablesPage" tab="debit-notes" />} />
         <Route path="/ReportPurchase"        element={<ToHubTab to="/PayablesPage" tab="purchase-report" />} />
         <Route path="/PurchaseDashboard"     element={<ToHubTab to="/PayablesPage" tab="purchase-report" />} />
-        <Route path="/BankAccounts"          element={<Navigate to="/PaymentBatch?tab=bank" replace />} />
-        <Route path="/PDCManagement"         element={<Navigate to="/PaymentBatch?tab=pdc" replace />} />
-        <Route path="/ForexManagement"       element={<Navigate to="/PaymentBatch?tab=forex" replace />} />
-        <Route path="/PaymentGateway"        element={<Navigate to="/PaymentBatch?tab=gateway" replace />} />
+        <Route path="/BankAccounts"          element={<ToHubTab to="/BankCash" tab="bank" />} />
+        <Route path="/PDCManagement"         element={<ToHubTab to="/PaymentBatch" tab="cheques" />} />
+        <Route path="/DailyPaymentRequest"   element={<ToHubTab to="/PaymentBatch" tab="request" />} />
+        <Route path="/PaymentsHub"           element={<ToHubTab to="/PaymentBatch" tab="batches" />} />
+        <Route path="/ForexManagement"       element={<ToHubTab to="/FinanceAccounting" tab="forex" />} />
+        <Route path="/AccountingEngine"      element={<ToHubTab to="/FinanceAccounting" tab="journals" />} />
+        <Route path="/ChartOfAccounts"       element={<ToHubTab to="/FinanceAccounting" tab="coa" />} />
+        <Route path="/PeriodClosing"         element={<ToHubTab to="/FinanceAccounting" tab="close" />} />
+        <Route path="/CostCenters"           element={<ToHubTab to="/FinanceAccounting" tab="cc" />} />
+        <Route path="/PaymentGateway"        element={<ToHubTab to="/ReceivablesPage" tab="collect" />} />
         <Route path="/BudgetVsActuals"       element={<Navigate to="/BudgetManagement" replace />} />
         {/* Tax & Compliance hub (1 Dec 26): the four tax pages are its tabs. */}
         <Route path="/GSTModule"             element={<Navigate to="/TaxManagement?tab=gst" replace />} />
         <Route path="/TDSManagement"         element={<Navigate to="/TaxManagement?tab=tds" replace />} />
         <Route path="/TCSManagement"         element={<Navigate to="/TaxManagement?tab=tcs" replace />} />
-        <Route path="/ComplianceSettings"    element={<Navigate to="/TaxManagement?tab=settings" replace />} />
+        <Route path="/ComplianceSettings"    element={<Navigate to="/FinanceSettings?tab=tax" replace />} />
         <Route path="/Tickets"              element={<Navigate to="/SupportDashboard" replace />} />
 
         {/* Attendance consolidation redirects (§278). Settings is one page in

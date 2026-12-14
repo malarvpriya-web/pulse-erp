@@ -13,6 +13,7 @@ import { cleanPoints as cleanRdPoints, insertPoints as insertRdPoints, notifyRd 
 import { companyOf, callerIdentity } from '../../../shared/scope.js';
 import { nextProjectCode, nextLifecycleNumber } from '../../../shared/docNumber.js';
 import { resolveAutoAssignee, resolveAssignment } from '../services/leadAssignment.service.js';
+import { applyScoringRules, loadScoringRules, autoScoringOn, rescoreAll } from '../services/leadScoring.service.js';
 import { convertOpportunityToProject } from '../services/opportunityConversion.service.js';
 import { ProjectSetupError, setupErrorBody } from '../../projects/services/projectCreation.service.js';
 import notificationsRepository from '../../notifications/repositories/notifications.repository.js';
@@ -32,6 +33,9 @@ import { timelineFor, customerTimeline, TIMELINE_KEYS } from '../services/activi
 import { captureBefore } from '../../../middlewares/captureBefore.js';
 import { toCsv } from '../../../shared/csv.js';
 import { openTravelForOpportunity } from '../../travel/travel.routes.js';
+import { resolveCampaignId } from '../../marketing/campaignLink.js';
+import { softFail } from '../../../shared/softFail.js';
+import { resolveActivityLinks } from '../services/activityLinks.js';
 
 const router = express.Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
@@ -79,15 +83,26 @@ router.get('/accounts', requirePermission('crm', 'view'), async (req, res) => {
     // SUM did not — an account with 3 contacts and ₹2,00,000 of pipeline
     // reported ₹6,00,000 (audit C-09, reproduced live). Soft-deleted children
     // are excluded here too; the old joins counted them.
+    // One customer list (8 Dec 26): every Finance customer has its account
+    // (migration 20261208000004 + trigger), so this IS the customer master seen
+    // from Sales. Contact details fall back to the Finance party.
+    const industry = (req.query.industry || '').trim();
+    const owner    = /^\d+$/.test(String(req.query.owner || '')) ? parseInt(req.query.owner, 10) : null;
+    const city     = (req.query.city || '').trim();
     const { rows } = await pool.query(
       `SELECT
          a.id,
          COALESCE(a.name, a.account_name) AS name,
-         a.industry, a.account_type, a.phone, a.website,
-         NULL::text AS city,
+         COALESCE(a.industry, p.industry) AS industry, a.account_type,
+         COALESCE(a.phone, p.phone, p.mobile) AS phone, COALESCE(a.email, p.email) AS email,
+         COALESCE(a.website, p.website) AS website,
+         p.city, p.state, p.gstin, p.party_code,
+         a.assigned_to, ow.name AS owner_name,
          a.annual_revenue, a.employees_count AS employee_count,
-         (a.status = 'active') AS is_active, a.status, a.logo_url, a.created_at,
-         a.party_id,
+         (LOWER(a.status) = 'active') AS is_active, a.status, a.logo_url, a.created_at,
+         a.party_id, a.parent_account_id,
+         (SELECT COUNT(*) FROM sales_orders so WHERE so.customer_id = a.party_id)::int AS orders_count,
+         (SELECT COUNT(*) FROM leads l WHERE l.account_id = a.id AND l.deleted_at IS NULL)::int AS enquiries_count,
          (SELECT COUNT(*) FROM contacts c
            WHERE c.account_id = a.id AND c.deleted_at IS NULL)          AS contacts_count,
          (SELECT COUNT(*) FROM opportunities o
@@ -96,14 +111,21 @@ router.get('/accounts', requirePermission('crm', 'view'), async (req, res) => {
            WHERE o.account_id = a.id AND o.deleted_at IS NULL
              AND ${sqlOpportunityOpen('o.stage')})                      AS open_pipeline_value
        FROM accounts a
+       LEFT JOIN parties   p  ON p.id  = a.party_id
+       LEFT JOIN employees ow ON ow.id = a.assigned_to
        WHERE (a.deleted_at IS NULL)
          AND ($1::int IS NULL OR a.company_id = $1)
          AND ($2 = '' OR LOWER(a.account_type) = $2)
          AND ($3 = '' OR
               COALESCE(a.name, a.account_name) ILIKE '%' || $3 || '%' OR
-              a.industry ILIKE '%' || $3 || '%')
+              COALESCE(a.industry, p.industry) ILIKE '%' || $3 || '%' OR
+              p.party_code ILIKE '%' || $3 || '%' OR p.gstin ILIKE '%' || $3 || '%' OR
+              p.city ILIKE '%' || $3 || '%')
+         AND ($4 = '' OR COALESCE(a.industry, p.industry) = $4)
+         AND ($5::int IS NULL OR a.assigned_to = $5)
+         AND ($6 = '' OR p.city ILIKE $6)
        ORDER BY COALESCE(a.name, a.account_name) ASC`,
-      [cid, type, srch]
+      [cid, type, srch, industry, owner, city]
     );
     res.json({ accounts: rows });
   } catch (error) { respondError(res, error); }
@@ -204,6 +226,40 @@ router.post('/accounts/merge', allowRoles('manager', 'admin', 'super_admin'), as
   } finally { client.release(); }
 });
 
+// GET /accounts/duplicates — every pair of customers that look like the same
+// organisation (same normalised name or one a prefix of the other, same e-mail,
+// same phone digits, or same GSTIN). Feeds Customers → Accounts → Find duplicates.
+router.get('/accounts/duplicates', requirePermission('crm', 'view'), async (req, res) => {
+  try {
+    const cid = companyOf(req);
+    const { rows } = await pool.query(
+      `WITH acc AS (
+         SELECT a.id, a.name, a.party_id, a.company_id, crm_norm_name(a.name) AS k,
+                LOWER(NULLIF(COALESCE(a.email, p.email), '')) AS em,
+                NULLIF(regexp_replace(COALESCE(a.phone, p.phone, ''), '\\D', '', 'g'), '') AS ph,
+                NULLIF(p.gstin, '') AS gstin, p.party_code,
+                (SELECT COUNT(*) FROM sales_orders so WHERE so.customer_id = a.party_id)::int AS orders,
+                (SELECT COUNT(*) FROM opportunities o WHERE o.account_id = a.id AND o.deleted_at IS NULL)::int AS deals,
+                (SELECT COUNT(*) FROM contacts c WHERE c.account_id = a.id AND c.deleted_at IS NULL)::int AS contacts
+           FROM accounts a LEFT JOIN parties p ON p.id = a.party_id
+          WHERE a.deleted_at IS NULL AND ($1::int IS NULL OR a.company_id = $1))
+       SELECT x.id AS a_id, x.name AS a_name, x.party_code AS a_code, x.orders AS a_orders, x.deals AS a_deals, x.contacts AS a_contacts,
+              y.id AS b_id, y.name AS b_name, y.party_code AS b_code, y.orders AS b_orders, y.deals AS b_deals, y.contacts AS b_contacts,
+              CASE WHEN x.gstin = y.gstin THEN 'Same GSTIN'
+                   WHEN x.em = y.em THEN 'Same e-mail'
+                   WHEN x.ph = y.ph AND length(x.ph) >= 8 THEN 'Same phone'
+                   ELSE 'Similar name' END AS reason
+         FROM acc x JOIN acc y ON x.id < y.id AND x.company_id IS NOT DISTINCT FROM y.company_id
+        WHERE x.gstin = y.gstin OR x.em = y.em OR (x.ph = y.ph AND length(x.ph) >= 8)
+           OR (length(x.k) >= 4 AND length(y.k) >= 4 AND (x.k LIKE y.k || '%' OR y.k LIKE x.k || '%'))
+        ORDER BY x.name
+        LIMIT 200`,
+      [cid]
+    );
+    res.json({ pairs: rows });
+  } catch (error) { respondError(res, error); }
+});
+
 router.get('/accounts/:id', requirePermission('crm', 'view'), async (req, res) => {
   try {
     const cid = companyOf(req);
@@ -219,7 +275,7 @@ router.get('/accounts/:id', requirePermission('crm', 'view'), async (req, res) =
     const [contactsRes, oppsRes, activitiesRes] = await Promise.allSettled([
       pool.query(`SELECT * FROM contacts WHERE account_id=$1 AND (deleted_at IS NULL) ORDER BY created_at DESC`, [req.params.id]),
       pool.query(`SELECT * FROM opportunities WHERE account_id=$1 AND (deleted_at IS NULL) ORDER BY created_at DESC`, [req.params.id]),
-      pool.query(`SELECT * FROM crm_activities WHERE account_id=$1 ORDER BY created_at DESC LIMIT 30`, [req.params.id]).catch(() => ({ rows: [] })),
+      pool.query(`SELECT * FROM crm_activities WHERE account_id=$1 ORDER BY created_at DESC LIMIT 30`, [req.params.id]).catch(softFail('crm')),
     ]);
 
     res.json({
@@ -294,26 +350,41 @@ router.post('/accounts', requirePermission('crm', 'add'), async (req, res) => {
 });
 
 
+// PUT /accounts/:id — the CRM profile of one customer. The NAME is the
+// customer's name everywhere, so it is written to the Finance party too (the
+// party trigger then keeps the account in step); before 8 Dec 26 a rename here
+// left Finance, quotations and invoices on the old name.
 router.put('/accounts/:id', requirePermission('crm', 'edit'), captureBefore('accounts'), async (req, res) => {
+  const client = await pool.connect();
   try {
     const cid = companyOf(req);
-    const { name, industry, website, phone, email, city, account_type, annual_revenue, employee_count, status } = req.body;
-    const { rows } = await pool.query(
+    const { name, industry, website, phone, email, account_type, annual_revenue, employee_count, status, assigned_to } = req.body;
+    if (name !== undefined && !String(name || '').trim()) return res.status(400).json({ error: 'Customer name is required' });
+    await client.query('BEGIN');
+    const { rows } = await client.query(
       `UPDATE accounts
-       SET name=$1, industry=$2, website=$3, phone=$4,
-           email=$5, account_type=$6, annual_revenue=$7,
-           employees_count=$8, status=$9, updated_at=NOW()
+       SET name=COALESCE($1, name), industry=$2, website=$3, phone=$4,
+           email=$5, account_type=COALESCE($6, account_type), annual_revenue=$7,
+           employees_count=$8, status=COALESCE($9, status), assigned_to=$12, updated_at=NOW()
        WHERE id=$10 AND (deleted_at IS NULL)
          AND ($11::int IS NULL OR company_id=$11)
        RETURNING *, COALESCE(name, account_name) AS name`,
-      [name||null, industry||null, website||null, phone||null,
+      [name ? String(name).trim() : null, industry||null, website||null, phone||null,
        email||null, account_type||null,
        annual_revenue||null, employee_count||null,
-       status||null, req.params.id, cid]
+       status||null, req.params.id, cid, assigned_to || null]
     );
-    if (!rows[0]) return res.status(404).json({ error: 'Account not found' });
+    if (!rows[0]) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Account not found' }); }
+    if (name && rows[0].party_id) {
+      await client.query(`UPDATE parties SET name = $1, updated_at = NOW() WHERE id = $2 AND name IS DISTINCT FROM $1`,
+        [String(name).trim(), rows[0].party_id]);
+    }
+    await client.query('COMMIT');
     res.json(rows[0]);
-  } catch (error) { res.status(500).json({ error: error.message }); }
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    respondError(res, error);
+  } finally { client.release(); }
 });
 
 router.delete('/accounts/:id', requirePermission('crm', 'delete'), captureBefore('accounts'), async (req, res) => {
@@ -322,9 +393,13 @@ router.delete('/accounts/:id', requirePermission('crm', 'delete'), captureBefore
     const { rows: deps } = await pool.query(
       `SELECT
          (SELECT COUNT(*) FROM contacts      WHERE account_id=$1 AND deleted_at IS NULL) AS contacts,
-         (SELECT COUNT(*) FROM opportunities WHERE account_id=$1 AND deleted_at IS NULL) AS opps`,
+         (SELECT COUNT(*) FROM opportunities WHERE account_id=$1 AND deleted_at IS NULL) AS opps,
+         (SELECT COUNT(*) FROM sales_orders so JOIN accounts a ON a.party_id = so.customer_id WHERE a.id=$1) AS orders`,
       [req.params.id]
     );
+    if (parseInt(deps[0]?.orders) > 0) {
+      return res.status(409).json({ error: 'This customer has sales orders in Finance, so it stays in the customer list. Use Find duplicates → Merge if it is a copy of another customer.' });
+    }
     if (parseInt(deps[0]?.contacts) > 0 || parseInt(deps[0]?.opps) > 0) {
       return res.status(409).json({ error: 'Remove all contacts and opportunities before deleting this account' });
     }
@@ -613,9 +688,13 @@ router.get('/leads/filters', requirePermission('crm', 'view'), async (req, res) 
           ORDER BY fy DESC`, [cid]),
     ]);
 
+    const campaigns = await pool.query(
+      `SELECT id, name, campaign_code FROM marketing_campaigns
+        WHERE ($1::int IS NULL OR company_id = $1) ORDER BY name`, [cid]);
     res.json({
       users:    users.rows,
       partners: partners.rows,
+      campaigns: campaigns.rows,
       zones:    zones.rows.map(r => r.zone),
       fiscal_years: years.rows.map(r => ({
         value: r.fy,
@@ -678,6 +757,38 @@ router.get('/leads/export', requirePermission('crm', 'view'), async (req, res) =
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
+});
+
+// GET /leads/duplicate-check?name=&email=&phone=&exclude_id= — the "possible
+// duplicate" warning on the enquiry form (8 Dec 26: "NextGen Corp" was entered
+// twice). Open enquiries and existing customers that look the same.
+router.get('/leads/duplicate-check', requirePermission('crm', 'view'), async (req, res) => {
+  try {
+    const cid = companyOf(req);
+    const name  = String(req.query.name || '').trim();
+    const email = String(req.query.email || '').trim().toLowerCase();
+    const phone = String(req.query.phone || '').replace(/\D/g, '');
+    const ex    = /^\d+$/.test(String(req.query.exclude_id || '')) ? parseInt(req.query.exclude_id, 10) : null;
+    if (!name && !email && phone.length < 8) return res.json({ leads: [], accounts: [] });
+    const { rows: leads } = await pool.query(
+      `SELECT l.id, l.iem_no, l.company_name, l.contact_person, l.status, l.created_at,
+              CASE WHEN $3 <> '' AND LOWER(l.email) = $3 THEN 'Same e-mail'
+                   WHEN length($4) >= 8 AND regexp_replace(COALESCE(l.phone,''), '\\D', '', 'g') = $4 THEN 'Same phone'
+                   ELSE 'Same company name' END AS reason
+         FROM leads l
+        WHERE l.deleted_at IS NULL AND ($1::int IS NULL OR l.company_id = $1)
+          AND ($5::int IS NULL OR l.id <> $5)
+          AND (($2 <> '' AND crm_norm_name(l.company_name) = crm_norm_name($2))
+               OR ($3 <> '' AND LOWER(l.email) = $3)
+               OR (length($4) >= 8 AND regexp_replace(COALESCE(l.phone,''), '\\D', '', 'g') = $4))
+        ORDER BY l.created_at DESC LIMIT 5`,
+      [cid, name, email, phone, ex]);
+    const { rows: accounts } = name ? await pool.query(
+      `SELECT id, name, party_id FROM accounts
+        WHERE deleted_at IS NULL AND ($1::int IS NULL OR company_id = $1)
+          AND crm_norm_name(name) = crm_norm_name($2) LIMIT 3`, [cid, name]) : { rows: [] };
+    res.json({ leads, accounts });
+  } catch (error) { respondError(res, error); }
 });
 
 router.get('/leads/:id', requirePermission('crm', 'view'), async (req, res) => {
@@ -773,30 +884,29 @@ router.post('/leads', requirePermission('crm', 'add'), async (req, res) => {
     // Compute lead score from scoring rules when auto_score_on_create is enabled
     let lead_score = parseInt(req.body.lead_score) || 0;
     if (crmSettings.auto_score_on_create && company_id) {
-      try {
-        const scoringRules = await pool.query(
-          `SELECT * FROM crm_lead_scoring_rules WHERE company_id = $1 AND is_active = true`,
-          [company_id]
-        );
-        for (const rule of scoringRules.rows) {
-          const fieldVal = (req.body[rule.field] || '').toString().toLowerCase();
-          const ruleVal  = (rule.value || '').toString().toLowerCase();
-          let match = false;
-          if (rule.operator === 'equals')       match = fieldVal === ruleVal;
-          else if (rule.operator === 'contains') match = fieldVal.includes(ruleVal);
-          else if (rule.operator === 'not_empty') match = fieldVal.length > 0;
-          if (match) lead_score = Math.max(0, Math.min(100, lead_score + (parseInt(rule.score_delta) || 0)));
-        }
-      } catch (_) {}
+      lead_score = applyScoringRules(await loadScoringRules(company_id), req.body, 0);
+    }
+
+    // An existing customer picked on the form (8 Dec 26) — same company only;
+    // the company name follows the customer.
+    let accountName = null;
+    if (req.body.account_id) {
+      const { rows: [acc] } = await pool.query(
+        `SELECT id, name FROM accounts WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2)`,
+        [req.body.account_id, company_id]);
+      if (!acc) return res.status(400).json({ error: 'Customer not found' });
+      accountName = acc.name;
     }
 
     const lead = await leadsRepository.create({
       ...req.body,
+      company_name: accountName || req.body.company_name,
       lead_score,
       created_by:  userId,
       company_id,
       assigned_to: assignedTo,
       territory_id: territoryId,
+      campaign_id: await resolveCampaignId(pool, company_id, { campaign_id: req.body.campaign_id }),
     });
 
     if (autoAssignedId) {
@@ -811,7 +921,7 @@ router.post('/leads', requirePermission('crm', 'add'), async (req, res) => {
 
     res.status(201).json(lead);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    res.status(error.statusCode || 500).json({ error: error.message });
   }
 });
 
@@ -824,7 +934,25 @@ router.put('/leads/:id', requirePermission('crm', 'edit'), async (req, res) => {
     }
     const before = await leadsRepository.findById(req.params.id, companyOf(req));
     if (!before) return res.status(404).json({ error: 'Lead not found' });
-    const lead = await leadsRepository.update(req.params.id, req.body, companyOf(req));
+    const body = { ...req.body };
+    if (body.campaign_id !== undefined) {
+      body.campaign_id = body.campaign_id === '' || body.campaign_id === null
+        ? null : await resolveCampaignId(pool, companyOf(req), { campaign_id: body.campaign_id });
+    }
+    // Existing customer picked (8 Dec 26): same company; the name follows it.
+    if (body.account_id) {
+      const { rows: [acc] } = await pool.query(
+        `SELECT id, name FROM accounts WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2)`,
+        [body.account_id, companyOf(req)]);
+      if (!acc) return res.status(400).json({ error: 'Customer not found' });
+      body.company_name = acc.name;
+    }
+    // Scoring rules re-apply on every edit when auto-scoring is on (they ran
+    // on create only before 8 Dec 26).
+    if (await autoScoringOn(companyOf(req))) {
+      body.lead_score = applyScoringRules(await loadScoringRules(companyOf(req)), { ...before, ...body }, 0);
+    }
+    let lead = await leadsRepository.update(req.params.id, body, companyOf(req));
     if (!lead) return res.status(404).json({ error: 'Lead not found' });
     logAudit({ userId, module: 'CRM', recordId: req.params.id, recordType: 'lead', action: 'update',
                oldData: before, newData: lead, req });
@@ -1107,7 +1235,8 @@ router.post('/leads/import', requirePermission('crm', 'add'), upload.single('fil
 
 router.get('/leads/:id/activities', requirePermission('crm', 'view'), async (req, res) => {
   try {
-    const activities = await leadsRepository.getActivities(req.params.id);
+    const activities = await leadsRepository.getActivities(req.params.id, companyOf(req));
+    if (!activities) return res.status(404).json({ error: 'Lead not found' });
     res.json(activities);
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -1119,10 +1248,12 @@ router.post('/leads/:id/activities', requirePermission('crm', 'add'), async (req
     const activity = await leadsRepository.addActivity({
       ...req.body,
       lead_id: req.params.id,
-      // employee_id, not userId: lead_activities.created_by FKs employees (which is
-      // what getActivities has always joined). Passing a users.id here is the
-      // stock_ledger.created_by bug. NULL for logins with no linked employee.
+      company_id: companyOf(req),   // another company's lead → 404, not a write
+      // employee_id, not userId: it lands in crm_activities.performed_by, which
+      // FKs employees. Passing a users.id there is the stock_ledger.created_by
+      // bug. NULL for logins with no linked employee. user_id → created_by.
       created_by: req.user?.employee_id ?? null,
+      user_id: req.user?.userId ?? req.user?.id ?? null,
     });
     if (!activity) return res.status(404).json({ error: 'Lead not found' });
     res.status(201).json(activity);
@@ -1155,6 +1286,9 @@ router.post('/leads/:id/convert', requirePermission('crm', 'add'), async (req, r
   if (!opportunity_name || !opportunity_name.trim()) {
     return res.status(400).json({ error: 'opportunity_name is required' });
   }
+  // A converted enquiry starts an OPEN deal; Won / Lost only through the close
+  // form (reason, competitor, evidence). The IEM dialog offered Won (3 Dec 26).
+  if (isClosingStage(stage)) return res.status(400).json(CLOSE_REQUIRED);
 
   const client = await pool.connect();
   try {
@@ -1257,7 +1391,14 @@ router.post('/leads/:id/convert', requirePermission('crm', 'add'), async (req, r
     // converting a second lead from the same company attaches to the existing
     // account rather than minting a duplicate.
     let account = null, party = null;
-    if ((lead.company_name || '').trim()) {
+    // A customer picked on the enquiry (8 Dec 26) wins over a name match.
+    if (lead.account_id) {
+      const { rows: [acc] } = await client.query(
+        `SELECT a.*, p.id AS p_id FROM accounts a LEFT JOIN parties p ON p.id = a.party_id
+          WHERE a.id = $1 AND a.deleted_at IS NULL`, [lead.account_id]);
+      if (acc) { account = acc; party = acc.p_id ? { id: acc.p_id, name: acc.name } : null; }
+    }
+    if (!account && (lead.company_name || '').trim()) {
       const resolved = await resolveCustomer(client, {
         name: lead.company_name.trim(),
         company_id: lead.company_id || null,
@@ -1268,9 +1409,10 @@ router.post('/leads/:id/convert', requirePermission('crm', 'add'), async (req, r
       });
       account = resolved.account;
       party   = resolved.party;
-
+    }
+    {
       // The person on the enquiry becomes a contact under that account.
-      if ((lead.contact_person || '').trim()) {
+      if (account && (lead.contact_person || '').trim()) {
         await resolveOrCreateContact(client, {
           account_id: account.id,
           company_id: lead.company_id || null,
@@ -1294,8 +1436,8 @@ router.post('/leads/:id/convert', requirePermission('crm', 'add'), async (req, r
       `INSERT INTO opportunities
          (lead_id, opportunity_name, expected_value, probability_percentage,
           expected_closing_date, stage, assigned_to, created_by, company_id,
-          region, notes, estimate_value, account_id, territory_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+          region, notes, estimate_value, account_id, territory_id, campaign_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
        RETURNING *`,
       [
         leadId,
@@ -1314,6 +1456,8 @@ router.post('/leads/:id/convert', requirePermission('crm', 'add'), async (req, r
         lead.estimated_value ?? null,
         account?.id ?? null,
         lead.territory_id ?? null,
+        // The deal keeps the campaign that produced the enquiry (campaignLink.js).
+        lead.campaign_id ?? null,
       ]
     );
     const opportunity = oppRes.rows[0];
@@ -1329,23 +1473,28 @@ router.post('/leads/:id/convert', requirePermission('crm', 'add'), async (req, r
 
     // Mark lead as converted
     const updatedLeadRes = await client.query(
-      `UPDATE leads SET status = 'converted', updated_at = NOW() WHERE id = $1 RETURNING *`,
-      [leadId]
+      `UPDATE leads SET status = 'Converted', account_id = COALESCE($2, account_id), updated_at = NOW() WHERE id = $1 RETURNING *`,
+      [leadId, account?.id ?? null]
     );
 
     // Write immutable activity history for the conversion.
     // created_by is the actor's EMPLOYEE id — the column FKs employees, and
     // passing req.user.userId here would be the stock_ledger.created_by bug.
     // company_id is derived from the lead so it can never be NULL.
+    // One activity log (7 Dec 26): written to crm_activities against BOTH the
+    // enquiry and the new deal, so either record's history shows it.
     await client.query(
-      `INSERT INTO lead_activities
-         (lead_id, company_id, activity_type, activity_date, notes, created_by)
-       VALUES ($1, $2, 'conversion', NOW(), $3, $4)`,
+      `INSERT INTO crm_activities
+         (lead_id, opportunity_id, company_id, activity_type, subject, activity_date,
+          description, performed_by, created_by, status)
+       VALUES ($1, $2, $3, 'conversion', 'Converted to opportunity', NOW(), $4, $5, $6, 'completed')`,
       [
         leadId,
+        opportunity.id,
         lead.company_id || null,
         `Converted to opportunity: "${opportunity_name.trim()}"`,
         req.user?.employee_id ?? null,
+        userId ?? null,
       ]
     );
 
@@ -1463,68 +1612,6 @@ router.get('/opportunities/stats', requirePermission('crm', 'view'), async (req,
   }
 });
 
-router.get('/opportunities/win-loss', requirePermission('crm', 'view'), async (req, res) => {
-  try {
-    const companyId = companyOf(req);
-    const params = companyId != null ? [companyId] : [];
-    const cw = companyId != null ? 'AND company_id = $1' : '';
-
-    const summaryResult = await pool.query(`
-      SELECT
-        COUNT(*) FILTER (WHERE LOWER(stage) IN ('won','lost'))                AS total,
-        COUNT(*) FILTER (WHERE LOWER(stage) = 'won')                          AS won,
-        COUNT(*) FILTER (WHERE LOWER(stage) = 'lost')                         AS lost,
-        COALESCE(AVG(expected_value) FILTER (WHERE LOWER(stage) = 'won'), 0)  AS avg_deal_size,
-        COALESCE(AVG(EXTRACT(EPOCH FROM (closed_date - created_at)) / 86400)
-          FILTER (WHERE LOWER(stage) = 'won' AND closed_date IS NOT NULL), 0) AS avg_cycle_days
-      FROM opportunities
-      WHERE deleted_at IS NULL ${cw}
-    `, params);
-    const s = summaryResult.rows[0];
-
-    const lossResult = await pool.query(`
-      SELECT COALESCE(notes, 'Other') AS reason, COUNT(*) AS count
-      FROM opportunity_stage_history
-      WHERE LOWER(to_stage) = 'lost' ${cw ? 'AND company_id = $1' : ''}
-      GROUP BY COALESCE(notes, 'Other') ORDER BY count DESC LIMIT 20
-    `, params).catch(() => ({ rows: [] }));
-    const totalLost = parseInt(s.lost) || 1;
-    const loss_reasons = lossResult.rows.map(r => ({
-      reason: r.reason, count: parseInt(r.count),
-      pct: parseFloat(((parseInt(r.count) / totalLost) * 100).toFixed(1)),
-    }));
-
-    const monthlyResult = await pool.query(`
-      SELECT TO_CHAR(DATE_TRUNC('month', COALESCE(closed_date, updated_at)), 'Mon YYYY') AS month,
-             DATE_TRUNC('month', COALESCE(closed_date, updated_at)) AS month_start,
-             COUNT(*) FILTER (WHERE LOWER(stage) = 'won')  AS won,
-             COUNT(*) FILTER (WHERE LOWER(stage) = 'lost') AS lost
-      FROM opportunities
-      WHERE deleted_at IS NULL AND LOWER(stage) IN ('won','lost')
-        AND COALESCE(closed_date, updated_at) >= NOW() - INTERVAL '12 months' ${cw}
-      GROUP BY DATE_TRUNC('month', COALESCE(closed_date, updated_at))
-      ORDER BY month_start ASC
-    `, params).catch(() => ({ rows: [] }));
-    const monthly = monthlyResult.rows.map(r => {
-      const won = parseInt(r.won) || 0; const lost = parseInt(r.lost) || 0;
-      const total = won + lost;
-      return { month: r.month, won, lost, rate: total > 0 ? parseFloat(((won / total) * 100).toFixed(1)) : 0 };
-    });
-
-    res.json({
-      summary: {
-        total: parseInt(s.total) || 0, won: parseInt(s.won) || 0, lost: parseInt(s.lost) || 0,
-        avg_deal_size: parseFloat(s.avg_deal_size) || 0,
-        avg_cycle_days: parseFloat(s.avg_cycle_days) || 0,
-        win_rate: parseInt(s.total) > 0 ? parseFloat(((parseInt(s.won) / parseInt(s.total)) * 100).toFixed(1)) : 0,
-      },
-      loss_reasons,
-      monthly,
-    });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
 
 // GET /opportunities/export — MUST be registered before `/opportunities/:id`.
 // Express matches in registration order, so while this sat lower in the file
@@ -1715,12 +1802,14 @@ router.post('/opportunities', requirePermission('crm', 'add'), async (req, res) 
       `INSERT INTO opportunities
          (lead_id, opportunity_name, expected_value, probability_percentage,
           expected_closing_date, stage, assigned_to, notes, created_by, company_id,
-          estimate_value, held_by, follow_up_date, account_id, territory_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING *`,
+          estimate_value, held_by, follow_up_date, account_id, territory_id, campaign_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING *`,
       [lead_id || null, opportunity_name, expected_value, probability_percentage,
        expected_closing_date || null, stage, finalAssignedTo, notes || null, userId, company_id,
        estimate_value === '' || estimate_value == null ? null : estimate_value,
-       held_by || null, follow_up_date || null, accountId, oppTerritoryId]
+       held_by || null, follow_up_date || null, accountId, oppTerritoryId,
+       // The campaign the enquiry came from, unless the form names one (campaignLink.js).
+       await resolveCampaignId(client, company_id, { campaign_id: req.body.campaign_id, lead_id })]
     );
     const opportunity = oppRes.rows[0];
 
@@ -1735,7 +1824,7 @@ router.post('/opportunities', requirePermission('crm', 'add'), async (req, res) 
     // Atomically mark the lead converted if linked
     if (lead_id) {
       await client.query(
-        `UPDATE leads SET status = 'converted', updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL`,
+        `UPDATE leads SET status = 'Converted', updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL`,
         [lead_id]
       );
     }
@@ -1754,7 +1843,7 @@ router.post('/opportunities', requirePermission('crm', 'add'), async (req, res) 
     res.status(201).json(opportunity);
   } catch (error) {
     await client.query('ROLLBACK');
-    res.status(500).json({ error: error.message });
+    res.status(error.statusCode || 500).json({ error: error.message });
   } finally {
     client.release();
   }
@@ -2113,7 +2202,21 @@ router.put('/opportunities/:id', requirePermission('crm', 'edit'), async (req, r
     if (req.body?.stage !== undefined && isClosingStage(req.body.stage) && !isClosingStage(before.stage)) {
       return res.status(400).json(CLOSE_REQUIRED);
     }
-    const opportunity = await opportunitiesRepository.update(req.params.id, req.body, companyOf(req));
+    const body = { ...req.body };
+    if (body.account_id !== undefined) {
+      if (body.account_id === '' || body.account_id === null) delete body.account_id; // a deal always has a customer
+      else {
+        const ok = await pool.query(
+          `SELECT id FROM accounts WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2)`,
+          [body.account_id, companyOf(req)]);
+        if (!ok.rowCount) return res.status(400).json({ error: 'Account not found' });
+      }
+    }
+    if (body.campaign_id !== undefined) {
+      body.campaign_id = body.campaign_id === '' || body.campaign_id === null
+        ? null : await resolveCampaignId(pool, companyOf(req), { campaign_id: body.campaign_id });
+    }
+    const opportunity = await opportunitiesRepository.update(req.params.id, body, companyOf(req));
     if (!opportunity) return res.status(404).json({ error: 'Opportunity not found' });
 
     // Amount and owner changes are exactly what an audit trail exists for —
@@ -2202,21 +2305,30 @@ router.post('/opportunities/:id/create-quotation', requirePermission('sales', 'a
     // Quotation number came from COUNT(*)+1 against a UNIQUE column: it races
     // under concurrency and reuses numbers after a delete (audit C-37). A
     // sequence is monotonic and concurrency-safe.
-    const seqRes = await client.query(`SELECT nextval('quotation_number_seq')::bigint AS n`);
-    const seq = String(seqRes.rows[0].n).padStart(4, '0');
-    const yr  = new Date().getFullYear();
-    const qNo = `QT-${yr}-${seq}`;
+    // One numbering for every quotation (7 Dec 26): this path used its own
+    // QT-<year>-NNNN series while Sales issued QT-NNNN. Now both take the
+    // Sales Settings prefix and the one sequence.
+    const { default: quotationsRepository } = await import('../../sales/repositories/quotations.repository.js');
+    const qNo = await quotationsRepository.getNextQuotationNumber(client, cid_val);
 
-    const validityDate = req.body.validity_date || null;
+    // Validity: as asked, else Sales Settings → quotation valid for N days.
+    let validityDate = req.body.validity_date || null;
+    if (!validityDate) {
+      const { rows: [st] } = await client.query(`SELECT quotation_validity_days FROM sales_settings WHERE company_id = $1`, [cid_val]);
+      const d = new Date(); d.setDate(d.getDate() + (Number(st?.quotation_validity_days) || 30));
+      validityDate = d.toLocaleDateString('en-CA');
+    }
     const { rows: qRows } = await client.query(
       `INSERT INTO quotations
          (quotation_number, company_id, customer_id, customer_name, opportunity_id,
-          quotation_date, validity_date, subtotal, tax_amount, total_amount, notes, status, created_by)
-       VALUES ($1,$2,$3,$4,$5,CURRENT_DATE,$6,$7,0,$7,$8,'draft',$9) RETURNING *`,
+          quotation_date, validity_date, subtotal, tax_amount, total_amount, notes, status, created_by,
+          campaign_id)
+       VALUES ($1,$2,$3,$4,$5,CURRENT_DATE,$6,$7,0,$7,$8,'draft',$9,$10) RETURNING *`,
       [qNo, cid_val, partyId, customerName, opp.id,
        validityDate, opp.expected_value || 0,
        req.body.notes || `From opportunity: ${opp.opportunity_name}`,
-       userId]
+       userId,
+       opp.campaign_id ?? null]   // the campaign follows the deal (campaignLink.js)
     );
 
     // Link opportunity → quotation. Not swallowed: if this fails the quotation
@@ -2373,42 +2485,9 @@ router.get('/stats', requirePermission('crm', 'view'), async (req, res) => {
   } catch (error) { respondError(res, error); }
 });
 
-// Analytics
-router.get('/analytics/leads-by-source', requirePermission('crm', 'view'), async (req, res) => {
-  try {
-    const data = await leadsRepository.getLeadsBySource(companyOf(req));
-    res.json(data);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
 
-router.get('/analytics/conversion-rate', requirePermission('crm', 'view'), async (req, res) => {
-  try {
-    const data = await leadsRepository.getConversionRate(companyOf(req));
-    res.json(data);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
 
-router.get('/analytics/pipeline-value', requirePermission('crm', 'view'), async (req, res) => {
-  try {
-    const data = await opportunitiesRepository.getPipelineValue(companyOf(req));
-    res.json(data);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
 
-router.get('/analytics/avg-deal-size', requirePermission('crm', 'view'), async (req, res) => {
-  try {
-    const data = await opportunitiesRepository.getAverageDealSize(companyOf(req));
-    res.json(data);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
 
 /**
  * Lead analytics for the CRM dashboard — every widget in one round trip.
@@ -2428,7 +2507,7 @@ router.get('/analytics/lead-dashboard', requirePermission('crm', 'view'), async 
     if (cid != null) {
       const { rows } = await pool
         .query('SELECT fiscal_year_start_month FROM crm_settings WHERE company_id = $1', [cid])
-        .catch(() => ({ rows: [] }));
+        .catch(softFail('crm'));
       const m = parseInt(rows[0]?.fiscal_year_start_month, 10);
       if (m >= 1 && m <= 12) fyStartMonth = m;
     }
@@ -2452,7 +2531,7 @@ router.get('/analytics/lead-dashboard', requirePermission('crm', 'view'), async 
          ) x
         ORDER BY 1 DESC`,
       [cid, fyStartMonth]
-    ).catch(() => ({ rows: [] }));
+    ).catch(softFail('crm'));
 
     const fyOptions = fyRows.map(r => r.fy);
 
@@ -2469,7 +2548,14 @@ router.get('/analytics/lead-dashboard', requirePermission('crm', 'view'), async 
       assignedTo = parseInt(req.query.assigned_to, 10);
     }
 
-    const params = [cid, fy, fyStartMonth, assignedTo];
+    // ?source=<lead_source> (7 Dec 26, when CRM Reports merged into this
+    // dashboard): enquiries by their source; opportunities through their enquiry.
+    const source = req.query.source ? String(req.query.source).slice(0, 100) : null;
+    const params = [cid, fy, fyStartMonth, assignedTo, source];
+    // The opp CTE (open pipeline, overdue, funnel) is AS OF TODAY (8 Dec 26): every
+    // open deal whatever year it was created in. Filtering it by created-FY showed
+    // ₹0 open / 0 overdue here while Opportunities showed ₹20.9 L / 3. Owner and
+    // source still apply; enquiries and closed deals stay FY-scoped.
 
     const { rows } = await pool.query(
       `
@@ -2488,6 +2574,7 @@ router.get('/analytics/lead-dashboard', requirePermission('crm', 'view'), async 
         SELECT l.id,
                l.status,
                l.zone,
+               l.lead_source,
                l.created_at,
                COALESCE(l.assigned_to, l.owner_id)                          AS owner,
                COALESCE(l.estimated_value, o.opp_value, 0)::numeric         AS lead_value
@@ -2502,14 +2589,29 @@ router.get('/analytics/lead-dashboard', requirePermission('crm', 'view'), async 
            AND l.created_at >= (SELECT fy_start FROM b)
            AND l.created_at <  (SELECT fy_end   FROM b)
            AND ($4::int IS NULL OR COALESCE(l.assigned_to, l.owner_id) = $4::int)
+           AND ($5::text IS NULL OR l.lead_source = $5::text)
       ),
       opp AS (
-        SELECT o.stage, o.expected_value
+        SELECT o.stage, o.expected_value, o.expected_closing_date
           FROM opportunities o
+          LEFT JOIN leads ol ON ol.id = o.lead_id
          WHERE o.deleted_at IS NULL
+           AND LOWER(o.stage) NOT IN ('won','lost')
+           AND ($5::text IS NULL OR ol.lead_source = $5::text)
            AND ($1::int IS NULL OR o.company_id = $1)
-           AND o.created_at >= (SELECT fy_start FROM b)
-           AND o.created_at <  (SELECT fy_end   FROM b)
+           AND ($4::int IS NULL OR o.assigned_to = $4::int)
+      ), closed AS (
+        -- deals CLOSED in the year, by close month; Won / Lost is the opportunity outcome (3 Dec 26)
+        SELECT LOWER(o.stage) AS stage, o.expected_value,
+               COALESCE(NULLIF(o.close_reason, ''), NULLIF(o.lost_reason, ''), 'Not recorded') AS reason,
+               date_trunc('month', COALESCE(o.closed_date, o.updated_at))::date AS m
+          FROM opportunities o
+          LEFT JOIN leads ol ON ol.id = o.lead_id
+         WHERE o.deleted_at IS NULL AND LOWER(o.stage) IN ('won','lost')
+           AND ($5::text IS NULL OR ol.lead_source = $5::text)
+           AND ($1::int IS NULL OR o.company_id = $1)
+           AND COALESCE(o.closed_date, o.updated_at) >= (SELECT fy_start FROM b)
+           AND COALESCE(o.closed_date, o.updated_at) <  (SELECT fy_end   FROM b)
            AND ($4::int IS NULL OR o.assigned_to = $4::int)
       )
       SELECT
@@ -2547,12 +2649,12 @@ router.get('/analytics/lead-dashboard', requirePermission('crm', 'view'), async 
 
         (SELECT COALESCE(json_agg(t), '[]'::json) FROM (
            SELECT to_char(m.m, 'Mon YY') AS month,
-                  COUNT(lv.id) FILTER (WHERE LOWER(lv.status) IN ('converted','won'))::int        AS won_count,
-                  COUNT(lv.id) FILTER (WHERE LOWER(lv.status) IN ('lost','unqualified'))::int     AS lost_count,
-                  COALESCE(SUM(lv.lead_value) FILTER (WHERE LOWER(lv.status) IN ('converted','won')), 0)::float8    AS won_value,
-                  COALESCE(SUM(lv.lead_value) FILTER (WHERE LOWER(lv.status) IN ('lost','unqualified')), 0)::float8 AS lost_value
+                  COUNT(c.stage) FILTER (WHERE c.stage = 'won')::int                          AS won_count,
+                  COUNT(c.stage) FILTER (WHERE c.stage = 'lost')::int                         AS lost_count,
+                  COALESCE(SUM(c.expected_value) FILTER (WHERE c.stage = 'won'), 0)::float8   AS won_value,
+                  COALESCE(SUM(c.expected_value) FILTER (WHERE c.stage = 'lost'), 0)::float8  AS lost_value
              FROM months m
-             LEFT JOIN lv ON date_trunc('month', lv.created_at)::date = m.m
+             LEFT JOIN closed c ON c.m = m.m
             GROUP BY m.m
             ORDER BY m.m
         ) t) AS won_lost,
@@ -2593,7 +2695,36 @@ router.get('/analytics/lead-dashboard', requirePermission('crm', 'view'), async 
              FROM lv
             GROUP BY 1
             ORDER BY 2 DESC
-        ) t) AS by_status
+        ) t) AS by_status,
+
+        (SELECT COALESCE(json_agg(t), '[]'::json) FROM (
+           SELECT COALESCE(NULLIF(TRIM(lv.lead_source), ''), 'Not recorded') AS source,
+                  COUNT(lv.id)::int                                          AS count,
+                  COALESCE(SUM(lv.lead_value), 0)::float8                    AS value
+             FROM lv
+            GROUP BY 1
+            ORDER BY 2 DESC
+        ) t) AS by_source,
+
+        (SELECT COALESCE(json_agg(t), '[]'::json) FROM (
+           SELECT c.reason, COUNT(*)::int AS count, COALESCE(SUM(c.expected_value), 0)::float8 AS value
+             FROM closed c WHERE c.stage = 'lost'
+            GROUP BY 1 ORDER BY 2 DESC LIMIT 8
+        ) t) AS loss_reasons,
+
+        -- The KPI band follows the same filters as the charts (it read the
+        -- unfiltered /crm/stats before). Conversion = converted ÷ decided
+        -- enquiries, the same rule as /crm/stats.
+        (SELECT json_build_object(
+           'total_leads',   (SELECT COUNT(*) FROM lv),
+           'converted',     (SELECT COUNT(*) FROM lv WHERE LOWER(lv.status) IN ('converted','won')),
+           'decided',       (SELECT COUNT(*) FROM lv WHERE LOWER(lv.status) IN ('converted','won','lost','unqualified','disqualified','dropped')),
+           'pipeline_value',(SELECT COALESCE(SUM(expected_value), 0)::float8 FROM opp WHERE LOWER(stage) NOT IN ('won','lost')),
+           'overdue',       (SELECT COUNT(*) FROM opp WHERE LOWER(stage) NOT IN ('won','lost') AND expected_closing_date < CURRENT_DATE),
+           'won',           (SELECT COUNT(*) FROM closed WHERE stage = 'won'),
+           'lost',          (SELECT COUNT(*) FROM closed WHERE stage = 'lost'),
+           'avg_won',       (SELECT COALESCE(AVG(expected_value), 0)::float8 FROM closed WHERE stage = 'won')
+         )) AS kpis
       `,
       params
     );
@@ -2601,10 +2732,10 @@ router.get('/analytics/lead-dashboard', requirePermission('crm', 'view'), async 
     // Owners that actually carry pipeline — an "All" list of every employee
     // would be unusable, and a name with no leads filters to an empty dashboard.
     const { rows: owners } = await pool.query(
-      `SELECT DISTINCT e.id, e.name
+      `SELECT DISTINCT e.id, e.name, e.status
          FROM employees e
         WHERE ($1::int IS NULL OR e.company_id = $1)
-          AND LOWER(COALESCE(e.status, 'active')) IN ('active','probation')
+          -- leavers included (status shown): their records still belong to them
           AND (
             EXISTS (SELECT 1 FROM leads l
                      WHERE COALESCE(l.assigned_to, l.owner_id) = e.id
@@ -2618,7 +2749,14 @@ router.get('/analytics/lead-dashboard', requirePermission('crm', 'view'), async 
           )
         ORDER BY e.name`,
       [cid]
-    ).catch(() => ({ rows: [] }));
+    ).catch(softFail('crm'));
+
+    const { rows: srcRows } = await pool.query(
+      `SELECT DISTINCT lead_source FROM leads
+        WHERE deleted_at IS NULL AND ($1::int IS NULL OR company_id = $1)
+          AND lead_source IS NOT NULL AND lead_source <> '' ORDER BY 1`, [cid]
+    ).catch(softFail('crm'));
+    const sources = srcRows.map(x => x.lead_source);
 
     const r = rows[0] || {};
     res.json({
@@ -2634,128 +2772,20 @@ router.get('/analytics/lead-dashboard', requirePermission('crm', 'view'), async 
       by_range:  r.by_range  || [],
       by_zone:   r.by_zone   || [],
       by_status: r.by_status || [],
+      by_source: r.by_source || [],
+      loss_reasons: r.loss_reasons || [],
+      kpis:      r.kpis || {},
+      sources,
     });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
-// ── Marketing dashboard views ─────────────────────────────────────────────────
-router.get('/delivery-tracker', requirePermission('crm', 'view'), async (req, res) => {
-  try {
-    const cid = companyOf(req);
-    // The column is `order_status`, not `status` — this referenced a column
-    // that does not exist on sales_orders, and the failure was swallowed twice
-    // (a `.catch()` on the query AND a bare `catch { res.json([]) }`), so the
-    // Delivery Tracker has always rendered an empty list. Status vocabulary now
-    // comes from statusSets rather than an inline literal.
-    const { rows } = await pool.query(
-      `SELECT so.id, so.order_number, so.order_status AS status, so.total_amount,
-              p.name AS customer_name, so.delivery_date, so.created_at
-       FROM sales_orders so
-       LEFT JOIN parties p ON p.id = so.customer_id
-       WHERE ($1::int IS NULL OR so.company_id=$1)
-         AND so.deleted_at IS NULL
-         AND ${sqlSalesOrderBooked('so.order_status')}
-       ORDER BY so.delivery_date NULLS LAST LIMIT 200`,
-      [cid]
-    );
-    res.json(rows);
-  } catch (error) { respondError(res, error); }
-});
 
-router.get('/marketing-dashboard', requirePermission('crm', 'view'), async (req, res) => {
-  try {
-    const cid = companyOf(req);
-    const [leadRows, campRows] = await Promise.all([
-      pool.query(
-        `SELECT source, status, COUNT(*) AS count, COALESCE(SUM(estimated_value),0) AS value
-         FROM leads WHERE ($1::int IS NULL OR company_id=$1)
-         GROUP BY source, status ORDER BY count DESC LIMIT 50`,
-        [cid]
-      ).catch(() => ({ rows: [] })),
-      pool.query(
-        `SELECT name, status, budget, actual_cost, leads_generated, created_at
-         FROM marketing_campaigns WHERE ($1::int IS NULL OR company_id=$1)
-         ORDER BY created_at DESC LIMIT 20`,
-        [cid]
-      ).catch(() => ({ rows: [] })),
-    ]);
-    res.json({ leads: leadRows.rows, campaigns: campRows.rows });
-  } catch { res.json({ leads: [], campaigns: [] }); }
-});
-
-router.get('/orders-won-lost', requirePermission('crm', 'view'), async (req, res) => {
-  try {
-    const cid = companyOf(req);
-    const { rows } = await pool.query(
-      `SELECT o.id, o.opportunity_name AS title, o.stage, o.expected_value AS value,
-              o.expected_closing_date, o.closed_date,
-              COALESCE(a.name, a.account_name) AS customer_name,
-              e.first_name || ' ' || COALESCE(e.last_name,'') AS owner_name
-       FROM opportunities o
-       LEFT JOIN accounts a  ON a.id = o.account_id AND a.deleted_at IS NULL
-       LEFT JOIN employees e ON e.id = o.assigned_to
-       WHERE ($1::int IS NULL OR o.company_id=$1)
-         AND LOWER(o.stage) IN ('won','lost')
-         AND o.deleted_at IS NULL
-       ORDER BY o.closed_date DESC NULLS LAST LIMIT 200`,
-      [cid]
-    ).catch(() => ({ rows: [] }));
-    res.json(rows);
-  } catch { res.json([]); }
-});
-
-router.get('/pursuit-list', requirePermission('crm', 'view'), async (req, res) => {
-  try {
-    const cid = companyOf(req);
-    const { rows } = await pool.query(
-      `SELECT o.id, o.opportunity_name AS title, o.stage, o.expected_value AS value,
-              o.expected_closing_date, o.probability_percentage,
-              COALESCE(a.name, a.account_name) AS customer_name,
-              e.first_name || ' ' || COALESCE(e.last_name,'') AS owner_name
-       FROM opportunities o
-       LEFT JOIN accounts a  ON a.id = o.account_id AND a.deleted_at IS NULL
-       LEFT JOIN employees e ON e.id = o.assigned_to
-       WHERE ($1::int IS NULL OR o.company_id=$1)
-         AND LOWER(o.stage) NOT IN ('won','lost')
-         AND o.deleted_at IS NULL
-       ORDER BY o.expected_value DESC NULLS LAST LIMIT 200`,
-      [cid]
-    ).catch(() => ({ rows: [] }));
-    res.json(rows);
-  } catch { res.json([]); }
-});
-
-router.get('/user-performance', requirePermission('crm', 'view'), async (req, res) => {
-  try {
-    const cid = companyOf(req);
-    const { rows } = await pool.query(
-      `SELECT e.first_name || ' ' || COALESCE(e.last_name,'') AS name,
-              e.department,
-              COUNT(o.id)                                                     AS total_opportunities,
-              COUNT(o.id) FILTER (WHERE LOWER(o.stage)='won')               AS won,
-              COALESCE(SUM(o.expected_value) FILTER (WHERE LOWER(o.stage)='won'), 0) AS revenue_won,
-              ROUND(COUNT(o.id) FILTER (WHERE LOWER(o.stage)='won')::numeric /
-                    NULLIF(COUNT(o.id),0) * 100, 1)                          AS win_rate,
-              COUNT(o.id) FILTER (WHERE LOWER(o.stage)='lost')              AS lost,
-              COALESCE(SUM(o.expected_value)
-                FILTER (WHERE LOWER(o.stage) NOT IN ('won','lost')), 0)      AS active_pipeline
-       FROM employees e
-       LEFT JOIN opportunities o
-         ON o.assigned_to = e.id
-         AND o.deleted_at IS NULL
-         AND ($1::int IS NULL OR o.company_id=$1)
-       WHERE LOWER(COALESCE(e.status,'active')) IN ('active','probation')
-         AND ($1::int IS NULL OR e.company_id=$1)
-       GROUP BY e.id, e.first_name, e.last_name, e.department
-       HAVING COUNT(o.id) > 0
-       ORDER BY revenue_won DESC LIMIT 50`,
-      [cid]
-    ).catch(() => ({ rows: [] }));
-    res.json(rows);
-  } catch { res.json([]); }
-});
+// /marketing-dashboard, /orders-won-lost, /pursuit-list and /user-performance
+// were removed 7 Dec 26: CRM copies of Marketing endpoints that no screen
+// called (Marketing reads /api/marketing/*; closed deals are /won-lost-leads).
 
 // ── CRM Settings ──────────────────────────────────────────────────────────────
 router.get('/settings', requirePermission('crm', 'view'), async (req, res) => {
@@ -2797,10 +2827,10 @@ router.put('/settings', allowRoles('admin', 'super_admin'), async (req, res) => 
         required_fields_to_close,
         email_tracking_enabled, email_open_tracking, email_click_tracking, bcc_crm_email,
         lead_assignment_method, stale_lead_alert_days, auto_close_lost_after_days,
-        default_report_period, include_lost_in_pipeline,
+        default_report_period, include_lost_in_pipeline, fiscal_year_start_month,
         updated_at
       ) VALUES (
-        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,NOW()
+        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$12,NOW()
       )
       ON CONFLICT (company_id) DO UPDATE SET
         default_currency            = EXCLUDED.default_currency,
@@ -2814,6 +2844,9 @@ router.put('/settings', allowRoles('admin', 'super_admin'), async (req, res) => 
         default_lead_score          = EXCLUDED.default_lead_score,
         auto_score_on_create        = EXCLUDED.auto_score_on_create,
         fiscal_year_start           = EXCLUDED.fiscal_year_start,
+        -- The FY is READ from fiscal_year_start_month (dashboards, Pursuits); this
+        -- page only ever wrote fiscal_year_start, so changing it did nothing (3 Dec 26).
+        fiscal_year_start_month     = EXCLUDED.fiscal_year_start_month,
         deal_probability_auto_update = EXCLUDED.deal_probability_auto_update,
         show_lost_reasons           = EXCLUDED.show_lost_reasons,
         show_win_reasons            = EXCLUDED.show_win_reasons,
@@ -2882,14 +2915,16 @@ const buildWonLostLeadsQuery = (cid, q) => {
   const inner  = [];                            // conditions applied before deriving status/value
   const outer  = [];                            // conditions applied on the derived columns
 
-  if (q.user) { params.push(parseInt(q.user, 10)); inner.push(`AND l.assigned_to = $${params.length}`); }
+  if (q.user) { params.push(parseInt(q.user, 10)); inner.push(`AND o.assigned_to = $${params.length}`); }
 
   if (q.fy) {
     const y = parseInt(q.fy, 10);
     params.push(`${y}-04-01`);      const s = params.length;
     params.push(`${y + 1}-04-01`);  const e = params.length;
-    inner.push(`AND l.created_at >= $${s} AND l.created_at < $${e}`);
+    inner.push(`AND COALESCE(o.closed_date, o.updated_at, o.created_at) >= $${s}
+                AND COALESCE(o.closed_date, o.updated_at, o.created_at) <  $${e}`);
   }
+  if (q.campaign_id) { params.push(parseInt(q.campaign_id, 10)); inner.push(`AND o.campaign_id = $${params.length}`); }
 
   const status = (q.status || '').toLowerCase();
   if (status === 'won' || status === 'lost') {
@@ -2905,47 +2940,39 @@ const buildWonLostLeadsQuery = (cid, q) => {
     params.push(parseFloat(q.max_value) * 100000); outer.push(`AND value <= $${params.length}`);
   }
 
+  // Won / Lost is the OPPORTUNITY's outcome (owner, 3 Dec 26): one row per deal
+  // closed Won or Lost. Enquiries no longer carry Won/Lost; an enquiry that went
+  // nowhere is Unqualified on the IEM page, not a lost deal. Output columns keep
+  // their names so the grid and its export are unchanged.
   const sql = `
-    WITH o_agg AS (
-      SELECT lead_id,
-             BOOL_OR(LOWER(stage) = 'won')  AS has_won,
-             BOOL_OR(LOWER(stage) = 'lost') AS has_lost,
-             SUM(expected_value) FILTER (WHERE LOWER(stage) = 'won')  AS won_value,
-             SUM(expected_value)                                      AS opp_value,
-             MAX(closed_date) FILTER (WHERE LOWER(stage) IN ('won','lost')) AS closed_date
-        FROM opportunities
-       WHERE deleted_at IS NULL AND lead_id IS NOT NULL
-       GROUP BY lead_id
-    ),
-    base AS (
+    WITH base AS (
       SELECT
-        l.id,
-        'IEM/' ||
-          CASE WHEN EXTRACT(MONTH FROM l.created_at) >= 4
-               THEN EXTRACT(YEAR FROM l.created_at)::int
-               ELSE EXTRACT(YEAR FROM l.created_at)::int - 1 END
-          || '/' || LPAD(l.id::text, 4, '0')                                    AS iem_no,
-        l.company_name                                                          AS customer,
+        o.id,
+        o.opportunity_number,
+        o.opportunity_name,
+        COALESCE(l.iem_no, o.opportunity_number)                               AS iem_no,
+        COALESCE(l.company_name, a.name, a.account_name)                       AS customer,
         l.contact_person                                                        AS contact,
-        l.phone,
-        l.email,
+        COALESCE(l.phone, a.phone)                                             AS phone,
+        COALESCE(l.email, a.email)                                             AS email,
         l.lead_source                                                           AS channel,
-        CASE WHEN COALESCE(o.has_won, false) OR LOWER(l.status) = 'won'
-             THEN 'Won' ELSE 'Lost' END                                         AS status,
-        COALESCE(NULLIF(o.won_value, 0), NULLIF(l.estimated_value, 0),
-                 o.opp_value, 0)                                                AS value,
-        l.created_at,
+        CASE WHEN LOWER(o.stage) = 'won' THEN 'Won' ELSE 'Lost' END             AS status,
+        COALESCE(o.expected_value, 0)                                           AS value,
+        o.created_at,
         o.closed_date,
-        l.assigned_to,
+        o.assigned_to,
         e.name                                                                  AS assigned_to_name,
-        l.industry, l.location, l.zone, l.lead_score, l.notes
-      FROM leads l
-      LEFT JOIN o_agg     o ON o.lead_id    = l.id
-      LEFT JOIN employees e ON e.id         = l.assigned_to
-      WHERE l.deleted_at IS NULL
-        AND ($1::int IS NULL OR l.company_id = $1)
-        AND (COALESCE(o.has_won, false) OR COALESCE(o.has_lost, false)
-             OR LOWER(l.status) IN ('won', 'lost', 'unqualified'))
+        o.close_reason, o.lost_reason, o.competitor,
+        mc.name                                                                 AS campaign_name,
+        l.industry, l.location, l.zone, l.lead_score, o.notes
+      FROM opportunities o
+      LEFT JOIN leads     l  ON l.id  = o.lead_id
+      LEFT JOIN accounts  a  ON a.id  = o.account_id
+      LEFT JOIN employees e  ON e.id  = o.assigned_to
+      LEFT JOIN marketing_campaigns mc ON mc.id = o.campaign_id
+      WHERE o.deleted_at IS NULL
+        AND ($1::int IS NULL OR o.company_id = $1)
+        AND LOWER(o.stage) IN ('won', 'lost')
         ${inner.join('\n        ')}
     )
     SELECT * FROM base
@@ -2978,12 +3005,13 @@ router.get('/won-lost-leads/filters', requirePermission('crm', 'view'), async (r
   try {
     const cid = companyOf(req);
 
+    // Owners, years and campaigns of CLOSED OPPORTUNITIES — the report's rows.
     const users = await pool.query(
       `SELECT DISTINCT e.id, e.name
-         FROM leads l
-         JOIN employees e ON e.id = l.assigned_to
-        WHERE l.deleted_at IS NULL
-          AND ($1::int IS NULL OR l.company_id = $1)
+         FROM opportunities o
+         JOIN employees e ON e.id = o.assigned_to
+        WHERE o.deleted_at IS NULL AND LOWER(o.stage) IN ('won','lost')
+          AND ($1::int IS NULL OR o.company_id = $1)
           AND e.name IS NOT NULL
         ORDER BY e.name`,
       [cid]
@@ -2991,18 +3019,22 @@ router.get('/won-lost-leads/filters', requirePermission('crm', 'view'), async (r
 
     const years = await pool.query(
       `SELECT DISTINCT
-              CASE WHEN EXTRACT(MONTH FROM created_at) >= 4
-                   THEN EXTRACT(YEAR FROM created_at)::int
-                   ELSE EXTRACT(YEAR FROM created_at)::int - 1 END AS fy
-         FROM leads
-        WHERE deleted_at IS NULL
-          AND ($1::int IS NULL OR company_id = $1)
+              CASE WHEN EXTRACT(MONTH FROM d) >= 4
+                   THEN EXTRACT(YEAR FROM d)::int
+                   ELSE EXTRACT(YEAR FROM d)::int - 1 END AS fy
+         FROM (SELECT COALESCE(closed_date, updated_at, created_at) AS d
+                 FROM opportunities
+                WHERE deleted_at IS NULL AND LOWER(stage) IN ('won','lost')
+                  AND ($1::int IS NULL OR company_id = $1)) x
         ORDER BY fy DESC`,
       [cid]
     );
+    const campaigns = await pool.query(
+      `SELECT id, name FROM marketing_campaigns WHERE ($1::int IS NULL OR company_id = $1) ORDER BY name`, [cid]);
 
     res.json({
       users: users.rows,
+      campaigns: campaigns.rows,
       fiscal_years: years.rows.map(r => ({ value: r.fy, label: `FY ${r.fy}-${String((r.fy + 1) % 100).padStart(2, '0')}` })),
     });
   } catch (error) {
@@ -3018,11 +3050,16 @@ router.get('/won-lost-leads/export', requirePermission('crm', 'view'), async (re
 
     const d = v => (v ? new Date(v).toISOString().split('T')[0] : '');
     const data = rows.map(r => ({
+      'Opportunity': r.opportunity_number || '',
       'IEM No':     r.iem_no,
       Customer:     r.customer || '',
-      'Created On': d(r.created_at),
+      'Closed On':  d(r.closed_date),
       Status:       r.status,
       'Value (₹)':  Number(r.value || 0),
+      Reason:       r.close_reason || r.lost_reason || '',
+      Competitor:   r.competitor || '',
+      Owner:        r.assigned_to_name || '',
+      Campaign:     r.campaign_name || '',
       Contact:      r.contact || '',
       Phone:        r.phone || 'NA',
       Email:        r.email || 'NA',
@@ -3030,7 +3067,7 @@ router.get('/won-lost-leads/export', requirePermission('crm', 'view'), async (re
     }));
     // Footer total row summing Value.
     const total_value = rows.reduce((s, r) => s + (parseFloat(r.value) || 0), 0);
-    data.push({ 'IEM No': '', Customer: '', 'Created On': '', Status: 'TOTAL', 'Value (₹)': total_value, Contact: '', Phone: '', Email: '', Channel: '' });
+    data.push({ 'Opportunity': '', 'IEM No': '', Customer: '', 'Closed On': '', Status: 'TOTAL', 'Value (₹)': total_value });
 
     const XLSX = (await import('xlsx')).default;
     const ws = XLSX.utils.json_to_sheet(data);
@@ -3047,51 +3084,91 @@ router.get('/won-lost-leads/export', requirePermission('crm', 'view'), async (re
 });
 
 // ── CRM Activities CRUD ───────────────────────────────────────────────────────
+// The one log of calls / meetings / notes / follow-ups (7 Dec 26). 8 Dec 26:
+// filters (person, dates, status, linked record, follow-ups due), paging,
+// contact / status / next follow-up on the form, edits that can CLEAR a field
+// (COALESCE ignored a cleared description or an unlinked enquiry), every
+// linked record checked against the company, and the customer filled in from
+// the enquiry / deal / contact so the activity counts on Customer 360 and the
+// health engine's engagement score.
+export const ACTIVITY_TYPES = ['call', 'meeting', 'email', 'task', 'note', 'demo', 'follow_up', 'proposal', 'visit'];
+export const ACTIVITY_STATUSES = ['planned', 'completed', 'cancelled'];
+
+function activityFields(b) {
+  const f = {};
+  if (b.activity_type !== undefined) {
+    const t = String(b.activity_type || '').toLowerCase();
+    if (!ACTIVITY_TYPES.includes(t)) throw Object.assign(new Error(`Type must be one of ${ACTIVITY_TYPES.join(', ')}`), { statusCode: 400 });
+    f.activity_type = t;
+  }
+  if (b.status !== undefined) {
+    const s = String(b.status || '').toLowerCase();
+    if (!ACTIVITY_STATUSES.includes(s)) throw Object.assign(new Error(`Status must be one of ${ACTIVITY_STATUSES.join(', ')}`), { statusCode: 400 });
+    f.status = s;
+  }
+  for (const k of ['subject', 'description']) if (b[k] !== undefined) f[k] = (b[k] ?? '').toString().trim() || null;
+  if (b.activity_date !== undefined) f.activity_date = b.activity_date || null;
+  if (b.next_followup_date !== undefined) f.next_followup_date = b.next_followup_date || null;
+  if (b.duration_mins !== undefined) {
+    const d = b.duration_mins === '' || b.duration_mins == null ? null : Number(b.duration_mins);
+    if (d != null && (!Number.isFinite(d) || d < 0 || d > 1440)) throw Object.assign(new Error('Duration must be 0–1440 minutes'), { statusCode: 400 });
+    f.duration_mins = d;
+  }
+  return f;
+}
 
 router.get('/activities', requirePermission('crm', 'view'), async (req, res) => {
   try {
-    const cid         = companyOf(req);
-    const type        = req.query.type        || '';
-    const lead_id     = req.query.lead_id     || null;
-    const opp_id      = req.query.opportunity_id || null;
-    const account_id  = req.query.account_id  || null;
-    const search      = req.query.search      || '';
-
-    let q = `
-      SELECT ca.*,
-             e.name      AS performed_by_name,
-             l.company_name AS lead_name,
-             o.opportunity_name,
-             COALESCE(a.name, a.account_name) AS account_name
-      FROM crm_activities ca
-      LEFT JOIN employees    e ON e.id  = ca.performed_by
-      LEFT JOIN leads        l ON l.id  = ca.lead_id
-      LEFT JOIN opportunities o ON o.id = ca.opportunity_id
-      LEFT JOIN accounts      a ON a.id = ca.account_id AND a.deleted_at IS NULL
-      WHERE ($1::int IS NULL OR ca.company_id = $1)
-        AND ca.deleted_at IS NULL
-    `;
+    const cid = companyOf(req);
+    const q = req.query;
+    const where = ['($1::int IS NULL OR ca.company_id = $1)', 'ca.deleted_at IS NULL'];
     const params = [cid];
-    let n = 2;
+    const add = (sql, v) => { params.push(v); where.push(sql.replace('?', `$${params.length}`)); };
+    if (q.type)           add('ca.activity_type = ?', String(q.type).toLowerCase());
+    if (q.status)         add('ca.status = ?', String(q.status).toLowerCase());
+    if (q.performed_by)   add('ca.performed_by = ?::int', q.performed_by);
+    if (q.lead_id)        add('ca.lead_id = ?::int', q.lead_id);
+    if (q.opportunity_id) add('ca.opportunity_id = ?::int', q.opportunity_id);
+    if (q.account_id)     add('ca.account_id = ?::int', q.account_id);
+    if (q.contact_id)     add('ca.contact_id = ?::int', q.contact_id);
+    if (q.from)           add('ca.activity_date >= ?::date', q.from);
+    if (q.to)             add(`ca.activity_date < (?::date + INTERVAL '1 day')`, q.to);
+    if (q.search) { params.push(`%${q.search}%`); const p = `$${params.length}`; where.push(`(ca.subject ILIKE ${p} OR ca.description ILIKE ${p} OR l.company_name ILIKE ${p} OR o.opportunity_name ILIKE ${p} OR a.name ILIKE ${p})`); }
+    // Follow-ups: due = next follow-up today or earlier, not cancelled.
+    if (q.due === 'due')      where.push(`ca.next_followup_date IS NOT NULL AND ca.next_followup_date::date <= CURRENT_DATE AND ca.status <> 'cancelled'`);
+    if (q.due === 'upcoming') where.push(`ca.next_followup_date::date > CURRENT_DATE AND ca.status <> 'cancelled'`);
+    if (q.linked === 'none')  where.push('ca.lead_id IS NULL AND ca.opportunity_id IS NULL AND ca.account_id IS NULL AND ca.contact_id IS NULL');
 
-    if (type)       { q += ` AND ca.activity_type = $${n++}`;   params.push(type); }
-    if (lead_id)    { q += ` AND ca.lead_id = $${n++}`;         params.push(lead_id); }
-    if (opp_id)     { q += ` AND ca.opportunity_id = $${n++}`;  params.push(opp_id); }
-    if (account_id) { q += ` AND ca.account_id = $${n++}`;      params.push(account_id); }
-    if (search)     {
-      q += ` AND (ca.subject ILIKE $${n} OR ca.description ILIKE $${n})`;
-      params.push(`%${search}%`); n++;
-    }
-
-    q += ` ORDER BY ca.activity_date DESC NULLS LAST LIMIT 200`;
-
-    // No `.catch(() => ({ rows: [] }))`. `crm_activities` did not exist in any
-    // migration, and swallowing that error meant the endpoint returned 200 with
-    // an empty list forever — indistinguishable from "nothing logged yet" — for
-    // a feature with a complete CRUD UI on top of it (audit C-04). The table is
-    // created by migration 20260819000002; a failure here must now surface.
-    const { rows } = await pool.query(q, params);
-    res.json({ activities: rows });
+    const limit  = Math.min(Math.max(parseInt(q.limit, 10) || 50, 1), 500);
+    const offset = Math.max(parseInt(q.offset, 10) || 0, 0);
+    const W = where.join(' AND ');
+    const { rows } = await pool.query(
+      `SELECT ca.*, COUNT(*) OVER() AS total_count,
+              e.name AS performed_by_name,
+              l.company_name AS lead_name, l.iem_no,
+              o.opportunity_name,
+              COALESCE(a.name, a.account_name) AS account_name, a.party_id,
+              NULLIF(TRIM(CONCAT_WS(' ', c.first_name, c.last_name)), '') AS contact_name
+         FROM crm_activities ca
+         LEFT JOIN employees     e ON e.id = ca.performed_by
+         LEFT JOIN leads         l ON l.id = ca.lead_id
+         LEFT JOIN opportunities o ON o.id = ca.opportunity_id
+         LEFT JOIN accounts      a ON a.id = ca.account_id AND a.deleted_at IS NULL
+         LEFT JOIN contacts      c ON c.id = ca.contact_id
+        WHERE ${W}
+        ORDER BY ${q.due ? 'ca.next_followup_date ASC,' : ''} ca.activity_date DESC NULLS LAST, ca.id DESC
+        LIMIT ${limit} OFFSET ${offset}`,
+      params
+    );
+    const total = rows[0] ? Number(rows[0].total_count) : 0;
+    rows.forEach(r => { delete r.total_count; });
+    // Counts for the tabs (same company, ignores the other filters).
+    const { rows: [c] } = await pool.query(
+      `SELECT COUNT(*) FILTER (WHERE next_followup_date IS NOT NULL AND next_followup_date::date <= CURRENT_DATE AND status <> 'cancelled')::int AS due,
+              COUNT(*) FILTER (WHERE status = 'planned')::int AS planned,
+              COUNT(*)::int AS total
+         FROM crm_activities WHERE deleted_at IS NULL AND ($1::int IS NULL OR company_id = $1)`, [cid]);
+    res.json({ activities: rows, total, limit, offset, counts: c });
   } catch (error) { respondError(res, error); }
 });
 
@@ -3099,29 +3176,22 @@ router.post('/activities', requirePermission('crm', 'add'), async (req, res) => 
   try {
     const cid    = companyOf(req);
     const userId = req.user?.userId ?? req.user?.id;
-    const {
-      activity_type, subject, description, activity_date,
-      duration_mins, lead_id, opportunity_id, account_id, contact_id,
-    } = req.body;
-
-    if (!activity_type) return res.status(400).json({ error: 'activity_type is required' });
-
-    // performed_by FKs employees — the list query joins `employees e ON
-    // e.id = ca.performed_by` for the display name, so writing a users.id here
-    // is the stock_ledger.created_by bug in a new place.
+    const f = activityFields({ status: 'completed', ...req.body });
+    if (!f.activity_type) return res.status(400).json({ error: 'Type is required' });
+    const links = await resolveActivityLinks(pool, cid, req.body);
     const { rows } = await pool.query(
       `INSERT INTO crm_activities
-         (company_id, activity_type, subject, description, activity_date, duration_mins,
+         (company_id, activity_type, subject, description, activity_date, duration_mins, status,
           lead_id, opportunity_id, account_id, contact_id, performed_by, created_by, next_followup_date)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+       VALUES ($1,$2,$3,$4,COALESCE($5::timestamptz, NOW()),$6,$7,$8,$9,$10,$11,$12,$13,$14)
        RETURNING *`,
-      [cid, activity_type, subject || null, description || null,
-       activity_date || new Date().toISOString(), duration_mins || null,
-       lead_id || null, opportunity_id || null, account_id || null, contact_id || null,
-       req.user?.employee_id ?? null, userId, req.body.next_followup_date || null]
+      [cid, f.activity_type, f.subject ?? null, f.description ?? null, f.activity_date ?? null,
+       f.duration_mins ?? null, f.status,
+       links.lead_id ?? null, links.opportunity_id ?? null, links.account_id ?? null, links.contact_id ?? null,
+       req.body.performed_by || req.user?.employee_id || null, userId, f.next_followup_date ?? null]
     );
     logAudit({ userId, module: 'CRM', recordId: rows[0].id, recordType: 'activity', action: 'create',
-               newData: { activity_type, subject: subject || null }, req });
+               newData: { activity_type: f.activity_type, subject: f.subject ?? null }, req });
     res.status(201).json(rows[0]);
   } catch (error) { respondError(res, error); }
 });
@@ -3129,37 +3199,34 @@ router.post('/activities', requirePermission('crm', 'add'), async (req, res) => 
 router.put('/activities/:id', requirePermission('crm', 'edit'), captureBefore('crm_activities'), async (req, res) => {
   try {
     const cid = companyOf(req);
-    const {
-      activity_type, subject, description, activity_date, duration_mins,
-    } = req.body;
+    const f = { ...activityFields(req.body), ...(await resolveActivityLinks(pool, cid, req.body)) };
+    if (req.body.performed_by !== undefined) f.performed_by = req.body.performed_by || null;
+    const keys = Object.keys(f);
+    if (!keys.length) return res.status(400).json({ error: 'Nothing to change' });
+    const sets = keys.map((k, i) => `${k} = $${i + 1}`);
     const { rows } = await pool.query(
-      `UPDATE crm_activities
-       SET activity_type  = COALESCE($1, activity_type),
-           subject        = COALESCE($2, subject),
-           description    = COALESCE($3, description),
-           activity_date  = COALESCE($4, activity_date),
-           duration_mins  = COALESCE($5, duration_mins),
-           updated_at     = NOW()
-       WHERE id = $6 AND ($7::int IS NULL OR company_id = $7)
-       RETURNING *`,
-      [activity_type || null, subject || null, description || null,
-       activity_date || null, duration_mins || null, req.params.id, cid]
+      `UPDATE crm_activities SET ${sets.join(', ')}, updated_at = NOW()
+        WHERE id = $${keys.length + 1} AND deleted_at IS NULL AND ($${keys.length + 2}::int IS NULL OR company_id = $${keys.length + 2})
+        RETURNING *`,
+      [...keys.map(k => f[k]), req.params.id, cid]
     );
     if (!rows[0]) return res.status(404).json({ error: 'Activity not found' });
+    logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'CRM', recordId: rows[0].id, recordType: 'activity', action: 'update', newData: f, req });
     res.json(rows[0]);
-  } catch (error) { res.status(500).json({ error: error.message }); }
+  } catch (error) { respondError(res, error); }
 });
 
 router.delete('/activities/:id', requirePermission('crm', 'delete'), captureBefore('crm_activities'), async (req, res) => {
   try {
     const cid = companyOf(req);
-    await pool.query(
+    const { rowCount } = await pool.query(
       `UPDATE crm_activities SET deleted_at = NOW()
-       WHERE id = $1 AND ($2::int IS NULL OR company_id = $2)`,
+        WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2)`,
       [req.params.id, cid]
     );
+    if (!rowCount) return res.status(404).json({ error: 'Activity not found' });
     res.json({ message: 'Activity deleted' });
-  } catch (error) { res.status(500).json({ error: error.message }); }
+  } catch (error) { respondError(res, error); }
 });
 
 // ── Customer 360 — single-call comprehensive account view ─────────────────────
@@ -3195,177 +3262,6 @@ router.get('/timeline', requirePermission('crm', 'view'), async (req, res) => {
   }
 });
 
-/**
- * GET /api/crm/timeline/customer/:accountId — the whole customer history.
- *
- * Resolves the account's opportunities, leads, quotations, orders and projects
- * first, then returns every activity attached to ANY of them. This is the
- * question Customer 360 asks and the one that could not be answered while the
- * seven activity tables had no common read model.
- */
-router.get('/timeline/customer/:accountId', requirePermission('crm', 'view'), async (req, res) => {
-  try {
-    const accountId = parseInt(req.params.accountId, 10);
-    if (!Number.isInteger(accountId)) return res.status(400).json({ error: 'accountId must be an integer' });
 
-    // Scope check before reading history: the timeline crosses tables whose own
-    // company_id is inherited, so the account is the boundary to enforce.
-    const cid = companyOf(req);
-    const { rows: [acct] } = await pool.query(
-      `SELECT id FROM accounts WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR company_id = $2)`,
-      [accountId, cid]
-    );
-    if (!acct) return res.status(404).json({ error: 'Account not found' });
-
-    const result = await customerTimeline(pool, {
-      companyId: cid, accountId,
-      from: req.query.from, to: req.query.to, limit: req.query.limit,
-      types: req.query.types ? String(req.query.types).split(',') : undefined,
-    });
-    res.json(result);
-  } catch (err) {
-    res.status(err.status || 500).json({ error: err.message });
-  }
-});
-
-router.get('/customer-360/:accountId', requirePermission('crm', 'view'), async (req, res) => {
-  try {
-    const { accountId } = req.params;
-    const cid = companyOf(req);
-
-    // Every query below is company-scoped. Previously only the invoice lookup
-    // was: the account, its contacts, its opportunities and its emails were
-    // fetched on id alone, so any authenticated user could read another
-    // tenant's customer by walking ids (audit C-07 — proven against a synthetic
-    // second tenant).
-    const accRes = await pool.query(
-      `SELECT a.*, p.party_code, p.gstin, p.credit_limit, p.payment_terms
-         FROM accounts a
-         LEFT JOIN parties p ON p.id = a.party_id
-        WHERE a.id = $1 AND a.deleted_at IS NULL
-          AND ($2::int IS NULL OR a.company_id = $2)`,
-      [accountId, cid]
-    );
-    if (!accRes.rows[0]) return res.status(404).json({ error: 'Account not found' });
-    const account = accRes.rows[0];
-
-    // Invoices join on the canonical customer id, not on a name string.
-    // The old predicate was `LOWER(customer_name) = LOWER($2)` against a column
-    // that does not exist on `invoices` (it is `party_name`), so the query threw
-    // 42703 every time, Promise.allSettled swallowed it, and the Invoices panel
-    // rendered an empty "no records" state permanently (audit C-11).
-    const [contactsRes, oppsRes, emailsRes, activitiesRes, invoicesRes, quotesRes, ordersRes] =
-      await Promise.all([
-        pool.query(
-          `SELECT * FROM contacts
-            WHERE account_id = $1 AND deleted_at IS NULL
-              AND ($2::int IS NULL OR company_id = $2)
-            ORDER BY is_primary DESC, created_at DESC`,
-          [accountId, cid]
-        ),
-        pool.query(
-          `SELECT * FROM opportunities
-            WHERE account_id = $1 AND deleted_at IS NULL
-              AND ($2::int IS NULL OR company_id = $2)
-            ORDER BY created_at DESC`,
-          [accountId, cid]
-        ),
-        pool.query(
-          `SELECT * FROM crm_emails
-            WHERE account_id = $1
-              AND ($2::int IS NULL OR company_id = $2)
-            ORDER BY sent_at DESC LIMIT 10`,
-          [accountId, cid]
-        ),
-        pool.query(
-          `SELECT ca.*, e.name AS performed_by_name
-             FROM crm_activities ca
-             LEFT JOIN employees e ON e.id = ca.performed_by
-            WHERE ca.account_id = $1 AND ca.deleted_at IS NULL
-              AND ($2::int IS NULL OR ca.company_id = $2)
-            ORDER BY ca.activity_date DESC LIMIT 20`,
-          [accountId, cid]
-        ),
-        pool.query(
-          `SELECT i.* FROM invoices i
-            WHERE i.customer_id = $1 AND i.deleted_at IS NULL
-              AND ($2::int IS NULL OR i.company_id = $2)
-            ORDER BY i.invoice_date DESC LIMIT 20`,
-          [account.party_id, cid]
-        ),
-        pool.query(
-          `SELECT q.id, q.quotation_number, q.quotation_date, q.total_amount, q.status
-             FROM quotations q
-            WHERE q.customer_id = $1
-              AND ($2::int IS NULL OR q.company_id = $2)
-            ORDER BY q.quotation_date DESC LIMIT 20`,
-          [account.party_id, cid]
-        ),
-        pool.query(
-          `SELECT so.id, so.order_number, so.order_date, so.total_amount, so.order_status
-             FROM sales_orders so
-            WHERE so.customer_id = $1 AND so.deleted_at IS NULL
-              AND ($2::int IS NULL OR so.company_id = $2)
-            ORDER BY so.order_date DESC LIMIT 20`,
-          [account.party_id, cid]
-        ),
-      ]);
-
-    const contacts      = contactsRes.rows;
-    const opportunities = oppsRes.rows;
-    const emails        = emailsRes.rows;
-    const activities    = activitiesRes.rows;
-    const invoices      = invoicesRes.rows;
-    const quotations    = quotesRes.rows;
-    const sales_orders  = ordersRes.rows;
-
-    const isWon    = o => /^won$/i.test(o.stage || '');
-    const isClosed = o => /^(won|lost)$/i.test(o.stage || '');
-    const wonOpps    = opportunities.filter(isWon);
-    const activeOpps = opportunities.filter(o => !isClosed(o));
-
-    const allDates = [
-      ...emails.map(e => e.sent_at),
-      ...activities.map(a => a.activity_date),
-    ].filter(Boolean).sort().reverse();
-
-    const num = v => parseFloat(v || 0);
-    // Billed/collected come from the ledger, not from opportunity amounts —
-    // pipeline value and revenue are different business concepts.
-    const totalBilled    = invoices.reduce((s, i) => s + num(i.total_amount), 0);
-    const totalCollected = invoices.reduce((s, i) => s + num(i.paid_amount), 0);
-
-    res.json({
-      account,
-      contacts,
-      opportunities,
-      emails,
-      activities,
-      invoices,
-      quotations,
-      sales_orders,
-      stats: {
-        total_pipeline_value: activeOpps.reduce((s, o) => s + num(o.expected_value), 0),
-        weighted_pipeline_value: activeOpps.reduce(
-          (s, o) => s + num(o.expected_value) * (num(o.probability_percentage) / 100), 0),
-        total_won_value:      wonOpps.reduce((s, o) => s + num(o.expected_value), 0),
-        open_opportunities:   activeOpps.length,
-        total_contacts:       contacts.length,
-        total_billed:         totalBilled,
-        total_collected:      totalCollected,
-        outstanding:          totalBilled - totalCollected,
-        last_contact_date:    allDates[0] || null,
-        days_as_customer:     account.created_at
-          ? Math.floor((Date.now() - new Date(account.created_at).getTime()) / 86400000)
-          : 0,
-        avg_deal_size: wonOpps.length
-          ? wonOpps.reduce((s, o) => s + num(o.expected_value), 0) / wonOpps.length
-          : 0,
-      },
-    });
-  } catch (error) {
-    respondError(res, error);
-  }
-});
 
 export default router;

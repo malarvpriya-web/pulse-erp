@@ -36,6 +36,7 @@ import statementsRoutes       from "./src/modules/finance/statements.routes.js";
 import creditNotesRoutes      from "./src/modules/finance/creditNotes.routes.js";
 import debitNotesRoutes       from "./src/modules/finance/debitNotes.routes.js";
 import costCentersRoutes      from "./src/modules/finance/costCenters.routes.js";
+import financeAccessRoutes    from "./src/modules/finance/financeAccess.routes.js";
 import financeGrowthRoutes    from "./src/modules/finance/growth.routes.js";
 import dailyPaymentRoutes     from "./src/modules/finance/dailyPaymentRequest.routes.js";
 
@@ -93,6 +94,7 @@ import offlineSyncRoutes      from "./src/modules/attendance/routes/offlineSync.
 import holidaysRoutes         from "./src/modules/holidays/routes/holidays.routes.js";
 import payrollRoutes          from "./src/modules/payroll/payroll.routes.js";
 import salaryRoutes           from "./src/modules/payroll/salaryStructure.routes.js";
+import offerCalculatorRoutes from "./src/modules/payroll/offerCalculator.routes.js";
 import hrRoutes               from "./src/modules/hr/hr.routes.js";
 import trainingRoutes         from "./src/modules/hr/training.routes.js";
 import certificationsRoutes   from "./src/modules/hr/certifications.routes.js";
@@ -144,6 +146,7 @@ import wizardRoutes            from "./src/modules/wizard/wizard.routes.js";
 // ── Operations & Admin ───────────────────────────────────────────────────────
 import operationsRoutes       from "./src/modules/operations/operations.routes.js";
 import lifecycleRoutes       from "./src/modules/operations/lifecycle.routes.js";
+import orderJourneyRoutes    from "./src/modules/operations/orderJourney.routes.js";
 import maintenanceRoutes      from "./src/modules/maintenance/maintenance.routes.js";
 import iotIngestRoutes        from "./src/modules/iot/routes/ingest.routes.js";
 import iotDevicesRoutes       from "./src/modules/iot/routes/devices.routes.js";
@@ -282,6 +285,7 @@ import { startAmcRenewalCron } from "./src/jobs/amcRenewal.cron.js";
 import { startSubscriptionRenewalCron } from "./src/jobs/subscriptionRenewal.cron.js";
 import { startWarrantyExpiryCron } from "./src/jobs/warrantyExpiry.cron.js";
 import { startBudgetAlertsCron } from "./src/jobs/budgetAlerts.cron.js";
+import { startBreakEvenAlertsCron } from "./src/jobs/breakEvenAlerts.cron.js";
 import { registerEventReactions } from "./src/shared/eventReactions.js";
 import { startOverdueRemindersCron } from "./src/jobs/overdueReminders.cron.js";
 import { startScurveSnapshotCron } from "./src/jobs/scurveSnapshot.cron.js";
@@ -291,6 +295,10 @@ import { startQuotationExpiryCron } from "./src/jobs/quotationExpiry.cron.js";
 import { startCrmFollowupCron } from "./src/jobs/crmFollowup.cron.js";
 import { startTenderDeadlineCron } from "./src/jobs/tenderDeadline.cron.js";
 import { startCampaignLifecycleCron } from "./src/jobs/campaignLifecycle.cron.js";
+import { startCrmScheduledEmailCron } from "./src/jobs/crmScheduledEmail.cron.js";
+import { startCrmSharedMailboxCron } from "./src/jobs/crmSharedMailbox.cron.js";
+import { startMailReviewCron } from "./src/jobs/mailReview.cron.js";
+import mailReviewRoutes from "./src/modules/mailreview/mailReview.routes.js";
 import { startMarketingJourneyCron } from "./src/jobs/marketingJourney.cron.js";
 import { startReorderPrCron } from "./src/jobs/reorderPr.cron.js";
 import { startDepreciationCron } from "./src/jobs/depreciation.cron.js";
@@ -304,6 +312,8 @@ import { startTaxDueRemindersCron } from "./src/jobs/taxDueReminders.cron.js";
 import { startPayrollRemindersCron } from "./src/jobs/payrollReminders.cron.js";
 import { startTimesheetAutoSubmitCron } from "./src/jobs/timesheetAutoSubmit.cron.js";
 import { startCalibrationDueAlertsCron } from "./src/jobs/calibrationDueAlerts.cron.js";
+import { startCapaOverdueCron } from "./src/jobs/capaOverdue.cron.js";
+import { startProjectCostRefreshCron } from "./src/jobs/projectCostRefresh.cron.js";
 import { startNcrEscalationCron } from "./src/jobs/ncrEscalation.cron.js";
 import { startPatentRenewalCron } from "./src/jobs/patentRenewal.cron.js";
 import { startAssetWarrantyExpiryCron } from "./src/jobs/assetWarrantyExpiry.cron.js";
@@ -652,6 +662,8 @@ v1Router.use("/department-heads", auditMutations('hr'), departmentHeadsRoutes);
 // Probation review cycles: HR request (hr:view/add) + reviewer submission (identity-scoped).
 v1Router.use("/probation-reviews", auditMutations('hr'), probationReviewRoutes);
 v1Router.use("/leaves",          verifyToken, requireCompanyScope, auditMutations('leaves'), leavesNewRoutes);
+// Mail Review (8 Dec 26): the owner's archive of company e-mail IDs — super admin ONLY.
+v1Router.use("/mail-review",     verifyToken, requireCompanyScope, allowRoles("super_admin"), mailReviewRoutes);
 v1Router.use("/comp-off",        verifyToken, auditMutations('leaves'), compOffRoutes);
 v1Router.use("/leave-encashment", verifyToken, auditMutations('leaves'), encashmentRoutes);
 v1Router.use("/leave-accrual",   verifyToken, auditMutations('leaves'), accrualRoutes);
@@ -673,6 +685,7 @@ v1Router.use("/forex",           verifyToken, requireCompanyScope, auditMutation
 v1Router.use("/finance/credit-notes", verifyToken, requireCompanyScope, auditMutations('finance'), creditNotesRoutes);
 v1Router.use("/finance/debit-notes",  verifyToken, requireCompanyScope, auditMutations('finance'), debitNotesRoutes);
 v1Router.use("/finance/cost-centers", verifyToken, requireCompanyScope, auditMutations('finance'), costCentersRoutes);
+v1Router.use("/finance/access",       verifyToken, requireCompanyScope, auditMutations('finance'), financeAccessRoutes);
 
 // PROCUREMENT & INVENTORY
 v1Router.use("/procurement",     verifyToken, auditMutations('procurement'), procurementRoutes);
@@ -684,7 +697,7 @@ v1Router.use("/procurement",     verifyToken, auditMutations('procurement'), pro
 v1Router.use(["/vendors", "/rfqs", "/three-way-match"], verifyToken);
 v1Router.use("/",                vendorRoutes);
 v1Router.use("/inventory",       verifyToken, requireCompanyScope, auditMutations('inventory'), inventoryRoutes);
-v1Router.use("/warehouse",       verifyToken, auditMutations('warehouse'), warehouseRoutes);
+v1Router.use("/warehouse",       verifyToken, requireCompanyScope, auditMutations('warehouse'), warehouseRoutes);
 v1Router.use("/scan",            verifyToken, auditMutations('warehouse'), scanRoutes);
 v1Router.use("/logistics",       verifyToken, auditMutations('logistics'), logisticsRoutes);
 v1Router.use("/service-level",   verifyToken, serviceLevelRoutes);
@@ -745,6 +758,7 @@ v1Router.use("/attendance/offline", verifyToken, auditMutations('attendance'), o
 v1Router.use("/holidays",           verifyToken, auditMutations('leaves'), holidaysRoutes);
 v1Router.use("/payroll",         verifyToken, applyFieldPermissions('payroll'), auditMutations('payroll'), payrollRoutes);
 v1Router.use("/salary-structures", verifyToken, auditMutations('payroll'), salaryRoutes);
+v1Router.use("/offer-calculator", verifyToken, requireCompanyScope, offerCalculatorRoutes);   // HR salary calculator (9 Dec 26)
 v1Router.use("/hr",              verifyToken, requireCompanyScope, applyFieldPermissions('hr'), auditMutations('hr'), hrRoutes);
 v1Router.use("/training",        verifyToken, auditMutations('training'), trainingRoutes);
 v1Router.use("/certifications",  verifyToken, auditMutations('training'), certificationsRoutes);
@@ -845,6 +859,7 @@ v1Router.use("/wizard",          verifyToken, auditMutations('admin'), wizardRou
 // OPERATIONS & ADMIN
 v1Router.use("/operations",      verifyToken, auditMutations('admin'), operationsRoutes);
 v1Router.use("/lifecycle",       verifyToken, auditMutations('lifecycle'), lifecycleRoutes);
+v1Router.use("/order-journey",   verifyToken, orderJourneyRoutes); // one order, inquiry → AMC (read-only)
 v1Router.use("/maintenance",     verifyToken, auditMutations('maintenance'), maintenanceRoutes);
 v1Router.use("/workflows",       verifyToken, auditMutations('admin'), workflowRoutes);
 v1Router.use("/security",        verifyToken, auditMutations('security'), securityRoutes);
@@ -1211,6 +1226,7 @@ startCandidateRecontactCron();
     startSubscriptionRenewalCron();
     startWarrantyExpiryCron();
     startBudgetAlertsCron();
+    startBreakEvenAlertsCron();
     startOverdueRemindersCron();
     startScurveSnapshotCron();
     startKpiDigestCron();
@@ -1222,6 +1238,9 @@ startCandidateRecontactCron();
     startCrmFollowupCron();
     startTenderDeadlineCron();
     startCampaignLifecycleCron();
+    startCrmScheduledEmailCron();
+    startCrmSharedMailboxCron();
+    startMailReviewCron();
     // Reads sequence_enrollments.next_send_at, which nothing read before —
     // every enrolment sat at step 0 while the screen called it active.
     startMarketingJourneyCron();
@@ -1241,6 +1260,8 @@ startCandidateRecontactCron();
     // Mondays: submit last week's timesheet, pre-filled from attendance, for anyone on a project who did not.
     startTimesheetAutoSubmitCron();
     startCalibrationDueAlertsCron();
+    startCapaOverdueCron();
+    startProjectCostRefreshCron();
     startNcrEscalationCron();
     startPatentRenewalCron();
     startAssetWarrantyExpiryCron();

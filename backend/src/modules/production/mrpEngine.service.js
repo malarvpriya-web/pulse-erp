@@ -66,7 +66,23 @@ function applyLotSizing(item, net) {
  */
 export async function runMRP({ companyId, horizonDays = 90, bucketDays = 7, includeSalesOrders = true,
   includeMPS = true, includeForecast = true, actor = {}, runCapacityPlan = true,
-  planningWarehouseId = null }) {
+  planningWarehouseId = undefined }) {
+  // undefined → the company's Production Store (department 'production'), or
+  //             all stores when it has none;
+  // null      → all stores (explicit choice);
+  // a number  → that store.
+  // Owner decision 10 Dec 26: Admin / SCM / R&D / Service stores are separate
+  // stock — production must not plan to consume what sits in someone else's store.
+  if (planningWarehouseId === undefined) {
+    const { rows: [ps] } = await pool.query(
+      `SELECT w.id FROM warehouses w
+         LEFT JOIN master_departments md ON md.id = w.department_id
+        WHERE w.deleted_at IS NULL AND w.status = 'active'
+          AND ($1::int IS NULL OR w.company_id = $1)
+          AND (LOWER(COALESCE(w.department,'')) = 'production' OR LOWER(COALESCE(md.name,'')) = 'production')
+        ORDER BY w.id LIMIT 1`, [companyId ?? null]);
+    planningWarehouseId = ps?.id ?? null;
+  }
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -119,8 +135,8 @@ export async function runMRP({ companyId, horizonDays = 90, bucketDays = 7, incl
     // the line stops with the part 1,300 km away.
     //
     // `planningWarehouseId` restricts netting to what is actually available at
-    // the location being planned. It is opt-in: turning it on by default would
-    // silently change every existing plan.
+    // the location being planned. Since 10 Dec 26 it defaults to the Production
+    // Store (see the top of runMRP); pass null to net against every store.
     const warehouseStock = new Map();     // itemId -> qty at planningWarehouseId
     if (planningWarehouseId != null) {
       const { rows: whRows } = await client.query(`
@@ -212,25 +228,31 @@ export async function runMRP({ companyId, horizonDays = 90, bucketDays = 7, incl
     const isMake = (item) => item && (item.make_or_buy === 'make' || bomByProduct.has(item.id));
 
     // Blow a component's demand through any phantom levels down to real (stocked) items.
-    const explodeToChildren = (childId, childName, qty, date, parentName, depth = 0) => {
+    // `orders` = the sales-order numbers the parent's demand came from, so a
+    // bought component stays traceable to the customer order it serves
+    // (pegging used to stop at the parent's name).
+    const explodeToChildren = (childId, childName, qty, date, parentName, depth = 0, orders = []) => {
       if (depth > 15 || qty <= 0) return;
       const child = (childId && items.has(childId)) ? items.get(childId)
         : (childName && byName.get(String(childName).toLowerCase()));
       if (!child) return;
       if (phantomItems.has(child.id) && childrenOf.has(child.id)) {
         for (const k of childrenOf.get(child.id))
-          explodeToChildren(k.component_id, k.component_name, k.qtyPer * qty, date, parentName, depth + 1);
+          explodeToChildren(k.component_id, k.component_name, k.qtyPer * qty, date, parentName, depth + 1, orders);
       } else {
-        pushDemand(child.id, qty, date, 'production', parentName);
+        pushDemand(child.id, qty, date, 'production', parentName, orders);
       }
     };
 
     // demand accumulator: item_id -> [{qty, date, source, ref}]
     const demand = new Map();
-    const pushDemand = (itemId, qty, date, source, ref) => {
+    // orders: sales-order numbers behind this demand — an SO line is its own
+    // order; dependent demand inherits its parent's.
+    const pushDemand = (itemId, qty, date, source, ref, orders) => {
       if (!itemId || qty <= 0) return;
       if (!demand.has(itemId)) demand.set(itemId, []);
-      demand.get(itemId).push({ qty, date: date || today, source, ref });
+      const so = orders ?? (source === 'sales_order' && ref ? [ref] : []);
+      demand.get(itemId).push({ qty, date: date || today, source, ref, orders: so });
     };
     const unmatched = [];
 
@@ -443,8 +465,9 @@ export async function runMRP({ companyId, horizonDays = 90, bucketDays = 7, incl
             scheduled_receipts: schedArr[b], safety_stock: item.safety_stock, net_requirement: net,
             lot_rule: item.lot_sizing_rule, unit_cost: item.standard_cost, est_value: plannedReceipt * item.standard_cost,
             bom_id: bomByProduct.get(id) || null, preferred_vendor_id: item.preferred_vendor_id || null,
-            pegging: grossPeg[b].slice(0, 12).map(d => ({ source: d.source, ref: d.ref, qty: d.qty, date: isoDate(d.date) })),
+            pegging: grossPeg[b].slice(0, 12).map(d => ({ source: d.source, ref: d.ref, qty: d.qty, date: isoDate(d.date), orders: d.orders || [] })),
           };
+          const bucketOrders = [...new Set(grossPeg[b].flatMap(d => d.orders || []))];
           plannedOrders.push(po);
 
           // exceptions
@@ -461,7 +484,7 @@ export async function runMRP({ companyId, horizonDays = 90, bucketDays = 7, incl
           // (phantom children are blown through to real components inside explodeToChildren)
           if (make && childrenOf.has(id)) {
             for (const c of childrenOf.get(id))
-              explodeToChildren(c.component_id, c.component_name, c.qtyPer * plannedReceipt, startDate, item.item_name);
+              explodeToChildren(c.component_id, c.component_name, c.qtyPer * plannedReceipt, startDate, item.item_name, 0, bucketOrders);
           }
           // co-/by-product yield from this make order → dated supply for those items
           // (they carry a higher LLC, so they are planned after this primary)

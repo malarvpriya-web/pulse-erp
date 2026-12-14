@@ -24,7 +24,7 @@ export const TABS = [
   { id: 'schedule', label: 'Production Schedule', icon: IcCalendarClock, page: 'ProductionSchedule', Component: ProductionSchedule },
   { id: 'sop', label: 'S&OP / RCCP', icon: IcCalendarRange, page: 'SOPPlanning', Component: SOPPlanning },
   { id: 'scenario', label: 'Scenario Planning', icon: IcGitCompare, page: 'ScenarioPlanning', Component: ScenarioPlanning },
-  { id: 'workcentre', label: 'Work Centre Planning', icon: IcFactory, page: 'WorkCentrePlanning', Component: WorkCentrePlanning },
+  { id: 'workcentre', label: 'Work Centres', icon: IcFactory, page: 'WorkCentrePlanning', Component: WorkCentrePlanning },
 ];
 
 export default function ProductionPlanningHub({ setPage }) {
@@ -33,7 +33,7 @@ export default function ProductionPlanningHub({ setPage }) {
       icon={IcCalendarRange}
       eyebrow="Production"
       title="Planning"
-      subtitle="MRP, capacity, machine schedule, S&OP, what-if scenarios and work-centre load"
+      subtitle="MRP, capacity, machine schedule, S&OP, what-if scenarios and work centres"
       tabs={TABS}
       setPage={setPage}
     />

@@ -2,12 +2,13 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   ArrowLeft, Calendar, Users, IndianRupee, Clock, Plus, X, CheckSquare,
   RefreshCw, AlertTriangle, FileText, Shield, Target, Trash2, Edit3,
-  Check, Flag, FolderKanban,
+  Check, Flag, FolderKanban, Link2, Pencil,
 } from 'lucide-react';
 import api from '@/services/api/client';
 import ConfirmDialog from '@/components/core/ConfirmDialog';
 import './ProjectDetail.css';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import ProjectFormDialog from '../components/ProjectFormDialog';
 
 const fmt = n => {
   const v = parseFloat(n || 0);
@@ -92,7 +93,21 @@ const TABS = [
   { id: 'fat_sat',    label: 'FAT / SAT' },
   { id: 'documents',  label: 'Documents' },
   { id: 'team',       label: 'Team' },
+  { id: 'links',      label: 'Linked records' },
 ];
+
+// GET /projects/projects/:id/links — every record elsewhere in Pulse that names
+// this project (14 Dec 26). Each group opens its own module's register.
+const LINK_GROUPS = [
+  { key: 'purchase_requests',  label: 'Purchase requests',  page: 'PurchaseRequest' },
+  { key: 'purchase_orders',    label: 'Purchase orders',    page: 'PurchaseOrders' },
+  { key: 'production_orders',  label: 'Production orders',  page: 'ProductionOrders' },
+  { key: 'sales_orders',       label: 'Sales orders',       page: 'SalesOrders' },
+  { key: 'invoices',           label: 'Invoices',           page: 'Invoices' },
+  { key: 'expense_claims',     label: 'Expense claims',     page: 'ExpenseClaims' },
+  { key: 'travel_requests',    label: 'Travel requests',    page: 'TravelRequests' },
+];
+const fmtD = d => (d ? new Date(d).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—');
 
 export default function ProjectDetail({ setPage, urlParams }) {
   const [project,     setProject]     = useState(null);
@@ -106,6 +121,8 @@ export default function ProjectDetail({ setPage, urlParams }) {
   const [documents,   setDocuments]   = useState([]);
   const [loading,     setLoading]     = useState(false);
   const [activeTab,   setActiveTab]   = useState('tasks');
+  const [links,       setLinks]       = useState(null);
+  const [editOpen,    setEditOpen]    = useState(false);
 
   const [taskDrawer,  setTaskDrawer]  = useState(false);
   const [taskForm,    setTaskForm]    = useState(emptyTask());
@@ -156,7 +173,7 @@ export default function ProjectDetail({ setPage, urlParams }) {
     if (cached) { try { if (isMounted.current) setProject(JSON.parse(cached)); } catch { /* */ } }
     if (!pid) { if (isMounted.current) setLoading(false); return; }
 
-    const [projRes, taskRes, teamRes, mileRes, riskRes, issueRes, fatRes, satRes, docRes] = await Promise.allSettled([
+    const [projRes, taskRes, teamRes, mileRes, riskRes, issueRes, fatRes, satRes, docRes, linkRes] = await Promise.allSettled([
       api.get(`/projects/projects/${pid}`),
       api.get('/projects/tasks', { params: { project_id: pid } }),
       api.get(`/projects/projects/${pid}/members`),
@@ -166,6 +183,7 @@ export default function ProjectDetail({ setPage, urlParams }) {
       api.get(`/projects/projects/${pid}/fat`),
       api.get(`/projects/projects/${pid}/sat`),
       api.get(`/projects/projects/${pid}/documents`),
+      api.get(`/projects/projects/${pid}/links`),
     ]);
     if (!isMounted.current) return;
 
@@ -187,6 +205,7 @@ export default function ProjectDetail({ setPage, urlParams }) {
     setFats(raw(fatRes, ['fat_records', 'fats']));
     setSats(raw(satRes, ['sat_records', 'sats']));
     setDocuments(raw(docRes, ['documents']));
+    setLinks(linkRes.status === 'fulfilled' ? (linkRes.value.data || {}) : null);
     if (isMounted.current) setLoading(false);
   }, [pid]);
 
@@ -366,6 +385,7 @@ export default function ProjectDetail({ setPage, urlParams }) {
             <ArrowLeft size={15} /> Projects
           </button>
           <button className="plh-cta plh-cta--ghost" onClick={load}><RefreshCw size={14} /></button>
+          <button className="plh-cta plh-cta--ghost" onClick={() => setEditOpen(true)}><Pencil size={14} /> Edit</button>
           {!['completed', 'cancelled'].includes(project.status) && (
             <button className="plh-cta plh-cta--ghost" onClick={() => { setCloseBlockers(null); setCloseModal(true); }}>
               <CheckSquare size={14} /> Close Project
@@ -389,7 +409,7 @@ export default function ProjectDetail({ setPage, urlParams }) {
       <ConfirmDialog
         open={!!pendingCompleteMile}
         title="Complete Milestone"
-        message={pendingCompleteMile ? `Mark "${pendingCompleteMile.name}" as complete?${pendingCompleteMile.billing_milestone ? ' This will auto-create an invoice.' : ''}` : ''}
+        message={pendingCompleteMile ? `Mark "${pendingCompleteMile.name || pendingCompleteMile.title}" as complete?${pendingCompleteMile.billing_milestone ? ' This will auto-create an invoice.' : ''}` : ''}
         confirmLabel="Complete"
         variant="info"
         onConfirm={completeMilestone}
@@ -414,6 +434,9 @@ export default function ProjectDetail({ setPage, urlParams }) {
         onCancel={() => setPendingDeleteRisk(null)}
       />
       {toast && <div className={`pdt-toast pdt-toast-${toast.type}`}>{toast.msg}</div>}
+      <ProjectFormDialog open={editOpen} projectId={pid} stageSource={project}
+        onClose={() => setEditOpen(false)}
+        onSaved={() => { sessionStorage.removeItem('selectedProject'); showToast('Project updated'); load(); }} />
 
       {/* HEADER */}
 
@@ -508,7 +531,7 @@ export default function ProjectDetail({ setPage, urlParams }) {
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
                       <div>
                         <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 4 }}>
-                          <span style={{ fontWeight: 600, fontSize: 14 }}>{m.name}</span>
+                          <span style={{ fontWeight: 600, fontSize: 14 }}>{m.name || m.title}</span>
                           {done && <span style={{ padding: '2px 7px', borderRadius: 12, fontSize: 11, fontWeight: 700, background: '#dcfce7', color: '#15803d' }}>✓ Completed</span>}
                           {m.billing_milestone && !done && <span style={{ padding: '2px 7px', borderRadius: 12, fontSize: 11, fontWeight: 700, background: '#f5f3ff', color: '#6B3FDB' }}>Billing</span>}
                           {m.invoice_id && <span style={{ padding: '2px 7px', borderRadius: 12, fontSize: 11, background: '#f0fdf4', color: '#15803d', fontWeight: 600 }}>Invoice ✓</span>}
@@ -525,7 +548,7 @@ export default function ProjectDetail({ setPage, urlParams }) {
                             <Check size={12} /> {completing === m.id ? 'Completing…' : 'Complete'}
                           </button>
                         )}
-                        <button onClick={() => { setMileForm({ name: m.name, description: m.description || '', due_date: m.due_date ? m.due_date.split('T')[0] : '', amount: m.amount || 0, billing_milestone: m.billing_milestone || false }); setEditMileId(m.id); setMileDrawer(true); }} style={{ padding: '6px 10px', border: '1px solid var(--color-border)', borderRadius: 6, background: 'var(--color-background)', cursor: 'pointer' }}><Edit3 size={12} /></button>
+                        <button onClick={() => { setMileForm({ name: m.name || m.title || '', description: m.description || '', due_date: m.due_date ? m.due_date.split('T')[0] : '', amount: m.amount || 0, billing_milestone: m.billing_milestone || false }); setEditMileId(m.id); setMileDrawer(true); }} style={{ padding: '6px 10px', border: '1px solid var(--color-border)', borderRadius: 6, background: 'var(--color-background)', cursor: 'pointer' }}><Edit3 size={12} /></button>
                         <button onClick={() => setPendingDeleteMile(m.id)} style={{ padding: '6px 10px', border: '1px solid #fecaca', background: '#fef2f2', color: '#dc2626', borderRadius: 6, cursor: 'pointer' }}><Trash2 size={12} /></button>
                       </div>
                     </div>
@@ -551,7 +574,8 @@ export default function ProjectDetail({ setPage, urlParams }) {
                 // probability/impact are labels — the old `r.probability * r.impact`
                 // fallback multiplied two strings and rendered NaN.
                 const score = Number(r.risk_score) || riskScoreOf(r.probability, r.impact);
-                const level = riskLevel(score);
+                // risk_level comes from the server, banded by Project Settings' thresholds.
+                const level = r.risk_level || riskLevel(score);
                 const rc = RISK_COLORS[level];
                 return (
                   <div key={r.id} style={{ background: 'var(--color-background-secondary)', border: '1px solid var(--color-border-tertiary)', borderRadius: 10, padding: '14px 16px', borderLeft: `4px solid ${rc}` }}>
@@ -696,6 +720,54 @@ export default function ProjectDetail({ setPage, urlParams }) {
       )}
 
       {/* ══ TEAM TAB ══ */}
+      {activeTab === 'links' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          {!links ? <EmptyState icon={Link2} title="Linked records unavailable" sub="Could not load records linked to this project." /> : (<>
+            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+              {[
+                { label: 'Hours booked', val: Number(links.timesheets?.hours || 0).toFixed(1) },
+                { label: 'People on timesheets', val: links.timesheets?.people || 0 },
+                ...LINK_GROUPS.map(g => ({ label: g.label, val: (links[g.key] || []).length })),
+              ].map(k => (
+                <div key={k.label} style={{ padding: '8px 12px', borderRadius: 8, background: 'var(--color-background-secondary)', border: '1px solid var(--color-border-tertiary)', minWidth: 120 }}>
+                  <div style={{ fontSize: 11, color: '#6b7280' }}>{k.label}</div>
+                  <div style={{ fontSize: 16, fontWeight: 700, color: 'var(--color-text-primary)' }}>{k.val}</div>
+                </div>
+              ))}
+            </div>
+            {LINK_GROUPS.map(g => {
+              const rows = links[g.key] || [];
+              return (
+                <div key={g.key} style={{ background: 'var(--color-background-secondary)', border: '1px solid var(--color-border-tertiary)', borderRadius: 10, padding: '12px 14px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: rows.length ? 8 : 0 }}>
+                    <span style={{ fontWeight: 600, fontSize: 13 }}>{g.label} <span style={{ color: '#9ca3af', fontWeight: 500 }}>({rows.length})</span></span>
+                    <button onClick={() => setPage?.(g.page)} style={{ background: 'none', border: 'none', color: 'var(--color-primary)', cursor: 'pointer', fontSize: 12, fontWeight: 600 }}>Open register →</button>
+                  </div>
+                  {rows.length === 0 ? <div style={{ fontSize: 12, color: '#9ca3af' }}>None linked to this project.</div> : (
+                    <table style={{ width: '100%', fontSize: 12, borderCollapse: 'collapse' }}>
+                      <thead><tr style={{ color: '#6b7280', textAlign: 'left' }}>
+                        <th style={{ padding: '4px 6px' }}>No.</th><th style={{ padding: '4px 6px' }}>Detail</th>
+                        <th style={{ padding: '4px 6px' }}>Status</th><th style={{ padding: '4px 6px' }}>Date</th>
+                        <th style={{ padding: '4px 6px', textAlign: 'right' }}>{g.key === 'production_orders' ? 'Qty' : 'Amount'}</th>
+                      </tr></thead>
+                      <tbody>{rows.map(r => (
+                        <tr key={r.id} style={{ borderTop: '1px solid var(--color-border-tertiary)' }}>
+                          <td style={{ padding: '5px 6px', fontFamily: 'monospace' }}>{r.number || `#${r.id}`}</td>
+                          <td style={{ padding: '5px 6px' }}>{r.title || '—'}</td>
+                          <td style={{ padding: '5px 6px' }}>{r.status || '—'}</td>
+                          <td style={{ padding: '5px 6px' }}>{fmtD(r.date)}</td>
+                          <td style={{ padding: '5px 6px', textAlign: 'right' }}>{g.key === 'production_orders' ? (r.qty ?? '—') : fmt(r.amount)}</td>
+                        </tr>
+                      ))}</tbody>
+                    </table>
+                  )}
+                </div>
+              );
+            })}
+          </>)}
+        </div>
+      )}
+
       {activeTab === 'team' && (
         <div className="pdt-team-grid">
           {team.length === 0 && <EmptyState icon={Users} title="No team members" sub="Assign team members via Resource Management" />}

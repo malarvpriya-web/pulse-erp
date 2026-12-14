@@ -122,8 +122,10 @@ const baseFromSql = (where) => `
   LEFT JOIN leads l ON l.id = o.lead_id
   LEFT JOIN product_lines pl ON pl.id = p.product_line_id
   LEFT JOIN (
-    SELECT project_id, MIN(warranty_start_date) AS warranty_start_date
-    FROM project_warranties
+    -- warranty_registrations is the warranty register (project_warranties retired 14 Dec 26)
+    SELECT project_id, MIN(warranty_start) AS warranty_start_date
+    FROM warranty_registrations
+    WHERE project_id IS NOT NULL
     GROUP BY project_id
   ) w ON w.project_id = p.id
   ${projectLifecycleJoinSql('p', 'plc')}

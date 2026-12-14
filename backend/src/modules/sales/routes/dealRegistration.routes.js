@@ -262,6 +262,53 @@ const move = (to) => async (req, res) => {
   } catch (err) { fail(res, err); }
 };
 
+// Edit (9 Dec 26): a registration could only be withdrawn and resubmitted,
+// never corrected. Only while it awaits a decision (submitted) — an approved
+// one protects a customer, so changing what it protects needs a new one.
+router.put('/:id', canEdit, async (req, res) => {
+  try {
+    const companyId = cid(req);
+    const { rows: [cur] } = await pool.query(
+      'SELECT * FROM partner_deal_registrations WHERE id = $1 AND company_id = $2', [req.params.id, companyId]);
+    if (!cur) return res.status(404).json({ error: 'Registration not found' });
+    if (cur.status !== 'submitted') {
+      return res.status(409).json({ error: `Only a registration awaiting a decision can be edited (this one is ${cur.status}).` });
+    }
+    const b = req.body || {};
+    const pick = (k) => (b[k] !== undefined ? (b[k] === '' ? null : b[k]) : cur[k]);
+    const customerName = String(pick('customer_name') || '').trim();
+    if (!customerName) return res.status(400).json({ error: 'customer_name is required' });
+    const value = pick('estimated_value');
+    if (value != null && !(Number(value) >= 0)) return res.status(400).json({ error: 'estimated_value must be zero or more' });
+    const days = pick('protection_days');
+    if (!(Number(days) > 0 && Number(days) <= 365)) return res.status(400).json({ error: 'Protection must be 1–365 days.' });
+    const partnerId = pick('partner_id');
+    if (String(partnerId) !== String(cur.partner_id)) {
+      const { rows: [p] } = await pool.query(
+        'SELECT id FROM sales_partners WHERE id = $1 AND (company_id = $2 OR company_id IS NULL) AND deleted_at IS NULL', [partnerId, companyId]);
+      if (!p) return res.status(404).json({ error: 'Partner not found' });
+    }
+    const { rows: [updated] } = await pool.query(
+      `UPDATE partner_deal_registrations
+          SET partner_id=$3, customer_name=$4, contact_name=$5, contact_email=$6, contact_phone=$7, region=$8,
+              deal_description=$9, estimated_value=$10, expected_close_date=$11, protection_days=$12, updated_at=NOW()
+        WHERE id=$1 AND company_id=$2 RETURNING *`,
+      [cur.id, companyId, partnerId, customerName, pick('contact_name'), pick('contact_email'), pick('contact_phone'),
+       pick('region'), pick('deal_description'), value, pick('expected_close_date'), Number(days)]);
+    const employeeId = await employeeOf(req, pool);
+    await pool.query(
+      `INSERT INTO partner_deal_registration_events (registration_id, company_id, event, detail, actor_employee)
+       VALUES ($1,$2,'edited',$3,$4)`, [cur.id, companyId, 'Details corrected before the decision', employeeId]);
+    const conflict = customerName.toLowerCase() !== String(cur.customer_name || '').trim().toLowerCase()
+      ? await findConflict(pool, { companyId, customerName }) : null;
+    logAudit({ userId: req.user?.userId, module: 'sales', recordId: cur.id, recordType: 'deal_registration',
+      action: 'update', oldData: cur, newData: updated, req });
+    res.json({ ...updated, warning: conflict
+      ? `${conflict.partner_name} already holds an approved registration for this customer until ${String(conflict.expires_at).slice(0, 10)}.`
+      : undefined });
+  } catch (err) { fail(res, err); }
+});
+
 router.post('/:id/reject',    canEdit, move('rejected'));
 router.post('/:id/withdraw',  canEdit, move('withdrawn'));
 router.post('/:id/resubmit',  canEdit, move('submitted'));

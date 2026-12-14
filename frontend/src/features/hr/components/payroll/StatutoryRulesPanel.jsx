@@ -39,9 +39,6 @@ const GROUPS = [
     'bonus.plans': { label: 'Bonus plans', kind: 'plans', setting: true },
     'bonus.statutory': { label: 'Statutory bonus report', kind: 'bonusStatutory', setting: true },
   } },
-  { title: 'Sales incentive', rules: {
-    'incentive.sales': { label: 'Yearly sales incentive slabs', kind: 'incentive', setting: true },
-  } },
   { title: 'State levies', rules: {
     'pt.slabs': { label: 'Professional tax', kind: 'pt' },
     'lwf.rates': { label: 'Labour welfare fund', kind: 'lwf' },

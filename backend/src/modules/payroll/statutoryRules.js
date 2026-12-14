@@ -262,6 +262,8 @@ export const BUILT_IN_RULES = {
   // achievement % picks one slab. type: pct_salary (% of the year's Basic or gross,
   // salary_basis), pct_sales (% of the sales achieved) or fixed (rupees).
   // pay_month: the payroll month it is normally added to (4 = April, after March).
+  // method 'variable_pay' (9 Dec 26) replaces the slabs — see ruleValueProblems.
+  // Set ONLY from Sales → Settings → Commission rules (owner: sales changes the rules).
   'incentive.sales': [{ effective_from: '2020-04-01', status: S,
     value: { salary_basis: 'basic', pay_month: 4, slabs: [] },
     source: 'No incentive slabs recorded', evidence: 'The company enters its own slabs' }],
@@ -395,8 +397,29 @@ export function ruleValueProblems(key, v) {
   if (key === 'incentive.sales') {
     if (!isObject || !Array.isArray(v.slabs)) return ['must be an object with a list of slabs'];
     const p = [];
-    if (!['basic', 'gross'].includes(v.salary_basis)) p.push('salary_basis must be basic or gross');
+    if (!['basic', 'gross', 'ctc'].includes(v.salary_basis)) p.push('salary_basis must be basic, gross or ctc');
     if (!(Number.isInteger(v.pay_month) && v.pay_month >= 1 && v.pay_month <= 12)) p.push('pay_month must be a month from 1 to 12');
+    if (v.method != null && !['slabs', 'variable_pay'].includes(v.method)) p.push('method must be slabs or variable_pay');
+    if (v.method === 'variable_pay') {
+      // Variable pay (9 Dec 26, the owner's sheet): each person's variable pay = a % of
+      // their fixed salary, the % chosen by their total CTC band; paid in proportion
+      // to the achievement % once it reaches min_pct, up to cap_pct (blank = no cap).
+      if (!(isAmount(v.min_pct) && v.min_pct <= 1000)) p.push('min_pct must be a number from 0 to 1000');
+      if (v.cap_pct != null && !(isAmount(v.cap_pct) && v.cap_pct >= (v.min_pct || 0) && v.cap_pct <= 10000)) p.push('cap_pct must be blank or a number not below min_pct');
+      if (v.target_times_ctc != null && !(isAmount(v.target_times_ctc) && v.target_times_ctc > 0 && v.target_times_ctc <= 1000)) p.push('target_times_ctc must be blank or a number above 0');
+      if (!Array.isArray(v.variable_bands) || !v.variable_bands.length) p.push('variable_bands must list at least one CTC band');
+      else {
+        const bands = [...v.variable_bands].sort((a, b) => Number(a?.from_ctc) - Number(b?.from_ctc));
+        bands.forEach((b, i) => {
+          const at = `CTC band ${i + 1}`;
+          if (!isAmount(b?.from_ctc)) p.push(`${at}: from must be a number of 0 or more`);
+          if (b?.to_ctc != null && !(isAmount(b.to_ctc) && b.to_ctc > b.from_ctc)) p.push(`${at}: to must be above from, or blank for no upper limit`);
+          if (!(isAmount(b?.pct) && b.pct <= 100)) p.push(`${at}: variable % must be a number from 0 to 100`);
+          const nxt = bands[i + 1];
+          if (nxt && (b?.to_ctc == null || Number(b.to_ctc) > Number(nxt.from_ctc))) p.push(`${at} overlaps CTC band ${i + 2}`);
+        });
+      }
+    }
     const sorted = [...v.slabs].sort((a, b) => Number(a?.from_pct) - Number(b?.from_pct));
     sorted.forEach((sl, i) => {
       const at = `slab ${i + 1}`;

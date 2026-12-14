@@ -5,6 +5,7 @@ import pool from '../../../config/db.js';
 import { requirePermission } from '../../../middlewares/auth.middleware.js';
 import { companyOf } from '../../../shared/scope.js';
 import { classifyVendorScore, vendorScoreColor } from '../../../shared/vendorScore.js';
+import { softFail } from '../../../shared/softFail.js';
 
 const router = express.Router();
 const cid = req => companyOf(req);
@@ -28,7 +29,7 @@ router.get('/customers', requirePermission('crm', 'view'), async (req, res) => {
         GROUP BY p.id, p.name, p.city, p.state, p.gstin
         HAVING COUNT(i.id) > 0
         ORDER BY revenue DESC LIMIT 20
-      `).catch(() => ({ rows: [] })),
+      `).catch(softFail('crm.ceo360')),
 
       // Top customers by outstanding
       pool.query(`
@@ -40,14 +41,14 @@ router.get('/customers', requirePermission('crm', 'view'), async (req, res) => {
         GROUP BY p.id, p.name
         HAVING COALESCE(SUM(i.total_amount) FILTER (WHERE i.status IN ('overdue','pending')), 0) > 0
         ORDER BY outstanding DESC LIMIT 10
-      `).catch(() => ({ rows: [] })),
+      `).catch(softFail('crm.ceo360')),
 
       // Overdue invoice count per customer
       pool.query(`
         SELECT customer_id, COUNT(*)::int AS overdue_count
         FROM invoices WHERE status='overdue'
         GROUP BY customer_id
-      `).catch(() => ({ rows: [] })),
+      `).catch(softFail('crm.ceo360')),
 
       // Project margin per customer — projects has no customer_id FK, only a free-text
       // customer_name/client_name (see projects.routes.js's own COALESCE pattern); best-effort
@@ -61,7 +62,7 @@ router.get('/customers', requirePermission('crm', 'view'), async (req, res) => {
         LEFT JOIN project_cost_summary cs ON cs.project_id = p.id
         WHERE COALESCE(p.customer_name, p.client_name) IS NOT NULL AND p.deleted_at IS NULL
         GROUP BY pt.id
-      `).catch(() => ({ rows: [] })),
+      `).catch(softFail('crm.ceo360')),
 
       // Open critical tickets per customer — support_tickets.customer_id FKs
       // accounts(id) (integer), not parties.id (uuid) like the rest of this
@@ -79,7 +80,7 @@ router.get('/customers', requirePermission('crm', 'view'), async (req, res) => {
         LEFT JOIN accounts a ON a.id = c.account_id
         WHERE st.status NOT IN ('resolved','closed') AND a.party_id IS NOT NULL
         GROUP BY a.party_id
-      `).catch(() => ({ rows: [] })),
+      `).catch(softFail('crm.ceo360')),
 
       // Active AMC per customer — amc_contracts has no customer_id/annual_value columns;
       // resolve customer via its real sales_order_id -> sales_orders.customer_id link
@@ -91,7 +92,7 @@ router.get('/customers', requirePermission('crm', 'view'), async (req, res) => {
         JOIN sales_orders so ON so.id = ac.sales_order_id
         WHERE ac.status='active'
         GROUP BY so.customer_id
-      `).catch(() => ({ rows: [] })),
+      `).catch(softFail('crm.ceo360')),
     ]);
 
     // Build lookup maps
@@ -188,7 +189,7 @@ router.get('/vendors', requirePermission('procurement', 'view'), async (req, res
         ) po_agg ON po_agg.vendor_id = v.id
         WHERE 1=1 ${cc}
         ORDER BY po_value DESC NULLS LAST LIMIT 20
-      `).catch(() => ({ rows: [] })),
+      `).catch(softFail('crm.ceo360')),
 
       pool.query(`
         SELECT DISTINCT ON (vendor_id) vendor_id,
@@ -197,7 +198,7 @@ router.get('/vendors', requirePermission('procurement', 'view'), async (req, res
         FROM vendor_scorecards
         ${companyId ? `WHERE company_id=${companyId}` : ''}
         ORDER BY vendor_id, created_at DESC
-      `).catch(() => ({ rows: [] })),
+      `).catch(softFail('crm.ceo360')),
 
       pool.query(`
         SELECT vendor_id, COUNT(*)::int AS total_ncrs,
@@ -205,7 +206,7 @@ router.get('/vendors', requirePermission('procurement', 'view'), async (req, res
         FROM ncr_reports
         ${companyId ? `WHERE company_id=${companyId}` : ''}
         GROUP BY vendor_id
-      `).catch(() => ({ rows: [] })),
+      `).catch(softFail('crm.ceo360')),
 
       pool.query(`
         SELECT supplier_id AS vendor_id,
@@ -213,7 +214,7 @@ router.get('/vendors', requirePermission('procurement', 'view'), async (req, res
                COUNT(*)::int AS total
         FROM purchase_orders po WHERE 1=1 ${ccPO}
         GROUP BY supplier_id
-      `).catch(() => ({ rows: [] })),
+      `).catch(softFail('crm.ceo360')),
     ]);
 
     const scoreMap = {};
@@ -276,32 +277,5 @@ router.get('/vendors', requirePermission('procurement', 'view'), async (req, res
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// ── GET /ceo360/summary — single-call aggregate for header KPIs ───────────────
-router.get('/summary', requirePermission('crm', 'view'), async (req, res) => {
-  try {
-    const companyId = cid(req);
-    const cc = companyId ? `AND company_id=${companyId}` : '';
-
-    const [customerCount, vendorCount, totalRevenue, totalOutstanding, totalPayable, openNcrs] = await Promise.all([
-      pool.query(`SELECT COUNT(DISTINCT customer_id)::int AS c FROM invoices WHERE 1=1 ${cc}`).catch(() => ({ rows: [{ c: 0 }] })),
-      pool.query(`SELECT COUNT(*)::int AS c FROM vendors WHERE 1=1 ${cc}`).catch(() => ({ rows: [{ c: 0 }] })),
-      pool.query(`SELECT COALESCE(SUM(total_amount),0) AS v FROM invoices WHERE status='paid' ${cc}`).catch(() => ({ rows: [{ v: 0 }] })),
-      pool.query(`SELECT COALESCE(SUM(total_amount),0) AS v FROM invoices WHERE status IN ('overdue','pending') ${cc}`).catch(() => ({ rows: [{ v: 0 }] })),
-      // vendor_invoices doesn't exist — the real AP-ledger table is bills, with lowercase
-      // status values; balance (not total_amount) is the actual outstanding-payable figure.
-      pool.query(`SELECT COALESCE(SUM(balance),0) AS v FROM bills WHERE status IN ('pending','overdue') ${cc}`).catch(() => ({ rows: [{ v: 0 }] })),
-      pool.query(`SELECT COUNT(*)::int AS c FROM ncr_reports WHERE status!='Closed' ${cc}`).catch(() => ({ rows: [{ c: 0 }] })),
-    ]);
-
-    res.json({
-      active_customers: customerCount.rows[0]?.c || 0,
-      active_vendors: vendorCount.rows[0]?.c || 0,
-      total_revenue: parseFloat(totalRevenue.rows[0]?.v || 0),
-      customer_outstanding: parseFloat(totalOutstanding.rows[0]?.v || 0),
-      vendor_payable: parseFloat(totalPayable.rows[0]?.v || 0),
-      open_ncrs: openNcrs.rows[0]?.c || 0,
-    });
-  } catch (err) { res.status(500).json({ error: err.message }); }
-});
 
 export default router;

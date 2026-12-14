@@ -11,7 +11,26 @@ const LEAD_COLUMNS = new Set([
   'lead_source', 'company_name', 'contact_person', 'email', 'phone',
   'industry', 'location', 'assigned_to', 'status', 'notes', 'lead_score',
   'zone', 'estimated_value', 'partner_id', 'probability', 'territory_id',
+  'campaign_id', 'account_id',   // an existing customer picked on the form (8 Dec 26)
 ]);
+
+// An enquiry never wins or loses — its opportunity does (owner, 3 Dec 26). An
+// enquiry that is going nowhere is Unqualified or Shelved; one that became a
+// deal is Converted (written only by the convert path). Any other value is
+// refused, so the two outcomes can never drift apart again.
+export const LEAD_STATUSES = ['New', 'Contacted', 'Qualified', 'Unqualified', 'Shelved', 'Converted'];
+export function normaliseLeadStatus(status, { allowConverted = false } = {}) {
+  if (status === undefined || status === null || status === '') return undefined;
+  const hit = LEAD_STATUSES.find(s => s.toLowerCase() === String(status).trim().toLowerCase());
+  if (!hit || (hit === 'Converted' && !allowConverted)) {
+    const err = new Error(hit === 'Converted'
+      ? 'An enquiry becomes Converted only by converting it to an opportunity'
+      : `Enquiry status must be one of ${LEAD_STATUSES.filter(s => s !== 'Converted').join(', ')} — Won / Lost is recorded on the opportunity`);
+    err.status = 400; err.statusCode = 400;
+    throw err;
+  }
+  return hit;
+}
 
 // The IEM number: fiscal year (Apr-Mar) of creation + zero-padded id. Must stay
 // identical to the backfill in 20260717000002 — see that migration for why this is
@@ -48,8 +67,9 @@ const leadsRepository = {
       lead_source, company_name, contact_person, email, phone,
       industry, location, assigned_to, status, notes, created_by,
       lead_score, company_id, zone, estimated_value, partner_id, probability,
-      territory_id,
+      territory_id, campaign_id, account_id,
     } = data;
+    const st = normaliseLeadStatus(status) ?? 'New';
     // The id is drawn from the sequence first so the enquiry and its IEM number
     // are written together — no second statement, nothing to leave half-done.
     const result = await exec.query(
@@ -58,17 +78,17 @@ const leadsRepository = {
          (id, lead_source, company_name, contact_person, email, phone,
           industry, location, assigned_to, status, notes, created_by,
           lead_score, company_id, zone, estimated_value, partner_id, probability,
-          territory_id, iem_no)
-       SELECT s.new_id, $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,
+          territory_id, campaign_id, account_id, iem_no)
+       SELECT s.new_id, $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
               (${IEM_NO_SQL})
          FROM s
        RETURNING *`,
       [
         lead_source, company_name, contact_person, email, phone,
-        industry, location, assigned_to, status ?? 'New', notes,
+        industry, location, assigned_to, st, notes,
         created_by, lead_score ?? 0, company_id ?? null,
         zone || null, asNum(estimated_value), asNum(partner_id), asNum(probability),
-        asNum(territory_id),
+        asNum(territory_id), asNum(campaign_id), asNum(account_id),
       ]
     );
     return result.rows[0];
@@ -84,6 +104,8 @@ const leadsRepository = {
         e.name  AS assigned_to_name,
         e.id    AS owner_id,
         sp.name AS partner_name,
+        mc.name AS campaign_name,
+        ac.name AS account_name, ac.party_id,
         -- Value shown on the IEM grid. Prefers the enquiry's own estimate; falls
         -- back to the linked opportunities so converted enquiries still show a
         -- figure. Mirrors the won-lost report's COALESCE so the two agree.
@@ -93,6 +115,8 @@ const leadsRepository = {
         ON l.assigned_to = e.id
         AND LOWER(e.status) IN ('active','probation')
       LEFT JOIN sales_partners sp ON sp.id = l.partner_id
+      LEFT JOIN marketing_campaigns mc ON mc.id = l.campaign_id
+      LEFT JOIN accounts ac ON ac.id = l.account_id AND ac.deleted_at IS NULL
       LEFT JOIN LATERAL (
              SELECT SUM(o2.expected_value) AS opp_value
                FROM opportunities o2
@@ -131,6 +155,11 @@ const leadsRepository = {
     if (filters.zone) {
       query += ` AND l.zone = $${pc++}`;
       params.push(filters.zone);
+    }
+
+    if (filters.campaign_id) {
+      query += ` AND l.campaign_id = $${pc++}`;
+      params.push(parseInt(filters.campaign_id, 10));
     }
 
     // Probability From-To. Applied only to enquiries that carry a probability —
@@ -207,8 +236,9 @@ const leadsRepository = {
     // Nullable columns: an empty string from the form is "cleared", not a value.
     // estimated_value is numeric and would reject ''.
     const NULLABLE = new Set([
-      'zone', 'estimated_value', 'assigned_to', 'partner_id', 'probability',
+      'zone', 'estimated_value', 'assigned_to', 'partner_id', 'probability', 'campaign_id', 'account_id',
     ]);
+    if (data.status !== undefined) data = { ...data, status: normaliseLeadStatus(data.status, { allowConverted: true }) };
 
     Object.keys(data).forEach(key => {
       if (LEAD_COLUMNS.has(key) && data[key] !== undefined) {
@@ -361,8 +391,10 @@ const leadsRepository = {
        ),
        tagged AS (
          SELECT *,
-                (has_won  OR status = 'won')                        AS is_won,
-                (has_lost OR status IN ('lost', 'unqualified'))     AS is_lost,
+                -- Won comes only from the enquiry's opportunity (owner, 3 Dec 26);
+                -- "lost" = its deal was lost, or the enquiry was Unqualified.
+                has_won                                             AS is_won,
+                (has_lost OR status = 'unqualified')                AS is_lost,
                 (status = 'shelved')                                AS is_shelved
            FROM lv
        )
@@ -390,7 +422,7 @@ const leadsRepository = {
       rows: [
         { key: 'total',   label: 'Total Lead',    count: r.total_count,   value: r.total_value,   estimate: r.total_estimate },
         { key: 'won',     label: 'Total Won',     count: r.won_count,     value: r.won_value,     estimate: r.won_estimate },
-        { key: 'lost',    label: 'Total Lost',    count: r.lost_count,    value: r.lost_value,    estimate: r.lost_estimate },
+        { key: 'lost',    label: 'Lost / Unqualified',    count: r.lost_count,    value: r.lost_value,    estimate: r.lost_estimate },
         { key: 'shelved', label: 'Total Shelved', count: r.shelved_count, value: r.shelved_value, estimate: r.shelved_estimate },
       ],
     };
@@ -443,28 +475,44 @@ const leadsRepository = {
     const { lead_id, activity_type, activity_date, notes, next_followup_date, created_by } = data;
     // company_id is derived from the parent lead rather than trusted from the
     // caller: a NULL company_id is invisible to every scoped read.
+    // The one activity log (7 Dec 26): an enquiry's trail is crm_activities
+    // filtered by lead_id. `created_by` here is the actor's EMPLOYEE id, which
+    // crm_activities calls performed_by; `notes` is returned as an alias so the
+    // enquiry screen's contract is unchanged.
     const result = await pool.query(
-      `INSERT INTO lead_activities
-         (lead_id, company_id, activity_type, activity_date, notes,
-          next_followup_date, created_by)
-       SELECT $1::int, l.company_id, $2::varchar, COALESCE($3::timestamptz, NOW()),
-              $4::text, $5::date, $6::int
+      `INSERT INTO crm_activities
+         (lead_id, company_id, activity_type, subject, activity_date, description,
+          next_followup_date, performed_by, created_by, status)
+       SELECT $1::int, l.company_id, $2::varchar, INITCAP(REPLACE($2::varchar, '_', ' ')),
+              COALESCE($3::timestamptz, NOW()), $4::text, $5::date, $6::int, $7::int, 'completed'
          FROM leads l
         WHERE l.id = $1::int AND l.deleted_at IS NULL
-       RETURNING *`,
+          AND ($8::int IS NULL OR l.company_id = $8::int)
+       RETURNING *, description AS notes, performed_by AS created_by_employee`,
       [lead_id, activity_type || 'note', activity_date || null, notes,
-       next_followup_date || null, created_by ?? null]
+       next_followup_date || null, created_by ?? null, data.user_id ?? null,
+       data.company_id ?? null]
     );
     return result.rows[0];
   },
 
-  async getActivities(lead_id) {
+  // company_id: the caller's tenant (companyOf); null = global super admin.
+  // Returns null when the lead is not visible, so the route answers 404 instead
+  // of reading another company's trail by id (8 Dec 26).
+  async getActivities(lead_id, company_id = null) {
+    const lead = await pool.query(
+      `SELECT 1 FROM leads WHERE id = $1::int AND deleted_at IS NULL
+          AND ($2::int IS NULL OR company_id = $2::int)`,
+      [lead_id, company_id]
+    );
+    if (!lead.rowCount) return null;
     const result = await pool.query(
-      `SELECT la.*, e.name AS created_by_name
-       FROM lead_activities la
-       LEFT JOIN employees e ON la.created_by = e.id
-       WHERE la.lead_id = $1 AND la.deleted_at IS NULL
-       ORDER BY la.activity_date DESC`,
+      `SELECT ca.*, ca.description AS notes, ca.performed_by AS created_by_employee,
+              e.name AS created_by_name
+       FROM crm_activities ca
+       LEFT JOIN employees e ON ca.performed_by = e.id
+       WHERE ca.lead_id = $1 AND ca.deleted_at IS NULL
+       ORDER BY ca.activity_date DESC`,
       [lead_id]
     );
     return result.rows;

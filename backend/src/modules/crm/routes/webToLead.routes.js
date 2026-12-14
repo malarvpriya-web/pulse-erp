@@ -42,6 +42,7 @@ import { companyOf, employeeOf } from '../../../shared/scope.js';
 import { logAudit } from '../../../services/AuditService.js';
 import leadsRepository from '../repositories/leads.repository.js';
 import { resolveAssignment } from '../services/leadAssignment.service.js';
+import { resolveCampaignId } from '../../marketing/campaignLink.js';
 import crypto from 'node:crypto';
 
 export const publicRouter = express.Router();
@@ -171,6 +172,8 @@ publicRouter.post('/web-lead/:formKey', async (req, res) => {
       notes: String(req.body?.message ?? '').trim() || null,
       status: 'New',
       company_id: form.company_id,
+      // A form tied to a campaign attributes every enquiry it captures.
+      campaign_id: form.campaign_id ?? null,
     };
 
     // Territory and owner, exactly as an internally-created lead gets them.
@@ -253,12 +256,13 @@ adminRouter.post('/web-lead-forms', requirePermission('crm', 'add'), async (req,
     const { rows: [row] } = await pool.query(
       `INSERT INTO web_lead_forms
          (company_id, name, form_key, lead_source, default_zone, default_industry,
-          allowed_origins, max_per_hour, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+          allowed_origins, max_per_hour, created_by, campaign_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
       [cid, name, formKey,
        String(req.body?.lead_source ?? 'Website').trim() || 'Website',
        req.body?.default_zone ?? null, req.body?.default_industry ?? null,
-       JSON.stringify(origins), maxPerHour, await employeeOf(req, pool)]
+       JSON.stringify(origins), maxPerHour, await employeeOf(req, pool),
+       await resolveCampaignId(pool, cid, { campaign_id: req.body?.campaign_id })]
     );
 
     logAudit({
@@ -276,6 +280,11 @@ adminRouter.patch('/web-lead-forms/:id', requirePermission('crm', 'edit'), async
     const sets = []; const vals = [];
     for (const f of allowed) {
       if (req.body[f] !== undefined) { sets.push(`${f} = $${sets.length + 1}`); vals.push(req.body[f]); }
+    }
+    if (req.body?.campaign_id !== undefined) {
+      sets.push(`campaign_id = $${sets.length + 1}`);
+      vals.push(req.body.campaign_id === '' || req.body.campaign_id === null
+        ? null : await resolveCampaignId(pool, cid, { campaign_id: req.body.campaign_id }));
     }
     if (Array.isArray(req.body?.allowed_origins)) {
       sets.push(`allowed_origins = $${sets.length + 1}`);

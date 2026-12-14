@@ -10,6 +10,7 @@ export { default as EmailTemplates } from './EmailTemplates';
 export { default as HiringForecasts } from './HiringForecasts';
 export { default as JobRequisitionPipeline } from './JobRequisitionPipeline';
 export { default as OfferManagement } from './OfferManagement';
+export { default as SalaryCalculator } from './SalaryCalculator';
 export { default as OnboardingChecklist } from './OnboardingChecklist';
 export { default as RecruitmentReports } from './RecruitmentReports';
 export { default as EmployeeAutoCreation } from './EmployeeAutoCreation';

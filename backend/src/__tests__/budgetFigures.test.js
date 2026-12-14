@@ -118,12 +118,16 @@ describe('budgetCheck (warn only)', () => {
       pos: [{ dept: 'production', id: 9, po_number: 'PO-9', open_amount: 20000 }],
     });
     const d = new Date(2026, 11, 1);
-    expect((await budgetCheck({ companyId: 1, department: 'Production', amount: 5000, date: d, db })).status).toBe('ok');
+    // Within the year, but Q3 (Oct–Dec, limit ₹25,000 = a quarter of ₹1,00,000) already has ₹70,000
+    // posted: the quarterly-limit warning (3 Dec 26).
+    const q = await budgetCheck({ companyId: 1, department: 'Production', amount: 5000, date: d, db });
+    expect(q.status).toBe('quarter_over');
+    expect(q.quarter).toMatchObject({ quarter: 'Q3', budget: 25000, actual: 70000 });
     const over = await budgetCheck({ companyId: 1, department: 'Production', amount: 15000, date: d, db });
     expect(over.status).toBe('over');
     expect(over.available_after).toBe(-5000);
     // editing PO-9 itself must not count it twice
-    expect((await budgetCheck({ companyId: 1, department: 'Production', amount: 15000, date: d, excludePoId: 9, db })).status).toBe('ok');
+    expect((await budgetCheck({ companyId: 1, department: 'Production', amount: 15000, date: d, excludePoId: 9, db })).status).toBe('quarter_over');
     expect((await budgetCheck({ companyId: 1, department: 'Stores', amount: 1, date: d, db })).status).toBe('no_budget');
     expect((await budgetCheck({ companyId: 1, department: '', amount: 1, date: d, db })).status).toBe('no_department');
   });

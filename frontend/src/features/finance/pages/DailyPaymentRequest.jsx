@@ -11,7 +11,7 @@
  * never decides who may approve — `meta.can.decide` comes from the server.
  */
 import { useState, useEffect, useCallback, useMemo } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useSearchParams, useNavigate } from 'react-router-dom';
 import {
   ClipboardCheck, Plus, Send, Check, X, RotateCcw, Trash2, Edit2, AlertTriangle,
   CheckCircle, Clock, IndianRupee, ShieldCheck, ShieldOff, CalendarDays, Info,
@@ -80,6 +80,7 @@ export default function DailyPaymentRequest() {
   const canAdd = hasPermission('finance', 'add');
   const canEdit = hasPermission('finance', 'edit');
   const [params, setParams] = useSearchParams();
+  const navigate = useNavigate();
 
   const [tab, setTab] = useState(TABS.some(t => t.key === params.get('tab')) ? params.get('tab') : 'request');
   const [meta, setMeta] = useState(null);
@@ -170,12 +171,6 @@ export default function DailyPaymentRequest() {
     const r = await act(() => api.post(`/finance/daily-payments/${request.id}/lines/${line.id}/revoke`, { reason }), 'Approval revoked');
     if (r) refresh(r.data);
   };
-  const toggleRule = async () => {
-    const next = !meta.settings.required;
-    const r = await act(() => api.put('/finance/daily-payments/settings', { required: next }),
-      next ? 'Payments now need approval' : 'Approval rule switched off');
-    if (r) setMeta(m => ({ ...m, settings: r.data }));
-  };
 
   const lines = request?.lines || [];
   const pendingLines = lines.filter(l => l.status === 'pending');
@@ -199,7 +194,6 @@ export default function DailyPaymentRequest() {
           icon={ClipboardCheck}
           eyebrow="Finance"
           title="Daily Payment Request"
-          tone="emerald"
           subtitle="Finance lists today's payments with a reason; the super admin approves each one. Only approved payments can be paid."
           tiles={summary ? [
             { label: 'Awaiting approval', value: `${fmtFull(summary.pending)} · ${summary.pending_count}` },
@@ -208,8 +202,8 @@ export default function DailyPaymentRequest() {
           ] : undefined}
           actions={meta && (
             canDecide ? (
-              <button type="button" className={`plh-cta${meta.settings.required ? ' plh-cta--ghost' : ''}`} onClick={toggleRule} disabled={busy}
-                title="Only the super admin can change this">
+              <button type="button" className={`plh-cta${meta.settings.required ? ' plh-cta--ghost' : ''}`} onClick={() => navigate('/FinanceSettings?open=dpr')}
+                title="Change it in Finance Settings → Payment approvals (super admin only)">
                 {meta.settings.required ? <ShieldCheck size={15} /> : <ShieldOff size={15} />}
                 {meta.settings.required ? 'Approval rule: ON' : 'Approval rule: OFF — turn on'}
               </button>

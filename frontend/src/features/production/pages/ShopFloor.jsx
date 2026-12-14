@@ -29,7 +29,7 @@ function Badge({ label, colors }) {
   );
 }
 
-export default function ShopFloor({ setPage }) {
+export default function ShopFloor({ setPage, setSelectedProduction }) {
   const toast = useToast();
   const [ops,        setOps]        = useState([]);
   const [loading,    setLoading]    = useState(true);
@@ -38,6 +38,15 @@ export default function ShopFloor({ setPage }) {
   const [form,       setForm]       = useState({});
   const [submitting, setSubmitting] = useState(false);
   const [view,       setView]       = useState('list'); // 'list' | 'board'
+  const [q,          setQ]          = useState('');
+  const [stFilter,   setStFilter]   = useState('');
+  const [prFilter,   setPrFilter]   = useState('');
+  const [notice,     setNotice]     = useState(null); // { kind: 'ok'|'warn', text }
+  const openOrder = (op) => {
+    if (!setSelectedProduction) return;
+    setSelectedProduction({ id: op.production_order_id, production_order_no: op.production_order_no, product_name: op.product_name, _initialTab: 'operations' });
+    setPage('ProductionDetail');
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -55,7 +64,13 @@ export default function ShopFloor({ setPage }) {
   useEffect(() => { load(); }, [load]);
 
   const workCentres = [...new Set(ops.map(o => o.work_centre_name).filter(Boolean))].sort();
-  const filteredOps = wcFilter ? ops.filter(o => o.work_centre_name === wcFilter) : ops;
+  const needle = q.trim().toLowerCase();
+  const filteredOps = ops.filter(o =>
+    (!wcFilter || o.work_centre_name === wcFilter) &&
+    (!stFilter || o.status === stFilter) &&
+    (!prFilter || o.priority === prFilter) &&
+    (!needle || [o.production_order_no, o.product_name, o.operation, o.batch_number, o.serial_number]
+      .filter(Boolean).join(' ').toLowerCase().includes(needle)));
 
   const handleAction = async () => {
     if (!modal) return;
@@ -63,7 +78,12 @@ export default function ShopFloor({ setPage }) {
     try {
       const { type, op } = modal;
       if (type === 'start')    await startOperation(op.id, form);
-      if (type === 'complete') await completeOperation(op.id, form);
+      if (type === 'complete') {
+        const r = await completeOperation(op.id, form);
+        if (r?.order_completed) setNotice({ kind: 'ok', text: `${op.production_order_no}: last step done — order completed and stock received.` });
+        else if (r?.order_completion_blocked) setNotice({ kind: 'warn', text: `${op.production_order_no} stays open: ${r.order_completion_blocked}` });
+        else setNotice(null);
+      }
       if (type === 'hold')     await holdOperation(op.id, form);
       setModal(null);
       setForm({});
@@ -82,7 +102,6 @@ export default function ShopFloor({ setPage }) {
   if (loading) {
     return (
       <div style={{ padding: 40, textAlign: 'center', color: '#9ca3af' }}>
-        <div style={{ fontSize: 32, marginBottom: 10 }}>🏭</div>
         Loading shop floor…
       </div>
     );
@@ -102,6 +121,7 @@ export default function ShopFloor({ setPage }) {
         icon={Factory}
         eyebrow="Production"
         title="Shop Floor"
+        subtitle="Steps of released and running orders, in priority order"
       />
     }>
 
@@ -110,10 +130,23 @@ export default function ShopFloor({ setPage }) {
         <div>
 
           <p style={{ margin: 0, fontSize: 13, color: '#6b7280' }}>
-            {filteredOps.length} pending operations · {filteredOps.filter(o => o.status === 'in_progress').length} in progress
+            {filteredOps.length} open operations · {filteredOps.filter(o => o.status === 'in_progress').length} in progress
+            {filteredOps.length !== ops.length ? ` (of ${ops.length})` : ''}
           </p>
         </div>
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <input value={q} onChange={e => setQ(e.target.value)} placeholder="Search order, product, step, batch…"
+            style={{ padding: '7px 12px', border: '1px solid #e9e4ff', borderRadius: 8, fontSize: 13, minWidth: 220 }} />
+          <select aria-label="Status" value={stFilter} onChange={e => setStFilter(e.target.value)}
+            style={{ padding: '7px 12px', border: '1px solid #e9e4ff', borderRadius: 8, fontSize: 13, background: '#fff', color: '#374151' }}>
+            <option value="">All statuses</option>
+            {['pending', 'ready', 'in_progress', 'on_hold'].map(s => <option key={s} value={s}>{s.replace('_', ' ')}</option>)}
+          </select>
+          <select aria-label="Priority" value={prFilter} onChange={e => setPrFilter(e.target.value)}
+            style={{ padding: '7px 12px', border: '1px solid #e9e4ff', borderRadius: 8, fontSize: 13, background: '#fff', color: '#374151' }}>
+            <option value="">All priorities</option>
+            {['critical', 'high', 'medium', 'low'].map(s => <option key={s} value={s}>{s}</option>)}
+          </select>
           {/* View toggle */}
           <div style={{ display: 'flex', border: '1px solid #e9e4ff', borderRadius: 8, overflow: 'hidden' }}>
             {['list', 'board'].map(v => (
@@ -137,11 +170,18 @@ export default function ShopFloor({ setPage }) {
         </div>
       </div>
 
+      {notice && (
+        <div role="status" style={{ marginBottom: 14, padding: '10px 14px', borderRadius: 10, fontSize: 13, display: 'flex', justifyContent: 'space-between', gap: 12,
+          background: notice.kind === 'ok' ? '#f0fdf4' : '#fffbeb', border: `1px solid ${notice.kind === 'ok' ? '#bbf7d0' : '#fde68a'}`, color: notice.kind === 'ok' ? '#166534' : '#92400e' }}>
+          <span>{notice.text}</span>
+          <button onClick={() => setNotice(null)} aria-label="Dismiss" style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'inherit' }}>×</button>
+        </div>
+      )}
+
       {filteredOps.length === 0 ? (
         <div style={{ textAlign: 'center', padding: 60, background: '#fff', borderRadius: 12, border: '1px solid #e9e4ff' }}>
-          <div style={{ fontSize: 40, marginBottom: 12 }}>✅</div>
-          <div style={{ fontSize: 16, fontWeight: 700, color: '#374151' }}>No pending operations</div>
-          <div style={{ fontSize: 13, color: '#9ca3af', marginTop: 4 }}>All work is complete or no orders have been released.</div>
+          <div style={{ fontSize: 16, fontWeight: 700, color: '#374151' }}>{ops.length ? 'No operations match the filter' : 'No open operations'}</div>
+          <div style={{ fontSize: 13, color: '#9ca3af', marginTop: 4 }}>{ops.length ? 'Clear the search or filters to see everything.' : 'All work is complete or no orders have been released.'}</div>
           <button onClick={() => setPage('ProductionOrders')}
             style={{ marginTop: 16, padding: '9px 20px', background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8, cursor: 'pointer', fontSize: 13, fontWeight: 600 }}>
             Go to Production Orders →
@@ -160,7 +200,7 @@ export default function ShopFloor({ setPage }) {
             </thead>
             <tbody>
               {filteredOps.map(op => (
-                <tr key={op.id} style={{ borderTop: '1px solid #f0ebff' }}>
+                <tr key={op.id} style={{ borderTop: '1px solid #f0ebff', cursor: 'pointer' }} onClick={() => openOrder(op)} title="Open the order">
                   <td style={{ padding: '10px 14px' }}>
                     <Badge label={op.priority || 'normal'} colors={PRIORITY_COLOR[op.priority] || PRIORITY_COLOR.low} />
                   </td>
@@ -198,7 +238,7 @@ export default function ShopFloor({ setPage }) {
               </div>
               <div style={{ maxHeight: '70vh', overflowY: 'auto' }}>
                 {wcOps.map(op => (
-                  <div key={op.id} style={{ padding: '12px 16px', borderBottom: '1px solid #f0ebff' }}>
+                  <div key={op.id} style={{ padding: '12px 16px', borderBottom: '1px solid #f0ebff', cursor: 'pointer' }} onClick={() => openOrder(op)}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 6 }}>
                       <span style={{ fontSize: 11, fontWeight: 700, color: '#6B3FDB' }}>{op.production_order_no}</span>
                       <Badge label={op.priority || 'normal'} colors={PRIORITY_COLOR[op.priority] || PRIORITY_COLOR.low} />
@@ -283,7 +323,7 @@ function ActionButtons({ op, setModal, setForm, small }) {
   }
 
   return (
-    <div style={{ display: 'flex', gap: 4 }}>
+    <div style={{ display: 'flex', gap: 4 }} onClick={e => e.stopPropagation()}>
       {(op.status === 'ready' || op.status === 'pending') && (
         <button onClick={() => { setModal({ type: 'start', op }); setForm({}); }}
           style={{ padding: px, background: '#dbeafe', color: '#1e40af', border: 'none', borderRadius: 6, cursor: 'pointer', fontSize: fs, fontWeight: 700 }}>

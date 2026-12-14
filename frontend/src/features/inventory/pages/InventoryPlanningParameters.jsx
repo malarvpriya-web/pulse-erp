@@ -15,6 +15,7 @@ import { useToast } from '@/context/ToastContext';
 import { fmtDate } from '@/utils/dateFormatter';
 import api from '@/services/api/client';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import ListFilters, { useListFilters } from '@/features/procurement/components/ListFilters';
 import {
   KPI, Panel, Pill, Tabs, DataTable, useFetch,
   card, btnP, btnS, input, INK, MUT, fmt, inr, pct,
@@ -38,6 +39,10 @@ export default function InventoryPlanningParameters() {
 
   const rows = Array.isArray(params.data) ? params.data : (params.data?.items || []);
   const proj = projected.data?.items || [];
+  const pf = useListFilters(rows, {
+    search: r => [r.item_code, r.item_name],
+    selects: [{ key: 'abc', label: 'ABC class', plural: 'classes', get: r => r.abc_class_calculated }],
+  });
 
   const recompute = async () => {
     setBusy(true);
@@ -121,10 +126,11 @@ export default function InventoryPlanningParameters() {
         { key: 'leadtime',   label: 'Lead times' },
       ]} />
 
+      {tab === 'parameters' && <ListFilters f={pf} placeholder="Search item" />}
       {tab === 'parameters' && (
         <Panel loading={params.loading} error={params.error} empty={!rows.length}
                emptyHint="Run a recompute. Items without enough demand history get NULL parameters and a stated reason — never a zero.">
-          <DataTable rows={rows} columns={[
+          <DataTable rows={pf.rows} columns={[
             { key: 'item_code', label: 'Item', render: r => (
               <div><div style={{ fontWeight: 700 }}>{r.item_code}</div>
                    <div style={{ fontSize: 11, color: MUT }}>{r.item_name}</div></div>) },

@@ -10,5 +10,6 @@ export { default as LoadError } from './LoadError';
 export { default as DashboardFilterBar } from './DashboardFilterBar';
 export { default as PageHero, PageShell, StatBand, Stat, MeterCard, MeterGrid, SectionTitle } from './PageHero';
 export { default as TabHub } from './TabHub';
+export { default as EmbedFrame } from './EmbedFrame';
 export { MODULE_TONE, toneFor } from './heroTones';
 export { default as RecordDialog, rowOpen, autoFields, fmtValue } from './RecordDialog';

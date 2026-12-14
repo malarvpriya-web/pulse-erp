@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
-import { Search, Plus, RefreshCw, X, Users, Edit2, Mail, Phone, Contact } from 'lucide-react';
+import { Search, Plus, RefreshCw, X, Users, Edit2, Mail, Phone, Contact, Trash2 } from 'lucide-react';
+import ConfirmDialog from '@/components/core/ConfirmDialog';
 import api from '@/services/api/client';
 import { usePageAccess } from '@/hooks/usePageAccess';
 import ReadOnlyBanner from '@/components/ReadOnlyBanner';
@@ -36,6 +37,13 @@ export default function Contacts() {
   const [form,      setForm]      = useState(emptyForm());
   const [submitting,setSubmitting]= useState(false);
   const [toast,     setToast]     = useState(null);
+
+  const [pendingDelete, setPendingDelete] = useState(null);
+  const doDelete = async () => {
+    const c = pendingDelete; setPendingDelete(null);
+    try { await api.delete(`/crm/contacts/${c.id}`); showToast('Contact deleted'); load(); }
+    catch (e) { showToast(e.response?.data?.error || 'Delete failed', 'error'); }
+  };
 
   const showToast = (msg, type = 'success') => {
     setToast({ msg, type });
@@ -182,6 +190,7 @@ export default function Contacts() {
                   </td>
                   <td>
                     {!readOnly && <button className="ct-edit-btn" onClick={e => { e.stopPropagation(); openEdit(c); }}><Edit2 size={13} /></button>}
+                    {!readOnly && <button className="ct-edit-btn" title="Delete contact" style={{ color: '#dc2626' }} onClick={e => { e.stopPropagation(); setPendingDelete(c); }}><Trash2 size={13} /></button>}
                   </td>
                 </tr>
               ))}
@@ -279,6 +288,9 @@ export default function Contacts() {
           </div>
         </div>
       )}
+      <ConfirmDialog open={!!pendingDelete} title="Delete contact"
+        message={pendingDelete ? `Delete ${pendingDelete.first_name || pendingDelete.name || 'this contact'}?` : ''}
+        confirmLabel="Delete" variant="danger" onConfirm={doDelete} onCancel={() => setPendingDelete(null)} />
     </PageShell>
   );
 }

@@ -28,14 +28,22 @@ const num = (v) => (v === null || v === undefined || v === '' ? 0 : parseFloat(v
 // though the company-wide "All Warehouses" view summed it correctly. Falls
 // back to the company's main warehouse (or its first active one) so those
 // movements get a real, queryable warehouse attribution instead of none.
-async function resolveDefaultWarehouseId(companyId) {
+// The store a posting lands in when the caller names none. With a department
+// ('production', 'service'…) that department's own store wins — production
+// issues used to land in whichever store had the lowest id (Main Warehouse),
+// driving it negative while the Production Store held the stock. Without a
+// department, or when the department has no store, the old order applies.
+export async function resolveDefaultWarehouseId(companyId, department = null) {
   const { rows } = await pool.query(
-    `SELECT id FROM warehouses
-      WHERE deleted_at IS NULL AND status = 'active'
-        AND ($1::int IS NULL OR company_id = $1)
-      ORDER BY (type = 'main') DESC, id ASC
+    `SELECT w.id FROM warehouses w
+       LEFT JOIN master_departments md ON md.id = w.department_id
+      WHERE w.deleted_at IS NULL AND w.status = 'active'
+        AND ($1::int IS NULL OR w.company_id = $1)
+      ORDER BY ($2::text IS NOT NULL AND (LOWER(COALESCE(w.department, '')) = LOWER($2)
+                                          OR LOWER(COALESCE(md.name, '')) = LOWER($2))) DESC,
+               (w.type = 'main') DESC, w.id ASC
       LIMIT 1`,
-    [companyId ?? null]
+    [companyId ?? null, department ?? null]
   );
   return rows[0]?.id ?? null;
 }
@@ -63,9 +71,9 @@ async function resolveDefaultWarehouseId(companyId) {
  * single-warehouse rows with nothing joining them: the ledger could say stock
  * left and stock arrived but not that it was the same movement.
  */
-export async function postStock(client, { itemId, warehouseId = null, inQty = 0, outQty = 0, txnType, refType, refId, remarks, rate = 0, createdBy, companyId, transactionDate = null, batchId = null, serialId = null, fromWarehouseId = null, toWarehouseId = null, fromBinId = null, toBinId = null, projectId = null, productionOrderId = null, reasonCode = null }) {
+export async function postStock(client, { itemId, warehouseId = null, inQty = 0, outQty = 0, txnType, refType, refId, remarks, rate = 0, createdBy, companyId, department = null, transactionDate = null, batchId = null, serialId = null, fromWarehouseId = null, toWarehouseId = null, fromBinId = null, toBinId = null, projectId = null, productionOrderId = null, reasonCode = null }) {
   if (!itemId) return;
-  const resolvedWarehouseId = warehouseId ?? await resolveDefaultWarehouseId(companyId).catch(() => null);
+  const resolvedWarehouseId = warehouseId ?? await resolveDefaultWarehouseId(companyId, department).catch(() => null);
   let layerId = null, ledgerId = null;
   const { rows: [bal] } = await client.query(
     `SELECT COALESCE(SUM(quantity_in - quantity_out),0) AS balance
@@ -98,6 +106,13 @@ export async function postStock(client, { itemId, warehouseId = null, inQty = 0,
   // Layer depletion order is FEFO where the stock carries expiry dates and FIFO
   // where it does not: for perishable stock, first-expired is the correct
   // physical policy and first-in is merely a proxy for it.
+  //
+  // Layering is best-effort, but it runs on the CALLER's transaction: a failed
+  // statement there aborts the whole transaction, every later statement errors,
+  // and COMMIT quietly rolls back the stock movement too. The savepoint keeps a
+  // layering failure to the layering.
+  // (A client outside a transaction refuses SAVEPOINT; nothing to protect then.)
+  const fifoSavepoint = await client.query('SAVEPOINT post_stock_fifo').then(() => true, () => false);
   try {
     if (inQty > 0) {
       const { rows: [layer] } = await client.query(`
@@ -150,7 +165,9 @@ export async function postStock(client, { itemId, warehouseId = null, inQty = 0,
     if (layerId != null) {
       await client.query(`UPDATE stock_ledger SET fifo_layer_id = $2 WHERE id = $1`, [ledgerId, layerId]);
     }
+    if (fifoSavepoint) await client.query('RELEASE SAVEPOINT post_stock_fifo');
   } catch (e) {
+    if (fifoSavepoint) await client.query('ROLLBACK TO SAVEPOINT post_stock_fifo').catch(() => {});
     console.warn('[postStock] FIFO layering skipped:', e.message);
   }
 
@@ -177,6 +194,22 @@ export async function postStock(client, { itemId, warehouseId = null, inQty = 0,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Every /orders/:id route below looked the order up by id alone, so any
+// company's job-work order could be read, edited, issued, received, closed,
+// cancelled or deleted (12 Dec 26). One ownership check covers them all. It runs
+// before each route's permission check (Express param order); login is already
+// enforced app-wide, and a foreign id simply answers 404.
+router.param('id', async (req, res, next, id) => {
+  try {
+    const cid = cidOf(req);
+    if (cid == null) return next();
+    const { rows } = await pool.query(
+      `SELECT 1 FROM subcontract_orders WHERE id = $1 AND (company_id = $2 OR company_id IS NULL)`, [id, cid]);
+    if (!rows.length) return res.status(404).json({ error: 'Not found' });
+    next();
+  } catch (e) { next(e); }
+});
+
 router.get('/vendors', requirePermission('production', 'view'), async (req, res) => {
   try {
     const cid = cidOf(req);
@@ -241,6 +274,12 @@ router.post('/orders', requirePermission('production', 'edit'), async (req, res)
       materials = [],
     } = req.body || {};
     if (!item_name || !quantity_ordered) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'item_name and quantity_ordered required' }); }
+    if (!(Number(quantity_ordered) > 0)) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'Quantity must be more than zero' }); }
+    if (production_order_id) {
+      const { rows: [p] } = await client.query(
+        `SELECT id FROM production_orders WHERE id = $1 AND ($2::int IS NULL OR company_id = $2)`, [production_order_id, cid]);
+      if (!p) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'That production batch is not in this company' }); }
+    }
 
     let vendorName = null;
     if (vendor_id) {
@@ -281,16 +320,46 @@ router.post('/orders', requirePermission('production', 'edit'), async (req, res)
 router.put('/orders/:id', requirePermission('production', 'edit'), captureBefore('subcontract_orders'), async (req, res) => {
   try {
     const f = req.body || {};
-    const { rows: [existing] } = await pool.query(`SELECT status FROM subcontract_orders WHERE id = $1`, [req.params.id]);
+    const { rows: [existing] } = await pool.query(`SELECT * FROM subcontract_orders WHERE id = $1`, [req.params.id]);
     if (!existing) return res.status(404).json({ error: 'Not found' });
     if (!['draft', 'issued'].includes(existing.status)) return res.status(409).json({ error: `Cannot edit a ${existing.status} order` });
+    // Vendor name follows the vendor; the production-order link must be this company's.
+    let vendorName = existing.vendor_name;
+    if (f.vendor_id !== undefined && f.vendor_id !== null && f.vendor_id !== '') {
+      const { rows: [v] } = await pool.query(`SELECT vendor_name FROM vendors WHERE id = $1`, [f.vendor_id]);
+      if (!v) return res.status(400).json({ error: 'Vendor not found' });
+      vendorName = v.vendor_name;
+    }
+    let prodId = existing.production_order_id;
+    if (f.production_order_id !== undefined) {
+      prodId = f.production_order_id === '' || f.production_order_id === null ? null : Number(f.production_order_id);
+      if (prodId != null) {
+        const { rows: [p] } = await pool.query(
+          `SELECT id FROM production_orders WHERE id = $1 AND ($2::int IS NULL OR company_id = $2)`, [prodId, cidOf(req)]);
+        if (!p) return res.status(400).json({ error: 'That production batch is not in this company' });
+      }
+    }
+    // Quantity can change only while nothing has been issued (draft).
+    let qty = existing.quantity_ordered;
+    if (f.quantity_ordered !== undefined && f.quantity_ordered !== '' && Number(f.quantity_ordered) !== Number(existing.quantity_ordered)) {
+      if (existing.status !== 'draft') return res.status(409).json({ error: 'Quantity can only change on a draft order' });
+      qty = Number(f.quantity_ordered);
+      if (!(qty > 0)) return res.status(400).json({ error: 'Quantity must be more than zero' });
+    }
     const { rows: [row] } = await pool.query(`
       UPDATE subcontract_orders SET
-        vendor_id = COALESCE($2, vendor_id), expected_date = COALESCE($3, expected_date),
+        vendor_id = COALESCE($2, vendor_id), vendor_name = $7, expected_date = COALESCE($3, expected_date),
         service_charge_per_unit = COALESCE($4, service_charge_per_unit),
-        notes = COALESCE($5, notes), warehouse_id = COALESCE($6, warehouse_id), updated_at = NOW()
+        notes = COALESCE($5, notes), warehouse_id = COALESCE($6, warehouse_id),
+        production_order_id = $8, quantity_ordered = $9, updated_at = NOW()
       WHERE id = $1 RETURNING *`,
-      [req.params.id, f.vendor_id, f.expected_date, f.service_charge_per_unit, f.notes, f.warehouse_id]);
+      [req.params.id, f.vendor_id || null, f.expected_date || null,
+       f.service_charge_per_unit === '' ? null : f.service_charge_per_unit ?? null,
+       f.notes ?? null, f.warehouse_id || null, vendorName, prodId, qty]);
+    // Materials to send are per finished unit — keep the totals in step.
+    if (Number(qty) !== Number(existing.quantity_ordered)) {
+      await pool.query(`UPDATE subcontract_materials SET qty_required = qty_per_unit * $2 WHERE sc_id = $1`, [row.id, qty]);
+    }
     res.json(row);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });

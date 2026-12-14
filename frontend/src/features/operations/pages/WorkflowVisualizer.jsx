@@ -66,7 +66,7 @@ const STAGES = [
     label: 'QC / FAT',
     icon: CheckSquare,
     color: '#10b981',
-    navPage: 'QualityManagement',
+    navPage: 'InspectionCenter',
     desc: 'Factory acceptance testing and quality inspection',
     kpiLabel: 'Under QC',
   },

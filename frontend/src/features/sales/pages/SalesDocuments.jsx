@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import api from '@/services/api/client';
 import { useToast } from '@/context/ToastContext';
-import { FileText, Download, Search, Upload, Trash2, X, ShoppingCart } from 'lucide-react';
+import { FileText, Download, Search, Upload, Trash2, X, ShoppingCart, Pencil } from 'lucide-react';
 import ConfirmDialog from '@/components/core/ConfirmDialog';
 import { PageHero, PageShell } from '@/components/pulse-ui';
 
@@ -19,6 +19,34 @@ export default function SalesDocuments() {
   const [form,       setForm]       = useState({ name:'', type:'Other', customer_name:'', file_url:'' });
   const [saving,     setSaving]     = useState(false);
   const [pendingHandleDelete, setPendingHandleDelete] = useState(null);
+  const [editId, setEditId] = useState(null);
+  // A real file now (9 Dec 26 — only a typed link before), and the customer
+  // picked from the customer list.
+  const [file, setFile] = useState(null);
+  const [customers, setCustomers] = useState([]);
+  useEffect(() => {
+    api.get('/finance/parties', { params: { type: 'customer' } })
+      .then(r => setCustomers(Array.isArray(r.data) ? r.data : (r.data?.data || [])))
+      .catch(() => {});
+  }, []);
+  const BLANK_DOC = { name:'', type:'Other', customer_name:'', file_url:'' };
+  const openNew = () => { setEditId(null); setForm(BLANK_DOC); setFile(null); setShowUpload(true); };
+  const openEdit = (d) => { setEditId(d.id); setForm({ name: d.name || '', type: d.type || 'Other', customer_name: d.customer_name || '', file_url: d.file_url || '' }); setFile(null); setShowUpload(true); };
+  const isStored = (url) => String(url || '').startsWith('/api/files/');
+  // Stored files need the login (GET /api/files/:name checks it), so they are
+  // fetched with the token and opened from memory; an outside link opens as is.
+  async function download(d) {
+    if (!isStored(d.file_url)) { window.open(d.file_url, '_blank', 'noopener,noreferrer'); return; }
+    try {
+      const name = d.file_url.slice('/api/files/'.length);
+      const res = await api.get(`/files/${encodeURIComponent(name)}`, { responseType: 'blob' });
+      const url = URL.createObjectURL(res.data);
+      const a = document.createElement('a'); a.href = url; a.download = name.replace(/^\d+[-_]/, '') || d.name; a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+    } catch (err) {
+      toast.error(err.response?.status === 403 ? 'You do not have access to this file' : 'Could not download the file');
+    }
+  }
 
   function load() {
     setLoading(true);
@@ -40,11 +68,26 @@ export default function SalesDocuments() {
     if (!form.name.trim()) return;
     setSaving(true);
     try {
-      const res = await api.post('/sales/documents', form);
-      setDocs(prev => [res.data, ...prev]);
+      const body = { ...form };
+      if (isStored(body.file_url)) delete body.file_url;   // only an upload changes a stored file
+      let saved;
+      if (editId) {
+        saved = (await api.put(`/sales/documents/${editId}`, body)).data;
+      } else {
+        saved = (await api.post('/sales/documents', body)).data;
+      }
+      if (file && saved?.id) {
+        const fd = new FormData();
+        fd.append('file', file);
+        saved = (await api.post(`/sales/documents/${saved.id}/file`, fd, { headers: { 'Content-Type': 'multipart/form-data' } })).data;
+      }
+      if (editId) setDocs(prev => prev.map(d => (d.id === editId ? { ...d, ...saved } : d)));
+      else setDocs(prev => [saved, ...prev]);
+      setFile(null);
       setShowUpload(false);
-      setForm({ name:'', type:'Other', customer_name:'', file_url:'' });
-      toast.success('Document added');
+      toast.success(editId ? 'Document updated' : 'Document added');
+      setEditId(null);
+      setForm(BLANK_DOC);
     } catch (err) {
       toast.error(err.response?.data?.error || 'Failed to save document');
     } finally { setSaving(false); }
@@ -69,7 +112,7 @@ export default function SalesDocuments() {
         icon={ShoppingCart}
         eyebrow="Sales"
         title="Sales Documents"
-        actions={<button className="plh-cta" onClick={() => setShowUpload(true)}>
+        actions={<button className="plh-cta" onClick={openNew}>
           <Upload size={14}/> Upload Document
         </button>}
       />
@@ -141,12 +184,16 @@ export default function SalesDocuments() {
                     <td style={{ padding:'10px 16px', color:'#374151' }}>{(d.created_at || '').slice(0, 10)}</td>
                     <td style={{ padding:'10px 16px' }}>
                       <div style={{ display:'flex', alignItems:'center', gap:8 }}>
-                        {d.file_url && (
-                          <a href={d.file_url} target="_blank" rel="noopener noreferrer"
-                            style={{ display:'flex', alignItems:'center', gap:4, padding:'5px 10px', background:'#ede9fe', color:'#6B3FDB', borderRadius:6, textDecoration:'none', fontSize:12, fontWeight:600 }}>
-                            <Download size={11}/> Download
-                          </a>
-                        )}
+                        {d.file_url ? (
+                          <button type="button" onClick={() => download(d)}
+                            style={{ display:'flex', alignItems:'center', gap:4, padding:'5px 10px', background:'#ede9fe', color:'#6B3FDB', border:'none', borderRadius:6, cursor:'pointer', fontSize:12, fontWeight:600 }}>
+                            <Download size={11}/> {isStored(d.file_url) ? 'Download' : 'Open link'}
+                          </button>
+                        ) : <span style={{ fontSize:11, color:'#9ca3af' }}>No file</span>}
+                        <button onClick={() => openEdit(d)} title="Edit"
+                          style={{ background:'#ede9fe', color:'#6B3FDB', border:'none', borderRadius:6, padding:'5px 8px', cursor:'pointer', display:'flex', alignItems:'center' }}>
+                          <Pencil size={12}/>
+                        </button>
                         <button onClick={() => setPendingHandleDelete(d.id)}
                           style={{ background:'#fee2e2', color:'#ef4444', border:'none', borderRadius:6, padding:'5px 8px', cursor:'pointer', display:'flex', alignItems:'center' }}>
                           <Trash2 size={12}/>
@@ -165,7 +212,7 @@ export default function SalesDocuments() {
         <div style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.45)', zIndex:1000, display:'flex', alignItems:'center', justifyContent:'center' }}>
           <div style={{ background:'#fff', borderRadius:16, padding:28, width:420, boxShadow:'0 8px 32px rgba(0,0,0,.18)' }}>
             <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:20 }}>
-              <h3 style={{ margin:0, fontSize:16, fontWeight:700, color:'#1f2937' }}>Add Document</h3>
+              <h3 style={{ margin:0, fontSize:16, fontWeight:700, color:'#1f2937' }}>{editId ? 'Edit Document' : 'Add Document'}</h3>
               <button onClick={() => setShowUpload(false)} style={{ background:'none', border:'none', cursor:'pointer', color:'#6b7280' }}><X size={18}/></button>
             </div>
             <form onSubmit={handleUpload} style={{ display:'flex', flexDirection:'column', gap:14 }}>
@@ -184,15 +231,26 @@ export default function SalesDocuments() {
               </div>
               <div>
                 <label style={{ fontSize:12, fontWeight:600, color:'#374151', display:'block', marginBottom:4 }}>Customer</label>
-                <input value={form.customer_name} onChange={e => setForm(f => ({...f, customer_name: e.target.value}))}
-                  placeholder="e.g. Acme Corp"
-                  style={{ width:'100%', padding:'8px 12px', border:'1px solid #e5e7eb', borderRadius:8, fontSize:13, outline:'none', boxSizing:'border-box' }}/>
+                <select value={form.customer_name} onChange={e => setForm(f => ({...f, customer_name: e.target.value}))}
+                  style={{ width:'100%', padding:'8px 12px', border:'1px solid #e5e7eb', borderRadius:8, fontSize:13, outline:'none', background:'#fff', boxSizing:'border-box' }}>
+                  <option value="">— Not for one customer —</option>
+                  {form.customer_name && !customers.some(c => c.name === form.customer_name) && <option value={form.customer_name}>{form.customer_name}</option>}
+                  {customers.map(c => <option key={c.id} value={c.name}>{c.name}</option>)}
+                </select>
               </div>
               <div>
-                <label style={{ fontSize:12, fontWeight:600, color:'#374151', display:'block', marginBottom:4 }}>File URL</label>
-                <input value={form.file_url} onChange={e => setForm(f => ({...f, file_url: e.target.value}))}
-                  placeholder="https://... or leave blank"
-                  style={{ width:'100%', padding:'8px 12px', border:'1px solid #e5e7eb', borderRadius:8, fontSize:13, outline:'none', boxSizing:'border-box' }}/>
+                <label style={{ fontSize:12, fontWeight:600, color:'#374151', display:'block', marginBottom:4 }}>File</label>
+                <input type="file" accept=".pdf,.png,.jpg,.jpeg,.webp,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.csv"
+                  onChange={e => setFile(e.target.files?.[0] || null)} style={{ fontSize:12 }}/>
+                <div style={{ fontSize:11, color:'#9ca3af', marginTop:4 }}>
+                  PDF, image, Word, Excel, PowerPoint or CSV, up to 15 MB.
+                  {editId && isStored(form.file_url) && !file ? ' A file is attached — choose another to replace it.' : ''}
+                </div>
+                {!isStored(form.file_url) && (
+                  <input value={form.file_url} onChange={e => setForm(f => ({...f, file_url: e.target.value}))}
+                    placeholder="…or a link (https://)"
+                    style={{ width:'100%', marginTop:8, padding:'8px 12px', border:'1px solid #e5e7eb', borderRadius:8, fontSize:13, outline:'none', boxSizing:'border-box' }}/>
+                )}
               </div>
               <div style={{ display:'flex', gap:10, justifyContent:'flex-end', marginTop:4 }}>
                 <button type="button" onClick={() => setShowUpload(false)}

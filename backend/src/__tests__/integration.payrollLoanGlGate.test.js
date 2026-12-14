@@ -24,7 +24,7 @@ if (!process.env.DATABASE_URL) {
 const { default: pool }          = await import('../config/db.js');
 const { verifyToken }            = await import('../middlewares/auth.middleware.js');
 const { buildApp }               = await import('./helpers/testApp.js');
-const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser } = await import('./helpers/isolatedCompany.js');
+const { createIsolatedCompany, dropIsolatedCompany, leftoverCompanies, addUser, grantFinanceSettings } = await import('./helpers/isolatedCompany.js');
 const { default: payrollRoutes } = await import('../modules/payroll/payroll.routes.js');
 const { default: settingsRoutes } = await import('../modules/admin/settings-status.routes.js');
 const { default: accountingRoutes } = await import('../modules/finance/accounting.routes.js');
@@ -104,6 +104,7 @@ beforeAll(async () => {
   co = await createIsolatedCompany(pool, PREFIX);
   checker = await addUser(pool, co);
   finance = await addUser(pool, co, { label: 'finance', roleCode: 'finance' });
+  await grantFinanceSettings(pool, finance);   // the loan mapping is a Finance setting (2 Dec 26)
   hr = await addUser(pool, co, { label: 'hrmgr', roleCode: 'hr_manager' });
   await pool.query(`UPDATE companies SET state = 'Karnataka', tan = 'BLRZ12345A' WHERE id = $1`, [co.companyId]);
   empLoan = await addEmployee('EMP001');

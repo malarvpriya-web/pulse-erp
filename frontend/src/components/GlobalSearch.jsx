@@ -23,7 +23,7 @@ const SEARCHABLE_PAGES = [
   // HR
   { page: 'Announcements',       label: 'Announcements',              category: 'HR' },
   { page: 'Payroll',             label: 'Payroll',                    category: 'HR' },
-  { page: 'PayslipViewer',       label: 'Payslip Viewer',             category: 'HR' },
+  { page: 'PayslipViewer',       label: 'My Payslip',                 category: 'HR' },
   { page: 'Probation',           label: 'Probation Management',       category: 'HR' },
   { page: 'HolidayCalendar',     label: 'Holiday Calendar',           category: 'HR' },
   { page: 'Policies',            label: 'Policies',                   category: 'HR' },

@@ -20,6 +20,9 @@
  *   2. The day is SPLIT across the employee's projects (project_members, active
  *      projects, membership dates covering the day) by allocation_pct, in ¼ h.
  *      One project → the whole day goes there.
+ *      Marketing campaigns (8 Dec 26, campaignsFor) sit beside the projects:
+ *      the employee types campaign hours (optionally per campaign task); they
+ *      are not pre-filled. Marketing has no separate timesheet any more.
  *   3. The employee may change any figure, then submits the week in one step.
  *   4. Monday morning, autoSubmitWeek() submits LAST week for everyone on a
  *      project who did not: their own drafts as they are, else the pre-fill.
@@ -81,6 +84,38 @@ export async function projectsFor(employeeId, companyId, from, to, db = pool) {
   const seen = new Map();
   for (const r of rows) if (!seen.has(r.id)) seen.set(r.id, r);
   return [...seen.values()];
+}
+
+/**
+ * Marketing campaigns the employee may book time to during [from, to]
+ * (8 Dec 26 — Marketing hours moved into this timesheet). A campaign counts
+ * when it is not a draft or cancelled, its dates overlap the range, and the
+ * employee owns it, holds one of its tasks, or works in a Marketing
+ * department. Like project membership dates, hours are allowed only on days
+ * inside the campaign's start / end (member_from / member_to). Campaigns are
+ * never pre-filled: there is no allocation to split a day by, so the employee
+ * types the hours. Each carries the tasks it can be booked against.
+ */
+export async function campaignsFor(employeeId, companyId, from, to, db = pool) {
+  if (employeeId == null) return [];
+  const { rows } = await db.query(
+    `SELECT mc.id, mc.name AS campaign_name, mc.campaign_code, mc.status,
+            to_char(mc.start_date, 'YYYY-MM-DD') AS member_from,
+            to_char(mc.end_date, 'YYYY-MM-DD') AS member_to,
+            COALESCE((SELECT json_agg(json_build_object('id', t.id, 'title', t.title, 'status', t.status) ORDER BY t.title)
+                        FROM marketing_tasks t
+                       WHERE t.campaign_id = mc.id AND (t.assigned_to = $1 OR t.assigned_to IS NULL)), '[]'::json) AS tasks
+       FROM marketing_campaigns mc
+      WHERE ($2::int IS NULL OR mc.company_id = $2)
+        AND mc.status NOT IN ('draft', 'cancelled')
+        AND (mc.start_date IS NULL OR mc.start_date <= $4::date)
+        AND (mc.end_date IS NULL OR mc.end_date >= $3::date)
+        AND (mc.owner_id = $1
+             OR EXISTS (SELECT 1 FROM marketing_tasks t WHERE t.campaign_id = mc.id AND t.assigned_to = $1)
+             OR EXISTS (SELECT 1 FROM employees e WHERE e.id = $1 AND e.department ILIKE '%marketing%'))
+      ORDER BY mc.name`,
+    [employeeId, companyId ?? null, from, to]);
+  return rows;
 }
 
 /** What attendance, leave and holidays say about each day of [from, to]. */
@@ -155,8 +190,9 @@ export function splitHours(hours, projects) {
 /** The pre-filled week: one row per day with its hours, source and project split. */
 export async function suggestWeek(employeeId, companyId, weekStart, db = pool) {
   const w = await weekOf(weekStart, db);
-  const [projects, facts, rule, weekend] = await Promise.all([
+  const [projects, campaigns, facts, rule, weekend] = await Promise.all([
     projectsFor(employeeId, companyId, w.week_start, w.week_end, db),
+    campaignsFor(employeeId, companyId, w.week_start, w.week_end, db),
     dayFacts(employeeId, companyId, w.week_start, w.week_end, db),
     getShiftRule(companyId, db),
     getWeekendDays(companyId),
@@ -170,18 +206,18 @@ export async function suggestWeek(employeeId, companyId, weekStart, db = pool) {
     const onDay = projects.filter(p => (!p.member_from || p.member_from <= f.date) && (!p.member_to || p.member_to >= f.date));
     return { date: f.date, weekday: f.weekday, ...h, split: splitHours(h.hours, onDay) };
   });
-  return { ...w, projects, days, full_day_hours: rule.workHours };
+  return { ...w, projects, campaigns, days, full_day_hours: rule.workHours };
 }
 
 async function weekEntries(employeeId, companyId, w, db) {
   const { rows } = await db.query(
-    `SELECT id, to_char(work_date, 'YYYY-MM-DD') AS work_date, project_id, hours_worked::float AS hours_worked,
-            status, rejection_reason, description
+    `SELECT id, to_char(work_date, 'YYYY-MM-DD') AS work_date, project_id, campaign_id, marketing_task_id,
+            hours_worked::float AS hours_worked, status, rejection_reason, description
        FROM timesheet_entries
       WHERE employee_id = $1 AND deleted_at IS NULL
         AND work_date BETWEEN $3::date AND $4::date
         AND ($2::int IS NULL OR company_id = $2)
-      ORDER BY work_date, project_id`,
+      ORDER BY work_date, project_id, campaign_id`,
     [employeeId, companyId ?? null, w.week_start, w.week_end]);
   return rows;
 }
@@ -202,6 +238,16 @@ export function weekStatus(entries) {
 export async function getWeek(employeeId, companyId, weekStart, db = pool) {
   const sug = await suggestWeek(employeeId, companyId, weekStart, db);
   const entries = await weekEntries(employeeId, companyId, sug, db);
+  // Hours already saved against a campaign that is no longer offered (e.g. a
+  // task re-assigned since) still show, read-only, so the week adds up.
+  const offered = new Set(sug.campaigns.map(c => Number(c.id)));
+  const missing = [...new Set(entries.map(e => e.campaign_id).filter(id => id && !offered.has(Number(id))))];
+  if (missing.length) {
+    const { rows } = await db.query(
+      `SELECT id, name AS campaign_name, campaign_code, status, '[]'::json AS tasks, false AS bookable
+         FROM marketing_campaigns WHERE id = ANY($1::int[])`, [missing]);
+    sug.campaigns = [...sug.campaigns, ...rows];
+  }
   const [{ rows: [next] }, settings] = await Promise.all([
     db.query(`SELECT to_char($1::date + interval '7 days', 'YYYY-MM-DD') AS d`, [sug.week_start]),
     timesheetSettings(companyId, db),
@@ -212,21 +258,25 @@ export async function getWeek(employeeId, companyId, weekStart, db = pool) {
 
 /**
  * Replace the employee's open (draft / rejected) entries for the week with
- * `rows` = [{ work_date, project_id, hours, description? }], optionally
- * submitting them. Refused once any entry of the week is submitted or approved.
+ * `rows` = [{ work_date, project_id | campaign_id, marketing_task_id?, hours,
+ * description? }], optionally submitting them. Refused once any entry of the
+ * week is submitted or approved.
  */
 export async function saveWeek(employeeId, companyId, weekStart, rows, { submit = false, auto = false } = {}, db = pool) {
   const w = await weekOf(weekStart, db);
   if (!Array.isArray(rows)) throw new TimesheetError(400, 'rows must be a list', 'BAD_ROWS');
   if (rows.length > 7 * 20) throw new TimesheetError(400, 'Too many rows for one week', 'BAD_ROWS');
-  const projects = await projectsFor(employeeId, companyId, w.week_start, w.week_end, db);
+  const [projects, campaigns] = await Promise.all([
+    projectsFor(employeeId, companyId, w.week_start, w.week_end, db),
+    campaignsFor(employeeId, companyId, w.week_start, w.week_end, db),
+  ]);
   const byId = new Map(projects.map(p => [Number(p.id), p]));
+  const campById = new Map(campaigns.map(c => [Number(c.id), c]));
   const perDay = {};
   const clean = [];
   const today = todayIST();
   for (const r of rows) {
     const date = String(r?.work_date || '');
-    const pid = Number(r?.project_id);
     const hours = quarter(r?.hours);
     if (!DATE.test(date) || date < w.week_start || date > w.week_end) {
       throw new TimesheetError(400, `${date || 'A date'} is not in the week of ${w.week_start}`, 'BAD_DATE');
@@ -234,14 +284,34 @@ export async function saveWeek(employeeId, companyId, weekStart, rows, { submit 
     if (!Number.isFinite(hours) || hours < 0) throw new TimesheetError(400, 'Hours must be zero or more', 'BAD_HOURS');
     if (hours === 0) continue;
     if (date > today) throw new TimesheetError(400, `${date} has not happened yet`, 'FUTURE_DATE');
-    const p = byId.get(pid);
-    if (!p) throw new TimesheetError(403, 'You can book time only to projects you are on', 'NOT_ON_PROJECT');
-    if ((p.member_from && p.member_from > date) || (p.member_to && p.member_to < date)) {
-      throw new TimesheetError(400, `You were not on ${p.project_name} on ${date}`, 'OUTSIDE_MEMBERSHIP');
+    const hasProject = r?.project_id != null && r.project_id !== '';
+    const hasCampaign = r?.campaign_id != null && r.campaign_id !== '';
+    if (hasProject === hasCampaign) {
+      throw new TimesheetError(400, 'Each row is booked to one project or one campaign', 'BAD_TARGET');
+    }
+    let row;
+    if (hasProject) {
+      const p = byId.get(Number(r.project_id));
+      if (!p) throw new TimesheetError(403, 'You can book time only to projects you are on', 'NOT_ON_PROJECT');
+      if ((p.member_from && p.member_from > date) || (p.member_to && p.member_to < date)) {
+        throw new TimesheetError(400, `You were not on ${p.project_name} on ${date}`, 'OUTSIDE_MEMBERSHIP');
+      }
+      row = { pid: p.id, cid: null, tid: null, billable: p.is_billable };
+    } else {
+      const c = campById.get(Number(r.campaign_id));
+      if (!c) throw new TimesheetError(403, 'You can book time only to campaigns you own or have a task on', 'NOT_ON_CAMPAIGN');
+      if ((c.member_from && c.member_from > date) || (c.member_to && c.member_to < date)) {
+        throw new TimesheetError(400, `${c.campaign_name} was not running on ${date}`, 'OUTSIDE_CAMPAIGN');
+      }
+      const tid = r.marketing_task_id ? String(r.marketing_task_id) : null;
+      if (tid && !(c.tasks || []).some(t => String(t.id) === tid)) {
+        throw new TimesheetError(400, `That task is not one of your tasks on ${c.campaign_name}`, 'BAD_TASK');
+      }
+      row = { pid: null, cid: c.id, tid, billable: false };   // campaign time is internal cost
     }
     perDay[date] = (perDay[date] || 0) + hours;
     if (perDay[date] > MAX_DAY_HOURS) throw new TimesheetError(400, `More than ${MAX_DAY_HOURS} hours on ${date}`, 'DAY_TOO_LONG');
-    clean.push({ date, pid, hours, billable: p.is_billable, description: r.description ? String(r.description).slice(0, 500) : null });
+    clean.push({ date, hours, ...row, description: r.description ? String(r.description).slice(0, 500) : null });
   }
   if (submit && !clean.length) throw new TimesheetError(400, 'There are no hours to submit for this week', 'EMPTY_WEEK');
 
@@ -263,9 +333,10 @@ export async function saveWeek(employeeId, companyId, weekStart, rows, { submit 
     for (const c of clean) {
       await client.query(
         `INSERT INTO timesheet_entries
-           (employee_id, project_id, work_date, entry_date, hours_worked, description, is_billable, status, submitted_at, company_id)
-         VALUES ($1, $2, $3::date, $3::date, $4, $5, $6, $7, $8, $9)`,
-        [employeeId, c.pid, c.date, c.hours, c.description || defaultNote, c.billable, status,
+           (employee_id, project_id, campaign_id, marketing_task_id, work_date, entry_date, hours_worked,
+            description, is_billable, status, submitted_at, company_id)
+         VALUES ($1, $2, $3, $4, $5::date, $5::date, $6, $7, $8, $9, $10, $11)`,
+        [employeeId, c.pid, c.cid, c.tid, c.date, c.hours, c.description || defaultNote, c.billable, status,
          submit ? new Date() : null, companyId ?? null]);
     }
     await client.query('COMMIT');
@@ -320,11 +391,18 @@ export async function autoApproveStale(companyId, days, db = pool) {
   return { approved: rows.length, projectIds: [...new Set(rows.map(r => r.project_id).filter(Boolean))] };
 }
 
-/** Is this employee on any bookable project right now (drives the menu row)? */
+/** Is this employee on any bookable project right now? */
 export async function onAProject(employeeId, companyId, today, db = pool) {
   if (employeeId == null) return false;
   const w = await weekOf(today, db);
   return (await projectsFor(employeeId, companyId, w.week_start, w.week_end, db)).length > 0;
+}
+
+/** Any bookable campaign this week (with onAProject, drives the menu row)? */
+export async function onACampaign(employeeId, companyId, today, db = pool) {
+  if (employeeId == null) return false;
+  const w = await weekOf(today, db);
+  return (await campaignsFor(employeeId, companyId, w.week_start, w.week_end, db)).length > 0;
 }
 
 async function userIdOf(employeeId, db) {
@@ -351,6 +429,9 @@ export async function autoSubmitWeek(companyId, weekStart, db = pool) {
   const w = await weekOf(weekStart, db);
   // Active projects only — the same rule projectsFor() books against. People
   // on a planning-stage project used to be counted and then found "empty".
+  // Plus anyone with draft campaign hours that week (8 Dec 26): campaigns are
+  // never pre-filled, but hours someone typed and left as a draft are
+  // submitted like project drafts.
   const { rows: people } = await db.query(
     `SELECT DISTINCT e.id, e.reporting_manager_id
        FROM project_members pm
@@ -359,7 +440,14 @@ export async function autoSubmitWeek(companyId, weekStart, db = pool) {
       WHERE p.company_id = $1 AND e.company_id = $1
         AND e.deleted_at IS NULL AND NOT (${isExitedSql('e.status')})
         AND (pm.start_date IS NULL OR pm.start_date <= $3::date)
-        AND (pm.end_date IS NULL OR pm.end_date >= $2::date)`,
+        AND (pm.end_date IS NULL OR pm.end_date >= $2::date)
+     UNION
+     SELECT DISTINCT e.id, e.reporting_manager_id
+       FROM timesheet_entries te
+       JOIN employees e ON e.id = te.employee_id
+      WHERE te.company_id = $1 AND te.campaign_id IS NOT NULL AND te.status = 'draft'
+        AND te.deleted_at IS NULL AND te.work_date BETWEEN $2::date AND $3::date
+        AND e.deleted_at IS NULL AND NOT (${isExitedSql('e.status')})`,
     [companyId, w.week_start, w.week_end]);
   const out = { employees: people.length, submitted: 0, prefilled: 0, skipped: 0, empty: 0, failed: 0 };
   for (const person of people) {
@@ -369,10 +457,12 @@ export async function autoSubmitWeek(companyId, weekStart, db = pool) {
       if (['submitted', 'approved', 'part_approved'].includes(st)) { out.skipped++; continue; }
       let rows;
       if (entries.length && st === 'draft') {
-        // Only drafts booked to a project: a draft with none can't be approved
-        // against anything, and saveWeek would refuse the whole week for it.
-        rows = entries.filter(e => e.project_id)
-          .map(e => ({ work_date: e.work_date, project_id: e.project_id, hours: e.hours_worked, description: e.description }));
+        // Only drafts booked to a project or campaign: a draft with neither
+        // can't be approved against anything, and saveWeek would refuse it.
+        rows = entries.filter(e => e.project_id || e.campaign_id)
+          .map(e => (e.project_id
+            ? { work_date: e.work_date, project_id: e.project_id, hours: e.hours_worked, description: e.description }
+            : { work_date: e.work_date, campaign_id: e.campaign_id, marketing_task_id: e.marketing_task_id, hours: e.hours_worked, description: e.description }));
       } else if (st === 'rejected') {
         out.skipped++; continue;                      // sent back: the employee must correct it
       } else {
@@ -380,7 +470,7 @@ export async function autoSubmitWeek(companyId, weekStart, db = pool) {
         rows = sug.days.flatMap(d => Object.entries(d.split).map(([pid, h]) => ({ work_date: d.date, project_id: Number(pid), hours: h })));
         out.prefilled++;
       }
-      if (!rows.filter(r => r.hours > 0 && r.project_id).length) { out.empty++; continue; }
+      if (!rows.filter(r => r.hours > 0 && (r.project_id || r.campaign_id)).length) { out.empty++; continue; }
       await saveWeek(person.id, companyId, w.week_start, rows, { submit: true, auto: true }, db);
       out.submitted++;
       await notify(person.id, `Timesheet submitted — week of ${w.week_start}`,

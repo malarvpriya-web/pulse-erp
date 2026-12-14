@@ -229,6 +229,7 @@ const DUPLICATE_PAGE_ALIASES = new Set([
   'FinanceDashboard',    // → FinanceDashboardNew ('Finance Dashboard')
   'Invoices',            // → InvoicesNew
   'TaxPage',             // → TaxManagement ('Tax & Compliance')
+  'PaymentsHub',         // → PaymentBatch ('Payments' hub, 2 Dec 26)
   'PurchaseRequest',     // → PurchaseRequestDashboard ('Purchase Requests')
   'CompOffPage',         // → CompOff ('Comp Off')
   'LeaveEncashmentPage', // → LeaveEncashment ('Encashment')

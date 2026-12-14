@@ -4,6 +4,9 @@ import { useToast } from '@/context/ToastContext';
 import ConfirmDialog from '@/components/core/ConfirmDialog';
 import QualityTestsPanel from '@/features/quality/components/QualityTestsPanel';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import api from '@/services/api/client';
+import { usePageAccess } from '@/hooks/usePageAccess';
+import { OrderEditDialog, OrderLinksCard, ScrapReworkTab, Dialog } from '../components/OrderExtras';
 import {
   getProductionOrder, releaseOrder,
   cancelOrder, holdOrder, resumeOrder,
@@ -17,6 +20,7 @@ const TAB_OVERVIEW    = 'overview';
 const TAB_OPERATIONS  = 'operations';
 const TAB_MATERIALS   = 'materials';
 const TAB_TESTS       = 'tests';
+const TAB_SCRAP       = 'scrap';
 
 const STATUS_COLORS = {
   completed:   ['#dcfce7', '#166534'],
@@ -64,7 +68,12 @@ const emptyRun  = { test_type: '', test_stage: 'FAT', serial_number: '', station
 
 export default function ProductionDetail({ order: initialOrder, setPage, initialTab }) {
   const toast = useToast();
+  const { readOnly } = usePageAccess();
   const [order,         setOrder]         = useState(initialOrder);
+  const [editOpen,      setEditOpen]      = useState(false);
+  const [completeQty,   setCompleteQty]   = useState(null); // string while the Complete dialog is open
+  const [pendingDelete, setPendingDelete] = useState(false);
+  const [blocked,       setBlocked]       = useState('');   // why the order did not close itself
   const [tab,           setTab]           = useState(initialTab || TAB_OVERVIEW);
   const [loading,       setLoading]       = useState(false);
   const [submitting,    setSubmitting]    = useState(false);
@@ -138,7 +147,13 @@ export default function ProductionDetail({ order: initialOrder, setPage, initial
     try {
       const { type, op } = actionModal;
       if (type === 'start')    await startOperation(op.id, actionForm);
-      if (type === 'complete') await completeOperation(op.id, actionForm);
+      if (type === 'complete') {
+        const r = await completeOperation(op.id, actionForm);
+        const reason = r?.order_completion_blocked || r?.operation?.order_completion_blocked || '';
+        setBlocked(reason);
+        if (r?.order_completed || r?.operation?.order_completed) toast.success('Last step done — the order is completed and stock received');
+        else if (reason) toast.info ? toast.info(`Order stays open: ${reason}`) : toast.error(`Order stays open: ${reason}`);
+      }
       if (type === 'hold')     await holdOperation(op.id, actionForm);
       setActionModal(null);
       setActionForm({});
@@ -171,6 +186,41 @@ export default function ProductionDetail({ order: initialOrder, setPage, initial
       await loadOrder();
     } catch (e) {
       toast.error(e.response?.data?.error || 'Failed to cancel order.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const runAction = async (fn, okMsg) => {
+    setSubmitting(true);
+    try {
+      await fn();
+      if (okMsg) toast.success(okMsg);
+      await loadOrder();
+      return true;
+    } catch (e) {
+      toast.error(e.response?.data?.error || 'Action failed.');
+      return false;
+    } finally {
+      setSubmitting(false);
+    }
+  };
+  const handleStart = () => runAction(() => api.patch(`/production/orders/${order.id}/start`), 'Order started');
+  const handleComplete = async () => {
+    const qty = completeQty === '' ? Number(order.quantity_planned) : Number(completeQty);
+    const ok = await runAction(() => api.patch(`/production/orders/${order.id}/complete`, { produced_qty: qty }), 'Order completed');
+    if (ok) { setCompleteQty(null); setBlocked(''); }
+  };
+  const handleFreezeBom = () => runAction(() => api.post(`/production/orders/${order.id}/freeze-bom`, {}), 'BOM frozen for this order');
+  const handleDelete = async () => {
+    setPendingDelete(false);
+    setSubmitting(true);
+    try {
+      await api.delete(`/production/orders/${order.id}`);
+      toast.success('Order deleted');
+      setPage('ProductionOrders');
+    } catch (e) {
+      toast.error(e.response?.data?.error || 'Failed to delete order.');
     } finally {
       setSubmitting(false);
     }
@@ -307,7 +357,10 @@ export default function ProductionDetail({ order: initialOrder, setPage, initial
     { key: TAB_OPERATIONS, label: `Operations (${ops.length})`              },
     { key: TAB_MATERIALS,  label: `Materials (${reservations.length})`      },
     { key: TAB_TESTS,      label: `Test Runs (${testRuns.length})`          },
+    { key: TAB_SCRAP,      label: `Scrap & Rework (${(order?.scrap || []).length + (order?.rework || []).length})` },
   ];
+  const canEdit = !readOnly;
+  const bomFrozen = !!order?.bom_snapshot_at; // freeze-bom copies the lines onto the order once
 
   const opActionLabel = actionModal?.type === 'complete' ? 'Complete Operation'
                       : actionModal?.type === 'hold'     ? 'Hold Operation'
@@ -319,14 +372,30 @@ export default function ProductionDetail({ order: initialOrder, setPage, initial
         icon={Factory}
         eyebrow="Production"
         title={order.production_order_no || order.id}
+        subtitle={[order.product_name, order.quantity_planned ? `qty ${order.quantity_planned}` : '', (order.status || '').replace(/_/g, ' ')].filter(Boolean).join(' · ')}
         actions={<>
           <button className="plh-cta plh-cta--ghost" onClick={() => setPage('ProductionOrders')}>
           ← Back
         </button>
-          {order.status === 'planned' && (
+          {canEdit && ['planned', 'released', 'on_hold'].includes(order.status) && (
+            <button className="plh-cta plh-cta--ghost" onClick={() => setEditOpen(true)} disabled={submitting}>Edit</button>
+          )}
+          {canEdit && order.status === 'planned' && (
             <button className="plh-cta plh-cta--ghost" onClick={handleRelease} disabled={submitting}>
               Release Order
             </button>
+          )}
+          {canEdit && order.status === 'released' && (
+            <button className="plh-cta plh-cta--ghost" onClick={handleStart} disabled={submitting}>Start Order</button>
+          )}
+          {canEdit && order.status === 'in_progress' && (
+            <button className="plh-cta plh-cta--ghost" onClick={() => setCompleteQty(String(order.quantity_planned || ''))} disabled={submitting}>Complete Order</button>
+          )}
+          {canEdit && order.bom_id && !bomFrozen && !['completed', 'cancelled'].includes(order.status) && (
+            <button className="plh-cta plh-cta--ghost" onClick={handleFreezeBom} disabled={submitting} title="Lock this order to the BOM as it is now">Freeze BOM</button>
+          )}
+          {canEdit && ['planned', 'cancelled'].includes(order.status) && (
+            <button className="plh-cta plh-cta--ghost" onClick={() => setPendingDelete(true)} disabled={submitting}>Delete</button>
           )}
           {order.status === 'in_progress' && (
             <button className="plh-cta plh-cta--ghost" onClick={handleHold} disabled={submitting}>
@@ -338,7 +407,7 @@ export default function ProductionDetail({ order: initialOrder, setPage, initial
               Resume Order
             </button>
           )}
-          {!['completed', 'cancelled'].includes(order.status) && (
+          {canEdit && !['completed', 'cancelled'].includes(order.status) && (
             <button className="plh-cta" onClick={() => setPendingCancel(true)} disabled={submitting}>
               Cancel Order
             </button>
@@ -355,6 +424,40 @@ export default function ProductionDetail({ order: initialOrder, setPage, initial
         onConfirm={handleCancel}
         onCancel={() => setPendingCancel(false)}
       />
+      <ConfirmDialog
+        open={pendingDelete}
+        title="Delete Production Order"
+        message="Delete this order and its operations? An order that has moved stock cannot be deleted — leave it cancelled instead."
+        confirmLabel="Delete"
+        variant="danger"
+        onConfirm={handleDelete}
+        onCancel={() => setPendingDelete(false)}
+      />
+      {editOpen && (
+        <OrderEditDialog order={order} toast={toast} onClose={() => setEditOpen(false)}
+          onSaved={() => { setEditOpen(false); loadOrder(); }} />
+      )}
+      {completeQty !== null && (
+        <Dialog title="Complete Order" onClose={() => setCompleteQty(null)} width={380}>
+          <label style={{ fontSize: 12, fontWeight: 600, color: '#374151', display: 'block', marginBottom: 6 }}>Produced Quantity</label>
+          <input type="number" min={0} max={order.quantity_planned} value={completeQty} onChange={e => setCompleteQty(e.target.value)}
+            style={{ width: '100%', padding: '8px 10px', border: '1px solid #e5e7eb', borderRadius: 8, fontSize: 14, boxSizing: 'border-box', marginBottom: 8 }} />
+          <p style={{ fontSize: 11.5, color: '#9ca3af', margin: '0 0 16px' }}>
+            Needs every operation completed or skipped, no open NCR, and — when the QC checkpoint is on — a passed inspection or test run.
+          </p>
+          <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
+            <button onClick={() => setCompleteQty(null)} style={{ padding: '8px 16px', border: '1px solid #e5e7eb', borderRadius: 8, background: '#fff', cursor: 'pointer', fontSize: 13 }}>Cancel</button>
+            <button onClick={handleComplete} disabled={submitting}
+              style={{ padding: '8px 20px', background: '#10b981', color: '#fff', border: 'none', borderRadius: 8, cursor: 'pointer', fontSize: 13, fontWeight: 600 }}>Mark Complete</button>
+          </div>
+        </Dialog>
+      )}
+      {blocked && order.status === 'in_progress' && (
+        <div role="status" style={{ marginBottom: 14, padding: '10px 14px', borderRadius: 10, background: '#fffbeb', border: '1px solid #fde68a', color: '#92400e', fontSize: 13, display: 'flex', justifyContent: 'space-between', gap: 12 }}>
+          <span><strong>The order is still open:</strong> {blocked}</span>
+          <button onClick={() => setBlocked('')} aria-label="Dismiss" style={{ background: 'none', border: 'none', color: '#92400e', cursor: 'pointer' }}>×</button>
+        </div>
+      )}
 
       {qualityOp && (
         <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.4)', zIndex: 9999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 20 }}
@@ -482,7 +585,7 @@ export default function ProductionDetail({ order: initialOrder, setPage, initial
                 {[
                   ['Order No.',          order.production_order_no || order.id],
                   ['Product',            order.product_name],
-                  ['BOM ID',             order.bom_id || '—'],
+                  ['Batch / Serial',     [order.batch_number, order.serial_number].filter(Boolean).join(' / ') || '—'],
                   ['Qty Planned',        order.quantity_planned],
                   ['Qty Completed',      order.quantity_completed  || 0],
                   ['Qty Scrapped',       order.quantity_scrapped   || 0],
@@ -517,6 +620,8 @@ export default function ProductionDetail({ order: initialOrder, setPage, initial
                   </div>
                 )}
               </div>
+
+              <OrderLinksCard order={order} setPage={setPage} />
 
               {ops.length > 0 && (
                 <div style={{ background: '#fff', borderRadius: 12, border: '1px solid #f0f0f4', padding: 20, gridColumn: '1 / -1' }}>
@@ -573,13 +678,13 @@ export default function ProductionDetail({ order: initialOrder, setPage, initial
                           </td>
                           <td style={{ padding: '10px 12px' }}>
                             <div style={{ display: 'flex', gap: 6 }}>
-                              {(op.status === 'ready' || op.status === 'pending') && (
+                              {canEdit && ['released', 'in_progress'].includes(order.status) && (op.status === 'ready' || op.status === 'pending') && (
                                 <button onClick={() => { setActionModal({ type: 'start', op }); setActionForm({}); }}
                                   style={{ padding: '3px 10px', background: '#dbeafe', color: '#1e40af', border: 'none', borderRadius: 6, cursor: 'pointer', fontSize: 12, fontWeight: 600 }}>
                                   Start
                                 </button>
                               )}
-                              {op.status === 'in_progress' && (
+                              {canEdit && op.status === 'in_progress' && (
                                 <>
                                   <button onClick={() => { setActionModal({ type: 'complete', op }); setActionForm({}); }}
                                     style={{ padding: '3px 10px', background: '#dcfce7', color: '#166534', border: 'none', borderRadius: 6, cursor: 'pointer', fontSize: 12, fontWeight: 600 }}>
@@ -591,7 +696,7 @@ export default function ProductionDetail({ order: initialOrder, setPage, initial
                                   </button>
                                 </>
                               )}
-                              {op.status === 'on_hold' && (
+                              {canEdit && op.status === 'on_hold' && (
                                 <button onClick={() => { setActionModal({ type: 'start', op }); setActionForm({}); }}
                                   style={{ padding: '3px 10px', background: '#dbeafe', color: '#1e40af', border: 'none', borderRadius: 6, cursor: 'pointer', fontSize: 12, fontWeight: 600 }}>
                                   Resume
@@ -600,7 +705,7 @@ export default function ProductionDetail({ order: initialOrder, setPage, initial
                               <button onClick={() => setQualityOp(op)}
                                 title="Quality tests for this operation"
                                 style={{ padding: '3px 10px', background: '#ede9fe', color: '#6B3FDB', border: 'none', borderRadius: 6, cursor: 'pointer', fontSize: 12, fontWeight: 600 }}>
-                                🧪 Quality{op.quality_status && op.quality_status !== 'not_required' ? ` · ${op.quality_status}` : ''}
+                                Quality{op.quality_status && op.quality_status !== 'not_required' ? ` · ${op.quality_status}` : ''}
                               </button>
                             </div>
                           </td>
@@ -743,6 +848,10 @@ export default function ProductionDetail({ order: initialOrder, setPage, initial
                 </div>
               )}
             </div>
+          )}
+
+          {tab === TAB_SCRAP && (
+            <ScrapReworkTab order={order} reload={loadOrder} toast={toast} canEdit={canEdit} />
           )}
 
           {/* ══ TEST RUNS ═════════════════════════════════════════════════ */}
