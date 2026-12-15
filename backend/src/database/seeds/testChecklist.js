@@ -136,7 +136,7 @@ const TABLE_CHECKS = [
   { table: 'sla_policies',             minExpected: 0,   module: 'Service Desk' },
   { table: 'ticket_sla_tracking',      minExpected: 0,   module: 'Service Desk' },
   { table: 'knowledge_base_articles',  minExpected: 0,   module: 'Service Desk' },
-  { table: 'service_contracts',        minExpected: 0,   module: 'Service Desk' },
+  { table: 'amc_contracts',            minExpected: 0,   module: 'Service Desk' },
   { table: 'field_visits',             minExpected: 0,   module: 'Service Desk' },
   { table: 'service_engineers',        minExpected: 0,   module: 'Service Desk' },
   { table: 'csat_surveys',             minExpected: 0,   module: 'Service Desk' },

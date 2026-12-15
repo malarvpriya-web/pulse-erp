@@ -133,7 +133,7 @@ const SEARCHABLE_PAGES = [
   { page: 'MyTickets',           label: 'My Tickets',                 category: 'Service Desk' },
   { page: 'KnowledgeBase',       label: 'Knowledge Base',             category: 'Service Desk' },
   // Operations
-  { page: 'WorkflowConfiguration', label: 'Workflow Configuration',  category: 'Operations' },
+  { page: 'ApprovalWorkflows',     label: 'Approval Workflows',      category: 'Settings' },
   { page: 'DepartmentWorkload',  label: 'Department Workload',        category: 'Operations' },
   { page: 'BottleneckAnalytics', label: 'Bottleneck Analytics',       category: 'Operations' },
   // Reports & Admin

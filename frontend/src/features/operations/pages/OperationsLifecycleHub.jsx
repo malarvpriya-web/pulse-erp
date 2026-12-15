@@ -1,7 +1,9 @@
 import { useState, useEffect } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Settings2, FileText, Shield, LayoutDashboard } from 'lucide-react';
-import CommissioningReports from './CommissioningReports';
+// One commissioning record (15 Dec 26): the Service Desk commissioning jobs.
+// The old Operations 'commissioning reports' table was a second, unconnected copy.
+import CommissioningWorkflow from '@/features/servicedesk/pages/CommissioningWorkflow';
 import AMCManagement from './AMCManagement';
 import WarrantyManagement from './WarrantyManagement';
 import { PageHero, PageShell } from '@/components/pulse-ui';
@@ -30,7 +32,7 @@ export default function OperationsLifecycleHub() {
         icon={LayoutDashboard}
         eyebrow="Operations"
         title="Post-Delivery Lifecycle"
-        subtitle="Track commissioning progress, manage AMC contracts and handle warranty obligations"
+        subtitle="Commissioning jobs, AMC contracts and warranties — one record each, linked to the customer, order and project"
         actions={TABS.map(({ id, label, icon: Icon }) => {
             const on = active === id;
             return (
@@ -43,7 +45,7 @@ export default function OperationsLifecycleHub() {
     }>
 
       <div>
-        {active === 'commissioning' && <CommissioningReports embedded />}
+        {active === 'commissioning' && <CommissioningWorkflow embedded />}
         {active === 'amc'           && <AMCManagement embedded />}
         {active === 'warranty'      && <WarrantyManagement embedded />}
       </div>

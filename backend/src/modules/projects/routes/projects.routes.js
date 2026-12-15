@@ -1625,10 +1625,10 @@ router.get('/installation-dashboard', requirePermission('projects', 'view'), asy
         LIMIT 1
       ) li ON TRUE
       LEFT JOIN LATERAL (
-        SELECT cr.status, cr.commissioning_date
-        FROM commissioning_reports cr
-        WHERE cr.project_id = p.id
-        ORDER BY cr.commissioning_date DESC NULLS LAST, cr.id DESC
+        SELECT cw.status, COALESCE(cw.completed_date, cw.scheduled_date) AS commissioning_date, cw.id
+        FROM commissioning_workflows cw
+        WHERE cw.project_id = p.id AND cw.status <> 'cancelled'
+        ORDER BY COALESCE(cw.completed_date, cw.scheduled_date) DESC NULLS LAST, cw.id DESC
         LIMIT 1
       ) cr ON TRUE
       WHERE ${whereSql}

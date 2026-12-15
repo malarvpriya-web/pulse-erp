@@ -43,16 +43,6 @@ export const SAMPLE_ARTICLES = [
   { id:8, title:'Two-factor authentication setup guide',      category:'Security',  views:276, helpful:95, status:'published', updated_at:'2026-03-09', author:'Arjun Mehta' },
 ];
 
-// ── ServiceContracts ──────────────────────────────────────────────────────────
-export const SAMPLE_CONTRACTS = [
-  { id:1, contract_number:'SVC-2025-001', customer:'TechCorp Solutions',    type:'Comprehensive AMC', start_date:'2025-04-01', end_date:'2026-03-31', sla_hours:4,  value:480000,  status:'active',   contacts_covered:25 },
-  { id:2, contract_number:'SVC-2025-002', customer:'Alpha Manufacturing',   type:'Basic AMC',         start_date:'2025-07-01', end_date:'2026-06-30', sla_hours:8,  value:180000,  status:'active',   contacts_covered:10 },
-  { id:3, contract_number:'SVC-2024-003', customer:'BrightFin Ltd',         type:'Premium SLA',       start_date:'2024-10-01', end_date:'2025-09-30', sla_hours:2,  value:720000,  status:'expired',  contacts_covered:40 },
-  { id:4, contract_number:'SVC-2026-004', customer:'Global Trade Partners', type:'Comprehensive AMC', start_date:'2026-01-01', end_date:'2026-12-31', sla_hours:4,  value:360000,  status:'active',   contacts_covered:18 },
-  { id:5, contract_number:'SVC-2025-005', customer:'MediTech Services',     type:'Premium SLA',       start_date:'2025-06-01', end_date:'2026-05-31', sla_hours:2,  value:960000,  status:'active',   contacts_covered:50 },
-  { id:6, contract_number:'SVC-2026-006', customer:'RetailCo Ltd',          type:'Basic AMC',         start_date:'2026-02-01', end_date:'2027-01-31', sla_hours:8,  value:120000,  status:'active',   contacts_covered:8  },
-];
-
 // ── ServiceEngineers ──────────────────────────────────────────────────────────
 export const SAMPLE_ENGINEERS = [
   { id:1, name:'Vikram Nair',   employee_id:'ENG-001', skills:'Networking, Hardware, CCTV',      location:'Bangalore', status:'on_job',   active_jobs:2, rating:4.7, certifications:'CCNA, CompTIA A+' },

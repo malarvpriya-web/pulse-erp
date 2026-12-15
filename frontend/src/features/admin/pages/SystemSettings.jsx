@@ -140,7 +140,7 @@ const CATEGORIES = [
     desc: 'SLA policies, escalation rules, field service, and AMC contracts',
     items: [
       { label: 'SLA Management',       page: 'SLAManagement',       desc: 'Response and resolution time targets',  status: 'configured' },
-      { label: 'Service Contracts',    page: 'ServiceContracts',    desc: 'AMC and warranty terms',                status: 'configured' },
+      { label: 'AMC Contracts',        page: 'AMCManagement',       desc: 'AMC terms, renewals and billing',       status: 'configured' },
       { label: 'Knowledge Base',       page: 'KnowledgeBase',       desc: 'Resolution guides and troubleshooting', status: 'partial' },
       { label: 'Service Catalog',      page: 'ServiceMaster',       desc: 'Service catalog and rate cards',        status: 'not_configured' },
     ],

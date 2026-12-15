@@ -119,27 +119,22 @@ function groupByCompany(rows) {
 // of the job matched ZERO rows and had never sent a single reminder, while five
 // live contracts sat inside the renewal window. Same class as the vendor-status
 // case drift: the read layer lowercases, the writer did not.
+// 15 Dec 26: service_contracts is retired (renamed *_retired_20261215) —
+// amc_contracts is the one AMC register. Kept as an empty source so the
+// counters and the dedup types above stay stable.
 async function fetchExpiringServiceContracts() {
-  const { rows } = await pool.query(
-    `SELECT id, company_id, customer_name, contract_type, end_date::date AS end_date,
-            (end_date::date - CURRENT_DATE) AS days_left
-     FROM service_contracts
-     WHERE LOWER(status) = 'active'
-       AND end_date::date BETWEEN CURRENT_DATE AND CURRENT_DATE + ($1 * INTERVAL '1 day')
-     ORDER BY company_id, end_date ASC`,
-    [REMINDER_DAYS]
-  );
-  return rows;
+  return [];
 }
 
 async function fetchExpiringAmcContracts() {
   const { rows } = await pool.query(
     `SELECT ac.id, ac.company_id, ac.contract_number,
-            COALESCE(p.customer_name, ac.product_name, 'Unknown customer') AS customer_name,
+            COALESCE(acc.account_name, acc.name, p.customer_name, ac.product_name, 'Unknown customer') AS customer_name,
             'AMC' AS contract_type, ac.end_date::date AS end_date,
             (ac.end_date::date - CURRENT_DATE) AS days_left
      FROM amc_contracts ac
      LEFT JOIN projects p ON p.id = ac.project_id
+     LEFT JOIN accounts acc ON acc.id = ac.account_id
      WHERE LOWER(ac.status) = 'active'
        AND ac.deleted_at IS NULL
        AND ac.end_date::date BETWEEN CURRENT_DATE AND CURRENT_DATE + ($1 * INTERVAL '1 day')

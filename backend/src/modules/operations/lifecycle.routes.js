@@ -9,6 +9,7 @@ import invoiceService from '../finance/services/invoice.service.js';
 import { requiresRenewalApproval, isAuthorizedRenewalApprover, RENEWAL_APPROVAL_THRESHOLD } from '../../shared/renewalApproval.js';
 import { requirePermission, permissionFor } from '../../middlewares/auth.middleware.js';
 import { captureBefore } from '../../middlewares/captureBefore.js';
+import { companyOf } from '../../shared/scope.js';
 import { toCsvObjects } from '../../shared/csv.js';
 import {
   ensureProject, ProjectSetupError, setupErrorBody, lifecycleCustomerIdForOrder,
@@ -22,7 +23,8 @@ import { CLOSED_PROJECT_STATUSES } from '../projects/projectStatus.js';
 
 const router = Router();
 
-const cid = (req) => req.scope?.company_id ?? null;
+// companyOf(), not req.scope: the one correct company scope (15 Dec 26).
+const cid = (req) => companyOf(req);
 
 const actor = (req) => ({
   id: req.user?.userId || req.user?.id || null,
@@ -43,6 +45,20 @@ const requireCompanyScope = (req, res, next) => {
   }
   next();
 };
+
+// Every AMC route is held to the caller's company (15 Dec 26: these routes
+// alone skipped the guard, so a login with no company read every company's
+// contracts).
+router.use('/amc-contracts', requireCompanyScope);
+
+// Commissioning lives in ONE place since 15 Dec 26: Service Desk's
+// commissioning workflow (/commissioning — check-in, checklist, readings,
+// customer sign-off, certificate, warranty). The Operations copy
+// (commissioning_reports) is retired.
+const commissioningMoved = (req, res) => res.status(410).json({
+  error: 'Commissioning reports moved to the commissioning workflow (Operations → Post-Delivery → Commissioning).',
+  code: 'COMMISSIONING_MOVED', moved_to: '/commissioning',
+});
 
 /** First link that does not belong to `companyId`, as an error message; else null. */
 async function foreignLinkIn(companyId, links) {
@@ -164,17 +180,29 @@ async function bootstrapLifecycleForSalesOrder(client, salesOrder, req, opts = {
 router.get('/instances', requireCompanyScope, requirePermission('servicedesk', 'view'), async (req, res) => {
   try {
     const companyId = cid(req);
-    const { sales_order_id, current_stage, status } = req.query;
+    const { sales_order_id, current_stage, status, project_id, q } = req.query;
     const params = [companyId];
-    const where = ['($1::int IS NULL OR li.company_id = $1)'];
+    // A lifecycle of a deleted project is not live work (15 Dec 26).
+    const where = ['($1::int IS NULL OR li.company_id = $1)', '(li.project_id IS NULL OR pj.deleted_at IS NULL)'];
+    if (project_id) { params.push(project_id); where.push(`li.project_id = $${params.length}`); }
+    if (q && String(q).trim()) {
+      params.push(`%${String(q).trim()}%`);
+      const p = `$${params.length}`;
+      where.push(`(li.lifecycle_number ILIKE ${p} OR so.order_number ILIKE ${p} OR so.customer_name ILIKE ${p}
+                   OR pj.project_name ILIKE ${p} OR pj.project_code ILIKE ${p} OR pj.customer_name ILIKE ${p}
+                   OR po.production_order_no ILIKE ${p})`);
+    }
     if (sales_order_id) { params.push(sales_order_id); where.push(`li.sales_order_id = $${params.length}`); }
     if (current_stage) { params.push(current_stage); where.push(`li.current_stage = $${params.length}`); }
     if (status) { params.push(status); where.push(`li.status = $${params.length}`); }
     const { rows } = await pool.query(
       `SELECT li.*,
          so.order_number,
-         po.production_order_no
+         po.production_order_no,
+         pj.project_code, pj.project_name,
+         COALESCE(pj.customer_name, so.customer_name) AS customer_name
        FROM lifecycle_instances li
+       LEFT JOIN projects pj ON pj.id = li.project_id AND pj.company_id IS NOT DISTINCT FROM li.company_id
        -- Only an order / production order of the lifecycle's own company is
        -- shown: a mis-linked id must not leak another company's numbers.
        LEFT JOIN sales_orders so ON so.id = li.sales_order_id AND so.company_id IS NOT DISTINCT FROM li.company_id
@@ -423,10 +451,12 @@ router.get('/instances/:id', requireCompanyScope, requirePermission('servicedesk
     // Joined only when the order is in the lifecycle's own company and not
     // deleted — otherwise null, never another company's number.
     const { rows } = await pool.query(
-      `SELECT li.*, so.order_number
+      `SELECT li.*, so.order_number, pj.project_code, pj.project_name,
+              COALESCE(pj.customer_name, so.customer_name) AS customer_name
          FROM lifecycle_instances li
          LEFT JOIN sales_orders so
            ON so.id = li.sales_order_id AND so.company_id IS NOT DISTINCT FROM li.company_id AND so.deleted_at IS NULL
+         LEFT JOIN projects pj ON pj.id = li.project_id AND pj.company_id IS NOT DISTINCT FROM li.company_id
         WHERE li.id=$1 AND ($2::int IS NULL OR li.company_id = $2)`,
       [req.params.id, companyId]
     );
@@ -601,78 +631,8 @@ router.post('/instances/:id/complete', requireCompanyScope, requirePermission('s
     return { row: rows[0], from: inst.current_stage, to: inst.current_stage };
   }));
 
-router.post('/commissioning', requireCompanyScope, requirePermission('servicedesk', 'add'), async (req, res) => {
-  try {
-    const {
-      lifecycle_instance_id,
-      sales_order_id,
-      site_name,
-      site_address,
-      commissioning_date,
-      engineer_name,
-      status = 'open',
-      checklist = [],
-      punch_points = [],
-      remarks,
-    } = req.body;
-    const companyId = cid(req);
-    // A report on another company's lifecycle would satisfy that lifecycle's
-    // commissioning gate (it counts reports by lifecycle_instance_id).
-    const foreign = await foreignLink(req, [
-      ['lifecycle_instances', lifecycle_instance_id, 'Lifecycle'],
-      ['sales_orders', sales_order_id, 'Sales order'],
-    ]);
-    if (foreign) return res.status(400).json({ error: foreign });
-    const { rows } = await pool.query(
-      `INSERT INTO commissioning_reports
-        (lifecycle_instance_id, sales_order_id, site_name, site_address, commissioning_date, engineer_name, status, checklist, punch_points, remarks, company_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-       RETURNING *`,
-      [lifecycle_instance_id || null, sales_order_id || null, site_name || null, site_address || null, commissioning_date || null, engineer_name || null, status, JSON.stringify(checklist), JSON.stringify(punch_points), remarks || null, companyId]
-    );
-    logAudit({ userId: req.user?.userId ?? req.user?.id, module: 'lifecycle', recordId: rows[0].id, recordType: 'commissioning_report', action: 'create', newData: rows[0], req });
-    res.status(201).json(rows[0]);
-  } catch (e) {
-    res.status(500).json({ error: e.message });
-  }
-});
-
-router.put('/commissioning/:id', requireCompanyScope, requirePermission('servicedesk', 'edit'), captureBefore('commissioning_reports'), async (req, res) => {
-  try {
-    const { status, checklist, punch_points, remarks, site_name, site_address, commissioning_date, engineer_name } = req.body;
-    const companyId = cid(req);
-    const { rows } = await pool.query(
-      `UPDATE commissioning_reports
-       SET status              = COALESCE($1,  status),
-           checklist           = COALESCE($2::jsonb, checklist),
-           punch_points        = COALESCE($3::jsonb, punch_points),
-           remarks             = COALESCE($4,  remarks),
-           site_name           = COALESCE($5,  site_name),
-           site_address        = COALESCE($6,  site_address),
-           commissioning_date  = COALESCE($7,  commissioning_date),
-           engineer_name       = COALESCE($8,  engineer_name),
-           updated_at          = NOW()
-       WHERE id=$9 AND ($10::int IS NULL OR company_id = $10)
-       RETURNING *`,
-      [
-        status || null,
-        checklist ? JSON.stringify(checklist) : null,
-        punch_points ? JSON.stringify(punch_points) : null,
-        remarks || null,
-        site_name || null,
-        site_address || null,
-        commissioning_date || null,
-        engineer_name || null,
-        req.params.id,
-        companyId,
-      ]
-    );
-    if (!rows.length) return res.status(404).json({ error: 'Commissioning report not found' });
-    res.json(rows[0]);
-  } catch (e) {
-    res.status(500).json({ error: e.message });
-  }
-});
+router.post('/commissioning', commissioningMoved);
+router.put('/commissioning/:id', commissioningMoved);
 
 /**
  * Create an AMC contract on the order's trail (end-to-end order trace).
@@ -685,6 +645,21 @@ router.put('/commissioning/:id', requireCompanyScope, requirePermission('service
  * contract (only where they have none), so service tickets raised on that
  * machine pick the AMC up automatically.
  */
+/** The customer (accounts.id) of a project, else of a sales order's party. */
+async function customerAccountFor(db, { project_id, sales_order_id }) {
+  if (project_id) {
+    const { rows } = await db.query(`SELECT account_id FROM projects WHERE id = $1`, [project_id]);
+    if (rows[0]?.account_id) return rows[0].account_id;
+  }
+  if (sales_order_id) {
+    const { rows } = await db.query(
+      `SELECT a.id FROM sales_orders so JOIN accounts a ON a.party_id = so.customer_id AND a.deleted_at IS NULL
+        WHERE so.id = $1 LIMIT 1`, [sales_order_id]);
+    if (rows[0]?.id) return rows[0].id;
+  }
+  return null;
+}
+
 class AmcInputError extends Error { constructor(m) { super(m); this.status = 400; } }
 
 async function createAmcContract(client, companyId, a, body) {
@@ -700,7 +675,7 @@ async function createAmcContract(client, companyId, a, body) {
     payment_terms = 'Net 30',
     warranty_registration_id,
   } = body;
-  let { sales_order_id, project_id, equipment_id, serial_number } = body;
+  let { sales_order_id, project_id, equipment_id, serial_number, account_id } = body;
   if (!start_date || !end_date) throw new AmcInputError('start_date and end_date are required');
   if (new Date(end_date) <= new Date(start_date)) throw new AmcInputError('end_date must be after start_date');
 
@@ -711,6 +686,7 @@ async function createAmcContract(client, companyId, a, body) {
     ['projects', project_id, 'Project'],
     ['customer_equipment', equipment_id, 'Machine'],
     ['warranty_registrations', warranty_registration_id, 'Warranty'],
+    ['accounts', account_id, 'Customer'],
   ]);
   if (bad) throw new AmcInputError(bad);
 
@@ -734,6 +710,8 @@ async function createAmcContract(client, companyId, a, body) {
     sales_order_id = so?.id ?? null;
   }
 
+  account_id = account_id || await customerAccountFor(client, { project_id, sales_order_id });
+
   const contractNo = await nextAmcNumber();
   const nextRenewal = new Date(end_date);
   nextRenewal.setDate(nextRenewal.getDate() - 30);
@@ -743,14 +721,14 @@ async function createAmcContract(client, companyId, a, body) {
       (lifecycle_instance_id, sales_order_id, commissioning_workflow_id, contract_number, start_date, end_date,
        sla_response_hours, preventive_visits_per_year, status, coverage_notes,
        contract_value, billing_frequency, payment_terms, serial_number, next_renewal_date,
-       created_by, created_by_name, company_id, project_id, equipment_id, warranty_registration_id)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+       created_by, created_by_name, company_id, project_id, equipment_id, warranty_registration_id, account_id)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
      RETURNING *`,
     [lifecycle_instance_id||null, sales_order_id||null, commissioning_workflow_id||null, contractNo, start_date, end_date,
      sla_response_hours, preventive_visits_per_year, status, coverage_notes||null,
      Number(contract_value)||0, billing_frequency, payment_terms, serial_number||null,
      nextRenewal.toISOString().slice(0,10), a.id, a.name, companyId,
-     project_id||null, equipment_id||null, warranty_registration_id||null]
+     project_id||null, equipment_id||null, warranty_registration_id||null, account_id||null]
   );
 
   if (amc.equipment_id) {
@@ -899,22 +877,37 @@ router.post('/amc-contracts/from-warranty/:id', requireCompanyScope, requirePerm
 router.get('/amc-contracts', requirePermission('servicedesk', 'view'), async (req, res) => {
   try {
     const companyId = cid(req);
-    const { lifecycle_instance_id, status, project_id } = req.query;
+    const { lifecycle_instance_id, status, project_id, account_id, q, expiring_days } = req.query;
     const params = [companyId];
-    const where = ['($1::int IS NULL OR ac.company_id = $1)'];
+    const where = ['($1::int IS NULL OR ac.company_id = $1)', 'ac.deleted_at IS NULL'];
     if (lifecycle_instance_id) { params.push(lifecycle_instance_id); where.push(`ac.lifecycle_instance_id = $${params.length}`); }
     if (status) { params.push(status); where.push(`ac.status = $${params.length}`); }
+    if (account_id) { params.push(account_id); where.push(`ac.account_id = $${params.length}`); }
+    if (expiring_days) {
+      params.push(Math.min(Math.max(parseInt(expiring_days, 10) || 90, 1), 730));
+      where.push(`ac.end_date BETWEEN CURRENT_DATE AND CURRENT_DATE + $${params.length}::int`);
+    }
+    if (q && String(q).trim()) {
+      params.push(`%${String(q).trim()}%`);
+      const p = `$${params.length}`;
+      where.push(`(ac.contract_number ILIKE ${p} OR ac.serial_number ILIKE ${p} OR ac.product_name ILIKE ${p}
+                   OR acc.account_name ILIKE ${p} OR acc.name ILIKE ${p} OR pj.project_name ILIKE ${p}
+                   OR pj.project_code ILIKE ${p} OR so.order_number ILIKE ${p} OR so.customer_name ILIKE ${p})`);
+    }
     // Projects → Lifecycle → AMC shows this same register filtered to one project (14 Dec 26).
     if (project_id) { params.push(project_id); where.push(`ac.project_id = $${params.length}`); }
     const { rows } = await pool.query(
       `SELECT ac.*,
          li.lifecycle_number,
          so.order_number,
-         pj.project_code, pj.project_name
+         pj.project_code, pj.project_name,
+         COALESCE(acc.account_name, acc.name, pj.customer_name, so.customer_name) AS customer_name,
+         (ac.end_date - CURRENT_DATE) AS days_left
        FROM amc_contracts ac
        LEFT JOIN lifecycle_instances li ON li.id = ac.lifecycle_instance_id
        LEFT JOIN sales_orders so ON so.id = ac.sales_order_id
        LEFT JOIN projects pj ON pj.id = ac.project_id
+       LEFT JOIN accounts acc ON acc.id = ac.account_id
        WHERE ${where.join(' AND ')}
        ORDER BY ac.created_at DESC`,
       params
@@ -933,8 +926,12 @@ router.get('/amc-contracts/:id', requirePermission('servicedesk', 'view'), async
          li.lifecycle_number,
          so.order_number,
          wr.id AS linked_warranty_id, wr.warranty_end AS linked_warranty_end,
-         wr.status AS linked_warranty_status
+         wr.status AS linked_warranty_status,
+         pj.project_code, pj.project_name,
+         COALESCE(acc.account_name, acc.name, pj.customer_name, so.customer_name) AS customer_name
        FROM amc_contracts ac
+       LEFT JOIN projects pj ON pj.id = ac.project_id
+       LEFT JOIN accounts acc ON acc.id = ac.account_id
        LEFT JOIN lifecycle_instances li ON li.id = ac.lifecycle_instance_id
        LEFT JOIN sales_orders so ON so.id = ac.sales_order_id
        LEFT JOIN LATERAL (
@@ -944,7 +941,7 @@ router.get('/amc-contracts/:id', requirePermission('servicedesk', 'view'), async
           ORDER BY (w.amc_contract_id = ac.id) DESC, w.warranty_end DESC
           LIMIT 1
        ) wr ON true
-       WHERE ac.id = $1 AND ($2::int IS NULL OR ac.company_id = $2)`,
+       WHERE ac.id = $1 AND ($2::int IS NULL OR ac.company_id = $2) AND ac.deleted_at IS NULL`,
       [req.params.id, companyId]
     );
     if (!rows.length) return res.status(404).json({ error: 'AMC contract not found' });
@@ -959,6 +956,31 @@ router.put('/amc-contracts/:id', requirePermission('servicedesk', 'edit'), captu
     const { status, sla_response_hours, preventive_visits_per_year, coverage_notes, end_date,
             contract_value, billing_frequency, payment_terms, serial_number, start_date } = req.body;
     const companyId = cid(req);
+    const { rows: [cur] } = await pool.query(
+      `SELECT * FROM amc_contracts WHERE id = $1 AND ($2::int IS NULL OR company_id = $2) AND deleted_at IS NULL`,
+      [req.params.id, companyId]);
+    if (!cur) return res.status(404).json({ error: 'AMC contract not found' });
+    const s0 = start_date || (cur.start_date instanceof Date ? cur.start_date.toLocaleDateString('en-CA') : cur.start_date);
+    const e0 = end_date || (cur.end_date instanceof Date ? cur.end_date.toLocaleDateString('en-CA') : cur.end_date);
+    if (s0 && e0 && new Date(e0) <= new Date(s0)) return res.status(400).json({ error: 'End date must be after start date' });
+    // Links (15 Dec 26: could only be set at creation). '' clears one.
+    const LINKS = [['account_id', 'accounts', 'Customer'], ['project_id', 'projects', 'Project'],
+                   ['sales_order_id', 'sales_orders', 'Sales order'], ['lifecycle_instance_id', 'lifecycle_instances', 'Lifecycle']];
+    const linkVals = {};
+    for (const [k, table, label] of LINKS) {
+      if (req.body[k] === undefined) continue;
+      const v = req.body[k] === '' || req.body[k] === null ? null : parseInt(req.body[k], 10);
+      if (v !== null) {
+        const bad = await foreignLinkIn(companyId, [[table, v, label]]);
+        if (bad) return res.status(400).json({ error: bad });
+      }
+      linkVals[k] = v;
+    }
+    if (Object.keys(linkVals).length) {
+      const sets = Object.keys(linkVals).map((k, i) => `${k} = $${i + 1}`);
+      await pool.query(`UPDATE amc_contracts SET ${sets.join(', ')} WHERE id = $${sets.length + 1}`,
+        [...Object.values(linkVals), cur.id]);
+    }
     const { rows } = await pool.query(
       `UPDATE amc_contracts
        SET status                     = COALESCE($1,  status),
@@ -994,7 +1016,8 @@ router.delete('/amc-contracts/:id', requirePermission('servicedesk', 'delete'), 
   try {
     const companyId = cid(req);
     const { rows } = await pool.query(
-      `DELETE FROM amc_contracts WHERE id = $1 AND ($2::int IS NULL OR company_id = $2) RETURNING id`,
+      `UPDATE amc_contracts SET deleted_at = NOW(), status = 'cancelled', updated_at = NOW()
+        WHERE id = $1 AND ($2::int IS NULL OR company_id = $2) AND deleted_at IS NULL RETURNING id`,
       [req.params.id, companyId]
     );
     if (!rows.length) return res.status(404).json({ error: 'AMC contract not found' });
@@ -1252,66 +1275,32 @@ router.get('/amc-contracts/export/csv', requirePermission('servicedesk', 'view')
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// ── Commissioning sign-off ────────────────────────────────────────────────────
-router.put('/commissioning/:id/signoff', requireCompanyScope, requirePermission('servicedesk', 'edit'), captureBefore('commissioning_reports'), async (req, res) => {
-  try {
-    const companyId = cid(req);
-    const { serial_number, customer_signature, witness_name, witness_signature, iec_standard, ambient_temp_c, test_voltage_kv } = req.body;
-    const { rows } = await pool.query(
-      `UPDATE commissioning_reports
-       SET serial_number       = COALESCE($1, serial_number),
-           customer_signature  = COALESCE($2, customer_signature),
-           witness_name        = COALESCE($3, witness_name),
-           witness_signature   = COALESCE($4, witness_signature),
-           iec_standard        = COALESCE($5, iec_standard),
-           ambient_temp_c      = COALESCE($6, ambient_temp_c),
-           test_voltage_kv     = COALESCE($7, test_voltage_kv),
-           status = CASE WHEN status='in_progress' THEN 'completed' ELSE status END,
-           updated_at = NOW()
-       WHERE id=$8 AND ($9::int IS NULL OR company_id=$9) RETURNING *`,
-      [serial_number||null, customer_signature||null, witness_name||null, witness_signature||null,
-       iec_standard||null, ambient_temp_c||null, test_voltage_kv||null, req.params.id, companyId]
-    );
-    if (!rows.length) return res.status(404).json({ error: 'Commissioning report not found' });
-    logAudit({ userId: req.user?.userId, module: 'lifecycle', recordId: req.params.id, recordType: 'commissioning_report', action: 'sign_off', newData: rows[0], req });
-
-    // Auto-upload commissioning report to Drive under customer folder
-    if (drive.isDriveConfigured() && rows[0].sales_order_id) {
-      pool.query(
-        `SELECT so.customer_name FROM sales_orders so WHERE so.id=$1`,
-        [rows[0].sales_order_id]
-      ).then(async soRes => {
-        const customerName = soRes.rows[0]?.customer_name;
-        if (!customerName) return;
-        const driveRes = await drive.uploadJsonRecord({
-          data:         rows[0],
-          fileName:     `Commissioning-Report-${rows[0].id}-${Date.now()}.json`,
-          customerName,
-          docType:      drive.DOC_TYPES.COMMISSIONING_REPORT,
-          companyId:    cid(req),
-        });
-        await pool.query(
-          `UPDATE commissioning_reports SET drive_file_id=$1, drive_link=$2, updated_at=NOW() WHERE id=$3`,
-          [driveRes.drive_file_id, driveRes.drive_link, rows[0].id]
-        );
-      }).catch(e => console.error('[commissioning/signoff/drive]', e.message));
-    }
-
-    res.json(rows[0]);
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
+// ── Commissioning sign-off — moved to /commissioning/:id/signoff ─────────────
+router.put('/commissioning/:id/signoff', commissioningMoved);
 
 // ── Warranty Registrations ────────────────────────────────────────────────────
 router.get('/warranty', requireCompanyScope, requirePermission('servicedesk', 'view'), async (req, res) => {
   try {
     const companyId = cid(req);
-    const { status, expiring_days, project_id } = req.query;
-    let q = `SELECT wr.*, pj.project_code, pj.project_name
+    const { status, expiring_days, project_id, account_id, q: search } = req.query;
+    let q = `SELECT wr.*, pj.project_code, pj.project_name, so.order_number, li.lifecycle_number,
+                    COALESCE(acc.account_name, acc.name, wr.customer_name) AS customer_display
                FROM warranty_registrations wr
                LEFT JOIN projects pj ON pj.id = wr.project_id
+               LEFT JOIN sales_orders so ON so.id = wr.sales_order_id
+               LEFT JOIN lifecycle_instances li ON li.id = wr.lifecycle_instance_id
+               LEFT JOIN accounts acc ON acc.id = wr.account_id
               WHERE ($1::int IS NULL OR wr.company_id=$1)`;
     const params = [companyId];
-    if (status) { params.push(status); q += ` AND wr.status=$${params.length}`; }
+    if (account_id) { params.push(account_id); q += ` AND wr.account_id=$${params.length}`; }
+    if (search && String(search).trim()) {
+      params.push(`%${String(search).trim()}%`);
+      const p = `$${params.length}`;
+      q += ` AND (wr.warranty_number ILIKE ${p} OR wr.serial_number ILIKE ${p} OR wr.product_name ILIKE ${p}
+                OR wr.customer_name ILIKE ${p} OR acc.account_name ILIKE ${p} OR pj.project_name ILIKE ${p})`;
+    }
+    if (status === 'expired') q += ' AND wr.warranty_end < CURRENT_DATE';
+    else if (status) { params.push(status); q += ` AND LOWER(wr.status)=LOWER($${params.length}) AND (wr.warranty_end IS NULL OR wr.warranty_end >= CURRENT_DATE)`; }
     // Projects → Lifecycle → Warranty shows this register filtered to one project (14 Dec 26).
     if (project_id) { params.push(project_id); q += ` AND wr.project_id=$${params.length}`; }
     if (expiring_days) {
@@ -1350,28 +1339,39 @@ router.post('/warranty', requireCompanyScope, requirePermission('servicedesk', '
     const { serial_number, product_name, customer_name, customer_id, site_id,
             warranty_start, warranty_end, warranty_type, coverage_parts, coverage_labour,
             coverage_travel, notes, lifecycle_instance_id, sales_order_id, asset_id, project_id } = req.body;
+    let { account_id } = req.body;
     if (!serial_number || !warranty_start || !warranty_end) {
       return res.status(422).json({ error: 'serial_number, warranty_start, warranty_end are required' });
+    }
+    if (new Date(warranty_end) <= new Date(warranty_start)) {
+      return res.status(422).json({ error: 'Warranty end must be after warranty start' });
     }
     const foreign = await foreignLink(req, [
       ['lifecycle_instances', lifecycle_instance_id, 'Lifecycle'],
       ['sales_orders', sales_order_id, 'Sales order'],
       ['assets_register', asset_id, 'Asset'],
       ['projects', project_id, 'Project'],
+      ['accounts', account_id, 'Customer'],
     ]);
     if (foreign) return res.status(400).json({ error: foreign });
+    account_id = account_id || await customerAccountFor(pool, { project_id, sales_order_id });
+    let custName = customer_name;
+    if (!custName && account_id) {
+      const { rows: an } = await pool.query(`SELECT COALESCE(account_name, name) AS n FROM accounts WHERE id = $1`, [account_id]);
+      custName = an[0]?.n;
+    }
     const warrantyNumber = await nextWarrantyNumber();
     const { rows } = await pool.query(
       `INSERT INTO warranty_registrations
          (warranty_number, asset_id, sales_order_id, lifecycle_instance_id, serial_number,
           product_name, customer_name, customer_id, site_id, warranty_start, warranty_end,
-          warranty_type, coverage_parts, coverage_labour, coverage_travel, notes, company_id, project_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING *`,
+          warranty_type, coverage_parts, coverage_labour, coverage_travel, notes, company_id, project_id, account_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) RETURNING *`,
       [warrantyNumber, asset_id||null, sales_order_id||null, lifecycle_instance_id||null,
-       serial_number, product_name||serial_number, customer_name||'Unknown',
+       serial_number, product_name||serial_number, custName||'Unknown',
        customer_id||null, site_id||null, warranty_start, warranty_end,
        warranty_type||'Comprehensive', coverage_parts !== false, coverage_labour !== false,
-       coverage_travel === true, notes||null, companyId, project_id||null]
+       coverage_travel === true, notes||null, companyId, project_id||null, account_id||null]
     );
     logAudit({ userId: req.user?.userId, module: 'lifecycle', recordId: rows[0].id, recordType: 'warranty_registration', action: 'create', newData: rows[0], req });
     res.status(201).json(rows[0]);
@@ -1381,25 +1381,41 @@ router.post('/warranty', requireCompanyScope, requirePermission('servicedesk', '
 router.put('/warranty/:id', requireCompanyScope, requirePermission('servicedesk', 'edit'), captureBefore('warranty_registrations'), async (req, res) => {
   try {
     const companyId = cid(req);
-    const { warranty_end, warranty_type, coverage_parts, coverage_labour, coverage_travel, notes, status } = req.body;
+    const { rows: [cur] } = await pool.query(
+      `SELECT * FROM warranty_registrations WHERE id=$1 AND ($2::int IS NULL OR company_id=$2)`, [req.params.id, companyId]);
+    if (!cur) return res.status(404).json({ error: 'Warranty not found' });
+    const b = req.body || {};
+    // Every field of the registration can be corrected (15 Dec 26: only end
+    // date, type, coverage, notes and status could, and there was no screen).
+    const TEXT = ['serial_number', 'product_name', 'customer_name', 'warranty_type', 'notes', 'status', 'coverage_description'];
+    const DATE = ['warranty_start', 'warranty_end'];
+    const BOOL = ['coverage_parts', 'coverage_labour', 'coverage_travel'];
+    const LINK = [['account_id', 'accounts', 'Customer'], ['project_id', 'projects', 'Project'],
+                  ['sales_order_id', 'sales_orders', 'Sales order'], ['lifecycle_instance_id', 'lifecycle_instances', 'Lifecycle']];
+    const set = {};
+    for (const k of TEXT) if (b[k] !== undefined) set[k] = b[k] === '' ? null : String(b[k]);
+    for (const k of DATE) if (b[k] !== undefined && b[k]) set[k] = b[k];
+    for (const k of BOOL) if (b[k] !== undefined) set[k] = b[k] === true || b[k] === 'true';
+    for (const [k, table, label] of LINK) {
+      if (b[k] === undefined) continue;
+      const v = b[k] === '' || b[k] === null ? null : parseInt(b[k], 10);
+      if (v !== null) {
+        const bad = await foreignLink(req, [[table, v, label]]);
+        if (bad) return res.status(400).json({ error: bad });
+      }
+      set[k] = v;
+    }
+    if (set.serial_number === null) return res.status(422).json({ error: 'Serial number is required' });
+    const ymd = (d) => (d instanceof Date ? d.toLocaleDateString('en-CA') : String(d || '').slice(0, 10));
+    const start = set.warranty_start || ymd(cur.warranty_start);
+    const end = set.warranty_end || ymd(cur.warranty_end);
+    if (start && end && new Date(end) <= new Date(start)) return res.status(422).json({ error: 'Warranty end must be after warranty start' });
+    if (!Object.keys(set).length) return res.json(cur);
+    const keys = Object.keys(set);
     const { rows } = await pool.query(
-      `UPDATE warranty_registrations
-       SET warranty_end    = COALESCE($1, warranty_end),
-           warranty_type   = COALESCE($2, warranty_type),
-           coverage_parts  = COALESCE($3, coverage_parts),
-           coverage_labour = COALESCE($4, coverage_labour),
-           coverage_travel = COALESCE($5, coverage_travel),
-           notes           = COALESCE($6, notes),
-           status          = COALESCE($7, status),
-           updated_at      = NOW()
-       WHERE id=$8 AND ($9::int IS NULL OR company_id=$9) RETURNING *`,
-      [warranty_end||null, warranty_type||null,
-       coverage_parts != null ? coverage_parts : null,
-       coverage_labour != null ? coverage_labour : null,
-       coverage_travel != null ? coverage_travel : null,
-       notes||null, status||null, req.params.id, companyId]
-    );
-    if (!rows.length) return res.status(404).json({ error: 'Warranty not found' });
+      `UPDATE warranty_registrations SET ${keys.map((k, i) => `${k} = $${i + 1}`).join(', ')}, updated_at = NOW()
+        WHERE id = $${keys.length + 1} RETURNING *`, [...Object.values(set), cur.id]);
+    logAudit({ userId: req.user?.userId, module: 'lifecycle', recordId: cur.id, recordType: 'warranty_registration', action: 'update', newData: rows[0], req });
     res.json(rows[0]);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -1408,9 +1424,16 @@ router.delete('/warranty/:id', requireCompanyScope, requirePermission('servicede
   try {
     const companyId = cid(req);
     const { rows } = await pool.query(
-      `DELETE FROM warranty_registrations WHERE id=$1 AND ($2::int IS NULL OR company_id=$2) RETURNING id`,
+      `DELETE FROM warranty_registrations w WHERE id=$1 AND ($2::int IS NULL OR company_id=$2)
+         AND NOT EXISTS (SELECT 1 FROM warranty_claims c WHERE c.warranty_registration_id = w.id)
+         AND NOT EXISTS (SELECT 1 FROM amc_contracts a WHERE a.warranty_registration_id = w.id AND a.deleted_at IS NULL)
+       RETURNING id`,
       [req.params.id, companyId]
     );
+    if (!rows.length) {
+      const { rows: ex } = await pool.query(`SELECT 1 FROM warranty_registrations WHERE id=$1 AND ($2::int IS NULL OR company_id=$2)`, [req.params.id, companyId]);
+      if (ex.length) return res.status(409).json({ error: 'This warranty has claims or an AMC contract against it. Set its status to Void instead of deleting it.' });
+    }
     if (!rows.length) return res.status(404).json({ error: 'Warranty not found' });
     res.json({ success: true });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -1421,11 +1444,19 @@ router.get('/warranty-claims', requireCompanyScope, requirePermission('servicede
   try {
     const companyId = cid(req);
     const { status, warranty_registration_id, project_id } = req.query;
-    let q = `SELECT wc.*, wr.serial_number AS warranty_serial, wr.product_name
+    let q = `SELECT wc.*, wr.serial_number AS warranty_serial, wr.product_name, wr.warranty_number,
+                    COALESCE(acc.account_name, acc.name, wr.customer_name) AS customer_name
              FROM warranty_claims wc
              LEFT JOIN warranty_registrations wr ON wr.id=wc.warranty_registration_id
+             LEFT JOIN accounts acc ON acc.id = wr.account_id
              WHERE ($1::int IS NULL OR wc.company_id=$1)`;
     const params = [companyId];
+    if (req.query.q && String(req.query.q).trim()) {
+      params.push(`%${String(req.query.q).trim()}%`);
+      const p = `$${params.length}`;
+      q += ` AND (wc.claim_number ILIKE ${p} OR wc.serial_number ILIKE ${p} OR wr.serial_number ILIKE ${p}
+                OR wc.issue_description ILIKE ${p} OR wc.failure_mode ILIKE ${p} OR wr.customer_name ILIKE ${p})`;
+    }
     if (project_id) { params.push(project_id); q += ` AND wr.project_id=$${params.length}`; }
     if (status) { params.push(status); q += ` AND wc.status=$${params.length}`; }
     if (warranty_registration_id) { params.push(warranty_registration_id); q += ` AND wc.warranty_registration_id=$${params.length}`; }
@@ -1464,6 +1495,30 @@ router.put('/warranty-claims/:id', requireCompanyScope, requirePermission('servi
   try {
     const companyId = cid(req);
     const { status, resolution_notes } = req.body;
+    // Claim details stay correctable until the claim is decided (15 Dec 26).
+    const DETAIL = ['issue_description', 'failure_mode', 'serial_number', 'labour_hours', 'claim_value'];
+    if (DETAIL.some(k => req.body[k] !== undefined)) {
+      const { rows: [cl] } = await pool.query(`SELECT status FROM warranty_claims WHERE id=$1 AND ($2::int IS NULL OR company_id=$2)`, [req.params.id, companyId]);
+      if (!cl) return res.status(404).json({ error: 'Claim not found' });
+      if (['approved', 'rejected', 'closed'].includes(String(cl.status).toLowerCase())) {
+        return res.status(409).json({ error: 'A decided claim cannot be edited' });
+      }
+      if (req.body.issue_description !== undefined && !String(req.body.issue_description).trim()) {
+        return res.status(422).json({ error: 'Issue description is required' });
+      }
+      for (const k of ['labour_hours', 'claim_value']) {
+        if (req.body[k] !== undefined && (!Number.isFinite(Number(req.body[k])) || Number(req.body[k]) < 0)) {
+          return res.status(422).json({ error: `${k.replace('_', ' ')} must be 0 or more` });
+        }
+      }
+      await pool.query(
+        `UPDATE warranty_claims SET issue_description = COALESCE($1, issue_description), failure_mode = COALESCE($2, failure_mode),
+           serial_number = COALESCE($3, serial_number), labour_hours = COALESCE($4, labour_hours), claim_value = COALESCE($5, claim_value),
+           updated_at = NOW() WHERE id = $6`,
+        [req.body.issue_description ?? null, req.body.failure_mode ?? null, req.body.serial_number ?? null,
+         req.body.labour_hours != null ? Number(req.body.labour_hours) : null,
+         req.body.claim_value != null ? Number(req.body.claim_value) : null, req.params.id]);
+    }
     // Deciding a claim is an approval: it needs servicedesk:approve, and the
     // approver recorded is the logged-in user, never body.approved_by.
     const deciding = ['approved', 'rejected'].includes(status);
@@ -1492,49 +1547,7 @@ router.put('/warranty-claims/:id', requireCompanyScope, requirePermission('servi
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-router.get('/commissioning', requireCompanyScope, requirePermission('servicedesk', 'view'), async (req, res) => {
-  try {
-    const companyId = cid(req);
-    const { lifecycle_instance_id, status } = req.query;
-    const params = [companyId];
-    const where = ['($1::int IS NULL OR cr.company_id = $1)'];
-    if (lifecycle_instance_id) { params.push(lifecycle_instance_id); where.push(`cr.lifecycle_instance_id = $${params.length}`); }
-    if (status) { params.push(status); where.push(`cr.status = $${params.length}`); }
-    const { rows } = await pool.query(
-      `SELECT cr.*,
-         li.lifecycle_number,
-         so.order_number
-       FROM commissioning_reports cr
-       LEFT JOIN lifecycle_instances li ON li.id = cr.lifecycle_instance_id
-       LEFT JOIN sales_orders so ON so.id = cr.sales_order_id
-       WHERE ${where.join(' AND ')}
-       ORDER BY cr.created_at DESC`,
-      params
-    );
-    res.json(rows);
-  } catch (e) {
-    res.status(500).json({ error: e.message });
-  }
-});
-
-router.get('/commissioning/:id', requireCompanyScope, requirePermission('servicedesk', 'view'), async (req, res) => {
-  try {
-    const companyId = cid(req);
-    const { rows } = await pool.query(
-      `SELECT cr.*,
-         li.lifecycle_number,
-         so.order_number
-       FROM commissioning_reports cr
-       LEFT JOIN lifecycle_instances li ON li.id = cr.lifecycle_instance_id
-       LEFT JOIN sales_orders so ON so.id = cr.sales_order_id
-       WHERE cr.id = $1 AND ($2::int IS NULL OR cr.company_id = $2)`,
-      [req.params.id, companyId]
-    );
-    if (!rows.length) return res.status(404).json({ error: 'Commissioning report not found' });
-    res.json(rows[0]);
-  } catch (e) {
-    res.status(500).json({ error: e.message });
-  }
-});
+router.get('/commissioning', commissioningMoved);
+router.get('/commissioning/:id', commissioningMoved);
 
 export default router;

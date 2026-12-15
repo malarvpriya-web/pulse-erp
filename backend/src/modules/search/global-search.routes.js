@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import pool from '../../config/db.js';
+import { companyOf } from '../../shared/scope.js';
 
 const router = Router();
 
@@ -175,7 +176,12 @@ router.get('/', async (req, res) => {
 // Returns counts, alert metrics, and pipeline values per business stage
 router.get('/workflow-summary', async (req, res) => {
   try {
-    const companyId = req.scope?.company_id ?? null;
+    // companyOf, not req.scope: a login with no company used to read every
+    // company's pipeline (null = no filter). Only a real global scope may.
+    const companyId = companyOf(req);
+    if (companyId == null && req.scope?.isGlobal !== true) {
+      return res.status(403).json({ error: 'No company is assigned to this login.' });
+    }
 
     const [leads, proposals, orders, engineering, production, quality, dispatch,
            installation, service, closed] =
@@ -199,18 +205,23 @@ router.get('/workflow-summary', async (req, res) => {
                   COUNT(*) FILTER (WHERE created_at < NOW() - INTERVAL '14 days') AS overdue,
                   COALESCE(SUM(total_amount), 0)::numeric AS value
            FROM quotations
-           WHERE status IN ('draft','sent')
+           WHERE LOWER(status) IN ('draft','sent','active','revised','pending_approval')
+             AND deleted_at IS NULL
              AND ($1::int IS NULL OR company_id = $1)`,
           [companyId],
         ),
 
-        // Orders — active sales orders. Real column is order_status, not status.
+        // Orders — OPEN sales orders (15 Dec 26: completed / delivered / invoiced
+        // orders used to be counted as active work). Overdue = past the promised
+        // (else requested) delivery date.
         pool.query(
           `SELECT COUNT(*) AS count,
-                  COUNT(*) FILTER (WHERE order_status = 'pending') AS alerts,
+                  COUNT(*) FILTER (WHERE LOWER(order_status) IN ('pending','draft')) AS alerts,
+                  COUNT(*) FILTER (WHERE COALESCE(promised_date, delivery_date) < CURRENT_DATE) AS overdue,
                   COALESCE(SUM(total_amount), 0)::numeric AS value
            FROM sales_orders
-           WHERE order_status NOT IN ('closed','cancelled')
+           WHERE deleted_at IS NULL
+             AND LOWER(order_status) NOT IN ('closed','cancelled','completed','delivered','dispatched','invoiced')
              AND ($1::int IS NULL OR company_id = $1)`,
           [companyId],
         ),
@@ -220,7 +231,7 @@ router.get('/workflow-summary', async (req, res) => {
           `SELECT COUNT(*) AS count,
                   COUNT(*) FILTER (WHERE status = 'on_hold') AS alerts
            FROM lifecycle_instances
-           WHERE current_stage = 'design' AND status = 'active'
+           WHERE current_stage = 'design' AND status IN ('active','on_hold')
              AND ($1::int IS NULL OR company_id = $1)`,
           [companyId],
         ),
@@ -236,13 +247,21 @@ router.get('/workflow-summary', async (req, res) => {
           [companyId],
         ),
 
-        // Quality — inspections pending/in-progress/failed
+        // Quality — goods waiting for inspection (the GRN's quality status) plus
+        // open records in Quality's inspection register (inspection_reports).
+        // It used to read quality_inspections, a retired store with no rows.
         pool.query(
-          `SELECT COUNT(*) AS count,
-                  COUNT(*) FILTER (WHERE status = 'failed') AS alerts
-           FROM quality_inspections
-           WHERE status IN ('pending','in_progress','failed')
-             AND ($1::int IS NULL OR company_id = $1)`,
+          `SELECT
+             (SELECT COUNT(*) FROM goods_receipt_notes g
+               WHERE g.deleted_at IS NULL AND LOWER(g.quality_status) IN ('pending','in_progress','on_hold')
+                 AND ($1::int IS NULL OR g.company_id = $1))
+           + (SELECT COUNT(*) FROM inspection_reports ir
+               WHERE LOWER(ir.status) IN ('pending','in_progress','open','draft')
+                 AND ($1::int IS NULL OR ir.company_id = $1)) AS count,
+             (SELECT COUNT(*) FROM inspection_reports ir
+               WHERE LOWER(COALESCE(ir.overall_result, '')) IN ('fail','failed','rejected')
+                 AND COALESCE(ir.inspected_at, ir.updated_at) >= NOW() - INTERVAL '30 days'
+                 AND ($1::int IS NULL OR ir.company_id = $1)) AS alerts`,
           [companyId],
         ),
 
@@ -260,7 +279,7 @@ router.get('/workflow-summary', async (req, res) => {
           `SELECT COUNT(*) AS count,
                   COUNT(*) FILTER (WHERE status = 'on_hold') AS alerts
            FROM lifecycle_instances
-           WHERE current_stage = 'installation' AND status = 'active'
+           WHERE current_stage = 'installation' AND status IN ('active','on_hold')
              AND ($1::int IS NULL OR company_id = $1)`,
           [companyId],
         ),
@@ -301,7 +320,7 @@ router.get('/workflow-summary', async (req, res) => {
     res.json({
       lead:         { count: safe(leads),        overdue: safe(leads, 'overdue'),        alerts: 0,                          value: safeVal(leads) },
       proposal:     { count: safe(proposals),     overdue: safe(proposals, 'overdue'),    alerts: 0,                          value: safeVal(proposals) },
-      order:        { count: safe(orders),        overdue: 0,                             alerts: safe(orders, 'alerts'),     value: safeVal(orders) },
+      order:        { count: safe(orders),        overdue: safe(orders, 'overdue'),                             alerts: safe(orders, 'alerts'),     value: safeVal(orders) },
       engineering:  { count: safe(engineering),   overdue: 0,                             alerts: safe(engineering, 'alerts'), value: 0 },
       production:   { count: safe(production),    overdue: safe(production, 'overdue'),   alerts: safe(production, 'alerts'), value: 0 },
       quality:      { count: safe(quality),       overdue: 0,                             alerts: safe(quality, 'alerts'),    value: 0 },

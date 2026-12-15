@@ -12,12 +12,14 @@ import { TabHub } from '@/components/pulse-ui';
  * own row. TabHub re-checks each tab with canRoleOpenPage() before drawing it.
  */
 const CustomerPortalManagement = lazy(() => import('./CustomerPortalManagement'));
-const ServiceContracts = lazy(() => import('./ServiceContracts'));
+// AMC contracts: the one register (amc_contracts). The old ServiceContracts page
+// read a second table nobody else used; retired 15 Dec 26.
+const AMCManagement = lazy(() => import('../../operations/pages/AMCManagement'));
 const OperationsWarranty = lazy(() => import('../../operations/pages/WarrantyManagement'));
 
 export const TABS = [
   { id: 'portal', label: 'Customer Portal', icon: IcGlobe, page: 'CustomerPortalManagement', Component: CustomerPortalManagement },
-  { id: 'contracts', label: 'Contracts', icon: IcFileSignature, page: 'ServiceContracts', Component: ServiceContracts },
+  { id: 'contracts', label: 'AMC Contracts', icon: IcFileSignature, page: 'AMCManagement', Component: AMCManagement },
   { id: 'warranty', label: 'Warranty', icon: IcShieldCheck, page: 'OperationsWarranty', Component: OperationsWarranty },
 ];
 

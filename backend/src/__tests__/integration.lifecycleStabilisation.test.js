@@ -139,51 +139,14 @@ describe('lifecycle detail and list carry the linked order number, company-scope
   });
 });
 
-// ── Project Workflow Tracker ────────────────────────────────────────────────
-describe('GET /operations/project-tracker derives the stage', () => {
-  it('shows the lifecycle-derived stage; no lifecycle (or another company\'s) is unavailable, not the status', async () => {
-    const staged = await makeProject(co.A, 'dispatched');
-    await makeLifecycle(co.A, { project: staged, stage: 'testing', status: 'on_hold' });
-    const none = await makeProject(co.A, 'production');
-    const foreignOnly = await makeProject(co.A);
-    await makeLifecycle(co.B, { project: foreignOnly, stage: 'design' });
-
+// ── Project Workflow Tracker — retired 15 Dec 26 (Operations fix-all) ───────
+// It duplicated Projects → Projects and read statuses projects never store.
+// The stage derivation it carried is covered by the status-report test below.
+describe('GET /operations/project-tracker is retired', () => {
+  it('answers 410 and points at Projects', async () => {
     const res = await call('get', '/api/operations/project-tracker', 'adminA');
-    expect(res.status).toBe(200);
-    const by = Object.fromEntries(res.body.map(r => [r.id, r]));
-    expect(by[staged]).toMatchObject({ production_stage: 'production', lifecycle_stage: 'testing', lifecycle_status: 'on_hold',
-      stage_source: 'lifecycle', stored_production_stage: 'dispatched', status: 'active' });
-    expect(by[none]).toMatchObject({ production_stage: null, stage_source: 'unavailable', stored_production_stage: 'production' });
-    expect(by[foreignOnly]).toMatchObject({ production_stage: null, stage_source: 'unavailable', lifecycle_id: null });
-  });
-});
-
-describe('GET /operations/project-tracker access', () => {
-  it('needs projects:view (403 for an employee) and a company (403 for a company-less login)', async () => {
-    const res = await call('get', '/api/operations/project-tracker', 'empA');
-    expect(res.status).toBe(403);
-    const none = await call('get', '/api/operations/project-tracker', 'nocompany');
-    expect(none.status).toBe(403);
-    expect(none.body.error).toMatch(/No company/);
-  });
-
-  it("lists only the caller company's live projects: another company's and soft-deleted ones are left out", async () => {
-    const live = await makeProject(co.A);
-    const deleted = await makeProject(co.A);
-    await pool.query(`UPDATE projects SET deleted_at = NOW() WHERE id = $1`, [deleted]);
-    const other = await makeProject(co.B);
-
-    const a = await call('get', '/api/operations/project-tracker', 'pmA');
-    expect(a.status).toBe(200);
-    const idsA = a.body.map(r => r.id);
-    expect(idsA).toContain(live);
-    expect(idsA).not.toContain(deleted);
-    expect(idsA).not.toContain(other);
-    expect(a.body.every(r => r.company_id === co.A)).toBe(true);
-
-    const b = await call('get', '/api/operations/project-tracker', 'pmB');
-    expect(b.status).toBe(200);
-    expect(b.body.map(r => r.id)).toEqual([other]);
+    expect(res.status).toBe(410);
+    expect(res.body.code).toBe('PROJECT_TRACKER_RETIRED');
   });
 });
 

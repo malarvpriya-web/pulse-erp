@@ -397,26 +397,23 @@ async function calcAMCScore(customerId, companyId) {
   let details = {};
 
   try {
-    // KNOWN BROKEN, not fixed here: amc_contracts has no customer_id column
-    // (only project_id, nullable) and no annual_value column (contract_value/
-    // renewal_amount exist instead) — this query always throws, silently
-    // caught, leaving score at its initial value of 0. Unlike the revenue/
-    // collection/margin/project fixes above, this couldn't be live-verified:
-    // both amc_contracts and service_contracts (two separate AMC-like tables
-    // in this schema) are empty in this DB, and it's unclear which
-    // table/column this dimension should even read from. Flagged, not
-    // guessed at.
+    // 15 Dec 26: amc_contracts is THE AMC register and now carries the
+    // customer (account_id; else the project's). Value = contract_value.
     const r = await pool.query(
       `SELECT
          COUNT(*)::int                                                                        AS total,
-         COUNT(CASE WHEN status='active' THEN 1 END)::int                                   AS active,
-         COUNT(CASE WHEN status='expired' THEN 1 END)::int                                  AS expired,
-         COUNT(CASE WHEN status='active' AND end_date BETWEEN NOW() AND NOW()+INTERVAL '90 days'
+         COUNT(CASE WHEN ac.status='active' THEN 1 END)::int                                AS active,
+         COUNT(CASE WHEN ac.status='expired' OR ac.end_date < CURRENT_DATE THEN 1 END)::int  AS expired,
+         COUNT(CASE WHEN ac.status='active' AND ac.end_date BETWEEN NOW() AND NOW()+INTERVAL '90 days'
                     THEN 1 END)::int                                                         AS expiring_soon,
-         COALESCE(SUM(CASE WHEN status='active' THEN annual_value ELSE 0 END),0)            AS active_revenue,
-         COALESCE(SUM(annual_value),0)                                                       AS total_revenue
-       FROM amc_contracts WHERE customer_id=$1`,
-      [customerId]
+         COALESCE(SUM(CASE WHEN ac.status='active' THEN ac.contract_value ELSE 0 END),0)    AS active_revenue,
+         COALESCE(SUM(ac.contract_value),0)                                                  AS total_revenue
+       FROM amc_contracts ac
+       LEFT JOIN projects p ON p.id = ac.project_id
+       JOIN accounts a ON a.id = COALESCE(ac.account_id, p.account_id) AND a.deleted_at IS NULL
+       WHERE a.party_id = $1 AND ac.deleted_at IS NULL
+         AND ($2::int IS NULL OR ac.company_id = $2)`,
+      [customerId, companyId ?? null]
     );
     const d = r.rows[0];
     details = {
@@ -586,9 +583,14 @@ async function calcManifestMetrics(customerId) {
 
   try {
     const comm = await pool.query(
+      // The one commissioning record (15 Dec 26); accepted = certificate issued.
       `SELECT COUNT(*)::int AS total,
-              COUNT(CASE WHEN acceptance_status='accepted' THEN 1 END)::int AS accepted
-       FROM commissioning_reports WHERE customer_id=$1`,
+              COUNT(CASE WHEN cw.certificate_issued THEN 1 END)::int AS accepted
+         FROM commissioning_workflows cw
+         LEFT JOIN projects p ON p.id = cw.project_id
+         JOIN accounts a ON a.id = COALESCE(cw.account_id, p.account_id) AND a.deleted_at IS NULL
+        WHERE a.party_id = $1
+          AND cw.status <> 'cancelled'`,
       [customerId]
     );
     const c = comm.rows[0];

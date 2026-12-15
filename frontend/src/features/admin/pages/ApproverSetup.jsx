@@ -111,8 +111,8 @@ export default function ApproverSetup({ setPage }) {
         subtitle="Configure approval chains per module and sequence."
         actions={<>
           {setPage && (
-            <button className="plh-cta plh-cta--ghost" onClick={() => setPage('WorkflowConfiguration')}>
-              Workflow Rules →
+            <button className="plh-cta plh-cta--ghost" onClick={() => setPage('ApprovalWorkflows')}>
+              Approval Workflows →
             </button>
           )}
           <button className="plh-cta plh-cta--ghost" onClick={load}>

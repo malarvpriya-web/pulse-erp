@@ -8,6 +8,7 @@ import {
   CheckCircle, AlertCircle, Network, Undo2, Ban, RotateCcw, Flag, Lock, ShieldOff,
 } from 'lucide-react';
 import { gateLabel, blockerText, lifecycleErrorMessage } from '@/features/projects/shared/projectStage';
+import { usePickLists, PickSelect, refreshPickLists } from '@/features/operations/components/OpsPickers';
 
 // The production-lifecycle stage model comes from the backend
 // (GET /lifecycle/stages, backend/src/shared/projectStages.js). This list is
@@ -150,6 +151,8 @@ export default function LifecycleTracker({ pageParams } = {}) {
   const [creating, setCreating] = useState(false);
   const [stageFilter, setStageFilter] = useState('All');
   const [statusFilter, setStatusFilter] = useState('All');
+  const [search, setSearch] = useState('');
+  const lists = usePickLists('projects,sales_orders');
   const isMounted = useRef(true);
   const toast = useToast();
 
@@ -170,6 +173,7 @@ export default function LifecycleTracker({ pageParams } = {}) {
     const params = {};
     if (stageFilter !== 'All') params.current_stage = stageFilter;
     if (statusFilter !== 'All') params.status = statusFilter;
+    if (search.trim()) params.q = search.trim();
     api.get('/lifecycle/instances', { params })
       .then(r => { if (isMounted.current) { setDenied(false); setInstances(Array.isArray(r.data) ? r.data : []); } })
       .catch((e) => {
@@ -181,7 +185,7 @@ export default function LifecycleTracker({ pageParams } = {}) {
       .finally(() => { if (isMounted.current) setLoading(false); });
   };
 
-  useEffect(() => { load(); }, [stageFilter, statusFilter]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { const t = setTimeout(load, 250); return () => clearTimeout(t); }, [stageFilter, statusFilter, search]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const loadDetail = (id) => {
     setSelected(id); setDetailLoading(true); setDetail(null); setBlocked(null);
@@ -293,6 +297,7 @@ export default function LifecycleTracker({ pageParams } = {}) {
       toast.success('Lifecycle instance created');
       setShowCreate(false);
       setCreateForm({ sales_order_id: '', project_id: '', stage_notes: '' });
+      refreshPickLists();
       load();
     } catch (e) {
       toast.error(lifecycleErrorMessage(e, 'create lifecycles'));
@@ -345,6 +350,9 @@ export default function LifecycleTracker({ pageParams } = {}) {
               )}
             </div>
           </div>
+          <input type="search" aria-label="Search lifecycles" value={search} onChange={e => setSearch(e.target.value)}
+            placeholder="Search number, order, project, customer…"
+            style={{ width: '100%', boxSizing: 'border-box', padding: '6px 10px', border: '1px solid #e5e7eb', borderRadius: 7, fontSize: 12, outline: 'none', marginBottom: 6 }} />
           <div style={{ display: 'flex', gap: 6 }}>
             <select aria-label="Stage filter" value={stageFilter} onChange={e => setStageFilter(e.target.value)}
               style={{ flex: 1, padding: '6px 8px', border: '1px solid #e5e7eb', borderRadius: 7, fontSize: 12, outline: 'none' }}>
@@ -378,8 +386,9 @@ export default function LifecycleTracker({ pageParams } = {}) {
                   <span style={{ fontSize: 13, fontWeight: 700, color: '#6B3FDB' }}>{inst?.lifecycle_number ?? `LC-${inst?.id}`}</span>
                   <span style={{ background: sc.bg, color: sc.color, padding: '2px 8px', borderRadius: 20, fontSize: 10, fontWeight: 600 }}>{inst?.status ?? 'unknown'}</span>
                 </div>
-                <div style={{ fontSize: 12, color: '#374151', marginBottom: 4 }}>
-                  {inst?.order_number ? `SO: ${inst.order_number}` : 'No sales order'}
+                <div style={{ fontSize: 12, color: '#1f2937', fontWeight: 600, marginBottom: 2 }}>{inst?.customer_name || 'No customer'}</div>
+                <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 4 }}>
+                  {[inst?.order_number ? `SO ${inst.order_number}` : null, inst?.project_code, inst?.production_order_no].filter(Boolean).join(' · ') || 'No sales order'}
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 11, color: '#6B3FDB', fontWeight: 600 }}>
                   <div style={{ width: 8, height: 8, borderRadius: '50%', background: '#6B3FDB' }} />
@@ -407,6 +416,7 @@ export default function LifecycleTracker({ pageParams } = {}) {
                 <h2 style={{ fontSize: 20, fontWeight: 700, color: '#1f2937', margin: 0 }}>{detail.lifecycle_number || `LC-${detail.id}`}</h2>
                 <p style={{ fontSize: 13, color: '#6b7280', margin: '4px 0 0' }}>
                   {labelOf(detail.current_stage)} · {status}{detail.order_number ? ` · Sales Order ${detail.order_number}` : ''}
+                  {detail.customer_name ? ` · ${detail.customer_name}` : ''}{detail.project_code ? ` · ${detail.project_code}` : ''}
                 </p>
               </div>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -547,13 +557,26 @@ export default function LifecycleTracker({ pageParams } = {}) {
             </div>
             <p style={{ fontSize: 12, color: '#6b7280', margin: '0 0 14px' }}>A lifecycle belongs to a project, or to a confirmed sales order (its project is created if it has none). It starts at Order.</p>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-              {[['project_id', 'Project ID'], ['sales_order_id', 'Sales Order ID (confirmed)'], ['stage_notes', 'Stage Notes']].map(([k, l]) => (
-                <label key={k} style={{ display: 'block', fontSize: 12, fontWeight: 600, color: '#374151' }}>
-                  {l}
-                  <input value={createForm[k]} onChange={e => setCreateForm(p => ({ ...p, [k]: e.target.value }))}
-                    style={{ display: 'block', width: '100%', marginTop: 4, padding: '9px 12px', border: '1px solid #e5e7eb', borderRadius: 8, fontSize: 13, outline: 'none', boxSizing: 'border-box' }} />
-                </label>
-              ))}
+              {/* Picked from lists (15 Dec 26) — these were typed ids. Only confirmed
+                  orders can start a lifecycle, so the order list shows those. */}
+              <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: '#374151' }}>
+                Sales order (confirmed)
+                <PickSelect lists={lists} type="sales_orders" value={createForm.sales_order_id}
+                  filter={o => ['confirmed', 'accepted', 'approved', 'won', 'released'].includes(String(o.status).toLowerCase())}
+                  onChange={(v, o) => setCreateForm(p => ({ ...p, sales_order_id: v, project_id: o?.project_id ? String(o.project_id) : p.project_id }))}
+                  style={{ display: 'block', width: '100%', marginTop: 4, padding: '9px 12px', border: '1px solid #e5e7eb', borderRadius: 8, fontSize: 13, outline: 'none', boxSizing: 'border-box' }} />
+              </label>
+              <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: '#374151' }}>
+                Project
+                <PickSelect lists={lists} type="projects" value={createForm.project_id}
+                  onChange={v => setCreateForm(p => ({ ...p, project_id: v }))}
+                  style={{ display: 'block', width: '100%', marginTop: 4, padding: '9px 12px', border: '1px solid #e5e7eb', borderRadius: 8, fontSize: 13, outline: 'none', boxSizing: 'border-box' }} />
+              </label>
+              <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: '#374151' }}>
+                Stage notes
+                <input value={createForm.stage_notes} onChange={e => setCreateForm(p => ({ ...p, stage_notes: e.target.value }))}
+                  style={{ display: 'block', width: '100%', marginTop: 4, padding: '9px 12px', border: '1px solid #e5e7eb', borderRadius: 8, fontSize: 13, outline: 'none', boxSizing: 'border-box' }} />
+              </label>
             </div>
             <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 20 }}>
               <button onClick={() => setShowCreate(false)} style={{ padding: '9px 18px', border: '1px solid #e5e7eb', borderRadius: 8, background: '#fff', cursor: 'pointer', fontSize: 13 }}>Cancel</button>

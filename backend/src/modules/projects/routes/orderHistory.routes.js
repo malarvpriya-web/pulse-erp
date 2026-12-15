@@ -271,10 +271,16 @@ router.get('/:id/full-history', requirePermission('projects', 'view'), async (re
 
     // ── Commissioning ─────────────────────────────────────────────────────
     const commissioningReports = lifecycle ? await safeQuery(
-      `SELECT cr.* FROM commissioning_reports cr
-       WHERE cr.lifecycle_instance_id=$1 AND cr.company_id IS NOT DISTINCT FROM $2
-       ORDER BY cr.commissioning_date DESC`,
-      [lifecycle.id, co]
+      // The one commissioning record (15 Dec 26): commissioning_workflows,
+      // matched by lifecycle, sales order or project.
+      `SELECT cw.*, COALESCE(cw.completed_date, cw.scheduled_date) AS commissioning_date,
+              cw.customer_sign_data AS customer_signature
+         FROM commissioning_workflows cw
+        WHERE cw.company_id IS NOT DISTINCT FROM $2 AND cw.status <> 'cancelled'
+          AND (cw.lifecycle_instance_id = $1 OR cw.sales_order_id = $3
+               OR ($4::int IS NOT NULL AND cw.project_id = $4))
+        ORDER BY COALESCE(cw.completed_date, cw.scheduled_date) DESC NULLS LAST`,
+      [lifecycle.id, co, salesOrderId, lifecycle.project_id ?? null]
     ) : [];
 
     // ── Warranty ──────────────────────────────────────────────────────────
@@ -403,8 +409,8 @@ router.get('/:id/full-history', requirePermission('projects', 'view'), async (re
       })),
       ...commissioningReports.map(c => ({
         stage: 'Commissioning', date: c.commissioning_date || c.created_at,
-        entity: 'commissioning_report', id: c.id,
-        title: `CR-${c.id}`, engineer: c.engineer_name, site: c.site_name,
+        entity: 'commissioning_workflow', id: c.id,
+        title: c.workflow_number || `CW-${c.id}`, engineer: c.engineer_name, site: c.site_name,
         status: c.status, signed: !!c.customer_signature, drive_link: c.drive_link,
       })),
       ...satReports.map(s => ({

@@ -86,7 +86,7 @@ const DOMAINS = [
     wizard: null,
     items: [
       { label: 'Workflow Builder',    page: 'WorkflowBuilder',       icon: Workflow,   desc: 'Visual workflow automation builder' },
-      { label: 'Workflow Config',     page: 'WorkflowConfiguration', icon: Settings2,  desc: 'Operational workflow rule configuration' },
+      { label: 'Approval Workflows',  page: 'ApprovalWorkflows',     icon: Settings2,  desc: 'Who approves what, in which order, and the SLA of each step' },
       { label: 'Document Setup',      page: 'DocumentSetup',         icon: FileText,   desc: 'Document types and approval chains' },
       { label: 'Asset Maintenance',   page: 'AssetMaintenance',      icon: Truck,      desc: 'Fixed asset and maintenance rules' },
       { label: 'Notification Setup',  page: 'SetupNotifications',    icon: Bell,       desc: 'Alert rules and notification routing' },

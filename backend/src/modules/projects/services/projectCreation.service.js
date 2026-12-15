@@ -278,6 +278,9 @@ async function run(client, {
       customer_name: so.customer_name || null,
       sales_order_ref: so.order_number || String(so.id),
       project_type: 'EPC',
+      // The order's customer as a customer-master account, so the project shows
+      // under that customer (Customer 360, AMC, warranty). Was never set (15 Dec 26).
+      account_id: await lifecycleCustomerIdForOrder(client, so),
     } : {};
     const fromOpportunity = opp && !so ? {
       project_name: opp.opportunity_name,

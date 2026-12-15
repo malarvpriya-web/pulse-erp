@@ -441,14 +441,16 @@ router.get('/customer360/:partyId/service', requirePermission('crm', 'view'), as
       // service_contracts carries no contract_number column — selecting it threw
       // 42703 and blanked the panel. The table's own identifier is its id, so a
       // readable reference is synthesised from that.
-      `SELECT sc.id, ('SC-' || sc.id::text) AS contract_number,
-              sc.start_date, sc.end_date, sc.status,
-              sc.value AS contract_value, sc.contract_type AS coverage_type, sc.created_at
-       FROM service_contracts sc
-       JOIN parties p ON LOWER(sc.customer_name) = LOWER(p.name)
-       WHERE p.id = $1
-       ORDER BY sc.created_at DESC`,
-      [partyId]
+      // 15 Dec 26: the one AMC register (amc_contracts); service_contracts retired.
+      `SELECT ac.id, ac.contract_number, ac.start_date, ac.end_date, ac.status,
+              ac.contract_value, ac.billing_frequency AS coverage_type, ac.created_at
+         FROM amc_contracts ac
+         LEFT JOIN projects pj ON pj.id = ac.project_id
+         JOIN accounts a ON a.id = COALESCE(ac.account_id, pj.account_id) AND a.deleted_at IS NULL
+        WHERE a.party_id = $1 AND ac.deleted_at IS NULL
+          AND ($2::int IS NULL OR ac.company_id = $2)
+        ORDER BY ac.created_at DESC`,
+      [partyId, companyOf(req)]
     );
     serviceContracts = r.rows;
   } catch (_) {}
@@ -692,12 +694,21 @@ router.get('/customer360/:partyId/commissioning', requirePermission('crm', 'view
 
   try {
     const r = await pool.query(
-      `SELECT id, report_number, status, commissioning_date, engineer_id,
-              site_location, notes, acceptance_status, created_at
-       FROM commissioning_reports
-       WHERE customer_id = $1
-       ORDER BY created_at DESC`,
-      [partyId]
+      // The one commissioning record (15 Dec 26): commissioning_workflows.
+      `SELECT cw.id, cw.workflow_number AS report_number, cw.status,
+              COALESCE(cw.completed_date, cw.scheduled_date) AS commissioning_date, cw.engineer_id,
+              cw.engineer_name, cw.site_name AS site_location, cw.notes, cw.certificate_number,
+              CASE WHEN cw.certificate_issued THEN 'accepted'
+                   WHEN cw.status = 'signed_off' THEN 'signed_off'
+                   ELSE 'pending' END AS acceptance_status,
+              cw.created_at
+         FROM commissioning_workflows cw
+         LEFT JOIN projects p ON p.id = cw.project_id
+         JOIN accounts a ON a.id = COALESCE(cw.account_id, p.account_id) AND a.deleted_at IS NULL
+        WHERE a.party_id = $1
+          AND ($2::int IS NULL OR cw.company_id = $2)
+        ORDER BY cw.created_at DESC`,
+      [partyId, companyOf(req)]
     );
     commReports = r.rows;
   } catch (_) {}
@@ -948,9 +959,16 @@ router.get('/customer360/:partyId/timeline', requirePermission('crm', 'view'), a
 
   try {
     const r = await pool.query(
-      `SELECT id, report_number, acceptance_status AS status, commissioning_date AS date, created_at
-       FROM commissioning_reports WHERE customer_id = $1 ORDER BY created_at DESC`,
-      [partyId]
+      `SELECT cw.id, cw.workflow_number AS report_number,
+              CASE WHEN cw.certificate_issued THEN 'accepted' ELSE cw.status END AS status,
+              COALESCE(cw.completed_date, cw.scheduled_date) AS date, cw.created_at
+         FROM commissioning_workflows cw
+         LEFT JOIN projects p ON p.id = cw.project_id
+         JOIN accounts a ON a.id = COALESCE(cw.account_id, p.account_id) AND a.deleted_at IS NULL
+        WHERE a.party_id = $1
+          AND ($2::int IS NULL OR cw.company_id = $2)
+        ORDER BY cw.created_at DESC`,
+      [partyId, companyOf(req)]
     );
     r.rows.forEach(c => events.push({
       type: 'commissioning', title: `Commissioning ${c.report_number || c.id}`,

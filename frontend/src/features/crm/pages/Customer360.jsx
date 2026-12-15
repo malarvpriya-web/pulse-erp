@@ -1829,7 +1829,7 @@ export default function Customer360({ setPage } = {}) {
       case 'commissioning': return commissioning ? (
         <div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(140px, 1fr))', gap: 12, marginBottom: 20 }}>
-            <KpiCard label="Commissioning Reports" value={commissioning.summary.commissioning_count} />
+            <KpiCard label="Commissioning Jobs" value={commissioning.summary.commissioning_count} />
             <KpiCard label="SAT Reports" value={commissioning.summary.sat_count} color={C.blue} />
             <KpiCard label="Dispatches" value={commissioning.summary.dispatch_count} color={C.green} />
             <KpiCard label="Pending Commissioning" value={commissioning.summary.pending_commissioning} color={C.amber} />
@@ -1837,16 +1837,16 @@ export default function Customer360({ setPage } = {}) {
           </div>
 
           <Card style={{ marginBottom: 20, padding: 0 }}>
-            <SectionHeader title="Commissioning Reports" count={commissioning.commissioning_reports.length} />
+            <SectionHeader title="Commissioning Jobs" count={commissioning.commissioning_reports.length} />
             <Table
-              headers={['Report No.', 'Site', 'Date', 'Engineer', 'Acceptance Status', 'Status']}
-              emptyMsg="No commissioning reports"
+              headers={['Job No.', 'Site', 'Date', 'Engineer', 'Acceptance', 'Status']}
+              emptyMsg="No commissioning jobs"
               rows={commissioning.commissioning_reports.map(c => (
                 <tr key={c.id}>
-                  <TD primary>{c.report_number || c.id?.slice(0, 8)}</TD>
+                  <TD primary>{c.report_number || `#${c.id}`}</TD>
                   <TD>{c.site_location || '—'}</TD>
                   <TD>{fmtDate(c.commissioning_date)}</TD>
-                  <TD>{c.engineer_id || '—'}</TD>
+                  <TD>{c.engineer_name || '—'}</TD>
                   <td style={{ padding: '9px 14px', borderBottom: '1px solid #f8f8fc' }}><Badge status={c.acceptance_status} /></td>
                   <td style={{ padding: '9px 14px', borderBottom: '1px solid #f8f8fc' }}><Badge status={c.status} /></td>
                 </tr>

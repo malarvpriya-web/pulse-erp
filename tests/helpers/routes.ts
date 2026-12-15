@@ -242,7 +242,6 @@ export const ALL_ROUTES: RouteConfig[] = [
 
   // ── Operations ───────────────────────────────────────────────────────────
   { name: 'Workflow Center',          path: '/WorkflowCenter',              module: 'operations',  severity: 'P1' },
-  { name: 'Project Tracker',          path: '/ProjectWorkflowTracker',      module: 'operations',  severity: 'P1' },
   { name: 'Department Workload',      path: '/DepartmentWorkload',          module: 'operations',  severity: 'P1' },
   { name: 'Bottleneck Analytics',     path: '/BottleneckAnalytics',         module: 'operations',  severity: 'P2' },
   { name: 'Lifecycle Tracker',        path: '/LifecycleTracker',            module: 'operations',  severity: 'P1' },
@@ -275,7 +274,6 @@ export const ALL_ROUTES: RouteConfig[] = [
   { name: 'Field Service',            path: '/FieldVisitScheduler',         module: 'servicedesk', severity: 'P1' },
   { name: 'Service Engineers',        path: '/ServiceEngineers',            module: 'servicedesk', severity: 'P1' },
   { name: 'Knowledge Base',           path: '/KnowledgeBase',               module: 'servicedesk', severity: 'P1' },
-  { name: 'Service Contracts',        path: '/ServiceContracts',            module: 'servicedesk', severity: 'P1' },
   { name: 'Service Warranty',         path: '/OperationsWarranty',          module: 'servicedesk', severity: 'P1' },
   { name: 'Spare Parts Stock',        path: '/ServiceStockManagement',      module: 'servicedesk', severity: 'P1' },
   { name: 'Agent Workload',           path: '/AgentWorkload',               module: 'servicedesk', severity: 'P2' },

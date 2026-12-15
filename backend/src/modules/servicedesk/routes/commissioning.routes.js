@@ -82,11 +82,14 @@ async function editableWorkflow(req, res) {
 }
 
 /** Every referenced project / equipment / engineer must belong to the caller company. */
-async function foreignReference(req, { project_id, equipment_id, engineer_id }) {
+async function foreignReference(req, { project_id, equipment_id, engineer_id, sales_order_id, account_id, lifecycle_instance_id }) {
   const checks = [
     ['projects', project_id, 'Project'],
     ['customer_equipment', equipment_id, 'Equipment'],
     ['employees', engineer_id, 'Engineer'],
+    ['sales_orders', sales_order_id, 'Sales order'],
+    ['accounts', account_id, 'Customer'],
+    ['lifecycle_instances', lifecycle_instance_id, 'Lifecycle'],
   ];
   for (const [table, value, label] of checks) {
     if (value === undefined || value === null || value === '') continue;
@@ -95,6 +98,60 @@ async function foreignReference(req, { project_id, equipment_id, engineer_id }) 
     if (!rows.length) return `${label} not found in your company`;
   }
   return null;
+}
+
+/** A cost field: '' / null → null; otherwise a number ≥ 0, or an error string. */
+function costOf(v, label) {
+  if (v === undefined) return { skip: true };
+  if (v === null || v === '') return { value: null };
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0) return { error: `${label} must be 0 or more` };
+  return { value: Math.round(n * 100) / 100 };
+}
+function punchOf(v) {
+  if (v === undefined) return { skip: true };
+  if (!Array.isArray(v)) return { error: 'punch_points must be a list' };
+  const out = v.map(p => (typeof p === 'string' ? { point: p, resolved: false } : { point: String(p?.point || '').trim(), resolved: !!p?.resolved }))
+               .filter(p => p.point);
+  return { value: out };
+}
+
+/**
+ * Fill what the caller left blank from what it named (15 Dec 26):
+ * sales order → its project, customer; project → its customer; customer → its
+ * name; engineer → their name. The customer is accounts.id (the customer master).
+ */
+async function deriveLinks(companyId, d) {
+  const out = { ...d };
+  if (out.sales_order_id && (!out.project_id || !out.account_id || !out.customer_name)) {
+    const { rows: [so] } = await pool.query(
+      `SELECT so.project_id, so.customer_name, a.id AS account_id
+         FROM sales_orders so LEFT JOIN accounts a ON a.party_id = so.customer_id AND a.deleted_at IS NULL
+        WHERE so.id = $1 AND so.company_id = $2`, [out.sales_order_id, companyId]);
+    if (so) {
+      out.project_id = out.project_id || so.project_id || null;
+      out.account_id = out.account_id || so.account_id || null;
+      out.customer_name = out.customer_name || so.customer_name || null;
+    }
+  }
+  if (out.project_id && (!out.account_id || !out.customer_name)) {
+    const { rows: [p] } = await pool.query(
+      `SELECT account_id, customer_name FROM projects WHERE id = $1 AND company_id = $2`, [out.project_id, companyId]);
+    if (p) {
+      out.account_id = out.account_id || p.account_id || null;
+      out.customer_name = out.customer_name || p.customer_name || null;
+    }
+  }
+  if (out.account_id && !out.customer_name) {
+    const { rows: [a] } = await pool.query(`SELECT COALESCE(account_name, name) AS n FROM accounts WHERE id = $1`, [out.account_id]);
+    out.customer_name = a?.n || null;
+  }
+  if (out.engineer_id && !out.engineer_name) {
+    const { rows: [e] } = await pool.query(
+      `SELECT TRIM(COALESCE(first_name,'') || ' ' || COALESCE(last_name,'')) AS n FROM employees WHERE id = $1`, [out.engineer_id]);
+    out.engineer_name = e?.n || null;
+  }
+  return out;
 }
 
 // Workflow / certificate / warranty numbers come from global sequences
@@ -141,18 +198,38 @@ const DEFAULT_READINGS = [
 // GET /commissioning — list all workflows
 router.get('/', verifyToken, requirePermission('servicedesk', 'view'), async (req, res) => {
   try {
-    const { status, engineer_id, project_id } = req.query;
-    let q = `
-      SELECT cw.*, ce.equipment_name, ce.equipment_tag, ce.site_location
+    const { status, engineer_id, project_id, account_id, sales_order_id, q, from, to } = req.query;
+    let sql = `
+      SELECT cw.*, ce.equipment_name, ce.equipment_tag, ce.site_location,
+             pj.project_code, pj.project_name, so.order_number, li.lifecycle_number,
+             COALESCE(acc.account_name, acc.name, cw.customer_name) AS customer_display,
+             (SELECT COUNT(*)::int FROM commissioning_checklist_items ci WHERE ci.workflow_id = cw.id) AS checklist_total,
+             (SELECT COUNT(*)::int FROM commissioning_checklist_items ci WHERE ci.workflow_id = cw.id AND ci.is_completed) AS checklist_done
         FROM commissioning_workflows cw
         LEFT JOIN customer_equipment ce ON ce.id = cw.equipment_id
+        LEFT JOIN projects pj ON pj.id = cw.project_id
+        LEFT JOIN sales_orders so ON so.id = cw.sales_order_id
+        LEFT JOIN lifecycle_instances li ON li.id = cw.lifecycle_instance_id
+        LEFT JOIN accounts acc ON acc.id = cw.account_id
        WHERE cw.company_id = $1`;
     const params = [cid(req)];
-    if (status) { params.push(status); q += ` AND cw.status = $${params.length}`; }
-    if (engineer_id) { params.push(engineer_id); q += ` AND cw.engineer_id = $${params.length}`; }
-    if (project_id) { params.push(project_id); q += ` AND cw.project_id = $${params.length}`; }
-    q += ' ORDER BY cw.scheduled_date DESC, cw.created_at DESC';
-    const { rows } = await pool.query(q, params);
+    const add = (cond, v) => { params.push(v); sql += ` AND ${cond.replace('?', '$' + params.length)}`; };
+    if (status) add('cw.status = ?', status);
+    if (engineer_id) add('cw.engineer_id = ?', engineer_id);
+    if (project_id) add('cw.project_id = ?', project_id);
+    if (account_id) add('cw.account_id = ?', account_id);
+    if (sales_order_id) add('cw.sales_order_id = ?', sales_order_id);
+    if (from) add('cw.scheduled_date >= ?::date', from);
+    if (to) add('cw.scheduled_date <= ?::date', to);
+    if (q && String(q).trim()) {
+      params.push(`%${String(q).trim()}%`);
+      const p = '$' + params.length;
+      sql += ` AND (cw.workflow_number ILIKE ${p} OR cw.customer_name ILIKE ${p} OR acc.account_name ILIKE ${p}
+                 OR cw.site_name ILIKE ${p} OR cw.engineer_name ILIKE ${p} OR pj.project_name ILIKE ${p}
+                 OR pj.project_code ILIKE ${p} OR so.order_number ILIKE ${p} OR cw.certificate_number ILIKE ${p})`;
+    }
+    sql += ' ORDER BY cw.scheduled_date DESC NULLS LAST, cw.created_at DESC';
+    const { rows } = await pool.query(sql, params);
     res.json(rows);
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -162,20 +239,21 @@ router.get('/', verifyToken, requirePermission('servicedesk', 'view'), async (re
 // handoff), so the two flows don't maintain separate copies of the default
 // checklist/readings seeding.
 export async function createCommissioningWorkflow(companyId, data) {
-  const {
-    project_id, equipment_id, customer_name, site_name, site_address,
-    engineer_id, engineer_name, fat_reference, sat_reference, scheduled_date, notes,
-  } = data;
+  const d = await deriveLinks(companyId, data);
+  const nz = (v) => (v === '' || v === undefined ? null : v);
   const workflow_number = await nextCommissioningWorkflowNumber();
 
   const { rows } = await pool.query(
     `INSERT INTO commissioning_workflows
        (company_id, workflow_number, project_id, equipment_id, customer_name, site_name, site_address,
-        engineer_id, engineer_name, fat_reference, sat_reference, scheduled_date, notes, status)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'pending')
+        engineer_id, engineer_name, fat_reference, sat_reference, scheduled_date, notes, status,
+        sales_order_id, account_id, lifecycle_instance_id, commissioning_cost, travel_cost, punch_points)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'pending',$14,$15,$16,$17,$18,$19::jsonb)
      RETURNING *`,
-    [companyId, workflow_number, project_id, equipment_id, customer_name, site_name, site_address,
-     engineer_id, engineer_name, fat_reference, sat_reference, scheduled_date, notes]
+    [companyId, workflow_number, nz(d.project_id), nz(d.equipment_id), d.customer_name, nz(d.site_name), nz(d.site_address),
+     nz(d.engineer_id), nz(d.engineer_name), nz(d.fat_reference), nz(d.sat_reference), d.scheduled_date, nz(d.notes),
+     nz(d.sales_order_id), nz(d.account_id), nz(d.lifecycle_instance_id),
+     d.commissioning_cost ?? null, d.travel_cost ?? null, JSON.stringify(d.punch_points || [])]
   );
   const wf = rows[0];
 
@@ -201,12 +279,22 @@ export async function createCommissioningWorkflow(companyId, data) {
 // POST /commissioning — create workflow
 router.post('/', verifyToken, requirePermission('servicedesk', 'add'), async (req, res) => {
   try {
-    if (!req.body.customer_name || !req.body.scheduled_date) {
-      return res.status(400).json({ error: 'customer_name and scheduled_date are required' });
+    const body = { ...(req.body || {}) };
+    if (!body.scheduled_date) return res.status(400).json({ error: 'Scheduled date is required' });
+    if (!body.customer_name && !body.account_id && !body.project_id && !body.sales_order_id) {
+      return res.status(400).json({ error: 'Choose the customer (or the project / sales order it belongs to)' });
     }
-    const foreign = await foreignReference(req, req.body);
+    const foreign = await foreignReference(req, body);
     if (foreign) return res.status(400).json({ error: foreign });
-    const wf = await createCommissioningWorkflow(cid(req), req.body);
+    for (const [k, label] of [['commissioning_cost', 'Commissioning cost'], ['travel_cost', 'Travel cost']]) {
+      const c = costOf(body[k], label);
+      if (c.error) return res.status(400).json({ error: c.error });
+      body[k] = c.skip ? null : c.value;
+    }
+    const pp = punchOf(body.punch_points);
+    if (pp.error) return res.status(400).json({ error: pp.error });
+    body.punch_points = pp.skip ? [] : pp.value;
+    const wf = await createCommissioningWorkflow(cid(req), body);
     logAudit({ userId: uid(req), company_id: cid(req), action: 'create', module: 'Commissioning', recordId: wf.id, recordType: 'commissioning_workflow', newData: wf, req });
     res.status(201).json(wf);
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -216,9 +304,15 @@ router.post('/', verifyToken, requirePermission('servicedesk', 'add'), async (re
 router.get('/:id', verifyToken, requirePermission('servicedesk', 'view'), async (req, res) => {
   try {
     const { rows } = await pool.query(
-      `SELECT cw.*, ce.equipment_name, ce.equipment_tag, ce.model_number, ce.serial_number, ce.site_location
+      `SELECT cw.*, ce.equipment_name, ce.equipment_tag, ce.model_number, ce.serial_number, ce.site_location,
+              pj.project_code, pj.project_name, so.order_number, li.lifecycle_number,
+              COALESCE(acc.account_name, acc.name, cw.customer_name) AS customer_display
          FROM commissioning_workflows cw
          LEFT JOIN customer_equipment ce ON ce.id = cw.equipment_id
+         LEFT JOIN projects pj ON pj.id = cw.project_id
+         LEFT JOIN sales_orders so ON so.id = cw.sales_order_id
+         LEFT JOIN lifecycle_instances li ON li.id = cw.lifecycle_instance_id
+         LEFT JOIN accounts acc ON acc.id = cw.account_id
         WHERE cw.id = $1 AND cw.company_id = $2`,
       [req.params.id, cid(req)]
     );
@@ -249,16 +343,17 @@ router.get('/:id', verifyToken, requirePermission('servicedesk', 'view'), async 
 // PUT /commissioning/:id — update workflow fields
 router.put('/:id', verifyToken, requirePermission('servicedesk', 'edit'), captureBefore('commissioning_workflows'), async (req, res) => {
   try {
-    const { customer_name, site_name, site_address, engineer_id, engineer_name,
-            fat_reference, sat_reference, scheduled_date, notes, status } = req.body;
+    const b = req.body || {};
     const current = await workflowOf(req, req.params.id);
     if (!current) return res.status(404).json({ error: 'Workflow not found' });
-    // A certificate has been issued against this record; it no longer changes.
-    if (current.certificate_issued) {
-      return res.status(409).json({ error: 'A certified commissioning workflow cannot be edited' });
+    // Costs and punch points can still be recorded after the certificate (the
+    // bills arrive later, snags are closed later); nothing else changes then.
+    const LATE_OK = ['commissioning_cost', 'travel_cost', 'punch_points'];
+    const touched = Object.keys(b).filter(k => b[k] !== undefined);
+    if (current.certificate_issued && touched.some(k => !LATE_OK.includes(k))) {
+      return res.status(409).json({ error: 'A certified commissioning workflow cannot be edited (costs and punch points still can)' });
     }
-    // signed_off / completed are reached only through sign-off and certificate
-    // issuance, never set by hand; and a signed-off workflow keeps its status.
+    const { status } = b;
     if (status != null && status !== current.status) {
       if (!PUT_STATUSES.includes(status)) {
         return res.status(400).json({ error: `Status can only be set to ${PUT_STATUSES.join(', ')} here` });
@@ -267,26 +362,47 @@ router.put('/:id', verifyToken, requirePermission('servicedesk', 'edit'), captur
         return res.status(409).json({ error: 'A signed-off workflow cannot change status' });
       }
     }
-    const foreign = await foreignReference(req, { engineer_id });
+    const foreign = await foreignReference(req, b);
     if (foreign) return res.status(400).json({ error: foreign });
+
+    const set = {};
+    const TEXT = ['customer_name', 'site_name', 'site_address', 'engineer_name', 'fat_reference', 'sat_reference', 'notes'];
+    for (const k of TEXT) if (b[k] !== undefined) set[k] = b[k] === '' ? null : String(b[k]);
+    if (set.customer_name === null) return res.status(400).json({ error: 'Customer is required' });
+    if (b.scheduled_date !== undefined) {
+      if (!b.scheduled_date) return res.status(400).json({ error: 'Scheduled date is required' });
+      set.scheduled_date = b.scheduled_date;
+    }
+    if (status != null) set.status = status;
+    for (const k of ['project_id', 'equipment_id', 'engineer_id', 'sales_order_id', 'account_id', 'lifecycle_instance_id']) {
+      if (b[k] !== undefined) set[k] = b[k] === '' || b[k] === null ? null : parseInt(b[k], 10);
+    }
+    for (const [k, label] of [['commissioning_cost', 'Commissioning cost'], ['travel_cost', 'Travel cost']]) {
+      const c = costOf(b[k], label);
+      if (c.error) return res.status(400).json({ error: c.error });
+      if (!c.skip) set[k] = c.value;
+    }
+    const pp = punchOf(b.punch_points);
+    if (pp.error) return res.status(400).json({ error: pp.error });
+    if (!pp.skip) set.punch_points = JSON.stringify(pp.value);
+    // A newly named engineer / customer fills its display name.
+    if (set.engineer_id && b.engineer_name === undefined) {
+      const d = await deriveLinks(cid(req), { engineer_id: set.engineer_id });
+      set.engineer_name = d.engineer_name;
+    }
+    if (set.account_id && b.customer_name === undefined) {
+      const d = await deriveLinks(cid(req), { account_id: set.account_id });
+      if (d.customer_name) set.customer_name = d.customer_name;
+    }
+    if (!Object.keys(set).length) return res.json(current);
+    const keys = Object.keys(set);
     const { rows } = await pool.query(
       `UPDATE commissioning_workflows
-          SET customer_name = COALESCE($1, customer_name),
-              site_name = COALESCE($2, site_name),
-              site_address = COALESCE($3, site_address),
-              engineer_id = COALESCE($4, engineer_id),
-              engineer_name = COALESCE($5, engineer_name),
-              fat_reference = COALESCE($6, fat_reference),
-              sat_reference = COALESCE($7, sat_reference),
-              scheduled_date = COALESCE($8, scheduled_date),
-              notes = COALESCE($9, notes),
-              status = COALESCE($10, status),
-              updated_at = NOW()
-        WHERE id = $11 AND company_id = $12 RETURNING *`,
-      [customer_name, site_name, site_address, engineer_id, engineer_name,
-       fat_reference, sat_reference, scheduled_date, notes, status, req.params.id, cid(req)]
-    );
+          SET ${keys.map((k, i) => `${k} = $${i + 1}${k === 'punch_points' ? '::jsonb' : ''}`).join(', ')}, updated_at = NOW()
+        WHERE id = $${keys.length + 1} AND company_id = $${keys.length + 2} RETURNING *`,
+      [...Object.values(set), current.id, cid(req)]);
     if (!rows.length) return res.status(404).json({ error: 'Workflow not found' });
+    logAudit({ userId: uid(req), company_id: cid(req), action: 'update', module: 'Commissioning', recordId: current.id, recordType: 'commissioning_workflow', newData: rows[0], req });
     res.json(rows[0]);
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -658,14 +774,16 @@ export async function activateWarranty(companyId, workflowId, warranty_months, a
       `INSERT INTO warranty_registrations
          (warranty_number, project_id, commissioning_workflow_id, equipment_id, serial_number,
           product_name, customer_name, warranty_start, warranty_end, warranty_months,
-          manufacturer_warranty_months, commissioning_date, status, company_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10,$11,'Active',$12)`,
+          manufacturer_warranty_months, commissioning_date, status, company_id,
+          account_id, sales_order_id, lifecycle_instance_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10,$11,'Active',$12,$13,$14,$15)`,
       [
         warrantyNumber, wf[0].project_id, wf[0].id, equipment?.id ?? null,
         serialNumber, equipment?.equipment_name || 'Commissioned equipment',
         wf[0].customer_name || 'Unknown',
         startDate.toISOString().split('T')[0], expiryStr, warranty_months,
         wf[0].completed_date || startDate.toISOString().split('T')[0], companyId,
+        wf[0].account_id ?? null, wf[0].sales_order_id ?? null, wf[0].lifecycle_instance_id ?? null,
       ]
     );
   }

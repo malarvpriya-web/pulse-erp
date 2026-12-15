@@ -28,13 +28,11 @@ vi.mock('@/context/AuthContext', () => ({
 const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }));
 vi.mock('@/context/ToastContext', () => ({ useToast: () => toast }));
 vi.mock('@/components/core/VocabSelect', () => ({ default: () => <select aria-label="Project type" /> }));
-vi.mock('@/features/operations/pages/ProjectWorkflowTracker.css', () => ({}));
 
 import api from '@/services/api/client';
 import Sidebar from '@/components/Sidebar';
 import { ROUTES, NAV_ITEMS } from '@/config/routes';
 import LifecycleTracker from '@/features/operations/pages/LifecycleTracker.jsx';
-import ProjectWorkflowTracker from '@/features/operations/pages/ProjectWorkflowTracker.jsx';
 import ProjectReports from '@/features/projects/pages/ProjectReports.jsx';
 import ProjectPipelineBoard from '@/features/projects/pages/ProjectPipelineBoard.jsx';
 
@@ -69,14 +67,17 @@ describe('Lifecycle Tracker access follows servicedesk:view', () => {
     grant(['manager'], 'servicedesk:view');
     const rows = operationsRows();
     expect(rows).toContain('Lifecycle Tracker');
-    expect(rows).toContain('Project Tracker');
+    expect(rows).toContain('Post-Delivery');
+    expect(rows).toContain('Order Journey');
   });
 
   it('a manager without servicedesk:view does not — the rest of Operations is unchanged', () => {
     grant(['manager']);
     const rows = operationsRows();
     expect(rows).not.toContain('Lifecycle Tracker');
-    expect(rows).toContain('Project Tracker');
+    // Post-Delivery (commissioning, AMC, warranty) needs the same grant (15 Dec 26).
+    expect(rows).not.toContain('Post-Delivery');
+    expect(rows).toContain('Order Journey');
   });
 
   it('the page shows Access denied without the grant, and asks the server for nothing', () => {
@@ -109,18 +110,15 @@ describe('Lifecycle Tracker access follows servicedesk:view', () => {
   });
 });
 
-// ── Project Workflow Tracker ────────────────────────────────────────────────
-describe('Project Workflow Tracker stage', () => {
-  it('shows the lifecycle-derived stage, and "Unavailable stage" — never the administrative status', async () => {
-    api.get.mockImplementation((url) => Promise.resolve({ data: url === '/operations/project-tracker' ? [
-      { id: 1, project_name: 'Staged', status: 'active', production_stage: 'dr_approval', stage_source: 'lifecycle', stored_production_stage: 'dispatched' },
-      { id: 2, project_name: 'No lifecycle', status: 'planning', production_stage: null, stage_source: 'unavailable', stored_production_stage: 'production' },
-    ] : [] }));
-    render(<ProjectWorkflowTracker />);
-    const stages = await screen.findAllByTestId('pwt-stage');
-    expect(stages.map(s => s.textContent)).toEqual(['DR Approval', 'Unavailable stage']);
-    expect(stages.map(s => s.textContent)).not.toContain('planning');
-    expect(stages.map(s => s.textContent)).not.toContain('Dispatched');
+// ── Project Workflow Tracker (retired 15 Dec 26) ──────────────────────────────
+// It guessed a stage from the project's status. The Projects list and the
+// Lifecycle Tracker show the real stage; the old address lands on Projects.
+describe('Project Workflow Tracker retired', () => {
+  it('is gone from the Operations menu and its route is a redirect, not a page', () => {
+    const ops = NAV_ITEMS.find(n => n.name === 'Operations');
+    expect(ops.submenu.map(r => r.page)).not.toContain('ProjectWorkflowTracker');
+    expect(ROUTES.ProjectWorkflowTracker.module).toBe('projects');
+    expect(ROUTES.ProjectWorkflowTracker.component.$$typeof).toBeUndefined();   // not a lazy page
   });
 });
 

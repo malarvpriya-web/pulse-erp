@@ -97,7 +97,6 @@ async function sweep() {
     await pool.query(`DELETE FROM installation_requests WHERE company_id = $1`, [n]).catch(() => {});
     await pool.query(`DELETE FROM commissioning_workflows WHERE company_id = $1`, [n]);
     await pool.query(`DELETE FROM commissioning_checklist_templates WHERE company_id = $1`, [n]);
-    await pool.query(`DELETE FROM commissioning_reports WHERE company_id = $1 OR lifecycle_instance_id IN ${lcs}`, [n]);
     await pool.query(`DELETE FROM lifecycle_stage_history WHERE lifecycle_instance_id IN ${lcs}`, []);
     await pool.query(`DELETE FROM lifecycle_instances WHERE company_id = $1`, [n]);
     await pool.query(`DELETE FROM sales_orders WHERE company_id = $1`, [n]);
@@ -228,9 +227,6 @@ beforeAll(async () => {
   rec.soB = (await pool.query(
     `INSERT INTO sales_orders (order_number, company_id, customer_name, order_status)
      VALUES ($1,$2,'B customer','confirmed') RETURNING id`, [`${TAG}-SOB`, co.B])).rows[0].id;
-  rec.reportB = (await pool.query(
-    `INSERT INTO commissioning_reports (lifecycle_instance_id, site_name, status, company_id)
-     VALUES ($1,'B site','open',$2) RETURNING id`, [rec.lcB, co.B])).rows[0].id;
   const wr = async (company, sn) => (await pool.query(
     `INSERT INTO warranty_registrations (warranty_number, serial_number, product_name, customer_name, warranty_start, warranty_end, company_id, project_id, status)
      VALUES ($1,$1,'P','C','2031-01-01','2032-01-01',$2,$3,'Active') RETURNING id`,
@@ -474,18 +470,22 @@ describe('authorized commissioning, end to end', () => {
 describe('/api/lifecycle commissioning and warranty endpoints', () => {
   it('a login with no company is refused (it used to read and write across companies)', async () => {
     expect((await call('get', '/api/lifecycle/warranty', 'nocompany')).status).toBe(403);
-    expect((await call('post', '/api/lifecycle/commissioning', 'nocompany').send({ site_name: 'x' })).status).toBe(403);
   });
-  it("a commissioning report cannot be linked to another company's lifecycle or sales order", async () => {
-    expect((await call('post', '/api/lifecycle/commissioning', 'mgrA').send({ site_name: 'x', lifecycle_instance_id: rec.lcB, status: 'completed' })).status).toBe(400);
-    expect((await call('post', '/api/lifecycle/commissioning', 'mgrA').send({ site_name: 'x', sales_order_id: rec.soB })).status).toBe(400);
-    const { rows } = await pool.query(`SELECT 1 FROM commissioning_reports WHERE lifecycle_instance_id=$1 AND company_id<>$2`, [rec.lcB, co.B]);
-    expect(rows).toHaveLength(0);
+  // 15 Dec 26: one commissioning record — the Operations copy is retired.
+  it('the retired /lifecycle/commissioning endpoints answer 410 and point to /commissioning', async () => {
+    for (const [m, p] of [['get', '/api/lifecycle/commissioning'], ['get', '/api/lifecycle/commissioning/1'],
+                          ['post', '/api/lifecycle/commissioning'], ['put', '/api/lifecycle/commissioning/1'],
+                          ['put', '/api/lifecycle/commissioning/1/signoff']]) {
+      const res = await call(m, p, 'mgrA').send({ site_name: 'x' });
+      expect(res.status).toBe(410);
+      expect(res.body.moved_to).toBe('/commissioning');
+    }
   });
-  it("another company's report cannot be read, edited or signed off", async () => {
-    expect((await call('get', `/api/lifecycle/commissioning/${rec.reportB}`, 'mgrA')).status).toBe(404);
-    expect((await call('put', `/api/lifecycle/commissioning/${rec.reportB}`, 'mgrA').send({ status: 'completed' })).status).toBe(404);
-    expect((await call('put', `/api/lifecycle/commissioning/${rec.reportB}/signoff`, 'mgrA').send({ witness_name: 'x' })).status).toBe(404);
+  it("a commissioning workflow cannot be linked to another company's lifecycle or sales order", async () => {
+    const base = { customer_name: 'x', scheduled_date: '2031-01-01' };
+    expect((await call('post', '/api/commissioning', 'mgrA').send({ ...base, lifecycle_instance_id: rec.lcB })).status).toBe(400);
+    expect((await call('post', '/api/commissioning', 'mgrA').send({ ...base, sales_order_id: rec.soB })).status).toBe(400);
+    expect((await call('put', `/api/commissioning/${wf.progressA}`, 'mgrA').send({ sales_order_id: rec.soB })).status).toBe(400);
   });
   it("a warranty cannot be linked to another company's lifecycle or sales order", async () => {
     const base = { serial_number: `${TAG}-SNX`, warranty_start: '2031-01-01', warranty_end: '2032-01-01' };

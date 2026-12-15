@@ -9,6 +9,10 @@ import {
 import ConfirmDialog from '@/components/core/ConfirmDialog';
 import { PageHero, PageShell } from '@/components/pulse-ui';
 import LinkedSignatures from '@/features/documents/components/LinkedSignatures';
+import ListFilters, { fmtDate } from '@/features/performance/components/ListFilters';
+import { usePickLists, PickSelect } from '@/features/operations/components/OpsPickers';
+
+const PICKS = 'projects,sales_orders,customers,lifecycles';
 
 const STATUS_COLOR = {
   active:    { bg: '#d1fae5', color: '#065f46' },
@@ -17,8 +21,9 @@ const STATUS_COLOR = {
   cancelled: { bg: '#f3f4f6', color: '#6b7280' },
 };
 
+// Links are picked from lists (15 Dec 26) — they were typed ids before.
 const EMPTY_FORM = {
-  lifecycle_instance_id: '', sales_order_id: '',
+  account_id: '', project_id: '', lifecycle_instance_id: '', sales_order_id: '',
   start_date: '', end_date: '',
   sla_response_hours: 24, preventive_visits_per_year: 4,
   status: 'active', coverage_notes: '',
@@ -58,6 +63,10 @@ export default function AMCManagement({ projectId = null, embedded = false } = {
   const [saving,       setSaving]       = useState(false);
   const [editingId,    setEditingId]    = useState(null);
   const [statusFilter, setStatusFilter] = useState('All');
+  const [q, setQ] = useState('');
+  const [accountFilter, setAccountFilter] = useState('');
+  const [expiringFilter, setExpiringFilter] = useState('');
+  const lists = usePickLists(PICKS);
   const [genVisits,    setGenVisits]    = useState({});
   const [renewingId,   setRenewingId]   = useState(null);
   const [renewForm,    setRenewForm]    = useState(EMPTY_RENEW);
@@ -75,13 +84,16 @@ export default function AMCManagement({ projectId = null, embedded = false } = {
     const params = {};
     if (statusFilter !== 'All') params.status = statusFilter;
     if (projectId) params.project_id = projectId;
+    if (q.trim()) params.q = q.trim();
+    if (accountFilter) params.account_id = accountFilter;
+    if (expiringFilter) params.expiring_days = expiringFilter;
     api.get('/lifecycle/amc-contracts', { params })
       .then(r => { if (isMounted.current) setContracts(Array.isArray(r.data) ? r.data : []); })
       .catch(() => { if (isMounted.current) setContracts([]); })
       .finally(() => { if (isMounted.current) setLoading(false); });
   };
 
-  useEffect(() => { load(); }, [statusFilter, projectId]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { const t = setTimeout(load, 250); return () => clearTimeout(t); }, [statusFilter, projectId, q, accountFilter, expiringFilter]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Warranties ending within 90 days (or ended in the last 60) with no AMC —
   // the hand-over from warranty to paid service.
@@ -110,6 +122,8 @@ export default function AMCManagement({ projectId = null, embedded = false } = {
     try {
       const payload = {
         ...form,
+        account_id               : form.account_id ? Number(form.account_id) : null,
+        project_id               : form.project_id ? Number(form.project_id) : null,
         lifecycle_instance_id    : form.lifecycle_instance_id ? Number(form.lifecycle_instance_id) : null,
         sales_order_id           : form.sales_order_id ? Number(form.sales_order_id) : null,
         sla_response_hours       : Number(form.sla_response_hours),
@@ -135,6 +149,9 @@ export default function AMCManagement({ projectId = null, embedded = false } = {
       const r = await api.get(`/lifecycle/amc-contracts/${id}`);
       const d = r.data;
       setForm({
+        contract_number          : d.contract_number || '',
+        account_id               : d.account_id ? String(d.account_id) : '',
+        project_id               : d.project_id ? String(d.project_id) : '',
         lifecycle_instance_id    : d.lifecycle_instance_id || '',
         sales_order_id           : d.sales_order_id || '',
         start_date               : (d.start_date || '').slice(0, 10),
@@ -246,9 +263,9 @@ export default function AMCManagement({ projectId = null, embedded = false } = {
 
       <ConfirmDialog
         open={!!pendingHandleDelete}
-        title="Delete AMC Contract"
-        message="Delete this AMC contract? This cannot be undone."
-        confirmLabel="Delete"
+        title="Remove AMC contract"
+        message="Remove this AMC contract? It is kept on record as cancelled and drops off this list."
+        confirmLabel="Remove"
         variant="danger"
         onConfirm={handleDelete}
         onCancel={() => setPendingHandleDelete(null)}
@@ -312,21 +329,21 @@ export default function AMCManagement({ projectId = null, embedded = false } = {
         </div>
       )}
 
-      {/* Filter tabs */}
-      <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
-        {['All', 'active', 'expired', 'draft', 'cancelled'].map(s => (
-          <button key={s} onClick={() => setStatusFilter(s)}
-            style={{ padding: '7px 14px', borderRadius: 8, border: '1px solid', fontSize: 12, fontWeight: 500, cursor: 'pointer',
-              borderColor: statusFilter === s ? '#6B3FDB' : '#e5e7eb',
-              background: statusFilter === s ? '#6B3FDB' : '#fff',
-              color: statusFilter === s ? '#fff' : '#374151' }}>
-            {s === 'All' ? 'All' : s.charAt(0).toUpperCase() + s.slice(1)}
-          </button>
-        ))}
-        <button onClick={load} style={{ marginLeft: 'auto', padding: '7px 12px', background: '#fff', border: '1px solid #e5e7eb', borderRadius: 8, cursor: 'pointer' }}>
+      <ListFilters search={q} onSearch={setQ} placeholder="Search contract, serial, customer, order…" noun="contract"
+        shown={shownContracts.length} total={contracts.length}
+        onClear={() => { setQ(''); setStatusFilter('All'); setAccountFilter(''); setExpiringFilter(''); }}
+        selects={[
+          { key: 'status', label: 'Status', allLabel: 'Any status', value: statusFilter === 'All' ? '' : statusFilter, onChange: v => setStatusFilter(v || 'All'),
+            options: ['active', 'expired', 'draft', 'cancelled'].map(v => ({ value: v, label: v[0].toUpperCase() + v.slice(1) })) },
+          { key: 'customer', label: 'Customer', allLabel: 'All customers', value: accountFilter, onChange: setAccountFilter, width: 180,
+            options: (lists.customers || []).map(c => ({ value: String(c.id), label: c.name })) },
+          { key: 'expiring', label: 'Ending', allLabel: 'Any end date', value: expiringFilter, onChange: setExpiringFilter,
+            options: [{ value: '30', label: 'Ending in 30 days' }, { value: '60', label: 'Ending in 60 days' }, { value: '90', label: 'Ending in 90 days' }] },
+        ]}>
+        <button onClick={load} aria-label="Refresh" style={{ padding: '7px 10px', background: '#fff', border: '1px solid #e5e7eb', borderRadius: 8, cursor: 'pointer' }}>
           <RefreshCw size={14} color="#9ca3af" />
         </button>
-      </div>
+      </ListFilters>
 
       {/* A filter set by a link, not by this page's own controls, has to announce
           itself and be clearable — otherwise the table just looks nearly empty. */}
@@ -370,7 +387,7 @@ export default function AMCManagement({ projectId = null, embedded = false } = {
           <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
             <thead>
               <tr style={{ background: '#f9fafb' }}>
-                {['Contract #', 'Serial / Lifecycle', 'Period', 'Value', 'Billing', 'SLA', 'Renewal', 'Days Left', 'Status', 'Actions'].map(h => (
+                {['Contract #', 'Customer', 'Serial / Lifecycle', 'Period', 'Value', 'Billing', 'SLA', 'Renewal', 'Days Left', 'Status', 'Actions'].map(h => (
                   <th key={h} style={{ padding: '10px 12px', textAlign: 'left', fontWeight: 600, color: '#374151', borderBottom: '1px solid #f0f0f4', whiteSpace: 'nowrap', fontSize: 12 }}>{h}</th>
                 ))}
               </tr>
@@ -384,6 +401,10 @@ export default function AMCManagement({ projectId = null, embedded = false } = {
                 return (
                   <tr key={c.id || i} style={{ borderBottom: '1px solid #f9fafb', background: i % 2 === 0 ? '#fff' : '#fafafa' }}>
                     <td style={{ padding: '10px 12px', fontWeight: 600, color: '#6B3FDB' }}>{c.contract_number || `AMC-${c.id}`}</td>
+                    <td style={{ padding: '10px 12px', color: '#1f2937' }}>
+                      <div style={{ fontWeight: 600 }}>{c.customer_name || '—'}</div>
+                      {c.project_code && <div style={{ fontSize: 11, color: '#6b7280' }}>{c.project_code}</div>}
+                    </td>
                     <td style={{ padding: '10px 12px', fontSize: 12 }}>
                       {c.serial_number && <div style={{ color: '#6366f1', fontFamily: 'monospace', fontWeight: 600 }}>{c.serial_number}</div>}
                       {c.lifecycle_number && <div style={{ color: '#6B3FDB' }}>{c.lifecycle_number}</div>}
@@ -391,8 +412,8 @@ export default function AMCManagement({ projectId = null, embedded = false } = {
                       {!c.serial_number && !c.lifecycle_number && !c.order_number && '—'}
                     </td>
                     <td style={{ padding: '10px 12px', color: '#374151', whiteSpace: 'nowrap', fontSize: 12 }}>
-                      <div>{(c.start_date || '').slice(0, 10)}</div>
-                      <div style={{ color: '#9ca3af' }}>to {(c.end_date || '').slice(0, 10)}</div>
+                      <div>{fmtDate(c.start_date)}</div>
+                      <div style={{ color: '#9ca3af' }}>to {fmtDate(c.end_date)}</div>
                     </td>
                     <td style={{ padding: '10px 12px', fontWeight: 600, color: '#1f2937', whiteSpace: 'nowrap' }}>
                       {c.contract_value ? fmt(c.contract_value) : <span style={{ color: '#7c5cf0' }}>Not set</span>}
@@ -405,7 +426,7 @@ export default function AMCManagement({ projectId = null, embedded = false } = {
                     <td style={{ padding: '10px 12px', fontSize: 12 }}>
                       {c.next_renewal_date ? (
                         <div style={{ color: nextRenewalDays !== null && nextRenewalDays <= 30 ? '#7c5cf0' : '#6b7280' }}>
-                          {(c.next_renewal_date || '').slice(0, 10)}
+                          {fmtDate(c.next_renewal_date)}
                           {c.renewal_count > 0 && <div style={{ color: '#9ca3af' }}>#{c.renewal_count} renewals</div>}
                         </div>
                       ) : '—'}
@@ -442,7 +463,7 @@ export default function AMCManagement({ projectId = null, embedded = false } = {
                           History
                         </button>
                         <button onClick={() => setPendingHandleDelete(c.id)}
-                          style={{ padding: '3px 8px', background: '#fee2e2', color: '#991b1b', border: 'none', borderRadius: 5, cursor: 'pointer', fontSize: 11, fontWeight: 600 }}>Del</button>
+                          style={{ padding: '3px 8px', background: '#fee2e2', color: '#991b1b', border: 'none', borderRadius: 5, cursor: 'pointer', fontSize: 11, fontWeight: 600 }}>Remove</button>
                       </div>
                     </td>
                   </tr>
@@ -471,12 +492,28 @@ export default function AMCManagement({ projectId = null, embedded = false } = {
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, marginBottom: 16 }}>
               <div>
-                <label style={labelStyle}>Lifecycle Instance ID</label>
-                <input type="number" value={form.lifecycle_instance_id} onChange={e => setForm(p => ({ ...p, lifecycle_instance_id: e.target.value }))} placeholder="Optional" style={inputStyle} />
+                <label style={labelStyle} htmlFor="amc-acc">Customer</label>
+                <PickSelect id="amc-acc" lists={lists} type="customers" value={form.account_id} style={inputStyle}
+                  onChange={v => setForm(p => ({ ...p, account_id: v }))} />
               </div>
               <div>
-                <label style={labelStyle}>Sales Order ID</label>
-                <input type="number" value={form.sales_order_id} onChange={e => setForm(p => ({ ...p, sales_order_id: e.target.value }))} placeholder="Optional" style={inputStyle} />
+                <label style={labelStyle} htmlFor="amc-prj">Project</label>
+                <PickSelect id="amc-prj" lists={lists} type="projects" value={form.project_id} style={inputStyle}
+                  onChange={(v, r) => setForm(p => ({ ...p, project_id: v, account_id: r?.account_id ? String(r.account_id) : p.account_id }))} />
+              </div>
+              <div>
+                <label style={labelStyle} htmlFor="amc-so">Sales order</label>
+                <PickSelect id="amc-so" lists={lists} type="sales_orders" value={form.sales_order_id} style={inputStyle}
+                  onChange={(v, r) => setForm(p => ({ ...p, sales_order_id: v,
+                    project_id: r?.project_id ? String(r.project_id) : p.project_id,
+                    account_id: r?.account_id ? String(r.account_id) : p.account_id }))} />
+              </div>
+              <div>
+                <label style={labelStyle} htmlFor="amc-lc">Lifecycle</label>
+                <PickSelect id="amc-lc" lists={lists} type="lifecycles" value={form.lifecycle_instance_id} style={inputStyle}
+                  onChange={(v, r) => setForm(p => ({ ...p, lifecycle_instance_id: v,
+                    project_id: r?.project_id ? String(r.project_id) : p.project_id,
+                    sales_order_id: r?.sales_order_id ? String(r.sales_order_id) : p.sales_order_id }))} />
               </div>
               <div>
                 <label style={labelStyle}>Serial Number</label>

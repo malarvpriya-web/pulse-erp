@@ -150,8 +150,9 @@ beforeAll(async () => {
   // exactly what the old `status = 'Active'` predicate could not match.
   const contract = async (co, name) => {
     const { rows: [r] } = await pool.query(
-      `INSERT INTO service_contracts (customer_name, contract_type, status, start_date, end_date, company_id)
-       VALUES ($1, 'AMC', 'active', CURRENT_DATE, CURRENT_DATE + ($2 * INTERVAL '1 day'), $3) RETURNING id`,
+      // 15 Dec 26: amc_contracts is the one AMC register (service_contracts retired).
+      `INSERT INTO amc_contracts (contract_number, product_name, status, start_date, end_date, company_id)
+       VALUES ($1, $1, 'active', CURRENT_DATE, CURRENT_DATE + ($2 * INTERVAL '1 day'), $3) RETURNING id`,
       [name, Math.max(1, AMC_DAYS - 1), co]
     );
     fx.serviceContracts.push(r.id);
@@ -177,7 +178,7 @@ afterAll(async () => {
   if (fx.invoices.length) await pool.query(`DELETE FROM invoices WHERE id = ANY($1::int[])`, [fx.invoices]);
   if (fx.bills.length)    await pool.query(`DELETE FROM bills    WHERE id = ANY($1::int[])`, [fx.bills]);
   if (fx.serviceContracts.length) {
-    await pool.query(`DELETE FROM service_contracts WHERE id = ANY($1::int[])`, [fx.serviceContracts]);
+    await pool.query(`DELETE FROM amc_contracts WHERE id = ANY($1::int[])`, [fx.serviceContracts]);
   }
   await pool.query(`DELETE FROM whatsapp_log WHERE id > $1`, [whatsappMark]).catch(() => {});
   await pool.query(`DELETE FROM companies WHERE id = ANY($1::int[])`, [[CO_A, CO_B]]);
@@ -229,13 +230,13 @@ describe('amcRenewal cron', () => {
     // The predicate this replaced was `status = 'Active'`, and no row in this
     // table has ever been stored that way — so this half of the job matched
     // nothing at all. A count, not just a boolean: it has to find BOTH.
-    expect(amcCounters.service_contracts).toBeGreaterThanOrEqual(2);
-    expect(await notifiedAbout('amc_renewal', scA)).toContain(serviceA);
+    expect(amcCounters.amc_contracts).toBeGreaterThanOrEqual(2);
+    expect(await notifiedAbout('amc_contract_renewal', scA)).toContain(serviceA);
   });
 
   it('does not disclose one tenant’s customer to another', async () => {
-    const aboutA = await notifiedAbout('amc_renewal', scA);
-    const aboutB = await notifiedAbout('amc_renewal', scB);
+    const aboutA = await notifiedAbout('amc_contract_renewal', scA);
+    const aboutB = await notifiedAbout('amc_contract_renewal', scB);
 
     expect(aboutA).not.toContain(serviceB);
     expect(aboutB).not.toContain(serviceA);
@@ -247,8 +248,8 @@ describe('amcRenewal cron', () => {
   });
 
   it('does not send the same reminder twice on the same day', async () => {
-    const before = await notifiedAbout('amc_renewal', scA);
+    const before = await notifiedAbout('amc_contract_renewal', scA);
     await runAmcRenewalCheckNow();
-    expect(await notifiedAbout('amc_renewal', scA)).toEqual(before);
+    expect(await notifiedAbout('amc_contract_renewal', scA)).toEqual(before);
   });
 });

@@ -1088,80 +1088,18 @@ router.put('/field-visits/:id', svcAdmin('edit'), async (req, res) => {
   }
 });
 
-// ── service contracts ──────────────────────────────────────────────────────────
-router.get('/contracts', svcAdmin('view'), async (req, res) => {
-  try {
-    const companyId = cid(req);
-    const { limit = 100, offset = 0, search } = req.query;
-    const p = [companyId];
-    let q = `SELECT * FROM service_contracts WHERE ($1::int IS NULL OR company_id = $1)`;
-    if (search) { p.push(`%${search}%`); q += ` AND (customer_name ILIKE $${p.length} OR contract_type ILIKE $${p.length})`; }
-    p.push(parseInt(limit)); p.push(parseInt(offset));
-    q += ` ORDER BY created_at DESC LIMIT $${p.length - 1} OFFSET $${p.length}`;
-    res.json((await pool.query(q, p)).rows);
-  } catch (err) { res.status(500).json({ error: err.message }); }
+// ── service contracts — retired 15 Dec 26 ─────────────────────────────────────
+// One AMC register: amc_contracts (Operations → Post-Delivery → AMC Contracts,
+// also Service Desk → Customers & Contracts). The free-text service_contracts
+// copy (5 seed rows) is renamed service_contracts_retired_20261215.
+const contractsMoved = (req, res) => res.status(410).json({
+  error: 'Service contracts moved to AMC Contracts (/lifecycle/amc-contracts).',
+  code: 'SERVICE_CONTRACTS_MOVED', moved_to: '/lifecycle/amc-contracts',
 });
-
-router.post('/contracts', svcAdmin('add'), async (req, res) => {
-  try {
-    const companyId = cid(req);
-    const { customer_name, contract_type, start_date, end_date, value, sla_response_hrs, sla_resolution_hrs, notes } = req.body;
-    if (!customer_name || !start_date || !end_date) return res.status(422).json({ error: 'Customer name, start date and end date are required' });
-    const today = new Date().toISOString().slice(0, 10);
-    const status = end_date < today ? 'Expired' : 'Active';
-    const result = await pool.query(
-      `INSERT INTO service_contracts (customer_name, contract_type, start_date, end_date, value, sla_response_hrs, sla_resolution_hrs, status, notes, company_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
-      [customer_name, contract_type || 'AMC', start_date, end_date, Number(value) || 0, parseInt(sla_response_hrs) || 4, parseInt(sla_resolution_hrs) || 24, status, notes || null, companyId]
-    );
-    logAudit({ userId: req.user?.userId, module: 'service', recordId: result.rows[0].id, recordType: 'service_contract', action: 'create', newData: result.rows[0], req });
-    res.status(201).json(result.rows[0]);
-  } catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-// ── contracts edit / delete ────────────────────────────────────────────────────
-router.put('/contracts/:id', svcAdmin('edit'), async (req, res) => {
-  try {
-    const companyId = cid(req);
-    const { customer_name, contract_type, start_date, end_date, value, sla_response_hrs, sla_resolution_hrs, notes } = req.body;
-    const { rows: old } = await pool.query(
-      `SELECT * FROM service_contracts WHERE id=$1 AND ($2::int IS NULL OR company_id=$2)`,
-      [req.params.id, companyId]
-    );
-    if (!old[0]) return res.status(404).json({ error: 'Contract not found' });
-    const today = new Date().toISOString().slice(0, 10);
-    const ed = end_date || old[0].end_date;
-    const status = ed < today ? 'Expired' : 'Active';
-    const { rows } = await pool.query(
-      `UPDATE service_contracts
-       SET customer_name=$1, contract_type=$2, start_date=$3, end_date=$4, value=$5,
-           sla_response_hrs=$6, sla_resolution_hrs=$7, notes=$8, status=$9
-       WHERE id=$10 AND ($11::int IS NULL OR company_id=$11) RETURNING *`,
-      [customer_name||old[0].customer_name, contract_type||old[0].contract_type,
-       start_date||old[0].start_date, ed,
-       // `Number(value) ?? old` never fell through — Number(undefined) is NaN, not
-       // nullish — so omitting `value` wrote NaN to a money column.
-       value != null ? Number(value) : old[0].value,
-       parseInt(sla_response_hrs)||old[0].sla_response_hrs, parseInt(sla_resolution_hrs)||old[0].sla_resolution_hrs,
-       notes??old[0].notes, status, req.params.id, companyId]
-    );
-    logAudit({ userId: req.user?.userId, module: 'service', recordId: req.params.id, recordType: 'service_contract', action: 'update', oldData: old[0], newData: rows[0], req });
-    res.json(rows[0]);
-  } catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-router.delete('/contracts/:id', svcAdmin('delete'), captureBefore('service_contracts'), async (req, res) => {
-  try {
-    const companyId = cid(req);
-    const { rows } = await pool.query(
-      `DELETE FROM service_contracts WHERE id=$1 AND ($2::int IS NULL OR company_id=$2) RETURNING id`,
-      [req.params.id, companyId]
-    );
-    if (!rows[0]) return res.status(404).json({ error: 'Contract not found' });
-    logAudit({ userId: req.user?.userId, module: 'service', recordId: req.params.id, recordType: 'service_contract', action: 'delete', req });
-    res.json({ success: true });
-  } catch (err) { res.status(500).json({ error: err.message }); }
-});
+router.get('/contracts', contractsMoved);
+router.post('/contracts', contractsMoved);
+router.put('/contracts/:id', contractsMoved);
+router.delete('/contracts/:id', contractsMoved);
 
 // ── SLA policies ───────────────────────────────────────────────────────────────
 router.get('/sla/policies', svcAdmin('view'), async (req, res) => {

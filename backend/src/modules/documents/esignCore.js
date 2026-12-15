@@ -187,9 +187,10 @@ export const LINK_TYPES = {
   },
   commissioning: {
     label: 'Commissioning report', module: 'projects', docType: 'Commissioning Report',
-    from: `commissioning_reports t`, where: `TRUE`,
-    text: `'Commissioning #' || t.id || COALESCE(' — ' || t.site_name, '')`,
-    recip: [`t.witness_name`, `NULL`],
+    // The one commissioning record since 15 Dec 26 (commissioning_workflows).
+    from: `commissioning_workflows t`, where: `t.status <> 'cancelled'`,
+    text: `COALESCE(t.workflow_number, 'Commissioning ' || t.id) || COALESCE(' — ' || t.customer_name, '') || COALESCE(' · ' || t.site_name, '')`,
+    recip: [`t.customer_sign_name`, `NULL`],
   },
   ecn: {
     label: 'Engineering change (ECN)', module: 'engineering', docType: 'ECN Approval',

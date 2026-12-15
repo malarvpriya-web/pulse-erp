@@ -233,26 +233,19 @@ async function getInstallationCost(projectId) {
   return parseFloat(rows[0]?.total || 0);
 }
 
-/* ── 8. Commissioning cost — commissioning_reports cost fields ──────────── */
+/* ── 8. Commissioning cost — commissioning_workflows cost fields ───────── */
+// 15 Dec 26: the one commissioning record. Its job belongs to the project
+// directly, or through its lifecycle / sales order. Cancelled jobs cost nothing.
 async function getCommissioningCost(projectId) {
-  if (!await tableExists('commissioning_reports')) return 0;
-  if (!await tableExists('lifecycle_instances'))   return 0;
-
-  const hasLiProjId  = await columnExists('lifecycle_instances', 'project_id');
-  const hasCommCost  = await columnExists('commissioning_reports', 'commissioning_cost');
-  const hasTravCost  = await columnExists('commissioning_reports', 'travel_cost');
-  if (!hasLiProjId) return 0;
-
-  const costExpr = [
-    hasCommCost ? 'COALESCE(cr.commissioning_cost,0)' : null,
-    hasTravCost ? 'COALESCE(cr.travel_cost,0)'        : null,
-  ].filter(Boolean).join(' + ') || '0';
-
+  if (!await tableExists('commissioning_workflows')) return 0;
+  if (!await columnExists('commissioning_workflows', 'commissioning_cost')) return 0;
   const { rows } = await pool.query(
-    `SELECT COALESCE(SUM(${costExpr}), 0) AS total
-     FROM commissioning_reports cr
-     JOIN lifecycle_instances li ON li.id = cr.lifecycle_instance_id
-     WHERE li.project_id=$1`,
+    `SELECT COALESCE(SUM(COALESCE(cw.commissioning_cost,0) + COALESCE(cw.travel_cost,0)), 0) AS total
+       FROM commissioning_workflows cw
+       LEFT JOIN lifecycle_instances li ON li.id = cw.lifecycle_instance_id
+       LEFT JOIN sales_orders so ON so.id = cw.sales_order_id
+      WHERE cw.status <> 'cancelled'
+        AND (cw.project_id = $1 OR li.project_id = $1 OR so.project_id = $1)`,
     [projectId]
   );
   return parseFloat(rows[0]?.total || 0);

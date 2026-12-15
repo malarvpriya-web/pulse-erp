@@ -2,12 +2,14 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import api from '@/services/api/client';
 import { getPosition } from '@/mobile/native';
 import { useToast } from '@/context/ToastContext';
-import { PageHero, PageShell } from '@/components/pulse-ui';
+import { PageHero, PageShell, StatBand, Stat, rowOpen } from '@/components/pulse-ui';
+import ListFilters, { fmtDate } from '@/features/performance/components/ListFilters';
+import { usePickLists, PickSelect } from '@/features/operations/components/OpsPickers';
 import { usePageAccess } from '@/hooks/usePageAccess';
 import { RdInputsPanel } from '@/features/rd/components/RdInputs';
 import {
   Plus, MapPin, CheckCircle, Circle, Camera, Zap, FileText, X,
-  ChevronDown, ChevronUp, Award, Shield, CheckSquare,
+  ChevronDown, ChevronUp, Award, Shield, CheckSquare, Pencil, Ban, ListChecks, Link2,
 } from 'lucide-react';
 
 const CARD  = { background:'#fff', borderRadius:12, border:'1px solid #f0f0f4', padding:'20px', marginBottom:16 };
@@ -15,15 +17,22 @@ const BTN   = (bg='#6B3FDB') => ({ background:bg, color:'#fff', border:'none', b
 const INP   = { width:'100%', padding:'8px 12px', border:'1px solid #e5e7eb', borderRadius:8, fontSize:13, outline:'none', boxSizing:'border-box' };
 const LBL   = { display:'block', marginBottom:5, fontSize:11, fontWeight:700, color:'#374151', textTransform:'uppercase', letterSpacing:'.04em' };
 
-const STATUS_COLOR = { pending:'#ede9fe', in_progress:'#dbeafe', signed_off:'#fce7f3', completed:'#d1fae5' };
-const STATUS_TEXT  = { pending:'#5b21b6', in_progress:'#1e40af', signed_off:'#9d174d', completed:'#065f46' };
+const STATUS_COLOR = { pending:'#ede9fe', in_progress:'#dbeafe', signed_off:'#fce7f3', completed:'#d1fae5', cancelled:'#f3f4f6' };
+const STATUS_TEXT  = { pending:'#5b21b6', in_progress:'#1e40af', signed_off:'#9d174d', completed:'#065f46', cancelled:'#6b7280' };
+const STATUSES = [['pending','Pending'],['in_progress','In progress'],['signed_off','Signed off'],['completed','Completed'],['cancelled','Cancelled']];
+const money = v => v == null || v === '' ? '—' : `₹${Number(v).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
 
+// Links are picked, not typed (15 Dec 26): sales order → fills project and
+// customer; project → fills customer. The server fills the same way.
 const EMPTY_FORM = {
-  project_id:'', equipment_id:'', customer_name:'', site_name:'', site_address:'',
-  engineer_id:'', engineer_name:'', fat_reference:'', sat_reference:'', scheduled_date:'', notes:''
+  sales_order_id:'', project_id:'', account_id:'', customer_name:'', site_name:'', site_address:'',
+  engineer_id:'', fat_reference:'', sat_reference:'', scheduled_date:'', notes:'',
+  commissioning_cost:'', travel_cost:'',
 };
+const FORM_KEYS = Object.keys(EMPTY_FORM);
+const PICKS = 'projects,sales_orders,customers,engineers';
 
-export default function CommissioningWorkflow() {
+export default function CommissioningWorkflow({ embedded = false }) {
   // useToast() returns the toast FUNCTION itself (with .success/.error/…
   // attached), not an object — `const { showToast } = useToast()` bound
   // undefined, so the first toast this page tried to raise threw
@@ -37,8 +46,16 @@ export default function CommissioningWorkflow() {
   const [selected, setSelected] = useState(null);
   const [detail, setDetail] = useState(null);
   const [loading, setLoading] = useState(false);
-  const [showCreate, setShowCreate] = useState(false);
+  const [showCreate, setShowCreate] = useState(false);   // 'new' | 'edit' | false
   const [form, setForm] = useState(EMPTY_FORM);
+  const [saving, setSaving] = useState(false);
+  const lists = usePickLists(PICKS);
+  const [q, setQ] = useState('');
+  const [fStatus, setFStatus] = useState('');
+  const [fAccount, setFAccount] = useState('');
+  const [fFrom, setFFrom] = useState('');
+  const [fTo, setFTo] = useState('');
+  const [newPunch, setNewPunch] = useState('');
   const [activeSection, setActiveSection] = useState('checklist');
   const [signoffForm, setSignoffForm] = useState({ customer_sign_name:'', customer_feedback:'', customer_rating:5 });
   const [showSignoff, setShowSignoff] = useState(false);
@@ -92,16 +109,24 @@ export default function CommissioningWorkflow() {
     requestAnimationFrame(clearSignature);
   };
 
+  // Filters run on the server (search covers number, customer, site, engineer, order, project).
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const { data } = await api.get('/commissioning');
-      setWorkflows(data);
+      const params = {};
+      if (q.trim()) params.q = q.trim();
+      if (fStatus) params.status = fStatus;
+      if (fAccount) params.account_id = fAccount;
+      if (fFrom) params.from = fFrom;
+      if (fTo) params.to = fTo;
+      const { data } = await api.get('/commissioning', { params });
+      setWorkflows(Array.isArray(data) ? data : []);
     } catch { showToast('Failed to load workflows', 'error'); }
     finally { setLoading(false); }
-  }, []);
+  }, [q, fStatus, fAccount, fFrom, fTo]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => { const t = setTimeout(load, 250); return () => clearTimeout(t); }, [load]);
+  const clearFilters = () => { setQ(''); setFStatus(''); setFAccount(''); setFFrom(''); setFTo(''); };
 
   const loadDetail = async (id) => {
     try {
@@ -111,16 +136,62 @@ export default function CommissioningWorkflow() {
     } catch { showToast('Failed to load details', 'error'); }
   };
 
-  const createWorkflow = async () => {
-    if (!form.customer_name || !form.scheduled_date) return showToast('Customer name and date required', 'error');
+  const openCreate = () => { setForm(EMPTY_FORM); setShowCreate('new'); };
+  const openEdit = () => {
+    const f = {};
+    for (const k of FORM_KEYS) f[k] = detail?.[k] == null ? '' : String(detail[k]).slice(0, k === 'scheduled_date' ? 10 : undefined);
+    setForm(f); setShowCreate('edit');
+  };
+  // Picking an order fills its project and customer; picking a project fills its customer.
+  const pickOrder = (v, row) => setForm(p => ({ ...p, sales_order_id: v,
+    project_id: row?.project_id ? String(row.project_id) : p.project_id,
+    account_id: row?.account_id ? String(row.account_id) : p.account_id }));
+  const pickProject = (v, row) => setForm(p => ({ ...p, project_id: v,
+    account_id: row?.account_id ? String(row.account_id) : p.account_id,
+    customer_name: row?.customer_name && !p.account_id ? row.customer_name : p.customer_name }));
+
+  const saveWorkflow = async () => {
+    const certified = showCreate === 'edit' && detail?.certificate_issued;
+    if (!certified) {
+      if (!form.scheduled_date) return showToast('Scheduled date is required', 'error');
+      if (!form.account_id && !form.project_id && !form.sales_order_id && !form.customer_name.trim()) {
+        return showToast('Choose a customer, project or sales order', 'error');
+      }
+    }
+    const body = {};
+    for (const k of certified ? ['commissioning_cost', 'travel_cost'] : FORM_KEYS) body[k] = form[k] === '' ? null : form[k];
+    if (!certified) {
+      body.engineer_name = lists.engineers?.find(e => String(e.id) === String(form.engineer_id))?.name ?? null;
+      if (body.account_id) body.customer_name = null;    // the server names it from the customer
+    }
+    setSaving(true);
     try {
-      const { data } = await api.post('/commissioning', form);
-      showToast('Commissioning workflow created');
-      setShowCreate(false);
-      setForm(EMPTY_FORM);
-      load();
-      loadDetail(data.id);
-    } catch (err) { showToast(err.response?.data?.error || 'Failed', 'error'); }
+      if (showCreate === 'edit') {
+        await api.put(`/commissioning/${selected}`, body);
+        showToast('Commissioning job updated');
+        setShowCreate(false); loadDetail(selected); load();
+      } else {
+        const { data } = await api.post('/commissioning', body);
+        showToast('Commissioning job created');
+        setShowCreate(false); setForm(EMPTY_FORM); load(); loadDetail(data.id);
+      }
+    } catch (err) { showToast(err.response?.data?.error || 'Could not save', 'error'); }
+    finally { setSaving(false); }
+  };
+
+  const cancelJob = async () => {
+    if (!window.confirm(`Cancel ${detail.workflow_number}? It stays on record as cancelled.`)) return;
+    try {
+      await api.put(`/commissioning/${selected}`, { status: 'cancelled' });
+      showToast('Commissioning job cancelled'); loadDetail(selected); load();
+    } catch (err) { showToast(err.response?.data?.error || 'Could not cancel', 'error'); }
+  };
+
+  const savePunch = async (points) => {
+    try {
+      await api.put(`/commissioning/${selected}`, { punch_points: points });
+      loadDetail(selected);
+    } catch (err) { showToast(err.response?.data?.error || 'Could not save punch points', 'error'); }
   };
 
   const handleCheckin = async () => {
@@ -192,6 +263,8 @@ export default function CommissioningWorkflow() {
     );
   };
 
+  const formDialog = showCreate ? FormDialog() : null;
+
   if (selected && detail) {
     const pct = detail.progress?.pct || 0;
     const mandDone = detail.progress?.mandatory_done || 0;
@@ -215,13 +288,29 @@ export default function CommissioningWorkflow() {
               <div style={{ fontSize:12, fontWeight:700, color:'#6B3FDB', textTransform:'uppercase', letterSpacing:'.06em', marginBottom:4 }}>{detail.workflow_number}</div>
               <h2 style={{ fontSize:20, fontWeight:800, margin:'0 0 4px' }}>{detail.customer_name}</h2>
               <div style={{ fontSize:13, color:'#374151' }}>{detail.site_name} {detail.site_address ? `• ${detail.site_address}` : ''}</div>
-              <div style={{ fontSize:12, color:'#6b7280', marginTop:4 }}>Engineer: <strong>{detail.engineer_name || '—'}</strong> • Scheduled: {detail.scheduled_date ? new Date(detail.scheduled_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—'}</div>
+              <div style={{ fontSize:12, color:'#6b7280', marginTop:4 }}>Engineer: <strong>{detail.engineer_name || '—'}</strong> • Scheduled: {fmtDate(detail.scheduled_date)}</div>
+              <div style={{ fontSize:12, color:'#6b7280', marginTop:4, display:'flex', gap:10, flexWrap:'wrap', alignItems:'center' }}>
+                <Link2 size={12}/>
+                <span>Order: <strong>{detail.order_number || '—'}</strong></span>
+                <span>Project: <strong>{detail.project_code ? `${detail.project_code} — ${detail.project_name || ''}` : '—'}</strong></span>
+                <span>Lifecycle: <strong>{detail.lifecycle_number || '—'}</strong></span>
+              </div>
+              <div style={{ fontSize:12, color:'#6b7280', marginTop:4 }}>
+                Commissioning cost: <strong>{money(detail.commissioning_cost)}</strong> • Travel cost: <strong>{money(detail.travel_cost)}</strong>
+                {(detail.fat_reference || detail.sat_reference) && <> • FAT {detail.fat_reference || '—'} / SAT {detail.sat_reference || '—'}</>}
+              </div>
             </div>
             <div style={{ textAlign:'right' }}>
               <span style={{ background:STATUS_COLOR[detail.status]||'#f3f4f6', color:STATUS_TEXT[detail.status]||'#374151', padding:'5px 14px', borderRadius:9999, fontSize:12, fontWeight:700, textTransform:'capitalize', display:'inline-block', marginBottom:8 }}>
                 {detail.status?.replace('_',' ')}
               </span>
-              <div style={{ display:'flex', gap:6, justifyContent:'flex-end' }}>
+              <div style={{ display:'flex', gap:6, justifyContent:'flex-end', flexWrap:'wrap' }}>
+                {!readOnly && detail.status !== 'cancelled' && (
+                  <button onClick={openEdit} style={BTN('#4b5563')}><Pencil size={14}/>{detail.certificate_issued ? 'Edit costs' : 'Edit'}</button>
+                )}
+                {!readOnly && ['pending','in_progress'].includes(detail.status) && (
+                  <button onClick={cancelJob} style={BTN('#9ca3af')}><Ban size={14}/>Cancel job</button>
+                )}
                 {detail.status === 'pending' && (
                   <button onClick={handleCheckin} style={BTN('#059669')}><MapPin size={14}/>GPS Check-In</button>
                 )}
@@ -275,7 +364,7 @@ export default function CommissioningWorkflow() {
             <div key={cat} style={{ marginBottom:16 }}>
               <div style={{ fontSize:12, fontWeight:700, color:'#6b7280', textTransform:'uppercase', letterSpacing:'.06em', marginBottom:8, paddingBottom:6, borderBottom:'1px solid #f0f0f4' }}>{cat}</div>
               {items.map(item => (
-                <div key={item.id} onClick={() => toggleChecklistItem(item.id, item.is_completed)}
+                <div key={item.id} onClick={() => { if (!readOnly && !['signed_off','completed','cancelled'].includes(detail.status)) toggleChecklistItem(item.id, item.is_completed); }}
                   style={{ display:'flex', alignItems:'flex-start', gap:12, padding:'10px 8px', borderRadius:8, cursor:'pointer', background:item.is_completed?'#f0fdf4':'transparent', marginBottom:4, transition:'background .15s' }}>
                   <div style={{ color:item.is_completed?'#059669':'#d1d5db', flexShrink:0, marginTop:1 }}>
                     {item.is_completed ? <CheckCircle size={18}/> : <Circle size={18}/>}
@@ -343,6 +432,28 @@ export default function CommissioningWorkflow() {
           </div>
         </Section>
 
+        {/* Punch points — snags found on site; can be closed after the certificate too. */}
+        <Section id="punch" title={`Punch points (${(detail.punch_points||[]).filter(p => !p.resolved).length} open)`} icon={<ListChecks size={16}/>}>
+          {(detail.punch_points || []).length === 0 && <div style={{ color:'#9ca3af', fontSize:13, marginBottom:10 }}>No punch points recorded.</div>}
+          {(detail.punch_points || []).map((p, i) => (
+            <div key={i} style={{ display:'flex', alignItems:'center', gap:10, padding:'6px 4px', borderBottom:'1px solid #f6f6f9' }}>
+              <input type="checkbox" checked={!!p.resolved} disabled={readOnly} aria-label={`Resolved: ${p.point}`}
+                onChange={() => savePunch(detail.punch_points.map((x, j) => j === i ? { ...x, resolved: !x.resolved } : x))} />
+              <span style={{ flex:1, fontSize:13, color:p.resolved?'#059669':'#374151', textDecoration:p.resolved?'line-through':'none' }}>{p.point}</span>
+              {!readOnly && <button type="button" aria-label="Remove punch point" onClick={() => savePunch(detail.punch_points.filter((_, j) => j !== i))}
+                style={{ background:'none', border:'none', cursor:'pointer', color:'#9ca3af' }}><X size={14}/></button>}
+            </div>
+          ))}
+          {!readOnly && detail.status !== 'cancelled' && (
+            <div style={{ display:'flex', gap:8, marginTop:10 }}>
+              <input value={newPunch} onChange={e => setNewPunch(e.target.value)} placeholder="Add a punch point…" style={INP}
+                onKeyDown={e => { if (e.key === 'Enter' && newPunch.trim()) { savePunch([...(detail.punch_points||[]), { point: newPunch.trim(), resolved: false }]); setNewPunch(''); } }} />
+              <button type="button" style={BTN()} disabled={!newPunch.trim()}
+                onClick={() => { savePunch([...(detail.punch_points||[]), { point: newPunch.trim(), resolved: false }]); setNewPunch(''); }}><Plus size={14}/>Add</button>
+            </div>
+          )}
+        </Section>
+
         {/* Customer Sign-off */}
         {(detail.customer_sign_name || detail.status === 'signed_off' || detail.status === 'completed') && (
           <Section id="signoff" title="Customer Sign-Off" icon={<FileText size={16}/>}>
@@ -376,6 +487,8 @@ export default function CommissioningWorkflow() {
             hint="Points from commissioning for R&D: site problems, design or installation difficulties, what the customer asked for. R&D reviews each one."
           />
         </div>
+
+        {showCreate && formDialog}
 
         {/* Sign-off Modal */}
         {showSignoff && (
@@ -431,114 +544,159 @@ export default function CommissioningWorkflow() {
     );
   }
 
+  const counts = Object.fromEntries(STATUSES.map(([k]) => [k, workflows.filter(w => w.status === k).length]));
+  const body = (
+    <>
+      {embedded && !readOnly && (
+        <div style={{ display:'flex', justifyContent:'flex-end', marginBottom:12 }}>
+          <button className="pulse-btn-primary" onClick={openCreate} style={{ display:'inline-flex', alignItems:'center', gap:6 }}><Plus size={14}/>New commissioning</button>
+        </div>
+      )}
+      <StatBand>
+        {STATUSES.slice(0, 4).map(([k, l], i) => (
+          <Stat key={k} label={l} value={loading ? '…' : counts[k]} index={i} onClick={() => setFStatus(fStatus === k ? '' : k)} />
+        ))}
+      </StatBand>
+      <div style={{ height: 14 }} />
+
+      <ListFilters search={q} onSearch={setQ} placeholder="Search number, customer, site, engineer, order…" noun="job"
+        shown={workflows.length} total={workflows.length} onClear={clearFilters}
+        selects={[
+          { key:'status', label:'Status', allLabel:'Any status', value:fStatus, onChange:setFStatus, options:STATUSES.map(([value, label]) => ({ value, label })) },
+          { key:'account', label:'Customer', allLabel:'All customers', value:fAccount, onChange:setFAccount, width:180,
+            options:(lists.customers || []).map(c => ({ value:String(c.id), label:c.name })) },
+        ]}>
+        <label style={{ fontSize:12, color:'#6b7280', display:'inline-flex', alignItems:'center', gap:4 }}>From
+          <input type="date" value={fFrom} onChange={e => setFFrom(e.target.value)} style={{ ...INP, width:140, padding:'6px 8px' }} /></label>
+        <label style={{ fontSize:12, color:'#6b7280', display:'inline-flex', alignItems:'center', gap:4 }}>To
+          <input type="date" value={fTo} onChange={e => setFTo(e.target.value)} style={{ ...INP, width:140, padding:'6px 8px' }} /></label>
+      </ListFilters>
+
+      <div style={{ ...CARD, padding:0, overflow:'auto' }}>
+        <table style={{ width:'100%', borderCollapse:'collapse', fontSize:13 }}>
+          <thead>
+            <tr style={{ background:'#f9fafb' }}>
+              {['Job #','Customer','Order / project','Site','Engineer','Scheduled','Status','Checklist','Cost'].map(h => (
+                <th key={h} style={{ padding:'10px 12px', textAlign:'left', fontSize:11, fontWeight:700, color:'#6b7280', textTransform:'uppercase', whiteSpace:'nowrap' }}>{h}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {workflows.map(w => {
+              const pct = w.checklist_total ? Math.round((w.checklist_done / w.checklist_total) * 100) : 0;
+              const cost = (Number(w.commissioning_cost) || 0) + (Number(w.travel_cost) || 0);
+              return (
+                <tr key={w.id} style={{ borderTop:'1px solid #f3f4f6' }} {...rowOpen(() => loadDetail(w.id))}>
+                  <td style={{ padding:'10px 12px', fontWeight:700, color:'#6B3FDB', whiteSpace:'nowrap' }}>{w.workflow_number}</td>
+                  <td style={{ padding:'10px 12px', fontWeight:600, color:'#111' }}>{w.customer_display || w.customer_name || '—'}</td>
+                  <td style={{ padding:'10px 12px', color:'#374151' }}>{[w.order_number, w.project_code].filter(Boolean).join(' · ') || '—'}</td>
+                  <td style={{ padding:'10px 12px', color:'#6b7280' }}>{w.site_name || '—'}</td>
+                  <td style={{ padding:'10px 12px', color:'#374151' }}>{w.engineer_display || w.engineer_name || '—'}</td>
+                  <td style={{ padding:'10px 12px', color:'#6b7280', whiteSpace:'nowrap' }}>{fmtDate(w.scheduled_date)}</td>
+                  <td style={{ padding:'10px 12px' }}>
+                    <span style={{ background:STATUS_COLOR[w.status]||'#f3f4f6', color:STATUS_TEXT[w.status]||'#374151', padding:'2px 8px', borderRadius:9999, fontSize:11, fontWeight:700, textTransform:'capitalize', whiteSpace:'nowrap' }}>
+                      {w.status?.replace('_',' ')}
+                    </span>
+                  </td>
+                  <td style={{ padding:'10px 12px' }}>
+                    <div style={{ display:'flex', alignItems:'center', gap:8 }}>
+                      <div style={{ flex:1, height:6, background:'#e9e4ff', borderRadius:9999, overflow:'hidden', minWidth:60 }}>
+                        <div style={{ height:'100%', width:`${pct}%`, background:'#6B3FDB', borderRadius:9999 }} />
+                      </div>
+                      <span style={{ fontSize:11, color:'#6b7280' }}>{w.checklist_done ?? 0}/{w.checklist_total ?? 0}</span>
+                      {w.certificate_issued && <Award size={14} color="#6d28d9" aria-label="Certificate issued"/>}
+                      {w.warranty_activated && <Shield size={14} color="#059669" aria-label="Warranty active"/>}
+                    </div>
+                  </td>
+                  <td style={{ padding:'10px 12px', color:'#374151', whiteSpace:'nowrap' }}>{cost ? money(cost) : '—'}</td>
+                </tr>
+              );
+            })}
+            {!workflows.length && (
+              <tr><td colSpan={9} style={{ textAlign:'center', padding:60, color:'#9ca3af' }}>{loading ? 'Loading…' : (q || fStatus || fAccount || fFrom || fTo) ? 'No commissioning job matches these filters.' : 'No commissioning jobs yet.'}</td></tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+      {formDialog}
+    </>
+  );
+
+  if (embedded) return body;
   return (
     <PageShell dock={
       <PageHero
         icon={CheckSquare}
         eyebrow="Service Desk"
-        title="Commissioning Workflows"
-        subtitle="GPS check-in → checklist → readings → sign-off → certificate → warranty"
-        actions={<button className="plh-cta" onClick={() => setShowCreate(true)}><Plus size={14}/>New Commissioning</button>}
+        title="Commissioning"
+        subtitle="GPS check-in → checklist → readings → punch points → sign-off → certificate → warranty"
+        actions={!readOnly ? <button className="plh-cta" onClick={openCreate}><Plus size={14}/>New commissioning</button> : null}
       />
     }>
-
-
-      {/* Status Summary */}
-      <div style={{ display:'grid', gridTemplateColumns:'repeat(4,1fr)', gap:10, marginBottom:20 }}>
-        {[['pending','Pending','#ede9fe','#5b21b6'],['in_progress','In Progress','#dbeafe','#1e40af'],['signed_off','Signed Off','#fce7f3','#9d174d'],['completed','Completed','#d1fae5','#065f46']].map(([s,l,bg,c]) => {
-          const cnt = workflows.filter(w => w.status === s).length;
-          return (
-            <div key={s} style={{ background:'#fff', border:'1px solid #f0f0f4', borderRadius:10, padding:'14px 16px', display:'flex', justifyContent:'space-between', alignItems:'center' }}>
-              <div>
-                <div style={{ fontSize:22, fontWeight:800, color:c }}>{cnt}</div>
-                <div style={{ fontSize:12, color:'#6b7280' }}>{l}</div>
-              </div>
-              <span style={{ background:bg, color:c, padding:'4px 10px', borderRadius:9999, fontSize:11, fontWeight:700 }}>{s.replace('_',' ')}</span>
-            </div>
-          );
-        })}
-      </div>
-
-      {/* Workflow List */}
-      <div style={CARD}>
-        <table style={{ width:'100%', borderCollapse:'collapse', fontSize:13 }}>
-          <thead>
-            <tr style={{ background:'#f9fafb' }}>
-              {['Workflow #','Customer','Site','Engineer','Scheduled','Status','Progress','Action'].map(h => (
-                <th key={h} style={{ padding:'10px 12px', textAlign:'left', fontSize:11, fontWeight:700, color:'#6b7280', textTransform:'uppercase' }}>{h}</th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {workflows.map(w => (
-              <tr key={w.id} style={{ borderTop:'1px solid #f3f4f6', cursor:'pointer' }} onClick={() => loadDetail(w.id)}
-                onMouseEnter={e => e.currentTarget.style.background='#f9fafb'} onMouseLeave={e => e.currentTarget.style.background='transparent'}>
-                <td style={{ padding:'10px 12px', fontWeight:700, color:'#6B3FDB' }}>{w.workflow_number}</td>
-                <td style={{ padding:'10px 12px', fontWeight:600, color:'#111' }}>{w.customer_name}</td>
-                <td style={{ padding:'10px 12px', color:'#6b7280' }}>{w.site_name || w.site_location || '—'}</td>
-                <td style={{ padding:'10px 12px', color:'#374151' }}>{w.engineer_name || '—'}</td>
-                <td style={{ padding:'10px 12px', color:'#6b7280' }}>{w.scheduled_date ? new Date(w.scheduled_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }) : '—'}</td>
-                <td style={{ padding:'10px 12px' }}>
-                  <span style={{ background:STATUS_COLOR[w.status]||'#f3f4f6', color:STATUS_TEXT[w.status]||'#374151', padding:'2px 8px', borderRadius:9999, fontSize:11, fontWeight:700, textTransform:'capitalize' }}>
-                    {w.status?.replace('_',' ')}
-                  </span>
-                </td>
-                <td style={{ padding:'10px 12px' }}>
-                  <div style={{ display:'flex', alignItems:'center', gap:8 }}>
-                    <div style={{ flex:1, height:6, background:'#e9e4ff', borderRadius:9999, overflow:'hidden', minWidth:60 }}>
-                      <div style={{ height:'100%', width:`${w.certificate_issued?100:w.status==='signed_off'?80:w.status==='in_progress'?50:10}%`, background:'#6B3FDB', borderRadius:9999 }} />
-                    </div>
-                    {w.certificate_issued && <Award size={14} color="#6d28d9" title="Certificate issued"/>}
-                    {w.warranty_activated && <Shield size={14} color="#059669" title="Warranty active"/>}
-                  </div>
-                </td>
-                <td style={{ padding:'10px 12px' }}>
-                  {/* Carried no handler and worked only by bubbling to the row's
-                      onClick. Explicit here so the control is not one refactor of
-                      the row away from silently doing nothing. */}
-                  <button onClick={e => { e.stopPropagation(); loadDetail(w.id); }}
-                    style={{ background:'#f5f3ff', color:'#6B3FDB', border:'1px solid #e9e4ff', borderRadius:6, padding:'4px 10px', fontSize:12, cursor:'pointer', fontWeight:600 }}>Open</button>
-                </td>
-              </tr>
-            ))}
-            {!workflows.length && (
-              <tr><td colSpan={8} style={{ textAlign:'center', padding:60, color:'#9ca3af' }}>No commissioning workflows yet. Create one to get started.</td></tr>
-            )}
-          </tbody>
-        </table>
-      </div>
-
-      {/* Create Modal */}
-      {showCreate && (
-        <>
-          <div onClick={() => setShowCreate(false)} style={{ position:'fixed', inset:0, background:'rgba(0,0,0,.4)', zIndex:900 }} />
-          <div style={{ position:'fixed', top:'50%', left:'50%', transform:'translate(-50%,-50%)', background:'#fff', borderRadius:16, padding:28, width:540, zIndex:901, maxHeight:'90vh', overflowY:'auto' }}>
-            <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:20 }}>
-              <h2 style={{ fontSize:17, fontWeight:700, margin:0 }}>New Commissioning Workflow</h2>
-              <button onClick={() => setShowCreate(false)} style={{ background:'none', border:'none', cursor:'pointer' }}><X size={18}/></button>
-            </div>
-            <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:14 }}>
-              {[['customer_name','Customer Name *','text'],['site_name','Site Name','text'],['site_address','Site Address','text'],['engineer_name','Engineer Name','text'],['fat_reference','FAT Reference','text'],['sat_reference','SAT Reference','text'],['scheduled_date','Scheduled Date *','date']].map(([k,l,t]) => (
-                <div key={k} style={{ gridColumn: k==='site_address'?'1/-1':'auto' }}>
-                  <label style={LBL}>{l}</label>
-                  <input type={t} value={form[k]} onChange={e => setForm(p=>({...p,[k]:e.target.value}))} style={INP} />
-                </div>
-              ))}
-            </div>
-            <div style={{ marginTop:14, marginBottom:20 }}>
-              <label style={LBL}>Notes</label>
-              <textarea value={form.notes} onChange={e => setForm(p=>({...p,notes:e.target.value}))} style={{ ...INP, height:60, resize:'vertical' }} placeholder="Special instructions or notes..." />
-            </div>
-            <div style={{ fontSize:12, color:'#6b7280', marginBottom:16, background:'#f0fdf4', padding:'10px 12px', borderRadius:8 }}>
-              ✓ Default commissioning checklist (16 items) and parameter readings (10 readings) will be auto-created.
-            </div>
-            <div style={{ display:'flex', gap:8, justifyContent:'flex-end' }}>
-              <button onClick={() => setShowCreate(false)} style={{ padding:'8px 16px', border:'1px solid #e5e7eb', borderRadius:8, background:'#fff', cursor:'pointer', fontSize:13 }}>Cancel</button>
-              <button onClick={createWorkflow} style={BTN()}>Create Workflow</button>
-            </div>
-          </div>
-        </>
-      )}
+      {body}
     </PageShell>
   );
+
+  function FormDialog() {
+    const editing = showCreate === 'edit';
+    const certified = editing && detail?.certificate_issued;
+    const F = (k, l, t = 'text', span) => (
+      <div key={k} style={{ gridColumn: span ? '1/-1' : 'auto' }}>
+        <label style={LBL} htmlFor={`cw-${k}`}>{l}</label>
+        <input id={`cw-${k}`} type={t} min={t === 'number' ? 0 : undefined} step={t === 'number' ? '0.01' : undefined}
+          value={form[k]} onChange={e => setForm(p => ({ ...p, [k]: e.target.value }))} style={INP} />
+      </div>
+    );
+    return (
+      <>
+        <div onClick={() => setShowCreate(false)} style={{ position:'fixed', inset:0, background:'rgba(0,0,0,.4)', zIndex:900 }} />
+        <div role="dialog" aria-modal="true" aria-label={editing ? 'Edit commissioning job' : 'New commissioning job'}
+          style={{ position:'fixed', top:'50%', left:'50%', transform:'translate(-50%,-50%)', background:'#fff', borderRadius:16, padding:28, width:620, maxWidth:'calc(100vw - 32px)', zIndex:901, maxHeight:'90vh', overflowY:'auto' }}>
+          <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:20 }}>
+            <h2 style={{ fontSize:17, fontWeight:700, margin:0 }}>{editing ? `Edit ${detail?.workflow_number}` : 'New commissioning job'}</h2>
+            <button onClick={() => setShowCreate(false)} aria-label="Close" style={{ background:'none', border:'none', cursor:'pointer' }}><X size={18}/></button>
+          </div>
+          {certified ? (
+            <div style={{ fontSize:12, color:'#6b7280', marginBottom:14 }}>The certificate is issued, so only the costs can change now.</div>
+          ) : (
+            <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:14 }}>
+              <div><label style={LBL} htmlFor="cw-so">Sales order</label>
+                <PickSelect id="cw-so" lists={lists} type="sales_orders" value={form.sales_order_id} onChange={pickOrder} style={INP} /></div>
+              <div><label style={LBL} htmlFor="cw-prj">Project</label>
+                <PickSelect id="cw-prj" lists={lists} type="projects" value={form.project_id} onChange={pickProject} style={INP} /></div>
+              <div><label style={LBL} htmlFor="cw-acc">Customer *</label>
+                <PickSelect id="cw-acc" lists={lists} type="customers" value={form.account_id} onChange={v => setForm(p => ({ ...p, account_id: v }))} style={INP} /></div>
+              <div><label style={LBL} htmlFor="cw-eng">Engineer</label>
+                <PickSelect id="cw-eng" lists={lists} type="engineers" value={form.engineer_id} onChange={v => setForm(p => ({ ...p, engineer_id: v }))} style={INP} /></div>
+              {!form.account_id && F('customer_name', 'Customer name (not in the customer list)', 'text', true)}
+              {F('site_name', 'Site name')}
+              {F('scheduled_date', 'Scheduled date *', 'date')}
+              {F('site_address', 'Site address', 'text', true)}
+              {F('fat_reference', 'FAT reference')}
+              {F('sat_reference', 'SAT reference')}
+            </div>
+          )}
+          <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:14, marginTop:14 }}>
+            {F('commissioning_cost', 'Commissioning cost (₹)', 'number')}
+            {F('travel_cost', 'Travel cost (₹)', 'number')}
+          </div>
+          {!certified && (
+            <div style={{ marginTop:14, marginBottom:16 }}>
+              <label style={LBL} htmlFor="cw-notes">Notes</label>
+              <textarea id="cw-notes" value={form.notes} onChange={e => setForm(p=>({...p,notes:e.target.value}))} style={{ ...INP, height:60, resize:'vertical' }} placeholder="Special instructions or notes..." />
+            </div>
+          )}
+          {!editing && (
+            <div style={{ fontSize:12, color:'#6b7280', marginBottom:16, background:'#f0fdf4', padding:'10px 12px', borderRadius:8 }}>
+              ✓ The standard commissioning checklist and parameter readings are added automatically. Costs roll up into the project's cost.
+            </div>
+          )}
+          <div style={{ display:'flex', gap:8, justifyContent:'flex-end', marginTop:16 }}>
+            <button onClick={() => setShowCreate(false)} style={{ padding:'8px 16px', border:'1px solid #e5e7eb', borderRadius:8, background:'#fff', cursor:'pointer', fontSize:13 }}>Cancel</button>
+            <button onClick={saveWorkflow} disabled={saving} style={{ ...BTN(), opacity: saving ? .6 : 1 }}>{saving ? 'Saving…' : editing ? 'Save changes' : 'Create job'}</button>
+          </div>
+        </div>
+      </>
+    );
+  }
 }

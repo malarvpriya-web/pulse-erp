@@ -66,6 +66,8 @@ export const ROUTES = {
   TallyIntegration:      { component: lazy(() => import('@/features/admin/pages/TallyIntegration')) },
   UserSetup:             { component: lazy(() => import('@/features/admin/pages/UserSetup')) },
   WorkflowBuilder:       { component: lazy(() => import('@/features/admin/pages/WorkflowBuilder')), props: ctx => ({ setPage: ctx.setPage }) },
+  // Who approves what (approval engine steps). Was Workflow Center → Configuration (15 Dec 26).
+  ApprovalWorkflows:     { component: lazy(() => import('@/features/admin/pages/ApprovalWorkflows')), props: ctx => ({ setPage: ctx.setPage }) },
 
   // NOTE: nine of these carry NO `module` on purpose. A hub must be no
   // stricter than the pages it absorbs, and those nine each hold at least one
@@ -521,7 +523,9 @@ export const ROUTES = {
   ProjectSettings:       { module: 'projects', component: lazy(() => import('@/features/projects/pages/ProjectSettings')),     props: ctx => ({ setPage: ctx.setPage }) },
   ProductionDeliveryTracker: { module: 'projects', component: lazy(() => import('@/features/projects/pages/ProductionDeliveryTracker')), props: ctx => ({ setPage: ctx.setPage }) },
   ProjectPipelineBoard:  { module: 'projects', component: lazy(() => import('@/features/projects/pages/ProjectPipelineBoard')), props: ctx => ({ setPage: ctx.setPage }) },
-  ProjectWorkflowTracker:{ component: lazy(() => import('@/features/operations/pages/ProjectWorkflowTracker')) },
+  // Retired 15 Dec 26: it listed projects with a stage guessed from their status — the
+  // Projects list and the Lifecycle Tracker show the real stage. Old links land on Projects.
+  ProjectWorkflowTracker:{ module: 'projects', component: hub('/Projects') },
   IssueManagement:     { module: 'projects', component: lazy(() => import('@/features/projects/pages/IssueManagement')),     props: ctx => ({ setPage: ctx.setPage, urlParams: ctx.urlParams }) },
   // Merged 12 Dec 26: FAT / SAT records live in Quality → FAT / SAT; the project addresses open it filtered to the project.
   FATTracker:          { module: 'projects', component: lazy(() => import('@/features/quality/pages/FATManagement')),     props: ctx => ({ setPage: ctx.setPage, stage: 'FAT', projectId: ctx.urlParams?.id || ctx.pageParams?.id || sessionStorage.getItem('selectedProjectId') || undefined }) },
@@ -712,7 +716,9 @@ export const ROUTES = {
   ServiceEngineers:      { component: lazy(() => import('@/features/servicedesk/pages/ServiceEngineers')) },
   KnowledgeBase:         { component: lazy(() => import('@/features/servicedesk/pages/KnowledgeBase')) },
   SupportMailbox:        { component: lazy(() => import('@/features/servicedesk/pages/SupportMailbox')) },
-  ServiceContracts:      { component: lazy(() => import('@/features/servicedesk/pages/ServiceContracts')) },
+  // Retired 15 Dec 26: service_contracts was a second AMC register. AMC lives in one
+  // place (amc_contracts); the Contracts tab of Customers & Contracts shows it.
+  ServiceContracts:      { component: hub('/ServiceCustomerCenter', 'contracts') },
   AgentWorkload:         { component: lazy(() => import('@/features/servicedesk/pages/AgentWorkload')) },
   SLAManagement:         { component: lazy(() => import('@/features/servicedesk/pages/SLAManagement')) },
   DeliveryNote:          { component: lazy(() => import('@/features/servicedesk/pages/DeliveryNote')) },
@@ -759,12 +765,13 @@ export const ROUTES = {
   // ── Operations ───────────────────────────────────────────────────────────
   // Hub pages — merged workflow + lifecycle submenus
   WorkflowCenter:           { component: lazy(() => import('@/features/operations/pages/WorkflowCenter')),          props: ctx => ({ setPage: ctx.setPage }) },
-  OperationsLifecycleHub:   { component: lazy(() => import('@/features/operations/pages/OperationsLifecycleHub')) },
+  // servicedesk:view — the grant every tab's API (commissioning, AMC, warranty) needs.
+  OperationsLifecycleHub:   { module: 'servicedesk', component: lazy(() => import('@/features/operations/pages/OperationsLifecycleHub')) },
 
   WorkflowVisualizer:     { component: lazy(() => import('@/features/operations/pages/WorkflowVisualizer')), props: ctx => ({ setPage: ctx.setPage }) },
-  WorkflowConfiguration:  { component: lazy(() => import('@/features/operations/pages/WorkflowConfiguration')), props: ctx => ({ setPage: ctx.setPage }) },
+  WorkflowConfiguration:  { component: () => <Navigate to="/ApprovalWorkflows" replace /> },   // moved to Settings 15 Dec 26
   DepartmentWorkload:     { component: lazy(() => import('@/features/operations/pages/DepartmentWorkload')) },
-  BottleneckAnalytics:    { component: lazy(() => import('@/features/operations/pages/BottleneckAnalytics')) },
+  BottleneckAnalytics:    { component: lazy(() => import('@/features/operations/pages/BottleneckAnalytics')), props: ctx => ({ setPage: ctx.setPage }) },
 
   // ── Lifecycle Engine ─────────────────────────────────────────────────────
   // servicedesk:view — the same grant the /lifecycle API requires, so a role
@@ -773,7 +780,9 @@ export const ROUTES = {
   // One order, inquiry → AMC. The API admits any of sales / projects /
   // production / procurement / service / finance view, so no single module gate here.
   OrderJourney:           { component: lazy(() => import('@/features/operations/pages/OrderJourney')), props: ctx => ({ setPage: ctx.setPage, pageParams: ctx.pageParams }) },
-  CommissioningReports:   { component: lazy(() => import('@/features/operations/pages/CommissioningReports')) },
+  // Retired 15 Dec 26: commissioning_reports was a second, unconnected commissioning
+  // record. The Service Desk commissioning jobs are the one record.
+  CommissioningReports:   { module: 'servicedesk', component: hub('/OperationsLifecycleHub', 'commissioning') },
   AMCManagement:          { component: lazy(() => import('@/features/operations/pages/AMCManagement')) },
   OperationsWarranty:     { component: lazy(() => import('@/features/operations/pages/WarrantyManagement')) },
   ServiceStockManagement: { component: lazy(() => import('@/features/servicedesk/pages/StockManagement')) },
@@ -1237,11 +1246,10 @@ export const NAV_ITEMS = [
     { name: 'Bottlenecks',       page: 'BottleneckAnalytics' },
     { name: 'Dept Workload',     page: 'DepartmentWorkload' },
     { name: 'Manager',           separator: true },
-    { name: 'Workflow Center',   page: 'WorkflowCenter' },          // Board·Configuration
-    { name: 'Project Tracker',   page: 'ProjectWorkflowTracker' },
+    { name: 'Workflow Center',   page: 'WorkflowCenter' },          // the Lead → Service board
     { name: 'Lifecycle Tracker', page: 'LifecycleTracker', module: 'servicedesk' },
     { name: 'Order Journey',     page: 'OrderJourney' },            // one order, inquiry → AMC
-    { name: 'Post-Delivery',     page: 'OperationsLifecycleHub' },  // Commissioning·AMC·Warranty
+    { name: 'Post-Delivery',     page: 'OperationsLifecycleHub', module: 'servicedesk' },  // Commissioning·AMC·Warranty
   ]},
 
   // The complaint half of the complaint -> service-ticket loop. Sits directly
@@ -1283,7 +1291,7 @@ export const NAV_ITEMS = [
     { name: 'DeliveryNote',              page: 'DeliveryNote', inHub: 'ServiceFieldCenter' },
     { name: 'ServiceStockManagement',    page: 'ServiceStockManagement', inHub: 'ServiceFieldCenter' },
     { name: 'CustomerPortalManagement',  page: 'CustomerPortalManagement', inHub: 'ServiceCustomerCenter' },
-    { name: 'ServiceContracts',          page: 'ServiceContracts', inHub: 'ServiceCustomerCenter' },
+    { name: 'AMCManagement',             page: 'AMCManagement', inHub: 'ServiceCustomerCenter' },
     { name: 'OperationsWarranty',        page: 'OperationsWarranty', inHub: 'ServiceCustomerCenter' },
     { name: 'ServiceMasterIPS',          page: 'ServiceMasterIPS', inHub: 'ServiceCatalogCenter' },
     { name: 'ServiceMaster',             page: 'ServiceMaster', inHub: 'ServiceCatalogCenter' },
@@ -1731,6 +1739,7 @@ export const NAV_ITEMS = [
     { name: 'Access Control',            page: 'AccessControl' },
     { name: 'Master Data',               page: 'MasterDataCenter' },   // Masters·Products·Documents·Order Policy·Asset Maintenance
     { name: 'Workflow Builder',          page: 'WorkflowBuilder' },
+    { name: 'Approval Workflows',        page: 'ApprovalWorkflows' },   // who approves what (15 Dec 26)
     { name: 'Setup Notifications',       page: 'SetupNotifications' },
     { name: 'Platform & Integrations',   page: 'PlatformCenter' },   // System·Integrations·Tally·Zoho·API·DB
     { name: 'Mail Review',               page: 'MailReview' },       // company e-mail IDs — super admin only (8 Dec 26)

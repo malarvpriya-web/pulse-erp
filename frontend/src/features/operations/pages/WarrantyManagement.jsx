@@ -1,17 +1,24 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import api from '@/services/api/client';
 import { PageHero, PageShell } from '@/components/pulse-ui';
+import ListFilters, { fmtDate } from '@/features/performance/components/ListFilters';
+import { usePickLists, PickSelect } from '@/features/operations/components/OpsPickers';
+import ConfirmDialog from '@/components/core/ConfirmDialog';
+
+const PICKS = 'projects,sales_orders,customers,lifecycles';
+const lc = v => String(v || '').toLowerCase();
 import {
   Plus, X, Shield, AlertTriangle, CheckCircle, Clock, RefreshCw,
-  Download, FileWarning, LifeBuoy,
+  Download, FileWarning, LifeBuoy, Pencil, Trash2,
 } from 'lucide-react';
 
 const EMPTY_REG = {
   serial_number: '', product_name: '', customer_name: '',
   warranty_start: '', warranty_end: '', warranty_type: 'Comprehensive',
   coverage_parts: true, coverage_labour: true, coverage_travel: false,
-  notes: '', lifecycle_instance_id: '', sales_order_id: '',
+  notes: '', lifecycle_instance_id: '', sales_order_id: '', account_id: '', project_id: '', status: 'Active',
 };
+const REG_KEYS = Object.keys(EMPTY_REG);
 
 const EMPTY_CLAIM = {
   warranty_registration_id: '', serial_number: '', issue_description: '',
@@ -53,7 +60,15 @@ export default function WarrantyManagement({ projectId = null, embedded = false 
   const [search,        setSearch]       = useState('');
   const [claimStatus,   setClaimStatus]  = useState('');
   const [toast,         setToast]        = useState(null);
-  const [editingClaim,  setEditingClaim] = useState(null);
+  const [editingClaim,  setEditingClaim] = useState(null);   // claim being resolved
+  const [resolution,    setResolution]   = useState('');
+  const [editRegId,     setEditRegId]    = useState(null);   // registration being edited
+  const [editClaimId,   setEditClaimId]  = useState(null);   // claim whose details are being corrected
+  const [pendingDelete, setPendingDelete] = useState(null);
+  const [regStatus,     setRegStatus]    = useState('');
+  const [regAccount,    setRegAccount]   = useState('');
+  const [claimSearch,   setClaimSearch]  = useState('');
+  const lists = usePickLists(PICKS);
   const isMounted = useRef(true);
 
   useEffect(() => { isMounted.current = true; return () => { isMounted.current = false; }; }, []);
@@ -83,31 +98,61 @@ export default function WarrantyManagement({ projectId = null, embedded = false 
     if (!regForm.serial_number || !regForm.warranty_start || !regForm.warranty_end) {
       showToast('Serial number, warranty start and end dates are required', 'error'); return;
     }
+    if (regForm.warranty_end <= regForm.warranty_start) { showToast('Warranty end must be after warranty start', 'error'); return; }
     setSaving(true);
     try {
-      await api.post('/lifecycle/warranty', {
+      const num = v => (v === '' || v == null ? null : Number(v));
+      const body = {
         ...regForm,
-        lifecycle_instance_id: regForm.lifecycle_instance_id ? Number(regForm.lifecycle_instance_id) : null,
-        sales_order_id        : regForm.sales_order_id ? Number(regForm.sales_order_id) : null,
-      });
-      showToast('Warranty registered successfully');
-      setShowRegForm(false); setRegForm(projectEmpty(EMPTY_REG)); load();
-    } catch (e) { showToast(e.response?.data?.error || 'Failed to register warranty', 'error'); }
+        account_id: num(regForm.account_id), project_id: num(regForm.project_id),
+        lifecycle_instance_id: num(regForm.lifecycle_instance_id), sales_order_id: num(regForm.sales_order_id),
+      };
+      if (editRegId) {
+        await api.put(`/lifecycle/warranty/${editRegId}`, body);
+        showToast('Warranty updated');
+      } else {
+        await api.post('/lifecycle/warranty', body);
+        showToast('Warranty registered successfully');
+      }
+      setShowRegForm(false); setEditRegId(null); setRegForm(projectEmpty(EMPTY_REG)); load();
+    } catch (e) { showToast(e.response?.data?.error || 'Failed to save the warranty', 'error'); }
     finally { setSaving(false); }
+  };
+
+  const openEditReg = (r) => {
+    const f = {};
+    for (const k of REG_KEYS) {
+      const v = r[k];
+      f[k] = typeof EMPTY_REG[k] === 'boolean' ? !!v : v == null ? '' : (k === 'warranty_start' || k === 'warranty_end') ? String(v).slice(0, 10) : String(v);
+    }
+    setRegForm(f); setEditRegId(r.id); setShowRegForm(true);
+  };
+
+  const deleteReg = async () => {
+    const id = pendingDelete; setPendingDelete(null);
+    try { await api.delete(`/lifecycle/warranty/${id}`); showToast('Warranty removed'); load(); }
+    catch (e) { showToast(e.response?.data?.error || 'Could not remove the warranty', 'error'); }
   };
 
   const handleCreateClaim = async () => {
     if (!claimForm.issue_description) { showToast('Issue description is required', 'error'); return; }
+    if (!editClaimId && !claimForm.warranty_registration_id && !claimForm.serial_number) { showToast('Choose the warranty, or give the serial number', 'error'); return; }
     setSaving(true);
     try {
-      await api.post('/lifecycle/warranty-claims', {
+      const body = {
         ...claimForm,
         warranty_registration_id: claimForm.warranty_registration_id ? Number(claimForm.warranty_registration_id) : null,
         labour_hours : claimForm.labour_hours ? Number(claimForm.labour_hours) : 0,
         claim_value  : claimForm.claim_value ? Number(claimForm.claim_value) : 0,
-      });
-      showToast('Warranty claim submitted');
-      setShowClaimForm(false); setClaimForm(EMPTY_CLAIM); load();
+      };
+      if (editClaimId) {
+        await api.put(`/lifecycle/warranty-claims/${editClaimId}`, body);
+        showToast('Claim updated');
+      } else {
+        await api.post('/lifecycle/warranty-claims', body);
+        showToast('Warranty claim submitted');
+      }
+      setShowClaimForm(false); setEditClaimId(null); setClaimForm(EMPTY_CLAIM); load();
     } catch (e) { showToast(e.response?.data?.error || 'Failed to submit claim', 'error'); }
     finally { setSaving(false); }
   };
@@ -136,14 +181,22 @@ export default function WarrantyManagement({ projectId = null, embedded = false 
     } catch { showToast('Export failed', 'error'); }
   };
 
-  const filteredRegs = registrations.filter(r =>
-    !search || [r.serial_number, r.product_name, r.customer_name, r.warranty_number].some(s => (s || '').toLowerCase().includes(search.toLowerCase()))
-  );
+  const filteredRegs = registrations
+    .filter(r => !search || [r.serial_number, r.product_name, r.customer_display, r.customer_name, r.warranty_number, r.order_number, r.project_code]
+      .some(s => (s || '').toLowerCase().includes(search.toLowerCase())))
+    .filter(r => !regAccount || String(r.account_id) === regAccount)
+    .filter(r => !regStatus
+      || (regStatus === 'expired' ? r.is_expired
+        : regStatus === 'expiring' ? (!r.is_expired && r.days_remaining != null && r.days_remaining <= 30)
+        : regStatus === 'active' ? (!r.is_expired && lc(r.status) === 'active')
+        : lc(r.status) === regStatus));
+  const filteredClaims = claims.filter(c => !claimSearch || [c.claim_number, c.serial_number, c.warranty_number, c.customer_name, c.issue_description, c.failure_mode]
+    .some(s => (s || '').toLowerCase().includes(claimSearch.toLowerCase())));
 
   const active  = registrations.filter(r => !r.is_expired).length;
   const expired = registrations.filter(r => r.is_expired).length;
   const expiring30 = registrations.filter(r => !r.is_expired && r.days_remaining !== null && r.days_remaining <= 30).length;
-  const openClaims = claims.filter(c => c.status === 'Open').length;
+  const openClaims = claims.filter(c => lc(c.status) === 'open').length;
 
   const today = new Date().toISOString().slice(0, 10);
 
@@ -158,12 +211,21 @@ export default function WarrantyManagement({ projectId = null, embedded = false 
           <button className="plh-cta plh-cta--ghost" onClick={exportWarranty}>
             <Download size={14} /> Export
           </button>
-          <button className="plh-cta" onClick={() => setShowRegForm(true)}>
+          <button className="plh-cta" onClick={() => { setEditRegId(null); setRegForm(projectEmpty(EMPTY_REG)); setShowRegForm(true); }}>
             <Plus size={15} /> Register Warranty
           </button>
         </>}
       />
     }>
+      <ConfirmDialog
+        open={!!pendingDelete}
+        title="Remove warranty"
+        message="Remove this warranty registration? A warranty with claims or an AMC cannot be removed — set it to Void instead."
+        confirmLabel="Remove"
+        variant="danger"
+        onConfirm={deleteReg}
+        onCancel={() => setPendingDelete(null)}
+      />
       {toast && (
         <div style={{ position: 'fixed', top: 20, right: 24, zIndex: 9999, padding: '10px 18px', borderRadius: 8, fontSize: 13, fontWeight: 600, background: toast.type === 'error' ? '#fee2e2' : '#dcfce7', color: toast.type === 'error' ? '#dc2626' : '#15803d', boxShadow: '0 2px 8px rgba(0,0,0,.12)' }}>
           {toast.msg}
@@ -202,14 +264,18 @@ export default function WarrantyManagement({ projectId = null, embedded = false 
       {/* ── Tab 0: Registrations ── */}
       {tab === 0 && (
         <div>
-          <div style={{ display: 'flex', gap: 10, marginBottom: 16 }}>
-            <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search by serial, product, customer..."
-              style={{ flex: 1, padding: '8px 12px', border: '1px solid #e5e7eb', borderRadius: 8, fontSize: 13, outline: 'none' }} />
-            <button onClick={load}
-              style={{ padding: '8px 12px', background: '#fff', border: '1px solid #e5e7eb', borderRadius: 8, cursor: 'pointer' }}>
+          <ListFilters search={search} onSearch={setSearch} placeholder="Search serial, product, customer, order, project…" noun="warranty"
+            shown={filteredRegs.length} total={registrations.length} onClear={() => { setSearch(''); setRegStatus(''); setRegAccount(''); }}
+            selects={[
+              { key: 'status', label: 'Status', allLabel: 'Any status', value: regStatus, onChange: setRegStatus,
+                options: [{ value: 'active', label: 'Active' }, { value: 'expiring', label: 'Ending in 30 days' }, { value: 'expired', label: 'Expired' }, { value: 'void', label: 'Void' }] },
+              { key: 'customer', label: 'Customer', allLabel: 'All customers', value: regAccount, onChange: setRegAccount, width: 180,
+                options: (lists.customers || []).map(c => ({ value: String(c.id), label: c.name })) },
+            ]}>
+            <button onClick={load} aria-label="Refresh" style={{ padding: '7px 10px', background: '#fff', border: '1px solid #e5e7eb', borderRadius: 8, cursor: 'pointer' }}>
               <RefreshCw size={14} color="#9ca3af" />
             </button>
-          </div>
+          </ListFilters>
 
           <div style={{ background: '#fff', borderRadius: 12, border: '1px solid #f0f0f4', overflow: 'hidden' }}>
             {loading ? (
@@ -227,7 +293,7 @@ export default function WarrantyManagement({ projectId = null, embedded = false 
               <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
                 <thead>
                   <tr style={{ background: '#f9fafb' }}>
-                    {['Warranty #', 'Serial Number', 'Product', 'Customer', 'Warranty Period', 'Type', 'Coverage', 'Days Left', 'Status', 'Actions'].map(h => (
+                    {['Warranty #', 'Serial Number', 'Product', 'Customer / order', 'Warranty Period', 'Type', 'Coverage', 'Days Left', 'Status', 'Actions'].map(h => (
                       <th key={h} style={{ padding: '10px 12px', textAlign: 'left', fontWeight: 600, color: '#374151', borderBottom: '1px solid #f0f0f4', whiteSpace: 'nowrap', fontSize: 12 }}>{h}</th>
                     ))}
                   </tr>
@@ -236,16 +302,20 @@ export default function WarrantyManagement({ projectId = null, embedded = false 
                   {filteredRegs.map((r, i) => {
                     const dl = r.days_remaining;
                     const dlColor = r.is_expired ? '#ef4444' : dl !== null && dl <= 30 ? '#7c5cf0' : '#10b981';
-                    const sc = STATUS_COLOR[r.is_expired ? 'Expired' : 'Active'] || {};
+                    const label = lc(r.status) === 'void' || lc(r.status) === 'voided' ? 'Voided' : r.is_expired ? 'Expired' : 'Active';
+                    const sc = STATUS_COLOR[label] || {};
                     return (
                       <tr key={r.id || i} style={{ borderBottom: '1px solid #f9fafb', background: i % 2 === 0 ? '#fff' : '#fafafa' }}>
                         <td style={{ padding: '10px 12px', fontWeight: 600, color: '#6B3FDB' }}>{r.warranty_number || `WR-${r.id}`}</td>
                         <td style={{ padding: '10px 12px', fontFamily: 'monospace', color: '#6366f1', fontWeight: 600 }}>{r.serial_number}</td>
                         <td style={{ padding: '10px 12px', fontWeight: 500 }}>{r.product_name}</td>
-                        <td style={{ padding: '10px 12px', color: '#6b7280' }}>{r.customer_name}</td>
+                        <td style={{ padding: '10px 12px', color: '#374151' }}>
+                          <div style={{ fontWeight: 600 }}>{r.customer_display || r.customer_name || '—'}</div>
+                          {(r.order_number || r.project_code) && <div style={{ fontSize: 11, color: '#6b7280' }}>{[r.order_number, r.project_code].filter(Boolean).join(' · ')}</div>}
+                        </td>
                         <td style={{ padding: '10px 12px', fontSize: 12, color: '#374151', whiteSpace: 'nowrap' }}>
-                          <div>{(r.warranty_start || '').slice(0, 10)}</div>
-                          <div style={{ color: '#9ca3af' }}>to {(r.warranty_end || '').slice(0, 10)}</div>
+                          <div>{fmtDate(r.warranty_start)}</div>
+                          <div style={{ color: '#9ca3af' }}>to {fmtDate(r.warranty_end)}</div>
                         </td>
                         <td style={{ padding: '10px 12px', color: '#6b7280' }}>{r.warranty_type}</td>
                         <td style={{ padding: '10px 12px', fontSize: 11 }}>
@@ -258,14 +328,20 @@ export default function WarrantyManagement({ projectId = null, embedded = false 
                         </td>
                         <td style={{ padding: '10px 12px' }}>
                           <span style={{ background: sc.bg, color: sc.color, padding: '3px 10px', borderRadius: 20, fontSize: 11, fontWeight: 600 }}>
-                            {r.is_expired ? 'Expired' : 'Active'}
+                            {label}
                           </span>
                         </td>
                         <td style={{ padding: '10px 12px' }}>
-                          <button onClick={() => { setClaimForm({ ...EMPTY_CLAIM, warranty_registration_id: String(r.id), serial_number: r.serial_number }); setShowClaimForm(true); }}
-                            style={{ padding: '3px 8px', background: '#ede9fe', color: '#6B3FDB', border: 'none', borderRadius: 5, cursor: 'pointer', fontSize: 11, fontWeight: 600, whiteSpace: 'nowrap' }}>
-                            + Claim
-                          </button>
+                          <div style={{ display: 'flex', gap: 4 }}>
+                            <button onClick={() => { setEditClaimId(null); setClaimForm({ ...EMPTY_CLAIM, warranty_registration_id: String(r.id), serial_number: r.serial_number }); setShowClaimForm(true); }}
+                              style={{ padding: '3px 8px', background: '#ede9fe', color: '#6B3FDB', border: 'none', borderRadius: 5, cursor: 'pointer', fontSize: 11, fontWeight: 600, whiteSpace: 'nowrap' }}>
+                              + Claim
+                            </button>
+                            <button onClick={() => openEditReg(r)} aria-label={`Edit ${r.warranty_number}`}
+                              style={{ padding: '3px 8px', background: '#f3f4f6', color: '#374151', border: 'none', borderRadius: 5, cursor: 'pointer', fontSize: 11 }}><Pencil size={11} /> Edit</button>
+                            <button onClick={() => setPendingDelete(r.id)} aria-label={`Remove ${r.warranty_number}`}
+                              style={{ padding: '3px 8px', background: '#fee2e2', color: '#991b1b', border: 'none', borderRadius: 5, cursor: 'pointer', fontSize: 11 }}><Trash2 size={11} /></button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -280,46 +356,46 @@ export default function WarrantyManagement({ projectId = null, embedded = false 
       {/* ── Tab 1: Claims ── */}
       {tab === 1 && (
         <div>
-          <div style={{ display: 'flex', gap: 10, marginBottom: 16, alignItems: 'center' }}>
-            <select value={claimStatus} onChange={e => setClaimStatus(e.target.value)}
-              style={{ padding: '8px 12px', border: '1px solid #e5e7eb', borderRadius: 8, fontSize: 13, outline: 'none' }}>
-              <option value="">All Status</option>
-              {['Open','approved','closed','rejected'].map(s => <option key={s} value={s}>{s.charAt(0).toUpperCase() + s.slice(1)}</option>)}
-            </select>
-            <button onClick={() => { setShowClaimForm(true); setClaimForm(EMPTY_CLAIM); }}
+          <ListFilters search={claimSearch} onSearch={setClaimSearch} placeholder="Search claim, serial, customer, issue…" noun="claim"
+            shown={filteredClaims.length} total={claims.length} onClear={() => { setClaimSearch(''); setClaimStatus(''); }}
+            selects={[{ key: 'status', label: 'Status', allLabel: 'Any status', value: claimStatus, onChange: setClaimStatus,
+              options: ['Open', 'approved', 'closed', 'rejected'].map(v => ({ value: v, label: v[0].toUpperCase() + v.slice(1) })) }]}>
+            <button onClick={() => { setEditClaimId(null); setShowClaimForm(true); setClaimForm(EMPTY_CLAIM); }}
               style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '9px 14px', background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8, cursor: 'pointer', fontSize: 13, fontWeight: 600 }}>
               <Plus size={14} /> New Claim
             </button>
-            <button onClick={load} style={{ padding: '8px 12px', background: '#fff', border: '1px solid #e5e7eb', borderRadius: 8, cursor: 'pointer' }}>
+            <button onClick={load} aria-label="Refresh" style={{ padding: '7px 10px', background: '#fff', border: '1px solid #e5e7eb', borderRadius: 8, cursor: 'pointer' }}>
               <RefreshCw size={14} color="#9ca3af" />
             </button>
-          </div>
+          </ListFilters>
 
           <div style={{ background: '#fff', borderRadius: 12, border: '1px solid #f0f0f4', overflow: 'hidden' }}>
-            {claims.length === 0 ? (
+            {filteredClaims.length === 0 ? (
               <div style={{ padding: 60, textAlign: 'center', color: '#9ca3af' }}>
                 <FileWarning size={36} color="#d1d5db" style={{ display: 'block', margin: '0 auto 12px' }} />
-                <p>No warranty claims yet</p>
+                <p>{claims.length ? 'No claim matches these filters' : 'No warranty claims yet'}</p>
               </div>
             ) : (
               <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
                 <thead>
                   <tr style={{ background: '#f9fafb' }}>
-                    {['Claim #', 'Serial / Warranty', 'Issue', 'Labour Hrs', 'Claim Value', 'Status', 'Filed', 'Actions'].map(h => (
+                    {['Claim #', 'Serial / Warranty', 'Customer', 'Issue', 'Labour Hrs', 'Claim Value', 'Status', 'Filed', 'Actions'].map(h => (
                       <th key={h} style={{ padding: '10px 12px', textAlign: 'left', fontWeight: 600, color: '#374151', borderBottom: '1px solid #f0f0f4', fontSize: 12 }}>{h}</th>
                     ))}
                   </tr>
                 </thead>
                 <tbody>
-                  {claims.map((c, i) => {
-                    const sc = STATUS_COLOR[c.status] || { bg: '#f3f4f6', color: '#6b7280' };
+                  {filteredClaims.map((c, i) => {
+                    const st = lc(c.status);
+                    const sc = STATUS_COLOR[st === 'open' ? 'Open' : st] || { bg: '#f3f4f6', color: '#6b7280' };
                     return (
                       <tr key={c.id || i} style={{ borderBottom: '1px solid #f9fafb', background: i % 2 === 0 ? '#fff' : '#fafafa' }}>
                         <td style={{ padding: '10px 12px', fontWeight: 600, color: '#6B3FDB' }}>{c.claim_number}</td>
                         <td style={{ padding: '10px 12px', fontSize: 12 }}>
                           {c.serial_number && <div style={{ fontFamily: 'monospace', color: '#6366f1', fontWeight: 600 }}>{c.serial_number}</div>}
-                          {c.warranty_serial && <div style={{ color: '#9ca3af' }}>{c.warranty_serial}</div>}
+                          {c.warranty_number && <div style={{ color: '#9ca3af' }}>{c.warranty_number}</div>}
                         </td>
+                        <td style={{ padding: '10px 12px', color: '#374151' }}>{c.customer_name || '—'}</td>
                         <td style={{ padding: '10px 12px', maxWidth: 160, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.issue_description}</td>
                         <td style={{ padding: '10px 12px', color: '#374151' }}>{c.labour_hours || 0}h</td>
                         <td style={{ padding: '10px 12px', fontWeight: 600 }}>
@@ -331,22 +407,24 @@ export default function WarrantyManagement({ projectId = null, embedded = false 
                           </span>
                         </td>
                         <td style={{ padding: '10px 12px', color: '#9ca3af', fontSize: 12 }}>
-                          {new Date(c.created_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' })}
+                          {fmtDate(c.created_at)}
                         </td>
                         <td style={{ padding: '10px 12px' }}>
                           <div style={{ display: 'flex', gap: 4 }}>
-                            {c.status === 'Open' && (
+                            {st === 'open' && (
                               <>
+                                <button onClick={() => { setEditClaimId(c.id); setClaimForm({ warranty_registration_id: c.warranty_registration_id ? String(c.warranty_registration_id) : '', serial_number: c.serial_number || '', issue_description: c.issue_description || '', failure_mode: c.failure_mode || '', labour_hours: c.labour_hours ?? '', claim_value: c.claim_value ?? '' }); setShowClaimForm(true); }}
+                                  style={{ padding: '3px 8px', background: '#f3f4f6', color: '#374151', border: 'none', borderRadius: 5, cursor: 'pointer', fontSize: 11 }}>Edit</button>
                                 <button onClick={() => updateClaim(c.id, 'approved', '')}
                                   style={{ padding: '3px 8px', background: '#d1fae5', color: '#065f46', border: 'none', borderRadius: 5, cursor: 'pointer', fontSize: 11, fontWeight: 600 }}>Approve</button>
-                                <button onClick={() => setEditingClaim(c)}
+                                <button onClick={() => { setResolution(''); setEditingClaim(c); }}
                                   style={{ padding: '3px 8px', background: '#ede9fe', color: '#5b21b6', border: 'none', borderRadius: 5, cursor: 'pointer', fontSize: 11, fontWeight: 600 }}>Resolve</button>
                                 <button onClick={() => updateClaim(c.id, 'rejected', '')}
                                   style={{ padding: '3px 8px', background: '#fee2e2', color: '#991b1b', border: 'none', borderRadius: 5, cursor: 'pointer', fontSize: 11, fontWeight: 600 }}>Reject</button>
                               </>
                             )}
-                            {c.status === 'approved' && (
-                              <button onClick={() => setEditingClaim(c)}
+                            {st === 'approved' && (
+                              <button onClick={() => { setResolution(''); setEditingClaim(c); }}
                                 style={{ padding: '3px 8px', background: '#ede9fe', color: '#6B3FDB', border: 'none', borderRadius: 5, cursor: 'pointer', fontSize: 11, fontWeight: 600 }}>Close</button>
                             )}
                           </div>
@@ -366,8 +444,8 @@ export default function WarrantyManagement({ projectId = null, embedded = false 
         <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
           <div style={{ background: '#fff', borderRadius: 16, padding: 28, width: 580, maxHeight: '92vh', overflowY: 'auto', boxShadow: '0 20px 60px rgba(0,0,0,.2)' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 }}>
-              <h2 style={{ fontSize: 17, fontWeight: 700, color: '#1f2937', margin: 0 }}>Register Warranty</h2>
-              <button onClick={() => setShowRegForm(false)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#9ca3af' }}><X size={20} /></button>
+              <h2 style={{ fontSize: 17, fontWeight: 700, color: '#1f2937', margin: 0 }}>{editRegId ? `Edit ${registrations.find(r => r.id === editRegId)?.warranty_number || 'warranty'}` : 'Register Warranty'}</h2>
+              <button onClick={() => { setShowRegForm(false); setEditRegId(null); }} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#9ca3af' }}><X size={20} /></button>
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, marginBottom: 16 }}>
               <div>
@@ -378,10 +456,34 @@ export default function WarrantyManagement({ projectId = null, embedded = false 
                 <label style={labelStyle}>Product Name</label>
                 <input value={regForm.product_name} onChange={e => setRegForm(r => ({ ...r, product_name: e.target.value }))} placeholder="Product / equipment name" style={inputStyle} />
               </div>
-              <div style={{ gridColumn: '1/-1' }}>
-                <label style={labelStyle}>Customer Name</label>
-                <input value={regForm.customer_name} onChange={e => setRegForm(r => ({ ...r, customer_name: e.target.value }))} placeholder="Customer / site" style={inputStyle} />
+              <div>
+                <label style={labelStyle} htmlFor="wr-acc">Customer</label>
+                <PickSelect id="wr-acc" lists={lists} type="customers" value={regForm.account_id} style={inputStyle}
+                  onChange={v => setRegForm(r => ({ ...r, account_id: v }))} />
               </div>
+              <div>
+                <label style={labelStyle} htmlFor="wr-prj">Project</label>
+                <PickSelect id="wr-prj" lists={lists} type="projects" value={regForm.project_id} style={inputStyle}
+                  onChange={(v, p) => setRegForm(r => ({ ...r, project_id: v, account_id: p?.account_id ? String(p.account_id) : r.account_id }))} />
+              </div>
+              <div>
+                <label style={labelStyle} htmlFor="wr-so">Sales order</label>
+                <PickSelect id="wr-so" lists={lists} type="sales_orders" value={regForm.sales_order_id} style={inputStyle}
+                  onChange={(v, o) => setRegForm(r => ({ ...r, sales_order_id: v,
+                    project_id: o?.project_id ? String(o.project_id) : r.project_id, account_id: o?.account_id ? String(o.account_id) : r.account_id }))} />
+              </div>
+              <div>
+                <label style={labelStyle} htmlFor="wr-lc">Lifecycle</label>
+                <PickSelect id="wr-lc" lists={lists} type="lifecycles" value={regForm.lifecycle_instance_id} style={inputStyle}
+                  onChange={(v, l) => setRegForm(r => ({ ...r, lifecycle_instance_id: v,
+                    project_id: l?.project_id ? String(l.project_id) : r.project_id, sales_order_id: l?.sales_order_id ? String(l.sales_order_id) : r.sales_order_id }))} />
+              </div>
+              {!regForm.account_id && (
+                <div style={{ gridColumn: '1/-1' }}>
+                  <label style={labelStyle}>Customer name (not in the customer list)</label>
+                  <input value={regForm.customer_name} onChange={e => setRegForm(r => ({ ...r, customer_name: e.target.value }))} placeholder="Customer / site" style={inputStyle} />
+                </div>
+              )}
               <div>
                 <label style={labelStyle}>Warranty Start *</label>
                 <input type="date" value={regForm.warranty_start} onChange={e => setRegForm(r => ({ ...r, warranty_start: e.target.value }))} style={inputStyle} />
@@ -393,12 +495,16 @@ export default function WarrantyManagement({ projectId = null, embedded = false 
               <div>
                 <label style={labelStyle}>Warranty Type</label>
                 <select value={regForm.warranty_type} onChange={e => setRegForm(r => ({ ...r, warranty_type: e.target.value }))} style={inputStyle}>
-                  {['Comprehensive','Parts Only','Labour Only','Limited'].map(t => <option key={t}>{t}</option>)}
+                  {/* A stored type outside this list still shows, so saving never changes it silently. */}
+                  {[...new Set(['Comprehensive','Parts Only','Labour Only','Limited', regForm.warranty_type].filter(Boolean))].map(t => <option key={t}>{t}</option>)}
                 </select>
               </div>
               <div>
-                <label style={labelStyle}>Linked Lifecycle ID</label>
-                <input type="number" value={regForm.lifecycle_instance_id} onChange={e => setRegForm(r => ({ ...r, lifecycle_instance_id: e.target.value }))} placeholder="Optional" style={inputStyle} />
+                <label style={labelStyle}>Status</label>
+                <select value={regForm.status || 'Active'} onChange={e => setRegForm(r => ({ ...r, status: e.target.value }))} style={inputStyle}>
+                  <option value="Active">Active</option>
+                  <option value="Void">Void</option>
+                </select>
               </div>
               <div style={{ gridColumn: '1/-1' }}>
                 <label style={labelStyle}>Coverage</label>
@@ -419,10 +525,10 @@ export default function WarrantyManagement({ projectId = null, embedded = false 
               </div>
             </div>
             <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
-              <button onClick={() => setShowRegForm(false)} style={{ padding: '9px 18px', border: '1px solid #e5e7eb', borderRadius: 8, background: '#fff', cursor: 'pointer', fontSize: 13 }}>Cancel</button>
+              <button onClick={() => { setShowRegForm(false); setEditRegId(null); }} style={{ padding: '9px 18px', border: '1px solid #e5e7eb', borderRadius: 8, background: '#fff', cursor: 'pointer', fontSize: 13 }}>Cancel</button>
               <button onClick={handleCreateReg} disabled={saving}
                 style={{ padding: '9px 18px', background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8, cursor: 'pointer', fontSize: 13, fontWeight: 600, opacity: saving ? 0.6 : 1 }}>
-                {saving ? 'Registering...' : 'Register Warranty'}
+                {saving ? 'Saving…' : editRegId ? 'Save changes' : 'Register Warranty'}
               </button>
             </div>
           </div>
@@ -434,13 +540,13 @@ export default function WarrantyManagement({ projectId = null, embedded = false 
         <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
           <div style={{ background: '#fff', borderRadius: 16, padding: 28, width: 520, maxHeight: '90vh', overflowY: 'auto', boxShadow: '0 20px 60px rgba(0,0,0,.2)' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 }}>
-              <h2 style={{ fontSize: 17, fontWeight: 700, color: '#1f2937', margin: 0 }}>Submit Warranty Claim</h2>
-              <button onClick={() => setShowClaimForm(false)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#9ca3af' }}><X size={20} /></button>
+              <h2 style={{ fontSize: 17, fontWeight: 700, color: '#1f2937', margin: 0 }}>{editClaimId ? 'Edit warranty claim' : 'Submit Warranty Claim'}</h2>
+              <button onClick={() => { setShowClaimForm(false); setEditClaimId(null); }} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#9ca3af' }}><X size={20} /></button>
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, marginBottom: 16 }}>
               <div>
                 <label style={labelStyle}>Warranty Registration</label>
-                <select value={claimForm.warranty_registration_id} onChange={e => setClaimForm(c => ({ ...c, warranty_registration_id: e.target.value }))} style={inputStyle}>
+                <select value={claimForm.warranty_registration_id} disabled={!!editClaimId} onChange={e => { const w = registrations.find(r => String(r.id) === e.target.value); setClaimForm(c => ({ ...c, warranty_registration_id: e.target.value, serial_number: w?.serial_number || c.serial_number })); }} style={inputStyle}>
                   <option value="">Select warranty…</option>
                   {registrations.map(r => <option key={r.id} value={r.id}>{r.warranty_number} — {r.serial_number}</option>)}
                 </select>
@@ -471,7 +577,7 @@ export default function WarrantyManagement({ projectId = null, embedded = false 
               <button onClick={() => setShowClaimForm(false)} style={{ padding: '9px 18px', border: '1px solid #e5e7eb', borderRadius: 8, background: '#fff', cursor: 'pointer', fontSize: 13 }}>Cancel</button>
               <button onClick={handleCreateClaim} disabled={saving}
                 style={{ padding: '9px 18px', background: '#6B3FDB', color: '#fff', border: 'none', borderRadius: 8, cursor: 'pointer', fontSize: 13, fontWeight: 600, opacity: saving ? 0.6 : 1 }}>
-                {saving ? 'Submitting...' : 'Submit Claim'}
+                {saving ? 'Saving…' : editClaimId ? 'Save changes' : 'Submit Claim'}
               </button>
             </div>
           </div>
@@ -487,11 +593,11 @@ export default function WarrantyManagement({ projectId = null, embedded = false 
               <button onClick={() => setEditingClaim(null)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#9ca3af' }}><X size={20} /></button>
             </div>
             <label style={labelStyle}>Resolution Notes</label>
-            <textarea id="res-notes" rows={4} placeholder="What was done to resolve the claim..."
+            <textarea id="res-notes" rows={4} value={resolution} onChange={e => setResolution(e.target.value)} placeholder="What was done to resolve the claim..."
               style={{ ...inputStyle, resize: 'none', marginBottom: 16 }} />
             <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
               <button onClick={() => setEditingClaim(null)} style={{ padding: '9px 18px', border: '1px solid #e5e7eb', borderRadius: 8, background: '#fff', cursor: 'pointer', fontSize: 13 }}>Cancel</button>
-              <button onClick={() => updateClaim(editingClaim.id, 'closed', document.getElementById('res-notes').value)}
+              <button onClick={() => updateClaim(editingClaim.id, 'closed', resolution)}
                 style={{ padding: '9px 18px', background: '#10b981', color: '#fff', border: 'none', borderRadius: 8, cursor: 'pointer', fontSize: 13, fontWeight: 600 }}>
                 Mark Closed
               </button>
