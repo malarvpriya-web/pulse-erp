@@ -297,6 +297,19 @@ export function financingAmount(amount, annualRatePct, days, dayBasis = TCO_DEFA
  *                          measurement: they deliver free. null is "no data")
  *     freight_sample_orders how many costed orders that ratio came from, named
  *                          in the line's note so a buyer can weigh it
+ *     freight_per_unit_observed  freight per unit the buyer recorded on past PO
+ *                          lines for THIS component from THIS vendor (14 Dec 26);
+ *                          beats the model and the vendor-wide ratio
+ *     freight_unit_sample  how many PO lines it came from
+ *     ordering_cost_per_order  this component's ordering cost per order —
+ *                          recorded on past PO lines ('observed') or set on the
+ *                          item master ('item'). null → company default
+ *     ordering_cost_source 'observed' | 'item'
+ *     ordering_cost_sample PO lines behind an observed figure
+ *     inspection_cost_per_receipt  this component's inspection cost per receipt —
+ *                          recorded on past GRN lines ('observed') or set on the
+ *                          item master ('item'). null → company default
+ *     inspection_cost_source / inspection_cost_sample  as for ordering cost
  *
  * Returns a breakdown with per-unit and total figures, `lines[]` with basis, a
  * `confidence` 0-100, and `assumptions[]` naming every modelled input.
@@ -429,6 +442,17 @@ export function computeTco(rawOption = {}, params = TCO_DEFAULTS) {
   } else if (num(option.freight_per_unit) != null) {
     freight = num(option.freight_per_unit) * qty;
     freightBasis = 'quoted'; freightSource = 'quoted'; freightNote = 'quoted per unit' + fxNoteOf(option);
+  } else if (num(option.freight_per_unit_observed) != null && num(option.freight_per_unit_observed) >= 0) {
+    // 14 Dec 26: what this component actually cost to bring in from this
+    // vendor, recorded by the buyer on past PO lines. Per component, so it
+    // beats both the weight model and the vendor-wide ratio below.
+    const fpu = num(option.freight_per_unit_observed);
+    freight = fpu * qty;
+    freightBasis = 'observed'; freightSource = 'observed';
+    const n = Math.round(num(option.freight_unit_sample) || 0);
+    freightNote = fpu === 0
+      ? `no freight charged on past orders of this component${n ? ` (${n} PO line${n === 1 ? '' : 's'})` : ''}`
+      : `${round4(fpu)} per unit, recorded on past orders of this component${n ? ` (${n} PO line${n === 1 ? '' : 's'})` : ''}`;
   } else if (model?.complete) {
     freight = model.amount;
     freightBasis = 'modelled'; freightSource = 'modelled';
@@ -618,20 +642,52 @@ export function computeTco(rawOption = {}, params = TCO_DEFAULTS) {
   // 5. Ordering cost - raising, approving, chasing and 3-way-matching a PO
   //    costs the same whether the order is 50 units or 5,000. A low MOQ that
   //    forces monthly buys is not free.
-  const orderingCost = p.ordering_cost_per_po * ordersInHorizon * horizonShare;
+  //
+  //    Per component (14 Dec 26): what ordering THIS component costs — recorded
+  //    on past PO lines, else set on the item master — beats the company
+  //    default, which is only the fallback. A recorded 0 means none.
+  const compOrdering = num(option.ordering_cost_per_order);
+  const perOrder = compOrdering != null && compOrdering >= 0 ? compOrdering : p.ordering_cost_per_po;
+  const orderingBasis = compOrdering == null || compOrdering < 0 ? 'assumed'
+    : option.ordering_cost_source === 'observed' ? 'observed' : 'estimated';
+  const orderingWhere = orderingBasis === 'assumed' ? 'company default'
+    : orderingBasis === 'observed'
+      ? (num(option.ordering_cost_sample)
+        ? `average of ${Math.round(num(option.ordering_cost_sample))} past PO line${Math.round(num(option.ordering_cost_sample)) === 1 ? '' : 's'} for this component`
+        : 'recorded on past orders of this component')
+      : "set on this component";
+  if (orderingBasis === 'assumed' && p.ordering_cost_per_po > 0) {
+    assume(`Ordering cost at the company default of ${round2(p.ordering_cost_per_po)} per order - none recorded on past orders of this component or on its item master.`);
+  }
+  const orderingCost = perOrder * ordersInHorizon * horizonShare;
   if (orderingCost > 0) {
-    lines.push(line('Ordering / PO processing', 'ownership', orderingCost, 'assumed',
-      overHorizon(`${round2(ordersInHorizon)} orders x ${round2(p.ordering_cost_per_po)}`,
-                  p.ordering_cost_per_po * ordersInHorizon)));
+    lines.push(line('Ordering / PO processing', 'ownership', orderingCost, orderingBasis,
+      overHorizon(`${round2(ordersInHorizon)} orders x ${round2(perOrder)} (${orderingWhere})`,
+                  perOrder * ordersInHorizon)));
   }
 
   // 6. Incoming inspection - one receipt per order, unless the vendor is on a
   //    skip-lot / dock-to-stock arrangement.
-  if (!option.inspection_waived && p.inspection_cost_per_receipt > 0) {
-    const inspection = p.inspection_cost_per_receipt * ordersInHorizon * horizonShare;
-    lines.push(line('Incoming inspection', 'ownership', inspection, 'assumed',
-      overHorizon(`${round2(ordersInHorizon)} receipts x ${round2(p.inspection_cost_per_receipt)}`,
-                  p.inspection_cost_per_receipt * ordersInHorizon)));
+  //    Per component (14 Dec 26): what inspecting THIS component costs —
+  //    recorded on past goods receipts, else set on the item master — beats the
+  //    company default. A recorded 0 means it is not inspected.
+  const compInsp = num(option.inspection_cost_per_receipt);
+  const perReceipt = compInsp != null && compInsp >= 0 ? compInsp : p.inspection_cost_per_receipt;
+  const inspBasis = compInsp == null || compInsp < 0 ? 'assumed'
+    : option.inspection_cost_source === 'observed' ? 'observed' : 'estimated';
+  const inspN = Math.round(num(option.inspection_cost_sample) || 0);
+  const inspWhere = inspBasis === 'assumed' ? 'company default'
+    : inspBasis === 'observed'
+      ? (inspN ? `average of ${inspN} past receipt${inspN === 1 ? '' : 's'} of this component` : 'recorded on past receipts of this component')
+      : 'set on this component';
+  if (!option.inspection_waived && perReceipt > 0) {
+    if (inspBasis === 'assumed') {
+      assume(`Inspection cost at the company default of ${round2(p.inspection_cost_per_receipt)} per receipt - none recorded on past receipts of this component or on its item master.`);
+    }
+    const inspection = perReceipt * ordersInHorizon * horizonShare;
+    lines.push(line('Incoming inspection', 'ownership', inspection, inspBasis,
+      overHorizon(`${round2(ordersInHorizon)} receipts x ${round2(perReceipt)} (${inspWhere})`,
+                  perReceipt * ordersInHorizon)));
   }
 
   // 7. Quality cost. A rejected unit costs the landed price (you paid for it and

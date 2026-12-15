@@ -52,10 +52,15 @@ class PurchaseOrderRepository {
     // fill it from the vendor price list; it then flows to the GRN batch.
     const wm = data.warranty_months;
     const warrantyMonths = wm === '' || wm == null || !Number.isFinite(Number(wm)) ? null : Math.max(0, Math.round(Number(wm)));
+    // Freight / ordering charges for this component on this order (14 Dec 26).
+    // NULL = not recorded — never coerced to 0 (see poLineCharges.js).
+    const charge = (v) => (v === undefined || v === null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
     const result = await client.query(
-      `INSERT INTO purchase_order_items (po_id, item_id, quantity, rate, tax_rate, tax_amount, total_amount, rate_contract_id, warranty_months)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
-      [po_id, item_id, quantity, rate, tax_rate, tax_amount, total_amount, rate_contract_id, warrantyMonths]
+      `INSERT INTO purchase_order_items (po_id, item_id, quantity, rate, tax_rate, tax_amount, total_amount, rate_contract_id, warranty_months,
+                                         freight_amount, ordering_charges)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
+      [po_id, item_id, quantity, rate, tax_rate, tax_amount, total_amount, rate_contract_id, warrantyMonths,
+       charge(data.freight_amount), charge(data.ordering_charges)]
     );
     return result.rows[0];
   }

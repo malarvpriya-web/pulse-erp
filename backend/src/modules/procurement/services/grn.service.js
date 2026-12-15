@@ -114,6 +114,14 @@ class GRNService {
       if (item.rate != null && parseFloat(item.rate) < 0) {
         throw bad(`Rate on line ${item.po_item_id} cannot be negative.`, 400);
       }
+      // Inspection cost of this component on this receipt (14 Dec 26). Blank =
+      // not recorded; 0 = not inspected / no cost. Feeds TCO per component.
+      if (item.inspection_cost != null && String(item.inspection_cost).trim() !== '') {
+        const ic = Number(item.inspection_cost);
+        if (!Number.isFinite(ic) || ic < 0) {
+          throw bad(`Inspection cost on line ${item.po_item_id} must be a number of zero or more.`, 400);
+        }
+      }
     }
 
     if (!items.some(i => (parseFloat(i.quantity_received) || 0) > 0)) {

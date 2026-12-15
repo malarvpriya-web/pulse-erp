@@ -21,7 +21,7 @@ import { hasRole, allowRoles, permissionFor, rolesOf } from '../../../middleware
 import { requiredBand, assertCanDecideAmount, assertNotSelfApproval, requireProcurement } from '../procurement.authz.js';
 import { rankOptions, parsePaymentTerms, TCO_DEFAULTS, DAY_COUNT_BASES } from '../engines/tcoEngine.js';
 import {
-  loadTcoParams, loadVendorPerformance, loadAnnualDemand, masterRate, tcoBasis,
+  loadTcoParams, loadVendorPerformance, componentChargeFields, loadAnnualDemand, masterRate, tcoBasis,
   loadFxForCurrencies, fxFieldsFor, TcoParamsUnavailableError, quoteFreightFields,
 } from '../services/tco.service.js';
 import { normCurrency, resolveFxRates } from '../../finance/services/fxRate.service.js';
@@ -50,6 +50,7 @@ import { getPlanningSettings, resolveUnitCost } from '../../inventory/services/i
 import { demandQtySql, demandRowSql } from '../../inventory/services/ledgerSemantics.js';
 import { resolveDemandLinks, DemandLinkError } from '../services/demandLinks.service.js';
 import { applyRateContracts, RateContractError } from '../services/rateContract.service.js';
+import { lineCharges, syncPoHeaderFreight } from '../services/poLineCharges.js';
 import poDocumentRoutes from './poDocuments.routes.js';
 import rateContractRoutes from './rateContracts.routes.js';
 import procurementEditRoutes from './procurementEdits.routes.js';
@@ -969,7 +970,7 @@ async function alternativesForItem(itemId, companyId) {
       args
     ).catch(() => ({ rows: [] })),
     pool.query(
-      `SELECT item_name, gst_rate, default_gst_rate, holding_cost_pct FROM inventory_items
+      `SELECT item_name, gst_rate, default_gst_rate, holding_cost_pct, ordering_cost_per_po, inspection_cost_per_receipt FROM inventory_items
         WHERE id = $1 ${companyId == null ? '' : 'AND company_id = $2'}`,
       args
     ).catch(() => ({ rows: [] })),
@@ -1029,6 +1030,7 @@ async function alternativesForItem(itemId, companyId) {
       on_time_basis:   pf.on_time_pct != null ? 'observed' : 'estimated',
       freight_pct_observed:  pf.freight_pct_observed ?? null,
       freight_sample_orders: pf.freight_sample_orders ?? null,
+      ...componentChargeFields(pf, it),
       is_single_source: !!v.is_single_source,
       annual_demand_qty: demand.annual_demand_qty,
       holding_cost_pct: n(it.holding_cost_pct),
@@ -1071,6 +1073,9 @@ function normalisePoLine(raw) {
     tax_amount:   Number(tax.toFixed(2)),
     total_amount: Number((taxable + tax).toFixed(2)),
     taxable,
+    // Freight and ordering charges for this component (14 Dec 26). Cost
+    // records for TCO; they do not enter the goods total above.
+    ...lineCharges(raw),
   };
 }
 
@@ -1164,6 +1169,7 @@ router.post('/purchase-orders', requireProcurement('add'), async (req, res) => {
       const { taxable, ...item } = line;   // taxable is a working value, not a column
       await poRepo.createItem(client, { po_id: po.id, ...item });
     }
+    await syncPoHeaderFreight(client, po.id);
 
     if (b.pr_id) {
       await prRepo.updateStatus(client, b.pr_id, 'converted_to_po', null, { companyId });
@@ -1187,6 +1193,7 @@ router.post('/purchase-orders', requireProcurement('add'), async (req, res) => {
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
     if (error instanceof RateContractError) return res.status(error.status).json({ error: error.message, code: error.code });
+    if (error.code === 'BAD_LINE_CHARGE') return res.status(400).json({ error: error.message, code: error.code });
     res.status(500).json({ error: error.message });
   } finally {
     client.release();
@@ -1276,6 +1283,7 @@ router.put('/purchase-orders/:id', requireProcurement('edit'), async (req, res) 
       const { taxable, ...item } = line;
       await poRepo.createItem(client, { po_id: old.id, ...item });
     }
+    await syncPoHeaderFreight(client, old.id);
     await client.query('COMMIT');
 
     const updated = await poRepo.findById(old.id, companyId);
@@ -1290,6 +1298,7 @@ router.put('/purchase-orders/:id', requireProcurement('edit'), async (req, res) 
     await client.query('ROLLBACK').catch(() => {});
     if (error instanceof DemandLinkError) return res.status(400).json({ error: error.message });
     if (error instanceof RateContractError) return res.status(error.status).json({ error: error.message, code: error.code });
+    if (error.code === 'BAD_LINE_CHARGE') return res.status(400).json({ error: error.message, code: error.code });
     res.status(500).json({ error: error.message });
   } finally {
     client.release();
@@ -2211,7 +2220,7 @@ async function scoreRfqQuotes(rfq, items, quotes, companyId, { fx: fxGiven = nul
   if (singleItemId) {
     const [{ rows: ir }, p, d] = await Promise.all([
       pool.query(
-        `SELECT gst_rate, default_gst_rate, holding_cost_pct, min_order_qty
+        `SELECT gst_rate, default_gst_rate, holding_cost_pct, ordering_cost_per_po, inspection_cost_per_receipt, min_order_qty
            FROM inventory_items WHERE id = $1 AND ($2::int IS NULL OR company_id = $2)`,
         [singleItemId, companyId ?? null]
       ).catch(() => ({ rows: [] })),
@@ -2286,6 +2295,7 @@ async function scoreRfqQuotes(rfq, items, quotes, companyId, { fx: fxGiven = nul
       on_time_basis:   pf.on_time_pct != null ? 'observed' : 'estimated',
       freight_pct_observed:  pf.freight_pct_observed ?? null,
       freight_sample_orders: pf.freight_sample_orders ?? null,
+      ...componentChargeFields(pf, itemRow),
       is_single_source: !!q.is_single_source,
       annual_demand_qty: demand.annual_demand_qty,
       holding_cost_pct:  n(itemRow.holding_cost_pct),

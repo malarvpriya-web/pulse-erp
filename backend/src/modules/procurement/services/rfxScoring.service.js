@@ -37,6 +37,7 @@ import { resolveModel, benchmark, rankBids, RFX_MODELS } from '../engines/rfxSco
 import { computeTco, parsePaymentTerms } from '../engines/tcoEngine.js';
 import {
   loadTcoParams, loadAnnualDemand, loadFxForCurrencies, fxFieldsFor, TcoParamsUnavailableError, quoteFreightFields,
+  loadVendorPerformance, componentChargeFields,
 } from './tco.service.js';
 import { loadFreightInputs } from './freight.service.js';
 import { resolveGstRate } from '../../../shared/gstRate.js';
@@ -82,7 +83,7 @@ async function loadEvent(companyId, rfqId) {
 async function loadItems(rfqId) {
   const { rows } = await pool.query(
     `SELECT ri.*, ii.item_code, ii.item_name AS master_item_name, ii.category_id,
-            ii.gst_rate, ii.default_gst_rate, ii.holding_cost_pct, ii.min_order_qty
+            ii.gst_rate, ii.default_gst_rate, ii.holding_cost_pct, ii.ordering_cost_per_po, ii.inspection_cost_per_receipt, ii.min_order_qty
        FROM rfq_items ri
        LEFT JOIN inventory_items ii ON ii.id = ri.item_id
       WHERE ri.rfq_id = $1
@@ -207,6 +208,8 @@ async function costMeasures(companyId, event, items, bids, model) {
 
   if (tcoUsable) {
     const demand = await loadAnnualDemand(Number(singleItem.item_id), companyId);
+    // Freight / ordering cost recorded on past orders of THIS component (14 Dec 26).
+    const perf = await loadVendorPerformance(Number(singleItem.item_id), companyId);
     // Same freight model as the RFQ comparison (§216).
     const freight = await loadFreightInputs(companyId, params, {
       vendorIds: bids.map((b) => b.vendor_id),
@@ -232,6 +235,7 @@ async function costMeasures(companyId, event, items, bids, model) {
         moq: num(b.moq),
         warranty_months: num(b.warranty_months),
         holding_cost_pct: num(singleItem.holding_cost_pct),
+        ...componentChargeFields(perf.get(Number(b.vendor_id)) || {}, singleItem),
         gst_rate: resolveGstRate(singleItem),
         annual_demand_qty: demand?.annual_demand_qty ?? null,
         is_single_source: b.is_single_source === true,

@@ -38,7 +38,7 @@ import { resolveGstRate } from '../../../shared/gstRate.js';
 import { rankOptions, resolveParams } from '../../procurement/engines/tcoEngine.js';
 import { loadFreightInputs } from '../../procurement/services/freight.service.js';
 import {
-  loadTcoParams, loadVendorPerformance, loadAnnualDemand, masterRate, tcoBasis,
+  loadTcoParams, loadVendorPerformance, componentChargeFields, loadAnnualDemand, masterRate, tcoBasis,
   loadFxForCurrencies, fxFieldsFor, TcoParamsUnavailableError,
 } from '../../procurement/services/tco.service.js';
 
@@ -425,6 +425,8 @@ router.get('/items/:itemId/sourcing', requirePermission('inventory', 'view'), as
         on_time_basis:   perfRow.on_time_pct != null ? 'observed' : 'estimated',
         freight_pct_observed:  perfRow.freight_pct_observed ?? null,
         freight_sample_orders: perfRow.freight_sample_orders ?? null,
+        // Freight / ordering cost recorded for THIS component (14 Dec 26).
+        ...componentChargeFields(perfRow, item),
         is_single_source: !!v.is_single_source,
         annual_demand_qty: demand.annual_demand_qty,
         holding_cost_pct:  num(item.holding_cost_pct),

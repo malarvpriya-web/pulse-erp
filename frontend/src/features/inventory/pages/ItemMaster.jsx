@@ -71,6 +71,12 @@ const emptyForm = () => ({
   shipping_weight_basis: '',
   shipping_weight_uom:   '',
   freight_category:      '',
+  // Ordering cost per order for THIS component (14 Dec 26). Blank = use the
+  // company default in Procurement Settings; 0 = this component has none.
+  ordering_cost_per_po:  '',
+  // Inspection cost per receipt for THIS component. Blank = company default;
+  // 0 = not inspected (dock-to-stock).
+  inspection_cost_per_receipt: '',
 });
 
 const stockStatus = (current, reorder) => {
@@ -213,6 +219,8 @@ export default function ItemMaster({ setPage: _setPage }) {
       shipping_weight_basis: item.shipping_weight_basis ?? '',
       shipping_weight_uom:   item.shipping_weight_uom   ?? '',
       freight_category:      item.freight_category      ?? '',
+      ordering_cost_per_po:  item.ordering_cost_per_po  ?? '',
+      inspection_cost_per_receipt: item.inspection_cost_per_receipt ?? '',
     });
     setPriceForm(null);
     setDrawer(item);
@@ -741,6 +749,26 @@ export default function ItemMaster({ setPage: _setPage }) {
                   <label>Freight Category</label>
                   <VocabSelect vocab="freight-categories" value={form.freight_category}
                     onChange={v => setForm(f => ({ ...f, freight_category: v || '' }))} />
+                </div>
+                <div className="im-field">
+                  <label htmlFor="im-ordering-cost">Ordering Cost per Order (₹)</label>
+                  <input id="im-ordering-cost" type="number" min="0" step="0.01" placeholder="Company default"
+                    value={form.ordering_cost_per_po}
+                    onChange={e => setForm(f => ({ ...f, ordering_cost_per_po: e.target.value }))} />
+                  <small style={{ color: '#6b7280' }}>
+                    What placing one order of this component costs. 0 if none. Blank uses the Procurement Settings default. Charges entered on purchase orders take priority.
+                  </small>
+                </div>
+              </div>
+              <div className="im-row2">
+                <div className="im-field">
+                  <label htmlFor="im-inspection-cost">Inspection Cost per Receipt (₹)</label>
+                  <input id="im-inspection-cost" type="number" min="0" step="0.01" placeholder="Company default"
+                    value={form.inspection_cost_per_receipt}
+                    onChange={e => setForm(f => ({ ...f, inspection_cost_per_receipt: e.target.value }))} />
+                  <small style={{ color: '#6b7280' }}>
+                    What inspecting one delivery of this component costs. 0 if it is not inspected. Blank uses the Procurement Settings default. Costs entered on goods receipts take priority.
+                  </small>
                 </div>
                 <div className="im-field" />
               </div>

@@ -53,7 +53,12 @@ const itemLabel = it =>
   [it?.item_code, it?.item_name || it?.name].filter(Boolean).join(' — ')
   || `Item #${it?.id ?? '?'}`;
 
-const emptyLine = () => ({ item_id: '', item_name: '', quantity: 1, unit_price: '', gst_rate: 18, rate_contract_id: '', taxable_amount: 0, gst_amount: 0, amount: 0 });
+// freight_amount / ordering_charges: what bringing in and ordering THIS component
+// costs on this order (owner, 14 Dec 26). Blank = not known, 0 = none. They feed
+// total cost of ownership per component and are NOT part of the PO total.
+const emptyLine = () => ({ item_id: '', item_name: '', quantity: 1, unit_price: '', gst_rate: 18, rate_contract_id: '', freight_amount: '', ordering_charges: '', taxable_amount: 0, gst_amount: 0, amount: 0 });
+const chargeVal = v => (v === '' || v == null ? '' : String(parseFloat(v)));
+const chargeNum = v => (v === '' || v == null ? null : Number(v));
 const AMENDABLE = new Set(['approved', 'sent', 'partial']);
 const MAILABLE = new Set(['approved', 'sent', 'partial', 'received']);
 const STATUS_LABEL = s => (s ? s.charAt(0).toUpperCase() + s.slice(1).replace(/_/g, ' ') : '—');
@@ -209,6 +214,7 @@ export default function PurchaseOrders() {
         id: l.id, item_id: l.item_id ? String(l.item_id) : '', item_label: [l.item_code, l.item_name].filter(Boolean).join(' — '),
         quantity: parseFloat(l.quantity) || 0, rate: l.rate ?? l.unit_price ?? '', tax_rate: parseFloat(l.tax_rate ?? l.gst_rate ?? 0) || 0,
         received: parseFloat(l.received_quantity) || 0, rate_contract_id: l.rate_contract_id || '', contract_number: l.contract_number || '',
+        freight_amount: chargeVal(l.freight_amount), ordering_charges: chargeVal(l.ordering_charges),
       })),
     });
   };
@@ -228,7 +234,7 @@ export default function PurchaseOrders() {
         reason: amend.reason.trim(), email_vendor: amend.email_vendor,
         expected_delivery_date: amend.expected_delivery_date || null,
         terms_conditions: amend.terms_conditions, notes: amend.notes,
-        items: amend.items.map(l => ({ id: l.id, item_id: Number(l.item_id), quantity: Number(l.quantity), rate: Number(l.rate), tax_rate: Number(l.tax_rate), rate_contract_id: l.rate_contract_id || null })),
+        items: amend.items.map(l => ({ id: l.id, item_id: Number(l.item_id), quantity: Number(l.quantity), rate: Number(l.rate), tax_rate: Number(l.tax_rate), rate_contract_id: l.rate_contract_id || null, freight_amount: chargeNum(l.freight_amount), ordering_charges: chargeNum(l.ordering_charges) })),
       });
       if (!isMounted.current) return;
       showToast(`${amend.po.po_number} amended — revision ${data.revision_no}${data.emailed ? ', vendor e-mailed' : ''}`);
@@ -273,7 +279,8 @@ export default function PurchaseOrders() {
     taxable: acc.taxable + (l.taxable_amount || 0),
     gst:     acc.gst     + (l.gst_amount || 0),
     total:   acc.total   + (l.amount || 0),
-  }), { taxable: 0, gst: 0, total: 0 });
+    charges: acc.charges + (parseFloat(l.freight_amount) || 0) + (parseFloat(l.ordering_charges) || 0),
+  }), { taxable: 0, gst: 0, total: 0, charges: 0 });
 
   // ── Total cost of ownership advisory ────────────────────────────────────
   // A PO typed straight into this form has one vendor and no competition, so
@@ -351,6 +358,7 @@ export default function PurchaseOrders() {
         quantity: parseFloat(l.quantity) || 1, unit_price: l.rate ?? l.unit_price ?? '',
         gst_rate: parseFloat(l.tax_rate ?? l.gst_rate ?? 18) || 0,
         rate_contract_id: l.rate_contract_id || '',
+        freight_amount: chargeVal(l.freight_amount), ordering_charges: chargeVal(l.ordering_charges),
       })),
     });
     setEditingId(po.id);
@@ -575,6 +583,8 @@ export default function PurchaseOrders() {
                   <thead>
                     <tr>
                       <th>Item</th><th>Qty</th><th>Rate (₹)</th><th>GST %</th>
+                      <th title="Freight paid to bring this component in on this order. Leave blank if not known; 0 if none">Freight (₹)</th>
+                      <th title="Cost of placing the order for this component — packing & forwarding, handling, courier, order fee. Leave blank if not known; 0 if none">Ordering (₹)</th>
                       <th>Taxable</th><th>GST Amt</th><th>Total</th><th></th>
                     </tr>
                   </thead>
@@ -614,6 +624,10 @@ export default function PurchaseOrders() {
                             {[0,5,12,18,28].map(r => <option key={r}>{r}</option>)}
                           </select>
                         </td>
+                        <td><input type="number" min="0" step="0.01" value={line.freight_amount ?? ''} placeholder="—" aria-label="Freight"
+                          onChange={e => updateLine(idx, 'freight_amount', e.target.value)} className="po-line-input" style={{ width: 70 }} /></td>
+                        <td><input type="number" min="0" step="0.01" value={line.ordering_charges ?? ''} placeholder="—" aria-label="Ordering charges"
+                          onChange={e => updateLine(idx, 'ordering_charges', e.target.value)} className="po-line-input" style={{ width: 70 }} /></td>
                         <td className="po-line-amt">{fmtFull(line.taxable_amount)}</td>
                         <td className="po-line-amt">{fmtFull(line.gst_amount)}</td>
                         <td className="po-line-amt po-line-total">{fmtFull(line.amount)}</td>
@@ -633,6 +647,12 @@ export default function PurchaseOrders() {
                 <div className="po-total-row"><span>Taxable Amount</span><span>{fmtFull(totals.taxable)}</span></div>
                 <div className="po-total-row"><span>GST</span><span>{fmtFull(totals.gst)}</span></div>
                 <div className="po-total-row po-grand-total"><span>Total</span><span>{fmtFull(totals.total)}</span></div>
+                {totals.charges > 0 && (
+                  <div className="po-total-row" style={{ fontSize: 12, color: '#6b7280' }}
+                    title="Freight and ordering charges are recorded for total cost of ownership per component. They are not added to the order total.">
+                    <span>Freight &amp; ordering charges (cost of ownership, not in total)</span><span>{fmtFull(totals.charges)}</span>
+                  </div>
+                )}
               </div>
               {/* Budget check on the cost centre's department, before GST (GST is
                   recoverable, not expense). Warn only (owner, 1 Dec 26). */}
@@ -745,7 +765,7 @@ export default function PurchaseOrders() {
                 <div className="po-lines-wrap">
                   <table className="po-lines-table">
                     <thead>
-                      <tr><th>Item</th><th>Qty</th><th>Rate</th><th>GST%</th><th>Total</th></tr>
+                      <tr><th>Item</th><th>Qty</th><th>Rate</th><th>GST%</th><th>Freight</th><th>Ordering</th><th>Total</th></tr>
                     </thead>
                     <tbody>
                       {(detail.lines || detail.items || []).map((l, i) => (
@@ -754,6 +774,8 @@ export default function PurchaseOrders() {
                           <td>{parseFloat(l.quantity) || 0}{l.received_quantity != null && parseFloat(l.received_quantity) > 0 ? ` (rcvd ${parseFloat(l.received_quantity)})` : ''}</td>
                           <td>{fmtFull(l.rate ?? l.unit_price)}</td>
                           <td>{parseFloat(l.tax_rate ?? l.gst_rate ?? 0)}%</td>
+                          <td>{l.freight_amount == null ? '—' : fmtFull(l.freight_amount)}</td>
+                          <td>{l.ordering_charges == null ? '—' : fmtFull(l.ordering_charges)}</td>
                           <td className="po-line-total">{fmtFull(l.amount || l.total_amount)}</td>
                         </tr>
                       ))}
@@ -843,7 +865,7 @@ export default function PurchaseOrders() {
               </p>
               <div className="po-lines-wrap">
                 <table className="po-lines-table">
-                  <thead><tr><th>Item</th><th>Received</th><th>Qty</th><th>Rate (₹)</th><th>GST %</th><th>Total</th><th></th></tr></thead>
+                  <thead><tr><th>Item</th><th>Received</th><th>Qty</th><th>Rate (₹)</th><th>GST %</th><th>Freight (₹)</th><th>Ordering (₹)</th><th>Total</th><th></th></tr></thead>
                   <tbody>
                     {amend.items.map((l, i) => {
                       const base = (parseFloat(l.quantity) || 0) * (parseFloat(l.rate) || 0);
@@ -866,6 +888,8 @@ export default function PurchaseOrders() {
                               {[0, 5, 12, 18, 28].map(r => <option key={r} value={r}>{r}</option>)}
                             </select>
                           </td>
+                          <td><input type="number" min="0" step="0.01" value={l.freight_amount ?? ''} placeholder="—" aria-label="Freight" onChange={e => setAmendLine(i, 'freight_amount', e.target.value)} className="po-line-input" style={{ width: 70 }} /></td>
+                          <td><input type="number" min="0" step="0.01" value={l.ordering_charges ?? ''} placeholder="—" aria-label="Ordering charges" onChange={e => setAmendLine(i, 'ordering_charges', e.target.value)} className="po-line-input" style={{ width: 70 }} /></td>
                           <td className="po-line-amt po-line-total">{fmtFull(base + base * (parseFloat(l.tax_rate) || 0) / 100)}</td>
                           <td>{!locked && amend.items.length > 1 && (
                             <button className="po-del-line" title="Remove line" onClick={() => setAmend(a => ({ ...a, items: a.items.filter((_, j) => j !== i) }))}><X size={12} /></button>
@@ -877,7 +901,7 @@ export default function PurchaseOrders() {
                 </table>
               </div>
               <div>
-                <button className="po-add-line-btn" onClick={() => setAmend(a => ({ ...a, items: [...a.items, { id: null, item_id: '', item_label: '', quantity: 1, rate: '', tax_rate: 18, received: 0, rate_contract_id: '' }] }))}><Plus size={13} /> Add Line</button>
+                <button className="po-add-line-btn" onClick={() => setAmend(a => ({ ...a, items: [...a.items, { id: null, item_id: '', item_label: '', quantity: 1, rate: '', tax_rate: 18, received: 0, rate_contract_id: '', freight_amount: '', ordering_charges: '' }] }))}><Plus size={13} /> Add Line</button>
               </div>
               <div className="po-totals">
                 <div className="po-total-row"><span>Current total</span><span>{fmtFull(amend.po.total_amount)}</span></div>

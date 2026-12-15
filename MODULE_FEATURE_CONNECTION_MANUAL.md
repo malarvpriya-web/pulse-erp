@@ -26569,3 +26569,47 @@ flowchart LR
   LINK[/sign/:token — external signers/] --> CORE
   CORE --> DONE[Signed PDF · certificate · Vault · sender notified]
 ```
+
+
+## §283. Total cost of ownership per component — freight and ordering charges entered on the PO line, settings become fallbacks (2026-12-14)
+
+**Owner's finding:** Procurement Settings → Total Cost of Ownership held one company-wide "Ordering Cost per PO" (₹750) for every component, and the PO form had no place to enter freight. TCO must be worked out per component: freight and ordering cost differ from one component to the next (some have them, some do not), so they are recorded when the component is bought.
+
+**Data (migration `20261214000005_component_purchase_charges.js`; NULLABLE, no default; blank = not recorded, 0 = none; CHECK ≥ 0):**
+- `purchase_order_items.freight_amount`: freight for this line on this order.
+- `purchase_order_items.ordering_charges`: cost of placing the order for this line (P&F, handling, courier, order fee).
+- `inventory_items.ordering_cost_per_po`: the component's standing ordering cost (Item Master).
+
+**Write paths:** `POST /procurement/purchase-orders`, `PUT /procurement/purchase-orders/:id` (draft edit), `POST /procurement/purchase-orders/:id/amend` (changes go into the revision's change list; an older client that omits the keys keeps the stored values). Shared parser: `procurement/services/poLineCharges.js` (`lineCharges()` → 400 `BAD_LINE_CHARGE` on negative or non-numeric; `syncPoHeaderFreight()` keeps `purchase_orders.freight_amount` = sum of line freight once any line records one). **The charges are cost records: they do NOT change the PO subtotal, GST, total or three-way match.** Item Master: `ordering_cost_per_po` in `ITEM_FIELDS` (create + partial update).
+
+**TCO read path:** `tco.service.loadVendorPerformance()` adds a per-(vendor, component) query on PO lines (cancelled/rejected excluded, NULLs excluded); `componentChargeFields(perf, item)` is used by all four callers: Component 360 `/inventory/catalog/items/:id/sourcing`, PO advisory `/procurement/tco/advisory`, RFQ comparison, and RFx scoring (which now loads vendor performance too).
+
+```mermaid
+flowchart LR
+  PO[PO line: freight + ordering charges] --> PERF[loadVendorPerformance per vendor x component]
+  IM[Item Master: ordering cost per order] --> CCF[componentChargeFields]
+  PERF --> CCF --> ENG[tcoEngine.computeTco]
+  SET[Procurement Settings: company defaults] -.fallback only.-> ENG
+  ENG --> C360[Component 360] & ADV[PO advisory] & RFQ[RFQ award] & RFX[RFx scoring]
+```
+
+**Order of sources in the engine:**
+- Freight: quote → **recorded on past PO lines of this component (per unit)** → weight × km model → vendor-wide history (GRN/landed cost/PO header %) → assumed % (if enabled) → incomplete.
+- Ordering cost: **recorded on past PO lines of this component** (basis observed) → **Item Master figure** (basis estimated; 0 = none) → company default (basis assumed, named in `assumptions[]`).
+- `tco_basis` now carries `ordering_rule` next to `freight_rule`.
+
+**UI:** PO create/edit, amend and detail have Freight (₹) and Ordering (₹) columns per line, with a "not in total" footnote. Item Master has Ordering Cost per Order (blank = company default). Procurement Settings → TCO explains that figures are per component and the rates there are company defaults; the ordering row was renamed "Default Ordering Cost per Order".
+
+**Tests:** `tcoComponentCharges.test.js` (10, pure), `integration.poLineCharges.test.js` (4, test DB: stored/NULL/0, total untouched, 400 on negative, advisory uses observed freight and ordering, draft edit).
+
+**Testing order:** set an ordering cost on one component in Item Master → raise a PO with freight + ordering on its line → open Component 360 → Sourcing / raise another PO for it: the TCO breakdown shows "recorded on past orders of this component" in place of "company default" / "Assumed freight".
+
+### §283.1 Inspection cost per component (2026-12-14, same day)
+
+Same rule for incoming inspection. Migration `20261214000006_component_inspection_cost.js` (nullable, no default, CHECK ≥ 0):
+- `grn_items.inspection_cost`: cost of inspecting this component on this receipt. It is recorded on the **goods receipt**, not the PO, because inspection happens per delivery and one PO can arrive in several.
+- `inventory_items.inspection_cost_per_receipt`: the component's standing figure (Item Master; 0 = not inspected / dock-to-stock).
+
+Write path: `POST /procurement/grn`. `grn.service` validates the value (400 if negative or non-numeric) and `grn.repository.createItem` stores it. GoodsReceipt.jsx has an "Inspection cost (₹)" column per line.
+Read path: `loadVendorPerformance()` averages `grn_items.inspection_cost` per (vendor, component); `componentChargeFields()` → `inspection_cost_per_receipt` + source. Engine order: recorded on past receipts (observed) → Item Master (estimated) → company default (assumed, named in `assumptions[]`). `tco_basis.inspection_rule` states it. Settings row renamed "Default Inspection Cost per Receipt".
+Tests: +3 in `tcoComponentCharges.test.js`; `integration.poLineCharges.test.js` posts a real GRN (400 on negative, stored, advisory uses it).

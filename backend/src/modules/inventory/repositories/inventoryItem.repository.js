@@ -42,6 +42,12 @@ export const ITEM_FIELDS = Object.freeze({
   is_active:           { kind: 'boolean', blank: true },
   category_id:         { kind: 'ref', table: 'item_categories', sharedAllowed: true },
   preferred_vendor_id: { kind: 'ref', table: 'vendors' },
+  // TCO per component (14 Dec 26): this component's ordering cost per order.
+  // Blank = NULL = use the company default in Procurement Settings; 0 = none.
+  ordering_cost_per_po: { kind: 'number', min: 0 },
+  // Incoming-inspection cost per receipt for THIS component. Blank = company
+  // default; 0 = not inspected (dock-to-stock).
+  inspection_cost_per_receipt: { kind: 'number', min: 0 },
 });
 
 /** Identity columns: may be echoed unchanged, never changed. */
@@ -165,6 +171,16 @@ class InventoryItemRepository {
     catch (e) { errors.push({ field: 'abc_class', message: e.message }); }
     const freight = await freightItemValues(data, { unit_of_measure: unit_of_measure ?? 'pcs' }, company_id ?? null);
     errors.push(...freight.errors);
+    let ordering = null;
+    if (data.ordering_cost_per_po !== undefined) {
+      const r = coerceField('ordering_cost_per_po', ITEM_FIELDS.ordering_cost_per_po, data.ordering_cost_per_po);
+      if (r.error) errors.push({ field: 'ordering_cost_per_po', message: r.error }); else ordering = r.value;
+    }
+    let inspection = null;
+    if (data.inspection_cost_per_receipt !== undefined) {
+      const r = coerceField('inspection_cost_per_receipt', ITEM_FIELDS.inspection_cost_per_receipt, data.inspection_cost_per_receipt);
+      if (r.error) errors.push({ field: 'inspection_cost_per_receipt', message: r.error }); else inspection = r.value;
+    }
     if (errors.length) throw new ItemValidationError(errors);
     const abcValue = abc.mode === 'set' ? abc.value : null;
     const fv = freight.values || {};
@@ -176,10 +192,11 @@ class InventoryItemRepository {
           inventory_account_id, expense_account_id,
           hsn_code, gst_rate, manufacturer, lead_time_days,
           description, company_id, category_id, abc_class, product_model, abc_class_source,
-          shipping_weight_kg, shipping_weight_basis, shipping_weight_uom, freight_category)
+          shipping_weight_kg, shipping_weight_basis, shipping_weight_uom, freight_category,
+          ordering_cost_per_po, inspection_cost_per_receipt)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::text,$18,
                CASE WHEN $17::text IS NULL THEN 'calculated' ELSE 'manual' END,
-               $19,$20,$21,$22)
+               $19,$20,$21,$22,$23,$24)
        RETURNING *`,
       [
         item_code, item_name, item_type ?? null, unit_of_measure ?? 'pcs',
@@ -190,6 +207,7 @@ class InventoryItemRepository {
         category_id || null, abcValue, product_model || null,
         fv.shipping_weight_kg ?? null, fv.shipping_weight_basis ?? null,
         fv.shipping_weight_uom ?? null, fv.freight_category ?? null,
+        ordering ?? null, inspection ?? null,
       ]
     );
     return result.rows[0];

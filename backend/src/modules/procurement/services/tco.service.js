@@ -145,7 +145,7 @@ export async function loadVendorPerformance(itemId, companyId) {
   const scoped = companyId == null ? '' : ' AND po.company_id = $2';
   const args   = companyId == null ? [itemId] : [itemId, companyId];
 
-  const [quality, delivery, freight] = await Promise.all([
+  const [quality, delivery, freight, componentCharges, inspection] = await Promise.all([
     // Reject rate measured at the gate, for THIS component and THIS vendor.
     // grn_items.quantity_rejected is the only place the truth lives; the
     // vendors.defect_rate column is a manually maintained summary across all
@@ -263,6 +263,40 @@ export async function loadVendorPerformance(itemId, companyId) {
         GROUP BY supplier_id`,
       companyId == null ? [] : [companyId]
     ).catch(() => ({ rows: [] })),
+
+    // Freight and ordering charges the buyer recorded on past PO lines for
+    // THIS component from THIS vendor (14 Dec 26). The finest grain there is:
+    // a bearing and a steel frame from the same vendor do not cost the same to
+    // ship or to order. NULL lines are "not recorded" and are left out of both
+    // numerator and denominator; a recorded 0 is a real "nothing charged".
+    pool.query(
+      `SELECT po.supplier_id AS vendor_id,
+              SUM(pi.freight_amount) FILTER (WHERE pi.freight_amount IS NOT NULL)::numeric AS freight_value,
+              SUM(pi.quantity)       FILTER (WHERE pi.freight_amount IS NOT NULL)::numeric AS freight_qty,
+              COUNT(*)               FILTER (WHERE pi.freight_amount IS NOT NULL)::int     AS freight_lines,
+              AVG(pi.ordering_charges) FILTER (WHERE pi.ordering_charges IS NOT NULL)::numeric AS ordering_avg,
+              COUNT(*)               FILTER (WHERE pi.ordering_charges IS NOT NULL)::int   AS ordering_lines
+         FROM purchase_order_items pi
+         JOIN purchase_orders po ON po.id = pi.po_id AND po.deleted_at IS NULL
+        WHERE pi.item_id = $1
+          AND LOWER(COALESCE(po.status, '')) NOT IN ('cancelled', 'rejected')${scoped}
+        GROUP BY po.supplier_id`,
+      args
+    ).catch((e) => { console.warn('[tco] component charges query failed:', e.message); return { rows: [] }; }),
+
+    // Inspection cost recorded on goods receipts of THIS component from THIS
+    // vendor — one figure per receipt line, averaged. NULL = not recorded.
+    pool.query(
+      `SELECT po.supplier_id AS vendor_id,
+              AVG(gi.inspection_cost)::numeric AS inspection_avg,
+              COUNT(*)::int                    AS inspection_lines
+         FROM grn_items gi
+         JOIN goods_receipt_notes g ON g.id = gi.grn_id AND g.deleted_at IS NULL
+         JOIN purchase_orders po    ON po.id = g.po_id  AND po.deleted_at IS NULL
+        WHERE gi.item_id = $1 AND gi.inspection_cost IS NOT NULL${scoped}
+        GROUP BY po.supplier_id`,
+      args
+    ).catch((e) => { console.warn('[tco] inspection cost query failed:', e.message); return { rows: [] }; }),
   ]);
 
   const map = new Map();
@@ -316,7 +350,70 @@ export async function loadVendorPerformance(itemId, companyId) {
     }
   }
 
+  for (const r of componentCharges.rows) {
+    const s = slot(r.vendor_id); if (!s) continue;
+    const fq = num(r.freight_qty, 0) || 0;
+    if (r.freight_lines > 0 && fq > 0) {
+      s.freight_per_unit_observed = +((num(r.freight_value, 0) || 0) / fq).toFixed(4);
+      s.freight_unit_sample       = r.freight_lines;
+    }
+    if (r.ordering_lines > 0) {
+      s.ordering_cost_observed = +(num(r.ordering_avg, 0) || 0).toFixed(2);
+      s.ordering_cost_sample   = r.ordering_lines;
+    }
+  }
+
+  for (const r of inspection.rows) {
+    const s = slot(r.vendor_id); if (!s) continue;
+    if (r.inspection_lines > 0) {
+      s.inspection_cost_observed = +(num(r.inspection_avg, 0) || 0).toFixed(2);
+      s.inspection_cost_sample   = r.inspection_lines;
+    }
+  }
+
   return map;
+}
+
+/**
+ * The per-component freight and ordering-cost inputs for one vendor option.
+ * One helper so every TCO caller (Component 360, PO advisory, RFQ comparison,
+ * RFx scoring) applies the same order:
+ *
+ *   inspection     this vendor's recorded inspection cost per receipt for
+ *                  this component (GRN lines) → the component's own
+ *                  inspection_cost_per_receipt → (engine) company default
+ *   ordering cost  this vendor's recorded charges for this component
+ *                  → the component's own ordering_cost_per_po
+ *                  → (engine) the company default in Procurement Settings
+ *   freight        (engine) quote → this component's recorded freight per
+ *                  unit → modelled → vendor-wide history → assumed
+ */
+export function componentChargeFields(perf = {}, item = {}) {
+  const itemOrdering = num(item?.ordering_cost_per_po);
+  const out = {
+    freight_per_unit_observed: perf.freight_per_unit_observed ?? null,
+    freight_unit_sample:       perf.freight_unit_sample ?? null,
+    ordering_cost_per_order: null, ordering_cost_source: null, ordering_cost_sample: null,
+    inspection_cost_per_receipt: null, inspection_cost_source: null, inspection_cost_sample: null,
+  };
+  const itemInspection = num(item?.inspection_cost_per_receipt);
+  if (perf.inspection_cost_observed != null) {
+    out.inspection_cost_per_receipt = perf.inspection_cost_observed;
+    out.inspection_cost_source = 'observed';
+    out.inspection_cost_sample = perf.inspection_cost_sample ?? null;
+  } else if (itemInspection != null && itemInspection >= 0) {
+    out.inspection_cost_per_receipt = itemInspection;
+    out.inspection_cost_source = 'item';
+  }
+  if (perf.ordering_cost_observed != null) {
+    out.ordering_cost_per_order = perf.ordering_cost_observed;
+    out.ordering_cost_source = 'observed';
+    out.ordering_cost_sample = perf.ordering_cost_sample ?? null;
+  } else if (itemOrdering != null && itemOrdering >= 0) {
+    out.ordering_cost_per_order = itemOrdering;
+    out.ordering_cost_source = 'item';
+  }
+  return out;
 }
 
 /**
@@ -422,11 +519,13 @@ export function tcoBasis(params, extra = {}) {
     fx_max_age_days:              params.tco_fx_max_age_days,
     assumed_freight_enabled:      params.tco_assumed_freight_enabled !== false,
     main_receiving_warehouse_id:  params.main_receiving_warehouse_id ?? null,
-    freight_rule:                 'quoted → modelled (kg/1000 x km x approved rate per tonne-km) → observed → assumed % (if enabled) → incomplete',
+    freight_rule:                 'quoted → recorded on past PO lines of this component → modelled (kg/1000 x km x approved rate per tonne-km) → vendor-wide history → assumed % (if enabled) → incomplete',
+    ordering_rule:                'recorded on past PO lines of this component → set on the component (Item Master) → company default',
+    inspection_rule:              'recorded on past goods receipts of this component → set on the component (Item Master) → company default',
     fx_rule:                      'approved Finance rate on or before the comparison date; stale or unapproved = not ranked',
     model: 'acquisition + landed + ownership + risk',
     ...extra,
   };
 }
 
-export default { loadTcoParams, loadFxForCurrencies, loadVendorPerformance, loadAnnualDemand, masterRate, tcoBasis, TCO_DEFAULTS };
+export default { loadTcoParams, loadFxForCurrencies, loadVendorPerformance, componentChargeFields, loadAnnualDemand, masterRate, tcoBasis, TCO_DEFAULTS };

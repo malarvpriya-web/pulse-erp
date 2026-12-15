@@ -416,6 +416,14 @@ export default function ProcurementSettings() {
       case 'tco':
         return (
           <SectionCard icon={Scale} color="#0d9488" label="Total Cost of Ownership">
+            {/* Owner, 14 Dec 26: TCO is worked out per COMPONENT. The figures
+                below are company defaults for what a component has no record of. */}
+            <div style={{ margin: '0 0 12px', padding: '10px 14px', borderRadius: 8, background: '#f0fdfa', border: '1px solid #99f6e4', fontSize: 12.5, lineHeight: 1.55, color: '#115e59' }}>
+              Cost of ownership is calculated <strong>for each component separately</strong>. Freight and ordering charges are entered on each line of the
+              purchase order when the component is bought, and inspection cost on each line of the goods receipt when it arrives.
+              A component's standing ordering and inspection costs can be set on its Item Master.
+              The rates on this page are <strong>company defaults</strong>, used only for a component that has no figure of its own, and the comparison labels them “assumed”.
+            </div>
             <Row
               label="Rank vendors by total cost of ownership"
               desc="When off, comparisons fall back to unit price alone — the cheapest quote is not usually the cheapest buy"
@@ -431,10 +439,10 @@ export default function ProcurementSettings() {
             <Row label="Inventory Carrying Cost (% / yr)" desc="Capital, storage, insurance and obsolescence. A component's own holding_cost_pct overrides this">
               <NumInput field="inventory_carrying_pct" min={0} step={0.5} />
             </Row>
-            <Row label="Ordering Cost per PO (₹)" desc={`Raising, approving, chasing and 3-way-matching one PO — ${fmtINR(S.ordering_cost_per_po)}. Penalises a low MOQ that forces frequent buys`}>
+            <Row label="Default Ordering Cost per Order (₹)" desc={`Used only for a component with no ordering charges on its purchase orders and none set on its Item Master — then ${fmtINR(S.ordering_cost_per_po)} per order is assumed. Set 0 to assume none`}>
               <NumInput field="ordering_cost_per_po" min={0} step={50} />
             </Row>
-            <Row label="Incoming Inspection per Receipt (₹)" desc="Cost of inspecting one delivery. Set to 0 for dock-to-stock vendors">
+            <Row label="Default Inspection Cost per Receipt (₹)" desc="Used only for a component with no inspection cost on its goods receipts and none set on its Item Master. Set 0 to assume none">
               <NumInput field="inspection_cost_per_receipt" min={0} step={50} />
             </Row>
             <Row label="Expediting per Late Order (₹)" desc="Chasing, part loads and line stoppage when a delivery misses its date. Charged in proportion to the vendor's measured late share">
@@ -492,7 +500,7 @@ export default function ProcurementSettings() {
             >
               <Toggle checked={S.tco_assumed_freight_enabled !== false} onChange={v => update('tco_assumed_freight_enabled', v)} color="#0f766e" />
             </Row>
-            <Row label="Assumed Freight (% of value)" desc="Applied only as the last resort above, and always labelled “Assumed freight”">
+            <Row label="Assumed Freight (% of value)" desc="Applied only as the last resort above, and always labelled “Assumed freight”. Freight entered on a purchase order line for a component, or quoted by the vendor, always comes first">
               <NumInput field="default_freight_pct" min={0} step={0.5} />
             </Row>
             <SaveBar color="#0f766e" />

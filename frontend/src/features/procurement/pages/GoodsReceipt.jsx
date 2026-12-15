@@ -120,6 +120,9 @@ export default function GoodsReceipt() {
           // to what was agreed on the PO line; blank lets the server inherit it.
           supplier_batch_no: '',
           supplier_warranty_months: it.warranty_months ?? '',
+          // What inspecting this component on this delivery cost (14 Dec 26).
+          // Blank = not known; 0 = not inspected. Feeds cost of ownership.
+          inspection_cost: '',
         };
       });
       setItemRows(rows);
@@ -184,6 +187,8 @@ export default function GoodsReceipt() {
           supplier_batch_no: itemRows[it.id]?.supplier_batch_no?.trim() || null,
           supplier_warranty_months: itemRows[it.id]?.supplier_warranty_months === '' || itemRows[it.id]?.supplier_warranty_months == null
             ? null : Number(itemRows[it.id].supplier_warranty_months),
+          inspection_cost: itemRows[it.id]?.inspection_cost === '' || itemRows[it.id]?.inspection_cost == null
+            ? null : Number(itemRows[it.id].inspection_cost),
           rate:              parseFloat(it.rate || 0),
           remarks:           itemRows[it.id]?.remarks || '',
         })),
@@ -518,6 +523,7 @@ export default function GoodsReceipt() {
                         <th style={{ color: '#16a34a' }}>Accepted ↗</th>
                         <th title="The supplier's own batch / lot number on the packing — needed for recalls">Supplier lot no.</th>
                         <th title="Warranty the supplier gives on this item, in months. Pre-filled from the PO.">Supplier warranty (mo)</th>
+                        <th title="What inspecting this component on this delivery cost (gauging, testing, inspector time). Leave blank if not known; 0 if not inspected. Used for total cost of ownership per component.">Inspection cost (₹)</th>
                         <th>Remarks</th>
                       </tr>
                     </thead>
@@ -573,6 +579,18 @@ export default function GoodsReceipt() {
                                 step={1}
                                 value={row.supplier_warranty_months ?? ''}
                                 onChange={e => updateRow(it.id, 'supplier_warranty_months', e.target.value === '' ? '' : Math.max(0, Math.round(Number(e.target.value) || 0)))}
+                                placeholder="—"
+                              />
+                            </td>
+                            <td className="grn-qty-cell">
+                              <input
+                                type="number"
+                                className="grn-qty-input"
+                                min={0}
+                                step="0.01"
+                                aria-label="Inspection cost"
+                                value={row.inspection_cost ?? ''}
+                                onChange={e => updateRow(it.id, 'inspection_cost', e.target.value === '' ? '' : Math.max(0, Number(e.target.value) || 0))}
                                 placeholder="—"
                               />
                             </td>

@@ -28,6 +28,7 @@
 import express from 'express';
 import pool from '../../shared/db.js';
 import poRepo from '../repositories/purchaseOrder.repository.js';
+import { lineCharges, syncPoHeaderFreight } from '../services/poLineCharges.js';
 import { logAudit } from '../../../services/AuditService.js';
 import { companyOf } from '../../../shared/scope.js';
 import { requireProcurement, assertCanDecideAmount } from '../procurement.authz.js';
@@ -182,7 +183,8 @@ router.post('/purchase-orders/:id/amend', requireProcurement('approve'), async (
   const rawLines = Array.isArray(b.items) ? b.items : null;
   if (!rawLines || !rawLines.length) return res.status(400).json({ error: 'An order needs at least one line.' });
 
-  const lines = rawLines.map(raw => {
+  let lines;
+  try { lines = rawLines.map(raw => {
     const quantity = parseFloat(raw.quantity ?? 0) || 0;
     const rate = parseFloat(raw.rate ?? 0) || 0;
     const taxRate = parseFloat(raw.tax_rate ?? 0) || 0;
@@ -193,8 +195,14 @@ router.post('/purchase-orders/:id/amend', requireProcurement('approve'), async (
       rate_contract_id: raw.rate_contract_id ? parseInt(raw.rate_contract_id, 10) : null,
       quantity, rate, tax_rate: taxRate, taxable,
       tax_amount: round2(tax), total_amount: round2(taxable + tax),
+      // Freight / ordering charges for this component (14 Dec 26) — TCO cost
+      // records, outside the goods total.
+      ...lineCharges(raw),
     };
-  });
+  }); } catch (e) {
+    if (e.code === 'BAD_LINE_CHARGE') return res.status(400).json({ error: e.message, code: e.code });
+    throw e;
+  }
   if (lines.some(l => !l.item_id)) return res.status(400).json({ error: 'Every line must reference a component.' });
   if (lines.some(l => l.quantity <= 0)) return res.status(400).json({ error: 'Every line needs a quantity above zero. To drop an unreceived line, remove it.' });
   if (lines.some(l => l.rate < 0 || l.tax_rate < 0 || l.tax_rate > 28)) return res.status(400).json({ error: 'Rate cannot be negative and GST must be 0–28%.' });
@@ -255,6 +263,11 @@ router.post('/purchase-orders/:id/amend', requireProcurement('approve'), async (
       if (num(o.quantity) !== nl.quantity) changes.push(`${label}: qty ${num(o.quantity)} → ${nl.quantity}`);
       if (num(o.rate) !== nl.rate) changes.push(`${label}: rate ${num(o.rate)} → ${nl.rate}`);
       if (num(o.tax_rate) !== nl.tax_rate) changes.push(`${label}: GST ${num(o.tax_rate)}% → ${nl.tax_rate}%`);
+      if (nl.charges_given) {
+        const was = (v) => (v == null ? 'blank' : String(num(v)));
+        if (was(o.freight_amount) !== was(nl.freight_amount)) changes.push(`${label}: freight ${was(o.freight_amount)} → ${was(nl.freight_amount)}`);
+        if (was(o.ordering_charges) !== was(nl.ordering_charges)) changes.push(`${label}: ordering charges ${was(o.ordering_charges)} → ${was(nl.ordering_charges)}`);
+      }
     }
     const newNames = {};
     const added = lines.filter(l => !l.id);
@@ -289,12 +302,18 @@ router.post('/purchase-orders/:id/amend', requireProcurement('approve'), async (
       if (l.id) {
         await client.query(
           `UPDATE purchase_order_items SET item_id=$2, quantity=$3::numeric, rate=$4::numeric, tax_rate=$5::numeric,
-                  tax_amount=$6::numeric, total_amount=$7::numeric, rate_contract_id=$8 WHERE id=$1`,
-          [l.id, l.item_id, l.quantity, l.rate, l.tax_rate, l.tax_amount, l.total_amount, l.rate_contract_id]);
+                  tax_amount=$6::numeric, total_amount=$7::numeric, rate_contract_id=$8,
+                  freight_amount   = CASE WHEN $9::boolean THEN $10::numeric ELSE freight_amount END,
+                  ordering_charges = CASE WHEN $9::boolean THEN $11::numeric ELSE ordering_charges END
+            WHERE id=$1`,
+          [l.id, l.item_id, l.quantity, l.rate, l.tax_rate, l.tax_amount, l.total_amount, l.rate_contract_id,
+           l.charges_given, l.freight_amount, l.ordering_charges]);
       } else {
-        await poRepo.createItem(client, { po_id: old.id, item_id: l.item_id, quantity: l.quantity, rate: l.rate, tax_rate: l.tax_rate, tax_amount: l.tax_amount, total_amount: l.total_amount, rate_contract_id: l.rate_contract_id, warranty_months: l.warranty_months });
+        await poRepo.createItem(client, { po_id: old.id, item_id: l.item_id, quantity: l.quantity, rate: l.rate, tax_rate: l.tax_rate, tax_amount: l.tax_amount, total_amount: l.total_amount, rate_contract_id: l.rate_contract_id, warranty_months: l.warranty_months,
+                                       freight_amount: l.freight_amount, ordering_charges: l.ordering_charges });
       }
     }
+    await syncPoHeaderFreight(client, old.id);
     // Short-close: every line now equals what was received.
     const { rows: [left] } = await client.query(
       `SELECT COUNT(*) FILTER (WHERE quantity > GREATEST(COALESCE(received_quantity,0), COALESCE(received_qty,0)))::int AS open,
