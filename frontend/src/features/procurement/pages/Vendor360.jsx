@@ -465,7 +465,13 @@ function ScoreForm({ vendorId, current, onSaved, onCancel }) {
 }
 
 // ── Main tabs ──────────────────────────────────────────────────────────────────
-const TABS = ['Overview', 'Commercial', 'Purchases', 'Quality', 'Projects', 'Inventory', 'Finance', 'Documents', 'Scorecard', 'Health', 'Health Trend', 'Timeline', 'Risk', 'Visits & Travel'];
+// Grouped so all 14 fit without a horizontal scrollbar.
+const TAB_GROUPS = [
+  { label: 'Summary',     tabs: ['Overview', 'Scorecard', 'Health', 'Health Trend', 'Risk'] },
+  { label: 'Buying',      tabs: ['Commercial', 'Purchases', 'Inventory', 'Finance'] },
+  { label: 'Performance', tabs: ['Quality', 'Projects', 'Visits & Travel'] },
+  { label: 'Records',     tabs: ['Documents', 'Timeline'] },
+];
 
 // Supplier visits (26 Nov 26): trips raised as "Supplier visit" against this
 // supplier, what each cost, and the visit reports written after them.
@@ -757,12 +763,23 @@ export default function Vendor360({ embedded = false, goTab } = {}) {
               </div>
 
               {/* Tabs */}
-              <div style={{ display: 'flex', gap: 2, overflowX: 'auto', paddingBottom: 1 }}>
-                {TABS.map(t => (
-                  <button key={t} type="button" role="tab" aria-selected={tab === t} onClick={() => setTab(t)}
-                    style={{ padding: '9px 14px', border: 'none', borderBottom: `2px solid ${tab === t ? C.primary : 'transparent'}`, background: 'none', color: tab === t ? C.primary : '#6b7280', fontSize: 13, fontWeight: tab === t ? 700 : 500, cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0 }}>
-                    {t}
-                  </button>
+              {/* Grouped tab bar — wraps onto a second line on narrow screens
+                  instead of a horizontal scrollbar (14 tabs never fit one row). */}
+              <div role="tablist" aria-label="Vendor sections"
+                style={{ display: 'flex', flexWrap: 'wrap', gap: 10, padding: '10px 0 12px' }}>
+                {TAB_GROUPS.map(g => (
+                  <div key={g.label} style={{ display: 'flex', alignItems: 'center', gap: 4, padding: 4, background: C.light, border: `1px solid ${C.border}`, borderRadius: 10 }}>
+                    <span style={{ fontSize: 10, fontWeight: 700, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#9ca3af', padding: '0 6px 0 4px' }}>{g.label}</span>
+                    {g.tabs.map(t => {
+                      const on = tab === t;
+                      return (
+                        <button key={t} type="button" role="tab" aria-selected={on} onClick={() => setTab(t)}
+                          style={{ padding: '6px 12px', border: 'none', borderRadius: 7, background: on ? C.primary : 'transparent', color: on ? '#fff' : '#4b5563', fontSize: 13, fontWeight: on ? 700 : 500, cursor: 'pointer', whiteSpace: 'nowrap', boxShadow: on ? '0 1px 3px rgba(107,63,219,0.35)' : 'none' }}>
+                          {t}
+                        </button>
+                      );
+                    })}
+                  </div>
                 ))}
               </div>
             </div>
